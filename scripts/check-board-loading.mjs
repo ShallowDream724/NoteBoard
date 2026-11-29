@@ -72,7 +72,7 @@ async function createPage({ failEngineOnce = false } = {}) {
         if (command === 'get_font_pack_status') return { state: 'ready', faces: [] };
         if (command === 'load_session') return null;
         if (command === 'load_favorites') return { schemaVersion: 1, roots: [] };
-        if (['list_open_requests', 'list_recent', 'list_drafts', 'get_dismissed_update_notices', 'probe_shortcuts', 'recover_native_commits'].includes(command)) return [];
+        if (['list_open_requests', 'list_recent', 'list_drafts', 'probe_shortcuts', 'recover_native_commits'].includes(command)) return [];
         if (command === 'stash_documents') {
           window.__qaStagedDocuments = args.documents;
           return args.documents.map(doc => ({ key: doc.key, targetPath: `C:/qa/${doc.displayName}` }));

@@ -33,7 +33,7 @@ use std::sync::Mutex;
 
 /// 应用入口
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // 🔴 single-instance 必须第一个注册
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             bootstrap::single_instance::handle_second_instance(app, argv);
@@ -166,9 +166,9 @@ pub fn run() {
             font_pack::remove_font_pack,
             // updater
             updater::commands::check_for_updates,
-            updater::notice::get_dismissed_update_notices,
-            updater::notice::dismiss_update_notice,
-            updater::commands::download_and_install_update,
+            updater::commands::prepare_update,
+            updater::handoff::restart_to_update,
+            updater::handoff::resolve_update_close,
             updater::commands::open_external_url,
             // 性能诊断（未启用时为 no-op）
             perf::commands::record_web_spans,
@@ -178,6 +178,31 @@ pub fn run() {
         .on_window_event(|window, event| {
             window::manager::on_window_event(window, event)
         })
-        .run(tauri::generate_context!())
-        .expect("error while running NoteBoard application");
+        .build(tauri::generate_context!())
+        .expect("error while building NoteBoard application");
+    #[cfg(windows)]
+    {
+        use std::{cell::Cell, rc::Rc};
+
+        // Wry reports AppHandle::exit(code) to this callback, but its Windows
+        // event loop returns zero. Preserve the approved code for the waiting installer.
+        let approved = Rc::new(Cell::new(false));
+        let decision = Rc::clone(&approved);
+        let runtime_code = app.run_return(move |_, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                match code {
+                    Some(code) => decision.set(updater::handoff::armed_exit_code(code)),
+                    None if updater::handoff::is_exit_armed() => api.prevent_exit(),
+                    None => {}
+                }
+            }
+        });
+        std::process::exit(if approved.get() {
+            updater::handoff::UPDATE_EXIT_CODE
+        } else {
+            runtime_code
+        });
+    }
+    #[cfg(not(windows))]
+    app.run(|_, _| {});
 }

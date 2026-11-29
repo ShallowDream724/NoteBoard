@@ -16,6 +16,7 @@ import { documentSaveStatus } from '../documentSaveStatus';
 import { CodeStatusSettings } from './CodeStatusSettings';
 import { TextFormatStatus } from './TextFormatStatus';
 import { StatusPathBreadcrumbs } from './StatusPathBreadcrumbs';
+import { UpdateStatus } from './UpdateStatus';
 import './statusbar.css';
 
 export function StatusBar({ referencePdfKey }: { referencePdfKey?: string }) {
@@ -26,7 +27,10 @@ export function StatusBar({ referencePdfKey }: { referencePdfKey?: string }) {
   const codeFile = !!tab && doc?.kind === 'code' && isCodeSourceFile(tab.key, doc.language);
   const stats = useDocumentStatistics(codeFile ? null : tab?.key ?? null, doc?.kind, codeFile ? null : doc?.content, !source);
   const reference = referencePdfKey && <PdfStatusSlot pane="reference" documentKey={referencePdfKey} />;
-  if (!doc || !tab) return <footer className="nb-statusbar"><span className="nb-status-metadata nb-status-field">NoteBoard</span>{reference}</footer>;
+  if (!doc || !tab) return <footer className="nb-statusbar">
+    <span className="nb-status-metadata nb-status-field">NoteBoard</span>
+    <div className="nb-status-details">{reference}<UpdateStatus /></div>
+  </footer>;
 
   const preview = doc.kind === 'code' ? getFileFormat(tab.key).preview : undefined;
   const html = preview === 'html';
@@ -66,6 +70,7 @@ export function StatusBar({ referencePdfKey }: { referencePdfKey?: string }) {
       {save.visible && (save.state !== 'saved' || !doc.readonly && !codeFile) && <Tooltip content={save.description} side="top">
         <span className="nb-status-field" role="status" style={{ color: save.color }}>{save.label}</span>
       </Tooltip>}
+      <UpdateStatus />
     </div>
   </footer>;
 }

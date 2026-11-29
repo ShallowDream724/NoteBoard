@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2.11", features = ["protocol-asset"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
 tauri-plugin-fs = { version = "2", features = ["watch"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
@@ -37,7 +37,7 @@ url = "2"
 chrono = "0.4"
 # 更新检查与安装包下载：启用 system-proxy 读取系统代理，rustls-tls 避免 Windows 编译时对 OpenSSL 的依赖
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy", "stream"] }
-# 字体资源包使用 SHA-256 固定清单校验，拒绝被替换或损坏的远程资产。
+# 字体包和应用安装包使用 SHA-256 校验远程资源。
 sha2 = "0.10"
 # 字体包安装过程使用随机临时目录，避免多窗口同时触发操作时互相覆盖。
 uuid = { version = "1", features = ["v4"] }

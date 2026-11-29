@@ -85,17 +85,11 @@ export default function App() {
   const [bootRetryAttempt, setBootRetryAttempt] = useState(0);
   const { settingsModalVisible, setSettingsModalVisible } = useLayoutStore();
   const activeKey = useWindowStore((s) => s.activeKey);
+  const windowNeedsCloseDecision = useWindowStore(state => state.isWindowClosing && state.pendingCloseKeys.length > 0);
   const exportKey = useExportStore(s => s.docKey);
   const closeExport = useExportStore(s => s.close);
-  const {
-    modalOpen: updateModalOpen,
-    closeModal: closeUpdateModal,
-    updateResult,
-    checkError,
-    checking: checkingUpdate,
-    checkForUpdates,
-    initAutoUpdateTimer,
-  } = useUpdateStore();
+  const updateModalOpen = useUpdateStore(state => state.modalOpen);
+  const initAutoUpdateTimer = useUpdateStore(state => state.initAutoUpdateTimer);
 
   useEffect(() => {
     let disposed = false;
@@ -399,22 +393,15 @@ export default function App() {
           {settingsEverOpened && (
             <Suspense fallback={null}>
               <SettingsModal
-                isOpen={settingsModalVisible}
+                isOpen={settingsModalVisible && !windowNeedsCloseDecision}
                 onClose={() => setSettingsModalVisible(false)}
               />
             </Suspense>
           )}
-          {/* 全局更新模态弹窗（供标题栏与关于页面共享） */}
-          {updateModalEverOpened && (
+          {/* 状态栏与关于页面共用更新详情 */}
+          {updateModalEverOpened && !windowNeedsCloseDecision && (
             <Suspense fallback={null}>
-              <UpdateModal
-                isOpen={updateModalOpen}
-                onClose={closeUpdateModal}
-                result={updateResult}
-                checkError={checkError}
-                checking={checkingUpdate}
-                onRecheck={() => checkForUpdates(false)}
-              />
+              <UpdateModal />
             </Suspense>
           )}
           {fontPackPromptEverOpened && (

@@ -8,7 +8,7 @@ import { prepareNativeSave } from './nativePersistence';
 import { markdownLinkPath, parentDirectory, relativeDocumentPath } from './nativeLink';
 
 /** Save As moves the editing identity; links keep pointing to the same Markdown. */
-export async function saveNativeAs(doc: Document, target: string, source: string) {
+export async function saveNativeAs(doc: Document, target: string, source: string, validateBeforeWrite?: () => void) {
   const prepared = await prepareNativeSave(doc, source, target);
   const markdown = markdownLinkPath(doc.key, prepared.metadata);
   if (markdown && prepared.metadata.markdown) prepared.metadata = { ...prepared.metadata, markdown: { ...prepared.metadata.markdown, path: relativeDocumentPath(target, markdown) } };
@@ -23,6 +23,7 @@ export async function saveNativeAs(doc: Document, target: string, source: string
     expectedHash: baseline ? await documentTextHash(baseline.content!) : undefined,
     expectedDisk: baseline ? expectedDiskFromPayload(baseline) : undefined, expectedEncoding: baseline?.encoding,
   };
+  validateBeforeWrite?.();
   const result = await saveNativeBundle(prepared.request);
   return { ...prepared, result };
 }

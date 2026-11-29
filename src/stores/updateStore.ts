@@ -1,19 +1,24 @@
 import { create } from 'zustand';
-import type { UpdateCheckResult } from '../core/ipc/types';
+import type { UpdateCheckResult, UpdateDownloadProgress } from '../core/ipc/types';
 import * as ipc from '../core/ipc/commands';
-import { translateUpdateCheckError } from '../core/updates';
-import { onUpdateNoticeDismissed } from '../core/ipc/events';
+import { canPrepareUpdate, translateUpdateCheckError } from '../core/updates';
+import { onUpdateDownloadProgress } from '../core/ipc/events';
+import { useSettingsStore } from './settingsStore';
+
+type UpdateInstallation =
+  | { phase: 'downloading'; progress?: UpdateDownloadProgress }
+  | { phase: 'ready' | 'restarting' }
+  | { phase: 'download-failed' | 'restart-failed'; error: string };
 
 interface UpdateStore {
   checking: boolean;
-  hasUpdate: boolean;
   updateResult: UpdateCheckResult | null;
+  installation: UpdateInstallation | null;
   checkError: string | null;
   modalOpen: boolean;
-  noticeReady: boolean;
-  dismissedNoticeVersions: string[];
-  dismissNotice: (version: string) => void;
   checkForUpdates: (silent?: boolean) => Promise<void>;
+  retryDownload: (version: string) => Promise<void>;
+  restartToUpdate: (version: string) => Promise<void>;
   openModal: () => void;
   closeModal: () => void;
   initAutoUpdateTimer: () => () => void;
@@ -23,23 +28,46 @@ const MINUTE = 60_000;
 const REGULAR_INTERVAL = 30 * MINUTE;
 const MAX_RETRY_INTERVAL = 6 * 60 * MINUTE;
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function operationErrorMessage(reason: string): string {
+  if (reason === 'update_error:installer_unavailable') return '安装包暂不可用，请重新检查更新。';
+  return reason.replace(/^update_error:(installer_invalid|prepare):/, '');
+}
+
 export const useUpdateStore = create<UpdateStore>((set, get) => {
   let inFlight: Promise<void> | null = null;
+  let manualCheck = false;
   let retryNotBefore = 0;
-  const mergeDismissals = (versions: string[]) => set(state => ({
-    dismissedNoticeVersions: [...new Set([...state.dismissedNoticeVersions, ...versions])],
-  }));
+  let activeOperation: symbol | undefined;
+
+  const prepare = async (manual = false) => {
+    const { updateResult, installation } = get();
+    const { initialized, settings } = useSettingsStore.getState();
+    if (!updateResult || !canPrepareUpdate(updateResult)) return;
+    if (!manual && (!initialized || settings.updates?.ignoredVersion === updateResult.latestVersion)) return;
+    if (installation && !(manual && installation.phase === 'download-failed')) return;
+
+    const operation = activeOperation = Symbol();
+    set({ installation: { phase: 'downloading' } });
+    try {
+      await ipc.prepareUpdate(updateResult.latestVersion);
+      if (activeOperation === operation) set({ installation: { phase: 'ready' } });
+    } catch (error) {
+      if (activeOperation === operation) set({ installation: { phase: 'download-failed', error: operationErrorMessage(errorMessage(error)) } });
+    }
+  };
+
   return {
-    checking: false, hasUpdate: false, updateResult: null, checkError: null, modalOpen: false,
-    noticeReady: false,
-    dismissedNoticeVersions: [],
-    dismissNotice: version => {
-      mergeDismissals([version]);
-      void ipc.dismissUpdateNotice(version).catch(error => console.error('Update reminder dismissal:', error));
-    },
+    checking: false, updateResult: null, installation: null, checkError: null, modalOpen: false,
     checkForUpdates: (silent = false) => {
       // A user may join an automatic request; their click must still open its status.
-      if (!silent) set({ modalOpen: true });
+      if (!silent) {
+        manualCheck = true;
+        set({ modalOpen: true });
+      }
       if (inFlight) return inFlight;
       if (silent && get().modalOpen) return Promise.resolve();
       inFlight = (async () => {
@@ -48,35 +76,70 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
         try {
           const result = await ipc.checkForUpdates();
           retryNotBefore = 0;
-          set({ updateResult: result, hasUpdate: Boolean(result.updateAvailable) });
+          const previous = get().updateResult;
+          if (!canPrepareUpdate(result) || result.latestVersion !== previous?.latestVersion ||
+              result.installerAssetName !== previous.installerAssetName ||
+              result.installerDownloadUrl !== previous.installerDownloadUrl ||
+              result.installerSize !== previous.installerSize) {
+            activeOperation = undefined;
+            set({ updateResult: result, installation: null });
+          } else {
+            set({ updateResult: result });
+          }
+          void prepare(manualCheck);
         } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
+          const reason = errorMessage(error);
           const reset = /^update_error:rate_limited:(\d+)$/.exec(reason);
           retryNotBefore = reset ? Math.min(Date.now() + 24 * 60 * MINUTE, Number(reset[1]) * 1000) : 0;
           // Keep the last successful result, but never present a failed request as "up to date".
           set({ checkError: translateUpdateCheckError(reason) });
-        } finally { set({ checking: false }); inFlight = null; }
+        } finally {
+          manualCheck = false;
+          inFlight = null;
+          set({ checking: false });
+        }
       })();
       set({ checking: true, checkError: null });
       return inFlight;
     },
-    openModal: () => set({ modalOpen: true, checkError: null }),
+    retryDownload: async version => {
+      if (get().updateResult?.latestVersion === version) await prepare(true);
+    },
+    restartToUpdate: async version => {
+      const { updateResult, installation } = get();
+      if (updateResult?.latestVersion !== version || (installation?.phase !== 'ready' && installation?.phase !== 'restart-failed')) return;
+
+      const operation = activeOperation = Symbol();
+      set({ installation: { phase: 'restarting' } });
+      try {
+        await ipc.restartToUpdate(version);
+        if (activeOperation === operation) set({ installation: { phase: 'ready' } });
+      } catch (error) {
+        if (activeOperation !== operation) return;
+        const reason = errorMessage(error);
+        const packageUnavailable = reason === 'update_error:installer_unavailable' || reason.startsWith('update_error:installer_invalid:');
+        const phase = packageUnavailable ? 'download-failed' : 'restart-failed';
+        set({ installation: { phase, error: operationErrorMessage(reason) } });
+      }
+    },
+    openModal: () => set({ modalOpen: true }),
     closeModal: () => set({ modalOpen: false }),
     initAutoUpdateTimer: () => {
       let stopped = false, failures = 0;
       let unlisten: (() => void) | undefined;
-      set({ noticeReady: false });
-      // Subscribe before the snapshot, merging events so a late read cannot undo a dismissal.
-      void (async () => {
-        try {
-          const stop = await onUpdateNoticeDismissed(version => { if (!stopped) mergeDismissals([version]); });
-          if (stopped) { stop(); return; }
-          unlisten = stop;
-          const versions = await ipc.getDismissedUpdateNotices();
-          if (!stopped) mergeDismissals(versions);
-        } catch (error) { console.error('Update reminder session:', error); }
-        finally { if (!stopped) set({ noticeReady: true }); }
-      })();
+      void onUpdateDownloadProgress(progress => {
+        const { updateResult, installation } = get();
+        if (!stopped && updateResult?.latestVersion === progress.version && installation?.phase === 'downloading') {
+          set({ installation: { phase: 'downloading', progress } });
+        }
+      }).then(stop => {
+        if (stopped) stop(); else unlisten = stop;
+      }).catch(error => console.error('Update download progress:', error));
+      const unsubscribeSettings = useSettingsStore.subscribe((state, previous) => {
+        if (state.initialized !== previous.initialized || state.settings.updates?.ignoredVersion !== previous.settings.updates?.ignoredVersion) {
+          void prepare();
+        }
+      });
       let timer: ReturnType<typeof setTimeout>;
       const schedule = (delay: number) => { clearTimeout(timer); timer = setTimeout(run, delay); };
       const run = async () => {
@@ -95,7 +158,13 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
       };
       schedule(3000);
       window.addEventListener('online', online);
-      return () => { stopped = true; clearTimeout(timer); unlisten?.(); window.removeEventListener('online', online); };
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+        unlisten?.();
+        unsubscribeSettings();
+        window.removeEventListener('online', online);
+      };
     },
   };
 });

@@ -24,5 +24,8 @@
 .nb-status-mode:hover, .nb-status-mode:focus-visible { background: var(--toolbar-hover); color: var(--editor-text); }
 .nb-status-mode:focus-visible { outline: 1px solid var(--editor-border-focus); outline-offset: -2px; }
 .nb-status-readonly { color: var(--warning-600); }
+.nb-status-update[data-ready] { color: var(--editor-link); }
+.nb-status-update:disabled { cursor: default; }
+.nb-status-update:disabled:hover { background: transparent; color: inherit; }
 @container (max-width: 580px) { .nb-status-encoding { display: none; } }
-@container (max-width: 440px) { .nb-status-count { display: none; } }
+@container (max-width: 440px) { .nb-status-count, .nb-status-update span { display: none; } }

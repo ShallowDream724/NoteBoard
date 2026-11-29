@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { Text } from '@codemirror/state';
 import * as ipc from '@/core/ipc/commands';
 import { save } from '@tauri-apps/plugin-dialog';
-import { saveAs } from '@/features/editor-code/orchestration/saveDocument';
+import { saveAs, saveDocumentForClose, takeLastSaveIdentityMove } from '@/features/editor-code/orchestration/saveDocument';
 import { useSaveActivityStore } from '@/stores/saveActivityStore';
 import { useWindowStore, disposeTabLifecycleAsync } from '@/stores/windowStore';
 import { useDocumentStore } from '@/stores/documentStore';
@@ -18,15 +18,75 @@ vi.mock('@/core/ipc/commands', () => ({ unregisterDocument: vi.fn(), registerDoc
 
 function seed(key: string): void {
   useDocumentStore.getState().upsertFromPayload({ key, displayName: 'review.md', dirPath: 'C:/round4', kind: 'markdown', language: 'markdown', content: 'base', encoding: 'utf8', eol: 'lf', size: 4, mtime: 0, readonly: false });
-  useWindowStore.getState().openTab({ key, path: key, displayName: 'review.md', kind: 'markdown', language: 'markdown', isDirty: false, isPreview: false, viewMode: 'source', externalStatus: null, isDetached: false });
+  useWindowStore.getState().openTab({ key, path: key.startsWith('untitled:') ? null : key, displayName: 'review.md', kind: 'markdown', language: 'markdown', isDirty: false, isPreview: false, viewMode: 'source', externalStatus: null, isDetached: false });
 }
 async function microtasks(): Promise<void> { for (let i = 0; i < 100; i++) await Promise.resolve(); }
 beforeEach(() => {
   vi.resetAllMocks(); useWindowStore.setState({ tabs: [], activeKey: null }); useDocumentStore.setState({ documents: new Map() });
+  useWindowStore.getState().clearPendingClose();
+  takeLastSaveIdentityMove();
   vi.mocked(ipc.unregisterDocument).mockResolvedValue(undefined);
   vi.mocked(ipc.registerDocument).mockResolvedValue({ type:'ok' });
   vi.mocked(ipc.writeDocument).mockResolvedValue({ ok:true, size:4, mtime:1 } as never);
   vi.mocked(ipc.pathExists).mockResolvedValue({ exists: false, isDir: false });
+});
+
+it('窗口关闭确认允许已选的未命名文档另存为，继续按新路径关闭', async () => {
+  const key = 'untitled:close-save', target = 'C:/round4/close-saved.md';
+  seed(key);
+  useDocumentStore.getState().setContent(key, '退出前保存的内容');
+  useWindowStore.getState().requestWindowClose([key]);
+  vi.mocked(save).mockResolvedValue(target);
+
+  expect(await saveDocumentForClose(key)).toBe(true);
+
+  expect(ipc.writeDocument).toHaveBeenCalledWith(target, '退出前保存的内容', 'utf8', 'lf');
+  expect(takeLastSaveIdentityMove()).toEqual({ from: key, to: target });
+  expect(useWindowStore.getState()).toMatchObject({ isWindowClosing: true, pendingCloseKeys: [target], transferringKeys: [] });
+  expect(useDocumentStore.getState().getDocument(target)).toMatchObject({ content: '退出前保存的内容', isDirty: false });
+  expect(useDocumentStore.getState().getDocument(key)).toBeUndefined();
+});
+
+it('窗口关闭确认仅授权该次确认选中的文档，取消后旧对话框结果失效', async () => {
+  const key = 'untitled:close-canceled', other = 'untitled:close-other', target = 'C:/round4/late-save.md';
+  seed(key);
+  seed(other);
+  useDocumentStore.getState().setContent(key, '保留的编辑');
+  useWindowStore.getState().requestWindowClose([key]);
+  expect(await saveDocumentForClose(other)).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+
+  let choose!: (path: string) => void;
+  vi.mocked(save).mockImplementation(() => new Promise(resolve => { choose = resolve; }));
+  const saving = saveDocumentForClose(key);
+  await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+  expect(await saveAs(key, '')).toBe(false);
+  useWindowStore.getState().clearPendingClose();
+  useWindowStore.getState().requestWindowClose([key]);
+  choose(target);
+
+  expect(await saving).toBe(false);
+  expect(ipc.registerDocument).not.toHaveBeenCalled();
+  expect(ipc.writeDocument).not.toHaveBeenCalled();
+  expect(useDocumentStore.getState().getDocument(key)).toMatchObject({ content: '保留的编辑', isDirty: true });
+  expect(useWindowStore.getState().getTab(key)?.path).toBeNull();
+});
+
+it.each([null, 'C:/round4/failed-close-save.md'])('退出前另存为返回 %s 且未完成写入时保留原文档', async target => {
+  const key = 'untitled:close-retry';
+  seed(key);
+  useDocumentStore.getState().setContent(key, '尚未写入的编辑');
+  useWindowStore.getState().requestWindowClose([key]);
+  vi.mocked(save).mockResolvedValue(target);
+  vi.mocked(ipc.writeDocument).mockResolvedValueOnce({ ok: false, size: 0, mtime: 0, error: { kind: 'disk-full' } });
+
+  expect(await saveDocumentForClose(key)).toBe(false);
+
+  expect(ipc.writeDocument).toHaveBeenCalledTimes(target ? 1 : 0);
+  if (target) expect(ipc.unregisterDocument).toHaveBeenCalledWith('review', target);
+  expect(useWindowStore.getState()).toMatchObject({ pendingCloseKeys: [key], transferringKeys: [] });
+  expect(useDocumentStore.getState().getDocument(key)).toMatchObject({ content: '尚未写入的编辑', isDirty: true });
+  expect(useWindowStore.getState().getTab(key)?.path).toBeNull();
 });
 
 it('另存为重复请求只打开一个对话框，取消后不伪造保存失败', async () => {

@@ -1,5 +1,16 @@
-// NoteBoard 应用更新工具函数
-// 包含后端更新错误码解析与友好中文提示转换
+import type { UpdateCheckResult, UpdateDownloadProgress } from './ipc/types';
+
+export function canPrepareUpdate(result: UpdateCheckResult): boolean {
+  return Boolean(result.updateAvailable && result.latestVersion && result.installerDownloadUrl &&
+    result.installerAssetName && (result.installerSize ?? 0) > 0);
+}
+
+export function downloadProgressPercent(progress?: UpdateDownloadProgress): number | undefined {
+  if (!progress) return undefined;
+  const percent = progress.percent ?? (progress.totalBytes ? progress.downloadedBytes / progress.totalBytes * 100 : undefined);
+  if (percent === undefined || !Number.isFinite(percent)) return undefined;
+  return Math.min(100, Math.max(0, Math.round(percent)));
+}
 
 /**
  * 将后端更新检查返回的错误字符串转换为用户友好的中文文案

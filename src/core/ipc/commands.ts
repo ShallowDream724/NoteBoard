@@ -491,25 +491,16 @@ export function checkForUpdates(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>('check_for_updates');
 }
 
-export function getDismissedUpdateNotices(): Promise<string[]> {
-  return invoke<string[]>('get_dismissed_update_notices');
+export function prepareUpdate(version: string): Promise<void> {
+  return invoke<void>('prepare_update', { version });
 }
 
-export function dismissUpdateNotice(version: string): Promise<void> {
-  return invoke<void>('dismiss_update_notice', { version });
+export function restartToUpdate(version: string): Promise<void> {
+  return invoke<void>('restart_to_update', { version });
 }
 
-// 下载更新安装包并在落盘后启动安装器
-export function downloadAndInstallUpdate(params: {
-  downloadUrl: string;
-  assetName: string;
-  installerSize?: number | null;
-}): Promise<string> {
-  return invoke<string>('download_and_install_update', {
-    downloadUrl: params.downloadUrl,
-    assetName: params.assetName,
-    installerSize: params.installerSize ?? null,
-  });
+export function resolveUpdateClose(attempt: string, approved: boolean): Promise<void> {
+  return invoke<void>('resolve_update_close', { attempt, approved });
 }
 
 // 使用系统默认浏览器打开外部超链接

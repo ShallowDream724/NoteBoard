@@ -13,7 +13,6 @@ import { List } from 'lucide-react';
 import { Tooltip } from './Tooltip';
 import { StatusBar } from './statusbar/StatusBar';
 import { bindWorkspaceHistoryShortcuts } from '../features/history/workspaceHistoryShortcuts';
-import { WelcomeScreen } from './WelcomeScreen';
 import { ToastContainer } from './Toast';
 import { FileDropOverlay } from './FileDropOverlay';
 import { useWindowStore, type Tab } from '../stores/windowStore';
@@ -40,8 +39,8 @@ import { emit } from '../core/emitter';
 // 🔴 S03：快捷键与工具栏统一走 core 能力注册表，不再从编辑器组件导入实例 getter
 import { getEditorCapabilities } from '../core/editor/editorRegistry';
 import { registerShortcut } from '../core/shortcuts';
-import { saveDocument, takeLastSaveIdentityMove } from '../features/editor-code/orchestration/saveDocument';
-import { performWindowClose } from '../features/window/windowManager';
+import { saveDocument, saveDocumentForClose, takeLastSaveIdentityMove } from '../features/editor-code/orchestration/saveDocument';
+import { cancelUpdateClose, currentUpdateCloseAttempt, performWindowClose } from '../features/window/windowManager';
 import {
   openFileDialog,
   openFolderDialog,
@@ -79,6 +78,7 @@ import { ReferencePane } from '../features/reference-pane/ReferencePane';
 import { supportsReference } from '../features/reference-pane/referenceDocument';
 
 // ── AppShell ──
+const WelcomeScreen = lazy(() => import('./WelcomeScreen').then(module => ({ default: module.WelcomeScreen })));
 const UnsupportedView = lazy(() => import('./UnsupportedView').then(module => ({ default: module.UnsupportedView })));
 const LinkedMarkdownBanner = lazy(() => import('../features/document-format/LinkedMarkdownBanner').then(module => ({ default: module.LinkedMarkdownBanner })));
 const InteractivePracticePanel = lazy(() => import('../features/learning/InteractivePracticePanel'));
@@ -222,6 +222,7 @@ export function AppShell(_props: { children?: React.ReactNode }) {
   const resumeExplicitDraft = (keys: string[]): boolean => {
     const key = keys.find(key => getEditorCapabilities(key)?.hasExplicitDraft?.());
     if (!key) return false;
+    cancelUpdateClose(currentUpdateCloseAttempt());
     clearPendingClose();
     useWindowStore.getState().activateTab(key);
     showToast('请先保存或取消说明草稿，再关闭文档', 'warning');
@@ -230,20 +231,23 @@ export function AppShell(_props: { children?: React.ReactNode }) {
 
   // 保存并关闭
   const handleSaveAndClose = async (keys: string[]) => {
+    const updateAttempt = currentUpdateCloseAttempt();
     if (resumeExplicitDraft(keys)) return;
     // 🔴 N03：另存为会迁移文档身份——逐个保存后用实际新 key 检查脏态与关闭，
     //    不能继续按原 key 断言（原 key 的标签/文档已随迁移移除）
     const closeKeys: string[] = [];
     for (const key of keys) {
-      const ok = await saveDocument(key);
+      const ok = await saveDocumentForClose(key);
       if (!ok) {
         // 用户在另存为对话框中取消了保存，中断关闭流程
+        cancelUpdateClose(updateAttempt);
         return;
       }
       const move = takeLastSaveIdentityMove();
       const effectiveKey = move?.from === key ? move.to : key;
       // 🔴 R12：保存期间又产生新编辑（flush-and-compare 后仍脏）→ 不静默关闭
       if (hasUnsavedWork(effectiveKey)) {
+        cancelUpdateClose(updateAttempt);
         showToast('保存期间有新的修改，请再次保存后关闭', 'warning');
         return;
       }
@@ -252,10 +256,12 @@ export function AppShell(_props: { children?: React.ReactNode }) {
     const pending = useWindowStore.getState().pendingCloseKeys;
     const targetKeys = pending.length ? [...pending] : closeKeys;
     if (targetKeys.some(key => hasUnsavedWork(key))) {
+      cancelUpdateClose(updateAttempt);
       showToast('保存期间有新的修改，请再次保存后关闭', 'warning');
       return;
     }
     const willCloseWindow = useWindowStore.getState().isWindowClosing;
+    if (updateAttempt && currentUpdateCloseAttempt() !== updateAttempt) return;
     if (willCloseWindow) {
       // 窗口级关闭必须在技术性移除标签前记录，否则会把仍打开的标签误判成已独立关闭。
       try {
@@ -263,12 +269,17 @@ export function AppShell(_props: { children?: React.ReactNode }) {
       } catch (error) {
         console.error('保存最近文件快照失败:', error);
         showToast('最近文件记录失败，但文件已经保存', 'warning');
+        if (updateAttempt) {
+          cancelUpdateClose(updateAttempt);
+          return;
+        }
       }
       if (targetKeys.some(key => hasUnsavedWork(key))) {
+        cancelUpdateClose(updateAttempt);
         showToast('保存期间有新的修改，请再次保存后关闭', 'warning');
         return;
       }
-      await performWindowClose(getCurrentWindow().label, true);
+      await performWindowClose(getCurrentWindow().label, true, updateAttempt);
     } else {
       confirmCloseBatch(targetKeys);
     }
@@ -276,18 +287,24 @@ export function AppShell(_props: { children?: React.ReactNode }) {
 
   // 丢弃修改并关闭
   const handleDiscardAndClose = async (keys: string[]) => {
+    const updateAttempt = currentUpdateCloseAttempt();
     const targetKeys = [...useWindowStore.getState().pendingCloseKeys];
     const willCloseWindow = useWindowStore.getState().isWindowClosing;
     // “不保存”保持彻底丢弃语义，清理由自动关闭保护产生的副本。
-    try { await discardStagedDocuments(keys); }
-    catch (error) {
-      showToast(`未能清理暂存副本，窗口尚未关闭：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
-      return;
-    }
-    const { discardDocumentBookmarks } = await import('../features/bookmarks/sourcePersistence');
-    for (const key of keys) {
-      if (!await discardDocumentBookmarks(key)) showToast('书签位置未能恢复到已保存内容；已有书签副本已保留', 'warning');
-      relinquishDocumentBookmarks(key);
+    const discard = async () => {
+      await discardStagedDocuments(keys);
+      const { discardDocumentBookmarks } = await import('../features/bookmarks/sourcePersistence');
+      for (const key of keys) {
+        if (!await discardDocumentBookmarks(key)) showToast('书签位置未能恢复到已保存内容；已有书签副本已保留', 'warning');
+        if (!updateAttempt) relinquishDocumentBookmarks(key);
+      }
+    };
+    if (!updateAttempt) {
+      try { await discard(); }
+      catch (error) {
+        showToast(`未能清理暂存副本，窗口尚未关闭：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
+        return;
+      }
     }
     if (willCloseWindow) {
       try {
@@ -295,9 +312,14 @@ export function AppShell(_props: { children?: React.ReactNode }) {
         await saveCurrentWindowSnapshot(keys);
       } catch (error) {
         console.error('保存最近文件快照失败:', error);
+        if (updateAttempt) {
+          cancelUpdateClose(updateAttempt);
+          showToast('最近文件记录失败，已取消更新', 'error');
+          return;
+        }
         showToast('最近文件记录失败，但仍会按“不保存”关闭', 'warning');
       }
-      await performWindowClose(getCurrentWindow().label, true);
+      await performWindowClose(getCurrentWindow().label, true, updateAttempt, { acceptedDirtyKeys: keys, commit: discard });
     } else {
       confirmCloseBatch(targetKeys);
     }
@@ -305,9 +327,11 @@ export function AppShell(_props: { children?: React.ReactNode }) {
 
   // 暂存：确认所有目标文档已写入用户设置的位置后才真正移除标签/关闭窗口。
   const handleStashAndClose = async (keys: string[]) => {
+    const updateAttempt = currentUpdateCloseAttempt();
     if (resumeExplicitDraft(keys)) return;
     try {
       await stashPendingDocuments({ keys, retain: true });
+      if (updateAttempt && currentUpdateCloseAttempt() !== updateAttempt) return;
       const targetKeys = [...useWindowStore.getState().pendingCloseKeys];
       const willCloseWindow = useWindowStore.getState().isWindowClosing;
       if (willCloseWindow) {
@@ -316,20 +340,29 @@ export function AppShell(_props: { children?: React.ReactNode }) {
         } catch (error) {
           console.error('保存最近文件快照失败:', error);
           showToast('最近文件记录失败，但暂存文件已经保留', 'warning');
+          if (updateAttempt) {
+            cancelUpdateClose(updateAttempt);
+            return;
+          }
         }
         assertStagedDocumentsCurrent(targetKeys);
-        await performWindowClose(getCurrentWindow().label, true);
+        await performWindowClose(getCurrentWindow().label, true, updateAttempt, {
+          acceptedDirtyKeys: targetKeys,
+          validate: () => assertStagedDocumentsCurrent(targetKeys),
+        });
       } else {
         assertStagedDocumentsCurrent(targetKeys);
         confirmCloseBatch(targetKeys);
       }
     } catch (error) {
+      cancelUpdateClose(updateAttempt);
       showToast(`暂存失败，窗口尚未关闭：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
     }
   };
 
   // 取消关闭
   const handleCancelClose = () => {
+    cancelUpdateClose(currentUpdateCloseAttempt());
     clearPendingClose();
   };
 
@@ -601,27 +634,29 @@ export function AppShell(_props: { children?: React.ReactNode }) {
                 {/* 已打开文档的会话/实例；不可回收类型（Markdown/Board 等）的实例保持挂载。 */}
                 {/* display:none 不卸载 React 组件，编辑器内核与撤销历史完整保留。 */}
                 {tabs.length === 0 || !activeTab ? (
-                  <WelcomeScreen
-                    onOpenFile={openFileDialog}
-                    onOpenFolder={openFolderDialog}
-                    onOpenStaging={openStagingArea}
-                    onOpenFavorites={() => useFavoritesStore.getState().openFavoritesModal()}
-                    onNewMarkdown={newMarkdown}
-                    onNewNativeDocument={newNativeDocument}
-                    onNewText={newText}
-                    onNewBoard={newBoard}
-                    onNewMindmap={newMindmap}
-                    onTextDiff={newTextDiff}
-                    onNewDrawio={newDrawio}
-                    onNewBitable={newBitable}
-                    onNewMermaid={newMermaid}
-                    onNewPlantUml={newPlantUml}
-                    onNewInfographic={newInfographic}
-                    onNewJson={newJson}
-                    onNewYaml={newYaml}
-                    onNewSql={newSql}
-                    onNewXml={newXml}
-                  />
+                  <Suspense fallback={null}>
+                    <WelcomeScreen
+                      onOpenFile={openFileDialog}
+                      onOpenFolder={openFolderDialog}
+                      onOpenStaging={openStagingArea}
+                      onOpenFavorites={() => useFavoritesStore.getState().openFavoritesModal()}
+                      onNewMarkdown={newMarkdown}
+                      onNewNativeDocument={newNativeDocument}
+                      onNewText={newText}
+                      onNewBoard={newBoard}
+                      onNewMindmap={newMindmap}
+                      onTextDiff={newTextDiff}
+                      onNewDrawio={newDrawio}
+                      onNewBitable={newBitable}
+                      onNewMermaid={newMermaid}
+                      onNewPlantUml={newPlantUml}
+                      onNewInfographic={newInfographic}
+                      onNewJson={newJson}
+                      onNewYaml={newYaml}
+                      onNewSql={newSql}
+                      onNewXml={newXml}
+                    />
+                  </Suspense>
                 ) : null}
                 {activeTab?.kind === 'noteboard' && <Suspense fallback={null}><LinkedMarkdownBanner docKey={activeTab.key} /></Suspense>}
                 {tabs.length > 0 ? (

@@ -27,7 +27,7 @@ import { ensureWritableContent } from '../../session/closedWindowSession';
 import { flushPendingSourceSnapshot, flushPendingVisualSnapshot } from '../../../core/editor/pendingSnapshots';
 // 🔴 R3-04：另存为事务的会话身份校验（对话框/授权/写盘每个 await 后验证）
 import { getSessionGeneration } from '../../session/documentSession';
-import { assertDocumentIdentity, commitDocumentIdentity, materializeIdentityPending, prepareDocumentIdentity, protectDocumentIdentity, refreshDocumentIdentity, type DocumentIdentityLease } from '../../session/documentIdentity';
+import { assertDocumentIdentity, commitDocumentIdentity, isWindowCloseSaveApproved, materializeIdentityPending, prepareDocumentIdentity, protectDocumentIdentity, refreshDocumentIdentity, type DocumentIdentityLease, type WindowCloseSaveApproval } from '../../session/documentIdentity';
 // 🔴 S09：统一异步屏障 + 每文档串行写队列 + 身份迁移（H 节）
 import {
   flushDocument,
@@ -53,9 +53,20 @@ function samePathIdentity(a: string, b: string): boolean {
   return normalizePath(a).toLowerCase() === normalizePath(b).toLowerCase();
 }
 
-const manualSaves = new Map<string, { generation: number; revision: number; content: string | null | undefined; eol: string | undefined; encoding?: Encoding; saveAs: boolean; promise: Promise<boolean> }>();
+interface ManualSaveRequest {
+  generation: number;
+  revision: number;
+  content: string | null | undefined;
+  eol: string | undefined;
+  encoding?: Encoding;
+  saveAs: boolean;
+  closeApproval?: WindowCloseSaveApproval;
+  promise: Promise<boolean>;
+}
 
-function requestSave(key: string, forceSaveAs: boolean, task: () => Promise<boolean>, encoding?: Encoding): Promise<boolean> {
+const manualSaves = new Map<string, ManualSaveRequest>();
+
+function requestSave(key: string, forceSaveAs: boolean, task: () => Promise<boolean>, encoding?: Encoding, closeApproval?: WindowCloseSaveApproval): Promise<boolean> {
   const doc = useDocumentStore.getState().getDocument(key);
   if (doc?.kind === 'pdf' && doc.content == null) return Promise.resolve(false);
   const generation = getSessionGeneration(key), revision = getDocumentRevision(key);
@@ -65,11 +76,14 @@ function requestSave(key: string, forceSaveAs: boolean, task: () => Promise<bool
     || tab?.path === null || Boolean(tab?.isDetached);
   const existing = manualSaves.get(key);
   if (existing?.generation === generation) {
-    if (existing.saveAs) return !encoding || existing.encoding === encoding ? existing.promise : Promise.resolve(false);
+    if (existing.saveAs) {
+      const sameCloseIntent = existing.closeApproval?.pendingCloseKeys === closeApproval?.pendingCloseKeys;
+      return sameCloseIntent && (!encoding || existing.encoding === encoding) ? existing.promise : Promise.resolve(false);
+    }
     if (existing.encoding === encoding && !saveAsRequest && existing.revision === revision
       && existing.content === content && existing.eol === doc?.eol) return existing.promise;
   }
-  const request = { generation, revision, content, eol: doc?.eol, encoding, saveAs: saveAsRequest, promise: null as unknown as Promise<boolean> };
+  const request: ManualSaveRequest = { generation, revision, content, eol: doc?.eol, encoding, saveAs: saveAsRequest, closeApproval, promise: null as unknown as Promise<boolean> };
   request.promise = trackDocumentSave(key, task).catch(error => {
     if (getSessionGeneration(key) === generation) showWriteError({ kind: 'io', message: error instanceof Error ? error.message : String(error) });
     return false;
@@ -82,7 +96,16 @@ export function saveDocument(docKey: string, encoding?: Encoding): Promise<boole
   return requestSave(docKey, false, () => performSaveDocument(docKey, encoding), encoding);
 }
 
-async function performSaveDocument(docKey: string, encoding?: Encoding): Promise<boolean> {
+/** 保存并关闭确认允许已选文档在此轮关闭期间完成另存为。 */
+export function saveDocumentForClose(docKey: string): Promise<boolean> {
+  const { isWindowClosing, pendingCloseKeys } = useWindowStore.getState();
+  if (!pendingCloseKeys.includes(docKey)) return Promise.resolve(false);
+  if (!isWindowClosing) return saveDocument(docKey);
+  const approval = { key: docKey, pendingCloseKeys };
+  return requestSave(docKey, false, () => performSaveDocument(docKey, undefined, approval), undefined, approval);
+}
+
+async function performSaveDocument(docKey: string, encoding?: Encoding, closeApproval?: WindowCloseSaveApproval): Promise<boolean> {
   const generation = getSessionGeneration(docKey);
   const store = useDocumentStore.getState();
   const doc = store.getDocument(docKey);
@@ -137,12 +160,12 @@ async function performSaveDocument(docKey: string, encoding?: Encoding): Promise
   // 运行期间原文件被删除后，Ctrl+S 也必须转为另存为，禁止悄悄在旧路径重建文件。
   const tab = useWindowStore.getState().getTab(docKey);
   if (updatedDoc.externalStatus === 'deleted' || tab?.isDetached) {
-    return performSaveAs(updatedDoc.key, authoritativeContent, encoding);
+    return performSaveAs(updatedDoc.key, authoritativeContent, encoding, closeApproval);
   }
 
   // 没有路径 → 另存为
   if (!updatedDoc.key || updatedDoc.key.startsWith('untitled:') || tab?.path === null) {
-    return performSaveAs(updatedDoc.key, authoritativeContent, encoding);
+    return performSaveAs(updatedDoc.key, authoritativeContent, encoding, closeApproval);
   }
 
   // 🔴 S09：每文档写队列内完成写盘（旧写入不得覆盖新内容）、基线更新为实际写入文本、
@@ -170,7 +193,7 @@ export function saveAs(originalKey: string, content: string): Promise<boolean> {
   return requestSave(originalKey, true, () => performSaveAs(originalKey, content));
 }
 
-async function performSaveAs(originalKey: string, _content: string, selectedEncoding?: Encoding): Promise<boolean> {
+async function performSaveAs(originalKey: string, _content: string, selectedEncoding?: Encoding, closeApproval?: WindowCloseSaveApproval): Promise<boolean> {
   // 🔴 R3-04：会话身份必须在任何 await 之前捕获（含 ensureWritableContent 的
   //    按需加载）——对话框/加载期间源关闭重开（会话换代）时中止旧另存为（C06）
   const originalGeneration = getSessionGeneration(originalKey);
@@ -299,6 +322,7 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
 
     if (!selectedPath) return false;
     if (getSessionGeneration(originalKey) !== originalGeneration) return false;
+    if (closeApproval && !isWindowCloseSaveApproved(originalKey, closeApproval)) return false;
 
     // 🔴 N03：目标等于原路径（规范化身份比较）→ 普通保存语义，
     //    避免重复标签与历史串线
@@ -311,7 +335,7 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
         showToast('请选择新的文件位置', 'warning');
         return false;
       }
-      return performSaveDocument(originalKey, selectedEncoding);
+      return performSaveDocument(originalKey, selectedEncoding, closeApproval);
     }
 
     const kind = kindFromPath(selectedPath);
@@ -374,12 +398,14 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
         return false;
       }
 
-      identityLease = protectDocumentIdentity(originalKey);
-      await prepareDocumentIdentity(identityLease);
+      const lease = protectDocumentIdentity(originalKey, closeApproval);
+      identityLease = lease;
+      await prepareDocumentIdentity(lease);
 
       // 第 2 步：对话框返回后重新捕获快照——对话框期间的合法编辑（含清空为 ''）
       //    必须随另存为写入，不得使用打开对话框前的旧正文
       const captured = await flushDocument(originalKey, 'save');
+      assertDocumentIdentity(lease);
       const docNow = useDocumentStore.getState().getDocument(originalKey);
       const encoding = docNow?.kind === 'noteboard' ? 'utf8' : selectedEncoding ?? docNow?.encoding ?? 'utf8';
       const eol = docNow?.eol ?? 'lf';
@@ -396,17 +422,16 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
       //    防止旧内容迟到覆盖）。失败时保留权威内容、dirty、历史和原身份——不迁移。
       //    🔴 R3-04：失败释放本次新取得的目标归属（finally 统一处理）
       const result = await enqueueDocumentWrite(selectedPath, async () => {
+        assertDocumentIdentity(lease);
         if (doc?.kind === 'markdown' || doc?.kind === 'noteboard' || /\.(?:html?|mdx)$/i.test(originalKey)) {
           const { restoreImageAssetsForContent } = await import('../../editor-md/imageAssetLifecycle');
           await restoreImageAssetsForContent(originalKey, saveContent);
         }
-        if (getSessionGeneration(originalKey) !== originalGeneration) {
-          throw new Error('文档会话已结束，另存为已取消');
-        }
         let writeResult;
         if (docNow?.kind === 'noteboard') {
           const { saveNativeAs } = await import('../../document-format/nativeSaveAs');
-          const written = await saveNativeAs(docNow, selectedPath, saveContent);
+          assertDocumentIdentity(lease);
+          const written = await saveNativeAs(docNow, selectedPath, saveContent, () => assertDocumentIdentity(lease));
           nativeWritten = written;
           saveContent = written.content;
           writeResult = { ok: written.result.ok, mtime: written.result.native?.mtime ?? 0, size: written.result.native?.size ?? 0,
@@ -417,6 +442,7 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
             const { prepareDocumentImageAssets } = await import('../../editor-md/prepareImageAssets');
             saveContent = (await prepareDocumentImageAssets(saveContent, 'markdown', selectedPath)).content;
           }
+          assertDocumentIdentity(lease);
           writeResult = await ipc.writeDocument(selectedPath, saveContent, encoding, eol);
         }
         noteSelfWrite(selectedPath);
@@ -440,13 +466,13 @@ async function performSaveAs(originalKey: string, _content: string, selectedEnco
       const nativeRelocation = nativeCodec ? await import('../../document-format/nativeRelocation') : null;
       const linkedPath = nativeWritten?.request.markdown?.path;
       if (linkedPath && useDocumentStore.getState().getDocument(linkedPath)) await flushDocument(linkedPath, 'save');
-      await prepareDocumentIdentity(identityLease);
-      await refreshDocumentIdentity(identityLease);
+      await prepareDocumentIdentity(lease);
+      await refreshDocumentIdentity(lease);
       try {
         await ipc.unregisterDocument(label, originalKey);
         sourceOwnershipReleased = true;
       } catch { /* native reconciliation releases a stale original registration */ }
-      assertDocumentIdentity(identityLease);
+      assertDocumentIdentity(lease);
       // Keep the original generation valid through the final await. Consuming
       // source/visual pending after migrateSession would discard this input.
       materializeIdentityPending(originalKey);

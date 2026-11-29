@@ -13,7 +13,6 @@ import { AboutPanel } from './AboutPanel';
 import { ExportPanel } from './ExportPanel';
 import { AuthoringGuideContent } from '../../features/authoring-guide/AuthoringGuide';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { useUpdateStore } from '../../stores/updateStore';
 import './settings.css';
 
 const PANELS = [
@@ -30,7 +29,6 @@ const PANELS = [
 /** The single settings entry: this shell owns navigation and dismissal only. */
 export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const saveError = useSettingsStore(state => state.saveError);
-  const hasUpdate = useUpdateStore(state => state.hasUpdate);
   const [activeTab, setActiveTab] = useState<(typeof PANELS)[number]['key']>('appearance');
   const contentRef = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -81,7 +79,7 @@ export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
             {[...new Set(PANELS.map(panel => panel.group))].map(group => <div className="nb-settings-nav-group" key={group}>
               <span className="nb-settings-nav-group-label">{group}</span>
               {PANELS.filter(panel => panel.group === group).map(({ key, label, icon: Icon }) => (
-                <NavBtn key={key} active={activeTab === key} icon={<Icon size={15} />} label={key === 'about' && hasUpdate ? '关于 · 有更新' : label} onClick={() => setActiveTab(key)} />
+                <NavBtn key={key} active={activeTab === key} icon={<Icon size={15} />} label={label} onClick={() => setActiveTab(key)} />
               ))}
             </div>)}
           </nav>

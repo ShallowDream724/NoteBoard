@@ -5,6 +5,7 @@ import { initWindow, requestShellReadyAndDrain, disposeWindowManager } from '@/f
 import { useWindowStore } from '@/stores/windowStore';
 import { useDocumentStore } from '@/stores/documentStore';
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ label: 'nb-target' }) }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock('@/core/ipc/events', () => ({ onCloseRequested: vi.fn().mockResolvedValue(() => {}), onFocusTab: vi.fn().mockResolvedValue(() => {}), onDragDrop: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock('@/app/bootCoordinator', () => ({ acquireBootCoordinator: vi.fn().mockResolvedValue({ startupMode: 'handoff', transferId: 'round3-target', consumerId: 'target' }), releaseBootCoordinator: vi.fn(), setRequestProcessor: vi.fn(), subscribeTransferEvents: vi.fn().mockResolvedValue([]), requestDrain: vi.fn(), markBusinessReady: vi.fn() }));
 vi.mock('@/core/ipc/commands', () => ({

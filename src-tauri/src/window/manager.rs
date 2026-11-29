@@ -222,6 +222,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         // 窗口被销毁时统一注销窗口记录与状态；未处理打开请求转交其它存活窗口
         WindowEvent::Destroyed => {
             let label = window.label().to_string();
+            crate::updater::handoff::window_destroyed(&label);
             let app = window.app_handle().clone();
             let state = app.state::<Mutex<AppState>>();
             let reassign = unregister_window(&state, &label);

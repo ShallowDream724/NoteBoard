@@ -554,6 +554,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateDownloadProgress {
+  version: string;
   // 已下载字节数
   downloadedBytes: number;
   // 文件总字节数

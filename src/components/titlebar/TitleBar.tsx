@@ -3,7 +3,6 @@
 // 详见 docs/07-UI布局与交互规范.md §2
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useRef } from 'react';
 import { Settings as SettingsIcon, FileOutput, Home, Search } from 'lucide-react';
 import { TabBar } from './TabBar';
 import { WindowControls } from './WindowControls';
@@ -13,11 +12,9 @@ import { OpenFileExternally } from './OpenFileExternally';
 import { Tooltip } from '../Tooltip';
 import { emit } from '../../core/emitter';
 import { useLayoutStore } from '../../stores/layoutStore';
-import { useUpdateStore } from '../../stores/updateStore';
 import { SidebarToggle } from '../SidebarToggle';
 import { useWindowStore } from '../../stores/windowStore';
 import { useExportStore } from '../../features/export/exportStore';
-import { UpdateNotice } from '../UpdateNotice';
 import './titlebar.css';
 
 interface TitleBarProps {
@@ -27,7 +24,6 @@ interface TitleBarProps {
 }
 
 export function TitleBar({ referenceKey, onOpenReference, onQuickOpen }: TitleBarProps) {
-  const settingsButton = useRef<HTMLButtonElement>(null);
   const toggleSettingsModal = useLayoutStore((s) => s.toggleSettingsModal);
   const explorerVisible = useLayoutStore((s) => s.explorerVisible);
   const toggleExplorer = useLayoutStore((s) => s.toggleExplorer);
@@ -35,8 +31,6 @@ export function TitleBar({ referenceKey, onOpenReference, onQuickOpen }: TitleBa
   const canExportDocument = useWindowStore((s) => isRichDocument(s.tabs.find(tab => tab.key === s.activeKey)?.kind));
   // 当前是否有打开的标题栏/标签页菜单
   const hasActiveMenu = useLayoutStore((s) => s.activeMenuCount > 0);
-
-  const hasUpdate = useUpdateStore(s => s.hasUpdate);
 
   const titleBarStyle: React.CSSProperties = {
     height: 36,
@@ -104,21 +98,18 @@ export function TitleBar({ referenceKey, onOpenReference, onQuickOpen }: TitleBa
           onClick={() => useExportStore.getState().open()}><FileOutput size={16}/></button>
       </Tooltip>}
       {/* 设置中心按钮 */}
-      <Tooltip content={hasUpdate ? '设置 · 有可用更新' : '设置'} side="bottom" sideOffset={6}>
+      <Tooltip content="设置" side="bottom" sideOffset={6}>
         <button
-          ref={settingsButton}
           className="titlebar-action"
           type="button"
           onClick={toggleSettingsModal}
           aria-label="打开设置"
         >
           <SettingsIcon size={15} />
-          {hasUpdate && <span className="titlebar-update-dot" aria-label="有可用更新" />}
         </button>
       </Tooltip>
       </div>
       <WindowControls />
-      <UpdateNotice anchor={settingsButton} />
     </div>
   );
 }

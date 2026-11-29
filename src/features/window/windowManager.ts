@@ -9,6 +9,7 @@
 //   3. 源清理使用 transferred 语义：不注销目标所有权、不删除暂存。
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
 import * as ipc from '../../core/ipc/commands';
 import {
   onCloseRequested,
@@ -29,7 +30,7 @@ import { saveCurrentWindowSnapshot, ensureWritableContent } from '../session/clo
 import { disposeTabLifecycleAsync } from '../../stores/windowStore';
 import { getEditorCapabilities } from '../../core/editor/editorRegistry';
 import { clearDocumentRevision, getDocumentRevision } from '../../core/editor/editorRegistry';
-import { flushDocument, getSessionGeneration } from '../session/documentSession';
+import { drainDocumentWrites, flushDocument, getSessionGeneration } from '../session/documentSession';
 import { relinquishDocumentBookmarks } from '../bookmarks/storage';
 // 🔴 R06：迁移携带可序列化统一历史
 import { serializeDocumentHistory, restoreDocumentHistory } from '../history/documentHistory';
@@ -240,6 +241,7 @@ async function adoptTransferredDocument(transferId: string): Promise<void> {
 // ── 事件监听 ──
 
 let unlistenCloseRequested: (() => void) | null = null;
+let unlistenUpdateClose: Array<() => void> = [];
 let unlistenFocusTab: (() => void) | null = null;
 let unlistenDragDrop: (() => void) | null = null;
 let unlistenTransferEvents: Array<() => void> = [];
@@ -275,6 +277,25 @@ export async function startEventListeners(): Promise<void> {
       return;
     }
     unlistenCloseRequested = unlisten;
+  }
+
+  if (unlistenUpdateClose.length === 0) {
+    // Tauri's default Any listener also receives label-targeted emits.
+    const target = { target: label };
+    const unlisteners = await Promise.all([
+      listen<string>('nb://update-close-requested', ({ payload }) => {
+        void requestWindowClose(payload).catch(error => failUpdateClose(payload, error));
+      }, target),
+      listen<string>('nb://update-close-cancelled', ({ payload }) => releaseUpdateClose(payload), target),
+      listen<string>('nb://update-close-committing', ({ payload }) => {
+        void commitUpdateClose(payload).catch(error => failUpdateClose(payload, error));
+      }, target),
+    ]);
+    if (!accept(epoch)) {
+      unlisteners.forEach(unlisten => unlisten());
+      return;
+    }
+    unlistenUpdateClose = unlisteners;
   }
 
   if (!unlistenFocusTab) {
@@ -372,6 +393,8 @@ export function stopEventListeners(): void {
   clearNativeFileDropTargets();
   useLayoutStore.getState().setIsDraggingFile(false);
   unlistenCloseRequested?.();
+  unlistenUpdateClose.forEach(unlisten => unlisten());
+  unlistenUpdateClose = [];
   unlistenFocusTab?.();
   unlistenDragDrop?.();
   unlistenCloseRequested = null;
@@ -394,15 +417,60 @@ export function stopEventListeners(): void {
 
 // ── 窗口关闭流程 ──
 
+let updateCloseAttempt: string | null = null;
+let updateCloseCommit: (() => Promise<void>) | undefined;
+
+export function currentUpdateCloseAttempt(): string | null {
+  return updateCloseAttempt;
+}
+
+function releaseUpdateClose(attempt: string): void {
+  if (updateCloseAttempt !== attempt) return;
+  updateCloseAttempt = null;
+  updateCloseCommit = undefined;
+  useWindowStore.getState().clearPendingClose();
+}
+
+export function cancelUpdateClose(attempt: string | null): void {
+  if (!attempt || updateCloseAttempt !== attempt) return;
+  releaseUpdateClose(attempt);
+  void ipc.resolveUpdateClose(attempt, false).catch(error => console.error('取消更新关闭失败:', error));
+}
+
+function failUpdateClose(attempt: string, error: unknown): void {
+  cancelUpdateClose(attempt);
+  showToast(`无法为更新关闭窗口：${error instanceof Error ? error.message : String(error)}`, 'error');
+}
+
+async function commitUpdateClose(attempt: string): Promise<void> {
+  if (updateCloseAttempt !== attempt) {
+    await ipc.resolveUpdateClose(attempt, false);
+    return;
+  }
+  await updateCloseCommit?.();
+  await ipc.resolveUpdateClose(attempt, true);
+}
+
 /**
  * 请求关闭当前窗口：统一承接标题栏按钮与系统关闭事件。
  * 若存在未保存文档则保留窗口关闭意图并弹出确认框；否则立即执行实际关闭流程。
  * 迁移保护中的文档不进入关闭确认（迁移未提交前不能销毁源内容）。
  */
-export async function requestCurrentWindowClose(): Promise<void> {
+export function requestCurrentWindowClose(): Promise<void> {
+  return requestWindowClose();
+}
+
+async function requestWindowClose(attempt?: string): Promise<void> {
   const tabStore = useWindowStore.getState();
-  if (tabStore.transferringKeys.length) return;
+  if (updateCloseAttempt || tabStore.transferringKeys.length || (attempt && (tabStore.isWindowClosing || tabStore.pendingCloseKeys.length))) {
+    if (attempt) await ipc.resolveUpdateClose(attempt, false);
+    return;
+  }
   const label = getCurrentWindow().label;
+  if (attempt) {
+    updateCloseAttempt = attempt;
+    (document.activeElement as HTMLElement | null)?.blur();
+  }
 
   // 空白未命名文件可直接关闭；只有脏态或确有内容的未命名文件进入关闭保护。
   const dirtyTabs = tabStore.tabs.filter(
@@ -417,24 +485,33 @@ export async function requestCurrentWindowClose(): Promise<void> {
       const stageKeys = dirtyTabs.filter(tab => !getEditorCapabilities(tab.key)?.hasExplicitDraft?.()).map(tab => tab.key);
       if (stageKeys.length) await stashPendingDocuments({ keys: stageKeys });
     } catch (error) {
+      if (attempt) throw error;
       console.error('关闭前暂存失败:', error);
       showToast(`关闭前暂存失败：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
     }
+    if (attempt && updateCloseAttempt !== attempt) return;
     // 触发拦截对话框
     tabStore.requestWindowClose(dirtyTabs.map((t) => t.key));
     return; // 不继续关闭，等待用户选择
   }
 
   // 无脏文档，直接执行关闭流程
-  await performWindowClose(label);
+  await performWindowClose(label, false, attempt);
 }
 
 /**
  * 执行实际窗口关闭：注销文档 → 通知后端注销并关闭窗口/退出进程
  */
-export async function performWindowClose(label: string, snapshotSaved = false): Promise<void> {
+export async function performWindowClose(
+  label: string, snapshotSaved = false, attempt?: string | null,
+  options: { acceptedDirtyKeys?: string[]; validate?: () => void; commit?: () => Promise<void> } = {},
+): Promise<void> {
+  if (attempt && attempt !== updateCloseAttempt) return;
   const tabStore = useWindowStore.getState();
-  if (tabStore.transferringKeys.length) return;
+  if (tabStore.transferringKeys.length) {
+    if (attempt) failUpdateClose(attempt, '文档仍在迁移');
+    return;
+  }
   useWindowStore.setState({ isWindowClosing: true });
 
   // 无确认框的干净窗口在这里记录；有确认框的分支会在移除标签前提前记录。
@@ -442,9 +519,36 @@ export async function performWindowClose(label: string, snapshotSaved = false): 
     try {
       await saveCurrentWindowSnapshot();
     } catch (error) {
+      if (attempt) {
+        failUpdateClose(attempt, error);
+        return;
+      }
       console.error('保存最近文件快照失败:', error);
       showToast('最近文件记录失败，但不会影响本次关闭', 'warning');
     }
+  }
+
+  if (attempt) {
+    try {
+      for (const tab of tabStore.tabs) await drainDocumentWrites(tab.key);
+      await reportWebSpans('window-close');
+      if (attempt !== updateCloseAttempt) return;
+      const current = useWindowStore.getState();
+      if (current.transferringKeys.length) throw new Error('文档仍在迁移');
+      if (current.tabs.some(tab => getEditorCapabilities(tab.key)?.hasExplicitDraft?.()
+        || (hasUnsavedWork(tab.key) && !options.acceptedDirtyKeys?.includes(tab.key)))) {
+        throw new Error('有新的未保存修改，请重新确认');
+      }
+      options.validate?.();
+      updateCloseCommit = options.commit;
+      // Keep document sessions intact while other windows can still cancel.
+      // The native coordinator disables input before accepting this approval.
+      await ipc.resolveUpdateClose(attempt, true);
+      if (attempt === updateCloseAttempt) useWindowStore.setState({ pendingCloseKeys: [] });
+    } catch (error) {
+      failUpdateClose(attempt, error);
+    }
+    return;
   }
 
   if (useWindowStore.getState().transferringKeys.length) return;

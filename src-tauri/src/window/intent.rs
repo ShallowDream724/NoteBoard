@@ -253,12 +253,6 @@ pub fn reassign_pending_requests_inner(
     }
 }
 
-/// 取走全部待分配请求（orphan），供新窗口/最后窗口关闭前承接。
-pub fn take_orphan_requests(state: &State<'_, Mutex<AppState>>) -> Vec<OpenRequestDto> {
-    let mut s = state.lock().unwrap();
-    std::mem::take(&mut s.orphan_requests)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

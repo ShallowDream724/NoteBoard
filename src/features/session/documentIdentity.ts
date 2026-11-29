@@ -13,22 +13,40 @@ import { migrateBookmarks } from '../bookmarks/storage';
 export interface DocumentIdentityLease {
   key: string;
   generation: number;
+  closeApproval?: WindowCloseSaveApproval;
   release(): void;
 }
 
-/** Reuse window-transfer protection: blur first so IME finishes before capture. */
-export function protectDocumentIdentity(key: string): DocumentIdentityLease {
+export interface WindowCloseSaveApproval {
+  readonly key: string;
+  readonly pendingCloseKeys: readonly string[];
+}
+
+export function isWindowCloseSaveApproved(key: string, approval: WindowCloseSaveApproval): boolean {
   const tabs = useWindowStore.getState();
-  if (tabs.isWindowClosing || tabs.isTransferring(key) || isClosing(key)) throw new Error('文档正在关闭或迁移，请稍后重试');
+  return approval.key === key && tabs.isWindowClosing && tabs.pendingCloseKeys === approval.pendingCloseKeys
+    && tabs.pendingCloseKeys.includes(key);
+}
+
+/** Reuse window-transfer protection: blur first so IME finishes before capture. */
+export function protectDocumentIdentity(key: string, closeApproval?: WindowCloseSaveApproval): DocumentIdentityLease {
+  const tabs = useWindowStore.getState();
+  if (tabs.isTransferring(key) || isClosing(key)
+    || (closeApproval ? !isWindowCloseSaveApproved(key, closeApproval) : tabs.isWindowClosing)) {
+    throw new Error('文档正在关闭或迁移，请稍后重试');
+  }
   const generation = getSessionGeneration(key);
   tabs.enterTransfer(key);
   try { (globalThis.document?.activeElement as HTMLElement | null)?.blur(); } catch { /* no DOM */ }
-  return { key, generation, release: () => useWindowStore.getState().exitTransfer(key) };
+  return { key, generation, closeApproval, release: () => useWindowStore.getState().exitTransfer(key) };
 }
 
 export function assertDocumentIdentity(lease: DocumentIdentityLease): void {
   if (getSessionGeneration(lease.key) !== lease.generation || isClosing(lease.key)) {
     throw new Error('文档会话已改变，路径迁移已取消');
+  }
+  if (lease.closeApproval && !isWindowCloseSaveApproved(lease.key, lease.closeApproval)) {
+    throw new Error('关闭确认已改变，路径迁移已取消');
   }
 }
 

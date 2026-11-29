@@ -2,7 +2,6 @@
 .titlebar-document-actions[data-has-tabs="true"] { padding-right:8px; margin-right:4px; }
 .titlebar-tab-group { display:flex; align-items:center; height:100%; min-width:0; flex:0 1 auto; }
 .titlebar-new-document { flex:0 0 auto; margin:0 8px 0 4px; transform:translateX(calc(-1 * var(--tab-trim-end,0px))); }
-.titlebar-update-dot { position:absolute; top:6px; right:7px; width:6px; height:6px; border-radius:50%; background:var(--editor-accent); box-shadow:0 0 0 2px var(--window-chrome-bg,var(--titlebar-bg)); }
 .titlebar-action { display:flex; position:relative; align-items:center; justify-content:center; flex-shrink:0; width:28px; height:28px; padding:0; border:0; border-radius:6px; background:transparent; color:var(--window-chrome-text,var(--editor-text-secondary)); cursor:pointer; transition:background 120ms ease,color 120ms ease; }
 .titlebar-action:hover:where(:not(:disabled)), .titlebar-action[data-state="open"] { background:var(--window-chrome-hover,var(--toolbar-hover)); color:var(--editor-text); }
 .titlebar-action:active { background:var(--toolbar-active); }

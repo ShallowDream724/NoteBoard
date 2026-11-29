@@ -124,6 +124,9 @@ pub async fn begin_document_transfer(
     // 创建目标窗口并注册迁移记录（锁内只做短状态操作）
     let (transfer_id, target_label) = {
         let mut s = state.lock().unwrap();
+        if s.is_closing(&source_label) {
+            return Err("源窗口正在关闭".into());
+        }
         let target_label = s.alloc_label();
         let seq = target_label
             .trim_start_matches("nb-")
@@ -419,55 +422,58 @@ pub async fn close_window(
         return Ok(());
     }
 
-    // 3. 🔴 R07：最后一个窗口退出前，把本窗口尚未处理的打开请求一并转入待分配队列，
-    //    避免 app.exit(0) 直接丢弃已接受的请求（窗口销毁时的转移不覆盖这里的主动关闭）
-    let own_pending = {
-        let mut s = state.lock().unwrap();
-        s.open_requests.remove(&label).unwrap_or_default()
-    };
-    let mut orphan = intent::take_orphan_requests(&state);
-    orphan.extend(own_pending);
-
-    if !orphan.is_empty() {
-        let new_label = {
-            let mut s = state.lock().unwrap();
-            let new_label = s.alloc_label();
-            let seq = new_label
-                .trim_start_matches("nb-")
-                .parse::<u32>()
-                .unwrap_or(0);
-            s.register_window(
-                new_label.clone(),
-                manager::WindowRecord::new(new_label.clone(), seq),
-            );
-            s.intents.insert(new_label.clone(), WindowIntent::Empty);
-            s.open_requests.insert(new_label.clone(), orphan);
-            s.open_queue_version += 1;
-            new_label
-        };
-        // 先建新窗，再关旧窗，保证请求有归属
-        let _ = manager::create_window(&app, new_label);
-        if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.hide();
-            let _ = win.close();
-        }
-        return Ok(());
-    }
-
-    // 4. 正常退出：关闭并优雅退出应用
     // The last window exits the process directly. Dispatch file recycling on
     // the blocking pool and let it complete before that final exit.
+    let last_window = app.get_webview_window(&label);
+    if let Some(window) = &last_window {
+        let _ = window.hide();
+    }
     if let Some(cleanup) = crate::fsio::import_history::release_window(&label) {
         let _ = cleanup.await;
     }
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.hide();
+    // Reserve a replacement window for already accepted file opens before
+    // exiting. Repeat the check after installer validation, since both cleanup
+    // and validation run off the window thread.
+    let (mut should_exit, mut replacement) = last_window_exit(&state, &label);
+    let installer = if should_exit {
+        let installer = crate::updater::handoff::normal_exit_installer().await;
+        (should_exit, replacement) = last_window_exit(&state, &label);
+        installer
+    } else {
+        None
+    };
+    if let Some(replacement) = replacement {
+        manager::create_window(&app, replacement)?;
+    }
+    let exit_code = should_exit.then(|| installer.map_or(0, |helper| helper.arm()));
+    if let Some(win) = last_window {
         let _ = win.close();
     }
     // 🔴 诊断 span：最后一个窗口退出前批量落盘，避免进程结束丢失采集数据
-    let _ = crate::perf::flush_to_disk("last-window-close");
-    app.exit(0);
+    if let Some(exit_code) = exit_code {
+        let _ = crate::perf::flush_to_disk("last-window-close");
+        app.exit(exit_code);
+    }
     Ok(())
+}
+
+fn last_window_exit(state: &State<'_, Mutex<AppState>>, label: &str) -> (bool, Option<String>) {
+    let mut state = state.lock().unwrap();
+    if state.windows.keys().any(|existing| existing != label) {
+        return (false, None);
+    }
+    let mut pending = std::mem::take(&mut state.orphan_requests);
+    pending.extend(state.open_requests.remove(label).unwrap_or_default());
+    if pending.is_empty() {
+        return (true, None);
+    }
+    let replacement = state.alloc_label();
+    let seq = state.next_window_seq - 1;
+    state.register_window(replacement.clone(), manager::WindowRecord::new(replacement.clone(), seq));
+    state.intents.insert(replacement.clone(), WindowIntent::Empty);
+    state.open_requests.insert(replacement.clone(), pending);
+    state.open_queue_version += 1;
+    (false, Some(replacement))
 }
 
 #[cfg(test)]
