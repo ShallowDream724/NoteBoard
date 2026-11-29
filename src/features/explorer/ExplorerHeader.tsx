@@ -19,7 +19,7 @@ export function ExplorerHeader({ children }: { children: ReactNode }) {
   }, []);
   return <div ref={root} style={{ position: 'relative', height: 30, display: 'flex', alignItems: 'center', gap: 8,
     padding: '0 8px', borderBottom: '1px solid var(--explorer-border)', flexShrink: 0,
-    fontSize: 'calc(var(--explorer-font-size, 13px) - 1px)', fontWeight: 600, color: 'var(--explorer-text)' }}>
+    fontSize: 'calc(var(--ui-font-size, 13px) - 1px)', fontWeight: 600, color: 'var(--explorer-text)' }}>
     <span aria-hidden style={{ position: 'absolute', visibility: 'hidden', whiteSpace: 'nowrap', pointerEvents: 'none' }}><span ref={full}>资源管理器</span><span ref={short}>文件</span></span>
     {label && <span style={{ whiteSpace: 'nowrap', flex: 1 }}>{label}</span>}
     <div ref={actions} style={{ display: 'flex', flexShrink: 0 }}>{children}</div>
