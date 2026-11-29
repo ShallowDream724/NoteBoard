@@ -9,6 +9,7 @@ import {
   type DelimitedGroup, type InlineCommandRanges,
 } from '../declarative/syntax';
 import { sourceFormattingGrammar } from './sourceFormattingGrammar';
+import { sourceFencedCode } from './sourceFencedCode';
 import { mathClosingDelimiter, ownLineMathFence } from './mathSyntax';
 
 export const declarativeSourceTags = {
@@ -218,5 +219,5 @@ const grammar: MarkdownConfiguration = {
 };
 
 export const declarativeSourceLanguage: LanguageSupport = markdown({
-  extensions: [sourceFormattingGrammar, grammar],
+  extensions: [sourceFormattingGrammar, grammar, sourceFencedCode],
 });

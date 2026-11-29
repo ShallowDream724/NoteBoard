@@ -6,6 +6,12 @@ When a CodeMirror source file contains a logical line of at least 400 characters
 
 The layout belongs to the mounted file and clears on the next source edit or when the reader exits it. Source offsets, selections, copied text and persisted content remain authoritative. Long-line detection uses CodeMirror's immutable text cursor in deferred batches, checks changed lines when possible, and cancels when the editor is released. Structured reading uses at most 192 Ki UTF-16 code units of input and fewer than 2,500 display breaks, with no startup parser dependency.
 
+## Fences in document source mode
+
+Markdown and NoteBoard source mode mount the same lazy CodeMirror grammars used by standalone source files over the contents of a Markdown fence. The host grammar retains fence markers, language declarations, and list or quote prefixes. NoteBoard's recursive Markdown parser applies the same feature inside `:::` containers. Mermaid and PlantUML use lightweight lexical grammars for their diagram syntax.
+
+The first word after the opening marker selects a grammar through the code language aliases. For an unlabelled fence of up to 5,000 characters, distinctive syntax can select a grammar without loading candidates. Multiple plausible languages, ordinary text, an unsupported declaration, and `text` retain plain code. CodeMirror reuses its incremental syntax tree and reparses skipped regions when a requested grammar becomes available. Tokens use the current theme's CodeMirror palette.
+
 ## Rich-document code blocks
 
 Code blocks activate from their actual intersection with the editor scroll area and the browser viewport. Editor focus and selection are not activation signals. `codeVisibility.ts` owns one geometry service per mounted editor. Mount, scroll, editor/block resize, and ancestor visibility changes request a single animation-frame measurement. The service reads geometry before consumers write decorations. Hidden parked tabs deactivate even when their code descendants explicitly set `visibility: visible`; restoring an unchanged-size tab requests a fresh measurement through its ancestor attribute observer.

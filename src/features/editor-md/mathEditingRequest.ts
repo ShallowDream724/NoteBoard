@@ -1,13 +1,13 @@
 import type { Editor } from '@tiptap/core';
 import { NodeSelection, Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
 
-interface MathEditingRequest { pos: number; anchor: number; head: number; token: object }
+interface MathEditingRequest { pos: number; anchor: number; head: number; centerViewport: boolean; token: object }
 const key = new PluginKey<MathEditingRequest | null>('math-editing-request');
 const consumed = new WeakSet<object>();
 
 /** Focus handoff is transient editor state, never a persisted math attribute. */
-export function requestMathEditing(tr: Transaction, pos: number, anchor: number, head = anchor) {
-  tr.setMeta(key, { pos, anchor, head, token: {} } satisfies MathEditingRequest);
+export function requestMathEditing(tr: Transaction, pos: number, anchor: number, head = anchor, centerViewport = false) {
+  tr.setMeta(key, { pos, anchor, head, centerViewport, token: {} } satisfies MathEditingRequest);
   tr.setSelection(NodeSelection.create(tr.doc, pos));
 }
 
@@ -15,7 +15,7 @@ export function consumeMathEditingRequest(editor: Editor, pos: number) {
   const request = key.getState(editor.state);
   if (!request || request.pos !== pos || consumed.has(request.token)) return null;
   consumed.add(request.token);
-  return { anchor: request.anchor, head: request.head };
+  return { anchor: request.anchor, head: request.head, centerViewport: request.centerViewport };
 }
 
 export function mathEditingRequestPlugin() {

@@ -8,10 +8,11 @@ interface SourceEditorProps {
   value: string; display: boolean; onChange: (value: string) => void;
   delimiter?: MathDelimiter;
   initialSelection?: { anchor: number; head: number };
+  onInitialFocus?: (control: HTMLElement) => void;
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void; onClose: () => void;
 }
 
-function InlineFormulaSource({ value, delimiter = '$', initialSelection, onChange, onKeyDown, onClose }: SourceEditorProps) {
+function InlineFormulaSource({ value, delimiter = '$', initialSelection, onInitialFocus, onChange, onKeyDown, onClose }: SourceEditorProps) {
   const pendingBlur = useRef(false);
   const { input, composing, inputProps, publish } = useInlineSourceInput({ value, onChange, onCompositionCommit: () => {
     if (pendingBlur.current && document.activeElement !== input.current) onClose();
@@ -19,8 +20,9 @@ function InlineFormulaSource({ value, delimiter = '$', initialSelection, onChang
   } });
   useLayoutEffect(() => {
     const element = input.current!;
-    element.focus();
+    element.focus({ preventScroll: !!onInitialFocus });
     writeSourceSelection(element, initialSelection ?? { anchor: value.length, head: value.length });
+    onInitialFocus?.(element);
   }, []);
   return <span className="formula-source-editor formula-source-inline" onBlur={event => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
@@ -63,7 +65,7 @@ function InlineFormulaSource({ value, delimiter = '$', initialSelection, onChang
   </span>;
 }
 
-function BlockFormulaSource({ value, initialSelection, onChange, onKeyDown, onClose }: SourceEditorProps) {
+function BlockFormulaSource({ value, initialSelection, onInitialFocus, onChange, onKeyDown, onClose }: SourceEditorProps) {
   const pendingBlur = useRef(false);
   const manualHeight = useRef(0);
   const resize = useRef<() => void>(() => {});
@@ -72,12 +74,6 @@ function BlockFormulaSource({ value, initialSelection, onChange, onKeyDown, onCl
     if (pendingBlur.current && document.activeElement !== input.current) onClose();
     pendingBlur.current = false;
   } });
-  useLayoutEffect(() => {
-    const element = input.current!;
-    const anchor = initialSelection?.anchor ?? value.length, head = initialSelection?.head ?? anchor;
-    element.focus();
-    element.setSelectionRange(Math.min(anchor, head), Math.max(anchor, head), anchor > head ? 'backward' : 'forward');
-  }, []);
   useLayoutEffect(() => {
     const element = input.current!;
     const update = () => {
@@ -98,6 +94,13 @@ function BlockFormulaSource({ value, initialSelection, onChange, onKeyDown, onCl
     observer.observe(element);
     return () => observer.disconnect();
   }, [value]);
+  useLayoutEffect(() => {
+    const element = input.current!;
+    const anchor = initialSelection?.anchor ?? value.length, head = initialSelection?.head ?? anchor;
+    element.focus({ preventScroll: !!onInitialFocus });
+    element.setSelectionRange(Math.min(anchor, head), Math.max(anchor, head), anchor > head ? 'backward' : 'forward');
+    onInitialFocus?.(element);
+  }, []);
   return <div className="formula-source-editor formula-source-display" onBlur={event => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
     if (composing.current) pendingBlur.current = true;

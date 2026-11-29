@@ -9,6 +9,7 @@ import { FormulaSourceEditor } from './FormulaSourceEditor';
 import { consumeMathEditingRequest } from './mathEditingRequest';
 import { mountMathPreview, type MathPreviewController } from './mathPreview';
 import { positionInlineMathPreview } from './positionInlineMathPreview';
+import { centerEditorSelection } from './editorViewport';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { readSourceSelection, readSourceText } from './nativeSourceDom';
 import '../../core/math/alignment.css';
@@ -22,7 +23,7 @@ export function MathNodeView({ node, editor, getPos, updateAttributes, selected 
   const display = isDisplayMath(delimiter);
   const latex = String(node.attrs.latex ?? '');
   const [editing, setEditing] = useState(false);
-  const [initialSelection, setInitialSelection] = useState<{ anchor: number; head: number }>();
+  const [initialSelection, setInitialSelection] = useState<NonNullable<ReturnType<typeof consumeMathEditingRequest>>>();
   const seenSelection = useRef(false);
   const alignment = block && ['left', 'center', 'right'].includes(node.attrs.textAlign) ? node.attrs.textAlign : 'center';
   const viewportRef = useRef<HTMLSpanElement>(null);
@@ -30,12 +31,19 @@ export function MathNodeView({ node, editor, getPos, updateAttributes, selected 
   const previewRef = useRef<MathPreviewController | null>(null);
   const [inputHost, setInputHost] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
-    const pos = getPos();
-    if (typeof pos !== 'number') return;
-    const request = consumeMathEditingRequest(editor, pos);
-    if (!request) return;
-    setInitialSelection(request);
-    setEditing(true);
+    const acceptRequest = () => {
+      const pos = getPos();
+      if (typeof pos !== 'number') return;
+      const request = consumeMathEditingRequest(editor, pos);
+      if (!request) return;
+      setInitialSelection(request);
+      setEditing(true);
+    };
+    acceptRequest();
+    // Returning from document source can request the same already-selected formula.
+    if (!selected) return;
+    editor.on('transaction', acceptRequest);
+    return () => { editor.off('transaction', acceptRequest); };
   });
   useLayoutEffect(() => {
     if (!editing) { setInputHost(null); return; }
@@ -142,6 +150,7 @@ export function MathNodeView({ node, editor, getPos, updateAttributes, selected 
     >
       {editing && !display && <span ref={inlineInputRef} className="embedded-source-editor embedded-source-inline" data-editor-control="true"/>}
       {editing && inputHost && createPortal(<FormulaSourceEditor value={latex} display={display} delimiter={delimiter} initialSelection={initialSelection}
+        onInitialFocus={initialSelection?.centerViewport ? control => centerEditorSelection(editor.view, control) : undefined}
         onChange={value => updateAttributes({ latex: value })} onKeyDown={handleKey} onClose={() => setEditing(false)}/>, inputHost)}
       <span ref={viewportRef} className="math-node-preview" title={editing ? undefined : '点击编辑公式'}
         style={{ display: display ? 'block' : 'inline-block', overflowWrap: 'anywhere', whiteSpace: enabled ? undefined : 'pre-wrap', fontFamily: enabled ? undefined : 'var(--mono-font-family)' }}/>

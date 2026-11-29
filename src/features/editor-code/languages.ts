@@ -2,11 +2,13 @@
 // incremental, time-sliced parsing for the remaining code-block languages.
 // Every grammar is lazy: startup and the language picker load metadata only.
 import type { Extension } from '@codemirror/state';
-import { StreamLanguage, type StreamParser } from '@codemirror/language';
+import { LanguageSupport, ParseContext, StreamLanguage, type Language, type StreamParser } from '@codemirror/language';
+import type { Parser } from '@lezer/common';
 import type { LanguageId } from '../../core/ipc/types';
 
-const stream = (parser: StreamParser<unknown>): Extension => StreamLanguage.define(parser);
-const loaders: Record<LanguageId, () => Promise<Extension>> = {
+type CodeMode = Language | LanguageSupport;
+const stream = (parser: StreamParser<unknown>) => StreamLanguage.define(parser);
+const loaders: Record<LanguageId, (() => Promise<CodeMode>) | null> = {
   markdown: () => import('@codemirror/lang-markdown').then(m => m.markdown()),
   sql: () => import('@codemirror/lang-sql').then(m => m.sql()),
   json: () => import('@codemirror/lang-json').then(m => m.json()),
@@ -38,24 +40,44 @@ const loaders: Record<LanguageId, () => Promise<Extension>> = {
   bash: () => import('@codemirror/legacy-modes/mode/shell').then(m => stream(m.shell)),
   powershell: () => import('@codemirror/legacy-modes/mode/powershell').then(m => stream(m.powerShell)),
   dockerfile: () => import('@codemirror/legacy-modes/mode/dockerfile').then(m => stream(m.dockerFile)),
-  plaintext: async () => [],
-  mermaid: async () => [],
-  plantuml: async () => [],
+  mermaid: () => import('./diagramLanguages').then(m => m.mermaidSourceLanguage),
+  plantuml: () => import('./diagramLanguages').then(m => m.plantUmlSourceLanguage),
+  plaintext: null,
 };
 
-const cache = new Map<LanguageId, Promise<Extension>>();
+interface LanguageRequest {
+  ready: Promise<CodeMode | null>;
+  mode?: CodeMode | null;
+  placeholder?: Parser;
+}
+
+const cache = new Map<LanguageId, LanguageRequest>();
+
+function requestLanguage(lang: LanguageId, retry: boolean): LanguageRequest | undefined {
+  const load = loaders[lang];
+  if (!load) return;
+  let request = cache.get(lang);
+  if (!request || (retry && request.mode === null)) {
+    const current: LanguageRequest = { ready: load().catch(() => null) };
+    void current.ready.then(mode => { current.mode = mode; });
+    cache.set(lang, current);
+    request = current;
+  }
+  return request;
+}
 
 /** A transient chunk failure stays readable and can be retried on the next open. */
-export function loadLanguageExtension(lang: LanguageId): Promise<Extension> {
-  let pending = cache.get(lang);
-  if (!pending) {
-    pending = (loaders[lang] ?? loaders.plaintext)().catch(() => {
-      cache.delete(lang);
-      return [];
-    });
-    cache.set(lang, pending);
-  }
-  return pending;
+export async function loadLanguageExtension(lang: LanguageId): Promise<Extension> {
+  return await requestLanguage(lang, true)?.ready ?? [];
+}
+
+/** CodeMirror reparses skipped fence bodies once their shared grammar arrives. */
+export function codeLanguageParser(lang: LanguageId): Parser | null {
+  const request = requestLanguage(lang, false);
+  if (!request || request.mode === null) return null;
+  if (request.mode instanceof LanguageSupport) return request.mode.language.parser;
+  if (request.mode) return request.mode.parser;
+  return request.placeholder ??= ParseContext.getSkippingParser(request.ready);
 }
 
 export async function loadLanguageFromPath(path: string): Promise<Extension> {

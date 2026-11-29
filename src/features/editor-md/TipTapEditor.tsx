@@ -28,10 +28,9 @@ import { EditorView, keymap } from '@codemirror/view';
 import { Compartment, EditorState, Prec, Transaction as CodeMirrorTransaction, type Extension } from '@codemirror/state';
 import { undoDepth as codeMirrorUndoDepth } from '@codemirror/commands';
 import { bracketMatching } from '@codemirror/language';
-import { markdown } from '@codemirror/lang-markdown';
-import { sourceFormattingGrammar } from './sourceFormattingGrammar';
+import { markdownSourceLanguage } from './sourceMarkdownLanguage';
 import { undoDepth as prosemirrorUndoDepth } from '@tiptap/pm/history';
-import { TextSelection } from '@tiptap/pm/state';
+import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import { releaseNativeHistory } from './nativeHistory';
 
 import { getBaseline } from './serialize';
@@ -99,6 +98,7 @@ import { takeViewState } from '../session/editorSuspension';
 // 🔴 N10.2：实例就绪终点标记（requestId 与打开请求对齐）
 import { perfMarkEditorInstanceReady } from '../../core/perf/editorReadyMark';
 import { findScrollContainer } from '../../core/dom/scrollContainer';
+import { centerEditorSelection, revealEditorPosition } from './editorViewport';
 import { restoreImageAssetsForContent } from './imageAssetLifecycle';
 import { consumeInitialDocumentFocus } from '../../core/editor/initialDocumentFocus';
 
@@ -232,31 +232,38 @@ export function TipTapEditor({ docKey, onEditorReady }: TipTapEditorProps) {
     if (focusFrameRef.current !== null) cancelAnimationFrame(focusFrameRef.current);
     focusFrameRef.current = requestAnimationFrame(() => {
       focusFrameRef.current = null;
-      if (viewModeRef.current !== mode || useWindowStore.getState().activeKey !== docKey) return;
+      const windowState = useWindowStore.getState();
+      if (viewModeRef.current !== mode || windowState.activeKey !== docKey || windowState.isWindowClosing) return;
       if (mode === 'source') {
         const view = sourceViewRef.current;
         if (selection) view?.dispatch({ selection, effects: EditorView.scrollIntoView(selection.head, { y: 'center' }) });
         view?.focus();
       } else {
         const currentEditor = tipTapEditorRef.current;
+        if (!currentEditor || currentEditor.isDestroyed || !selection) return;
+        const view = currentEditor.view;
+        if (!view.dom.isConnected || view.dom.closest('[inert]')) return;
+        const tr = currentEditor.state.tr;
         const math = pendingMathSelectionRef.current;
-        if (math && currentEditor && !currentEditor.isDestroyed) {
+        if (math) {
           pendingMathSelectionRef.current = null;
-          const tr = currentEditor.state.tr;
-          requestMathEditing(tr, math.position, math.anchor, math.head);
-          currentEditor.view.dispatch(tr.scrollIntoView());
-          if (authoringBookmarkRef.current?.document === currentEditor.state.doc) authoringBookmarkRef.current.visual = { anchor: currentEditor.state.selection.anchor, head: currentEditor.state.selection.head };
-          return;
+          requestMathEditing(tr, math.position, math.anchor, math.head, true);
+        } else {
+          const from = Math.min(selection.anchor, selection.head), node = tr.doc.nodeAt(from);
+          const selectNode = nativeDocument && node?.isAtom && node.isBlock && !node.isTextblock && NodeSelection.isSelectable(node)
+            && (selection.anchor === selection.head || Math.abs(selection.head - selection.anchor) === node.nodeSize);
+          tr.setSelection(selectNode
+            ? NodeSelection.create(tr.doc, from)
+            : TextSelection.between(tr.doc.resolve(selection.anchor), tr.doc.resolve(selection.head)));
         }
-        if (selection && currentEditor && !currentEditor.isDestroyed) {
-          if (nativeDocument) {
-            const from = Math.min(selection.anchor, selection.head), node = currentEditor.state.doc.nodeAt(from);
-            if (node?.isAtom && node.isBlock && !node.isTextblock && (selection.anchor === selection.head || Math.abs(selection.head - selection.anchor) === node.nodeSize)) {
-              currentEditor.chain().setNodeSelection(from).focus().scrollIntoView().run();
-            } else currentEditor.chain().command(({ tr }) => { tr.setSelection(TextSelection.between(tr.doc.resolve(selection.anchor), tr.doc.resolve(selection.head))); return true; }).focus().scrollIntoView().run();
-          } else currentEditor.chain().setTextSelection({ from: selection.anchor, to: selection.head }).focus().scrollIntoView().run();
-          if (authoringBookmarkRef.current?.document === currentEditor.state.doc) authoringBookmarkRef.current.visual = { anchor: currentEditor.state.selection.anchor, head: currentEditor.state.selection.head };
+        view.dispatch(tr);
+        const selected = view.state.selection;
+        revealEditorPosition(view, selected instanceof NodeSelection ? selected.from : selected.head);
+        if (!math) {
+          view.focus();
+          centerEditorSelection(view);
         }
+        if (authoringBookmarkRef.current?.document === view.state.doc) authoringBookmarkRef.current.visual = { anchor: selected.anchor, head: selected.head };
       }
     });
   }, [docKey, nativeDocument]);
@@ -520,7 +527,7 @@ export function TipTapEditor({ docKey, onEditorReady }: TipTapEditorProps) {
         textAnalysisLifecycle,
         liveEditorSettings,
         ...(nativeDocument ? [nativeSourceLanguage.of(nativeLanguage)] : [
-          markdown({ extensions: sourceFormattingGrammar }), sourceTypingAssist, sourceStylesField, markdownPlainBracketExtension,
+          markdownSourceLanguage, sourceTypingAssist, sourceStylesField, markdownPlainBracketExtension,
         ]),
         nbSyntaxHighlighting,
         nbEditorTheme,
