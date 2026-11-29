@@ -44,7 +44,7 @@ describe('declarative source authority', () => {
       expect(view.state.doc.toString()).toBe(authored);
       expect(readSourceDocument(view)).toContain('@meta ');
       replaceSourceDocument(view, stored.replace('"changed"', '"edited"'));
-      expect(view.state.doc.toString()).toBe('\\b{edited}');
+      expect(view.state.doc.toString()).toBe('**edited**');
       replaceSourceDocument(view, original);
       expect(view.state.doc.toString()).toBe(text);
       expect(readSourceDocument(view)).toBe(original);

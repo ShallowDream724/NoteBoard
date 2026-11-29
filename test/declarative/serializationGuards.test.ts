@@ -4,7 +4,7 @@ import type { JSONContent } from '@tiptap/core';
 import { buildDocumentExtensions, documentParser, materializeDocument, parseMarkdownDocument } from '../../src/features/editor-md/documentExtensions';
 import { createMarkdownLexer } from '../../src/features/editor-md/markdownLexer';
 import { installAuthoringCodec } from '../../src/features/declarative/codec';
-import { parseAuthoring } from '../../src/features/declarative/authoring';
+import { inheritAuthoringSource, parseAuthoring, rememberAuthoringSource, serializeAuthoring } from '../../src/features/declarative/authoring';
 import { writeAuthoring } from '../../src/features/declarative/write';
 
 const paragraph = (text = '内容'): JSONContent => ({ type: 'paragraph', content: [{ type: 'text', text }] });
@@ -103,6 +103,42 @@ describe('declarative serialization preservation guards', () => {
   });
   it('keeps literal text from becoming block syntax, formulas or HTML entities', () => {
     for (const value of ['# 标题', '- 列表', '1. 顺序', '::: tip', '$x$', '&amp;', '    四个空格', '甲  \n乙', '甲\n\n乙']) preserves([paragraph(value)]);
+  });
+  it('leaves prose plus signs literal and protects plus signs that would form lists', () => {
+    const prose = '从左侧的 + 添加 C++ 和 a++，也可以写 ++说明++';
+    expect(preserves([paragraph(prose)]).text).toBe(prose);
+    expect(preserves([paragraph('+5'), paragraph('+ 正文'), paragraph('+'), paragraph('中文\n+ continuation\n+')]).text)
+      .toBe('+5\n\n\\+ 正文\n\n\\+\n\n中文\n\\+ continuation\n+');
+    expect(preserves([{ ...paragraph('+ 标题'), type: 'heading', attrs: { level: 1 } }]).text).toBe('# + 标题');
+    expect(preserves([{ type: 'bulletList', content: [{ type: 'listItem', content: [paragraph('+ 不是另一个列表')] }] }]).text)
+      .toBe('- \\+ 不是另一个列表');
+  });
+  it('preserves plus signs and emphasis delimiters inside code and math', () => {
+    const source = '`C++ \\+ **code**` 和 $x+1$\n\n```cpp\n++i;\n```\n\n$$\na+b\n$$';
+    expect(preserves(parseAuthoring(source).document.content!).text).toBe(source);
+  });
+  it('keeps a plus sign literal when removing a mark within a bound source line', () => {
+    const { schema } = documentParser();
+    const parsed = parseAuthoring('\\u{前}\\b{+ 字}');
+    const doc = schema.nodeFromJSON(parsed.document);
+    rememberAuthoringSource(doc, parsed);
+    const edited = schema.node('doc', null, schema.node('paragraph', null, [doc.firstChild!.firstChild!, schema.text('+ 字')]));
+    inheritAuthoringSource(doc, edited);
+    expect(serializeAuthoring(edited).text).toBe('\\u{前}+ 字');
+  });
+  it('round-trips both bold syntaxes and retains the authored spelling', () => {
+    const { schema } = documentParser();
+    const markdown = '甲**添加与整理：**乙 C++ **bold**';
+    const command = '甲\\b{添加与整理：}乙 C++ \\b{bold}';
+    expect(parseAuthoring(markdown).document).toEqual(parseAuthoring(command).document);
+    for (const source of [markdown, command]) {
+      const parsed = parseAuthoring(source), doc = schema.nodeFromJSON(parsed.document);
+      rememberAuthoringSource(doc, parsed);
+      expect(serializeAuthoring(doc).text).toBe(source);
+    }
+    expect(preserves(parseAuthoring(command).document.content!).text).toBe(markdown);
+    const exact = 'prefix\\b{**中文**}suffix \\b{ 含空格 } \\b{\\i{粗斜体}}';
+    expect(preserves(parseAuthoring(exact).document.content!).text).toBe('prefix\\b{中文}suffix \\b{ 含空格 } \\b{\\i{粗斜体}}');
   });
   it.each([' ', '\t', ' \t ', ' \n '])('preserves a paragraph containing only whitespace %j', value => {
     preserves([paragraph('正文'), paragraph(value), paragraph('后文')]);

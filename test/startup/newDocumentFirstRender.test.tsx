@@ -77,7 +77,7 @@ describe('🔴 P0-1 新建 MD 首次挂载即显示', () => {
       expect(getMdTipTapEditor(key)).toBeUndefined();
       expect(useWindowStore.getState().getTab(key)?.viewMode).toBe('source');
       const retainedSource = getMdSourceView(key)!;
-      expect(retainedSource.state.doc.toString()).toBe('\\b{红色文字}');
+      expect(retainedSource.state.doc.toString()).toBe('**红色文字**');
       expect(useDocumentStore.getState().getDocument(key)?.isDirty).toBe(false);
       await act(async () => { emit('toggle-md-view-mode', { key, mode: 'visual' }); });
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
@@ -86,14 +86,14 @@ describe('🔴 P0-1 新建 MD 首次挂载即显示', () => {
       await act(async () => { retainedVisual.view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: '/', code: 'Slash', ctrlKey: true, bubbles: true, cancelable: true })); });
       expect(useWindowStore.getState().getTab(key)?.viewMode).toBe('source');
       expect(getMdSourceView(key)).toBe(retainedSource);
-      expect(retainedSource.state.doc.toString()).toBe('\\b{红色文字}');
+      expect(retainedSource.state.doc.toString()).toBe('**红色文字**');
       await act(async () => {
         retainedSource.dispatch({ changes: { from: 0, to: retainedSource.state.doc.length, insert: '\\bold{红色文字}' } });
         flushPendingSourceSnapshot(key);
       });
       expect(useDocumentStore.getState().getDocument(key)?.isDirty).toBe(true);
       await act(async () => { undoDocumentHistory(key); });
-      expect(retainedSource.state.doc.toString()).toBe('\\b{红色文字}');
+      expect(retainedSource.state.doc.toString()).toBe('**红色文字**');
       expect(useDocumentStore.getState().getDocument(key)?.isDirty).toBe(false);
       await act(async () => { retainedSource.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: '/', code: 'Slash', ctrlKey: true, bubbles: true, cancelable: true })); });
       expect(useWindowStore.getState().getTab(key)?.viewMode).toBe('visual');

@@ -111,8 +111,14 @@ export function serializeBoundAuthoring(doc: PMNode, writeChanged?: (block: JSON
     const span = find(path, 'node'); if (!span) return false;
     if (span.encoding === 'json') { patches.push({ from: span.from, to: span.to, text: JSON.stringify(node) }); return true; }
     const inline = node.type === 'text' || node.type === 'mathInline' || node.type === 'hardBreak';
-    const written = path.length === 1 && writeChanged ? writeBlock(node)
+    let written = path.length === 1 && writeChanged ? writeBlock(node)
       : writeAuthoring(inline ? { type: 'doc', content: [{ type: 'paragraph', content: [node] }] } : node, doc.type.schema).text;
+    if (inline && written.startsWith('\\+')) {
+      const index = path.at(-1)!;
+      const previous = index > 0 ? find([...path.slice(0, -1), index - 1], 'node') : undefined;
+      const lineStart = projection.source.lastIndexOf('\n', span.from - 1) + 1;
+      if (previous && previous.to <= span.from && /\S/.test(projection.source.slice(Math.max(previous.from, lineStart), previous.to))) written = written.slice(1);
+    }
     // Attribute-only changes to a declarative container retain its exact body,
     // including nested definitions and formatting the author did not touch.
     const raw = projection.source.slice(span.from, span.to);

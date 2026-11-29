@@ -25,7 +25,7 @@ description: Generate or edit NoteBoard documents using Markdown and NoteBoard d
 | `\note{锚点}{短说明}` | 附在文字上的短说明 |
 | `\note[ref=term]{锚点}` | 引用命名说明 |
 
-普通强调优先用 Markdown。中文标点使 Markdown 分隔符无法可靠闭合时，用 `\b{添加与整理：}空行` 等明确边界。下划线只用 `\u{内容}`；`C++`、`a++`、`++说明++` 不表示下划线。
+普通粗体用 `**内容**`，如 `**添加与整理：**空行`。需要精确控制粗体边界时用 `\b{内容}`，两种写法对应同一个样式。下划线用 `\u{内容}`。普通文字中的 `+` 直接写，例如 `左侧的 +`、`C++`、`a++`、`++说明++`。在段落行首，`+ ` 表示列表项；要写成普通文字时用 `\+ `。
 
 颜色接受 HEX `#RGB`、`#RRGGBB`、`#RGBA`、`#RRGGBBAA`（透明度在最后），以及 `rgb(37, 99, 235)`、`rgba(37, 99, 235, 0.5)`。RGB 使用三个 0–255 整数，透明度 0–1。可用常见色名 black、white、gray、grey、red、green、blue、yellow、orange、purple、teal；生成时优先 HEX 或 RGB。
 

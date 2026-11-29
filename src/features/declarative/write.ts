@@ -3,16 +3,49 @@ import type { Schema } from '@tiptap/pm/model';
 import type { AuthoringSpan } from './types';
 import { parseColor } from './registry';
 import { readMath, readMathBlock } from '../editor-md/mathSyntax';
+import { createMarkdownLexer } from '../editor-md/markdownLexer';
+import { inlineTokens } from '../editor-md/inlineFormatting';
 import { nativeInlineEncoding, nativeJsonSpans } from './nativeJsonSpans';
 
 export interface WrittenAuthoring { text: string; spans: AuthoringSpan[] }
 const quote = (value: unknown) => JSON.stringify(String(value ?? ''));
 // Escape the closing bracket to protect literal links. Escaping both brackets
 // would turn prose such as files=[a, b] into a TeX display-math delimiter pair.
-const escapeText = (text: string) => text.replace(/[\\`*_\]{}<>!~|#$+=.\-:&]/g, '\\$&');
+const escapeText = (text: string) => text.replace(/[\\`*_\]{}<>!~|#$=.\-:&]/g, '\\$&');
+
+let boldLexer: ReturnType<typeof createMarkdownLexer> | undefined;
+function isPlainBold(node?: JSONContent) {
+  return node?.type === 'text' && node.marks?.length === 1 && node.marks[0].type === 'bold';
+}
+function boldNeighbor(node: JSONContent | undefined, edge: RegExp) {
+  if (!node || node.type === 'hardBreak') return '';
+  // Opaque inline syntax can appear as a word character to the emphasis lexer.
+  return node.type === 'text' && !node.marks?.length
+    ? escapeText(node.text?.match(edge)?.[0] ?? '')
+    : 'a';
+}
+function canWriteMarkdownBold(node: JSONContent, previous?: JSONContent, next?: JSONContent) {
+  if (!isPlainBold(node) || isPlainBold(previous) || /[\r\n]/.test(node.text ?? '')) return false;
+  const candidate = `**${escapeText(node.text ?? '')}**`;
+  const sample = boldNeighbor(previous, /.$/su) + candidate + boldNeighbor(next, /^./su);
+  // Exercise the same emphasis rules as the reader, including CJK punctuation.
+  boldLexer ??= createMarkdownLexer();
+  return inlineTokens(boldLexer, sample).some(token => token.type === 'strong' && token.raw === candidate);
+}
 export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenAuthoring {
   let text = ''; const spans: AuthoringSpan[] = [];
-  const append = (value: string) => { text += value; };
+  // Track up to three leading spaces within a paragraph's block scope. Lists
+  // and quotes add their own prefixes after their child blocks are rendered.
+  let listIndent: number | undefined;
+  let firstBlockLine = false;
+  const append = (value: string) => {
+    text += value;
+    if (listIndent === undefined) return;
+    const newline = value.lastIndexOf('\n');
+    if (newline >= 0) { listIndent = 0; firstBlockLine = false; }
+    const indent = listIndent + value.length - newline - 1;
+    listIndent = indent <= 3 && /^ *$/.test(value.slice(newline + 1)) ? indent : 4;
+  };
   const defaults = (type: string) => (schema?.nodes[type]?.spec.attrs ?? {});
   function unexpected(node: JSONContent, allowed: string[]) {
     const attrs = node.attrs ?? {}, baseline = defaults(node.type ?? '');
@@ -52,9 +85,17 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
       return nested.length > 1 || nested.some(child => !!child.marks?.length || unexpected(child, ['start']) || needsNativeListContainer(child));
     });
   }
-  function literal(value: string, path: number[], kind: 'text' | 'attribute' = 'text', escape = true) {
+  function literal(value: string, path: number[], kind: 'text' | 'attribute' = 'text', escape = true, following = '') {
     const from = text.length, offsets: number[] = [];
-    for (let i = 0; i < value.length; i++) { const part = escape ? escapeText(value[i]) : value[i]; offsets.push(text.length + part.length - 1); append(part); }
+    for (let i = 0; i < value.length; i++) {
+      const character = value[i];
+      const next = value[i + 1] ?? following;
+      const startsList = character === '+' && listIndent !== undefined && listIndent < 4
+        && (/^[ \t]$/.test(next) || firstBlockLine && /^[\r\n]?$/.test(next));
+      const part = escape ? (startsList ? '\\+' : escapeText(character)) : character;
+      offsets.push(text.length + part.length - 1);
+      append(part);
+    }
     offsets.push(text.length); spans.push({ path, kind, from, to: text.length, contentFrom: from, contentTo: text.length, offsets });
   }
   function native(node: JSONContent, path: number[]) {
@@ -70,7 +111,9 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
     append(`![${String(attrs.alt ?? '').replace(/[\\[\]]/g, '\\$&')}](${String(attrs.src ?? '').replace(/[\\()]/g, '\\$&')}${attrs.title !== null && attrs.title !== undefined ? ' ' + quote(attrs.title) : ''})`);
     spans.push({ path, from, to: text.length, kind: 'node' });
   }
-  function inline(nodes: JSONContent[], path: number[]) {
+  function inline(nodes: JSONContent[], path: number[], blockContent = true) {
+    listIndent = blockContent ? 0 : undefined;
+    firstBlockLine = blockContent;
     nodes.forEach((node, index) => {
       const ownPath = [...path, index], from = text.length;
       if (node.type === 'hardBreak' && index === nodes.length - 1) { nativeInline(node, ownPath); return; }
@@ -83,7 +126,9 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
         const match = readMath(delimiter + latex + end);
         if (!['$', '\\('].includes(delimiter) || !match || match.latex !== latex) { nativeInline(node, ownPath); return; }
       }
-      for (const mark of marks) {
+      const next = nodes[index + 1];
+      if (canWriteMarkdownBold(node, nodes[index - 1], next)) { append('**'); close.push('**'); }
+      else for (const mark of marks) {
         const commands: Record<string, string> = { bold: 'b', italic: 'i', strike: 's', underline: 'u', conceal: 'blur', textColor: 'color', highlight: 'bg', annotationReference: 'note' };
         if (commands[mark.type]) {
           const parameter = ['textColor', 'highlight'].includes(mark.type) ? `[${String(mark.attrs?.color ?? '')}]` : mark.type === 'annotationReference' ? `[ref=${String(mark.attrs?.id ?? '')}]` : '';
@@ -97,9 +142,14 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
       else if (marks.some(mark => mark.type === 'code')) {
         const content = node.text ?? '', fence = '`'.repeat(Math.max(1, ...[...content.matchAll(/`+/g)].map(match => match[0].length + 1)));
         append(fence); const pad = content.startsWith('`') || content.endsWith('`') || (/^ .+ $/.test(content)) ? ' ' : ''; append(pad); literal(content, ownPath, 'text', false); append(pad + fence);
-      } else literal(node.text ?? '', ownPath, 'text', !marks.some(mark => mark.type === 'authoringLiteral'));
+      } else {
+        const following = close[0]?.[0] ?? (!next ? '' : next.type === 'text' && !next.marks?.length
+          ? next.text?.[0] ?? '' : next.type === 'hardBreak' && index + 2 < nodes.length ? ' ' : 'a');
+        literal(node.text ?? '', ownPath, 'text', true, following);
+      }
       close.forEach(append); spans.push({ path: ownPath, from, to: text.length, kind: 'node' });
     });
+    listIndent = undefined;
   }
   function wrap(header: string, body: () => void) {
     // Longer fences make nested blocks unambiguous while preserving host scopes.
@@ -138,7 +188,7 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
       });
       else wrap(String(attrs.textAlign), () => block({ ...node, attrs: { ...attrs, annotationId: null } }, path, true));
     } else if (type === 'authoringRaw') native(node, path);
-    else if (type === 'paragraph' || type === 'heading') { if (type === 'heading') append('#'.repeat(Number(attrs.level ?? 1)) + ' '); inline(node.content ?? [], path); }
+    else if (type === 'paragraph' || type === 'heading') { if (type === 'heading') append('#'.repeat(Number(attrs.level ?? 1)) + ' '); inline(node.content ?? [], path, type === 'paragraph'); }
     else if (type === 'horizontalRule') append('---');
     else if (type === 'mathBlock') { const delimiter = String(attrs.delimiter ?? '$$'); append(delimiter + '\n'); literal(String(attrs.latex ?? ''), path, 'attribute', false); append('\n' + (delimiter === '\\[' ? '\\]' : delimiter)); }
     else if (['codeBlock', 'mermaidBlock', 'plantumlBlock', 'infographicBlock'].includes(type)) {
@@ -168,7 +218,7 @@ export function writeAuthoring(document: JSONContent, schema?: Schema): WrittenA
       const widths = rows[0].content!.map(cell => cell.attrs?.colwidth?.[0]);
       if (rows[0].content!.some(cell => cell.attrs?.colwidth !== null && cell.attrs?.colwidth !== undefined) && !rows[0].content!.every(cell => Array.isArray(cell.attrs?.colwidth) && cell.attrs.colwidth.length === 1 && typeof cell.attrs.colwidth[0] === 'number' && cell.attrs.colwidth[0] > 0)) { native(node, path); return; }
       wrap(`table${attrs.tableAlign ? ' ' + attrs.tableAlign : ''}${widths.every(Boolean) ? ' widths=[' + widths.join(',') + ']' : ''}`, () => {
-        rows.forEach((row, r) => { if (r) append('\n'); append('| '); row.content!.forEach((cell, c) => { if (c) append(' | '); inline(cell.content![0].content ?? [], [...path, r, c, 0]); }); append(' |'); if (!r) append('\n| ' + row.content!.map(cell => cell.attrs?.align === 'center' ? ':---:' : cell.attrs?.align === 'right' ? '---:' : cell.attrs?.align === 'left' ? ':---' : '---').join(' | ') + ' |'); });
+        rows.forEach((row, r) => { if (r) append('\n'); append('| '); row.content!.forEach((cell, c) => { if (c) append(' | '); inline(cell.content![0].content ?? [], [...path, r, c, 0], false); }); append(' |'); if (!r) append('\n| ' + row.content!.map(cell => cell.attrs?.align === 'center' ? ':---:' : cell.attrs?.align === 'right' ? '---:' : cell.attrs?.align === 'left' ? ':---' : '---').join(' | ') + ' |'); });
         if (attrs.captionContent?.length || attrs.caption) { append('\n\n'); if (Array.isArray(attrs.captionContent)) inline(attrs.captionContent, path); else append(escapeText(String(attrs.caption))); }
       });
     } else if (type === 'annotationStore') children(node.content ?? [], path);
