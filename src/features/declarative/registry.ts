@@ -39,27 +39,53 @@ export function parseColor(value: string): string | null {
 }
 export const alignment = (text: string): string | null => ({ l: 'left', m: 'center', r: 'right', centre: 'center', middle: 'center', left: 'left', center: 'center', right: 'right' })[text.toLowerCase()] ?? null;
 
-export function parseParameters(name: string, source: string, block: boolean): { values: Record<string, unknown>; error?: string } {
-  const spec = commandSpec(name, block), values: Record<string, unknown> = {};
-  if (!spec) return { values, error: `未知命令 ${name}` };
-  name = spec.name;
-  const tokens: string[] = []; let start = 0, quote = false, depth = 0, escaped = false;
+interface ParameterToken { text: string; from: number; to: number }
+
+/** Parameter positions are shared by the editor and semantic validation. */
+export function readParameterTokens(source: string): { tokens: ParameterToken[]; complete: boolean } {
+  const tokens: ParameterToken[] = [];
+  let start = 0, quote = false, depth = 0, escaped = false;
+  const push = (to: number) => {
+    const part = source.slice(start, to);
+    const text = part.trim();
+    if (text) {
+      const from = start + part.length - part.trimStart().length;
+      tokens.push({ text, from, to: from + text.length });
+    }
+  };
   for (let i = 0; i <= source.length; i++) {
     const c = source[i];
     if (quote) { if (c === '"' && !escaped) quote = false; escaped = c === '\\' && !escaped; continue; }
     if (c === '"') quote = true;
     else if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') depth--;
-    if (i === source.length || (/\s/.test(c) && !depth && !quote)) { const part = source.slice(start, i).trim(); if (part) tokens.push(part); start = i + 1; }
+    if (i === source.length || (/\s/.test(c) && !depth && !quote)) { push(i); start = i + 1; }
   }
-  if (quote || depth || /[\r\n]/.test(source)) return { values, error: '参数必须在一行内闭合' };
+  if (quote) push(source.length);
+  const join = (from: number, count: number) => {
+    const parts = tokens.slice(from, from + count);
+    tokens.splice(from, count, {
+      text: parts.map(part => part.text).join(''),
+      from: parts[0].from,
+      to: parts[parts.length - 1].to,
+    });
+  };
   // Whitespace around = belongs to the same assignment.
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i] === '=' && i > 0 && i + 1 < tokens.length) { tokens.splice(i - 1, 3, tokens[i - 1] + '=' + tokens[i + 1]); i--; }
-    else if (tokens[i].endsWith('=') && i + 1 < tokens.length) tokens.splice(i, 2, tokens[i] + tokens[i + 1]);
-    else if (tokens[i].startsWith('=') && i > 0) { tokens.splice(i - 1, 2, tokens[i - 1] + tokens[i]); i--; }
+    if (tokens[i].text === '=' && i > 0 && i + 1 < tokens.length) { join(i - 1, 3); i--; }
+    else if (tokens[i].text.endsWith('=') && i + 1 < tokens.length) join(i, 2);
+    else if (tokens[i].text.startsWith('=') && i > 0) { join(i - 1, 2); i--; }
   }
-  for (const token of tokens) {
+  return { tokens, complete: !quote && !depth && !/[\r\n]/.test(source) };
+}
+
+export function parseParameters(name: string, source: string, block: boolean): { values: Record<string, unknown>; error?: string } {
+  const spec = commandSpec(name, block), values: Record<string, unknown> = {};
+  if (!spec) return { values, error: `未知命令 ${name}` };
+  name = spec.name;
+  const { tokens, complete } = readParameterTokens(source);
+  if (!complete) return { values, error: '参数必须在一行内闭合' };
+  for (const { text: token } of tokens) {
     const assignment = /^([a-z][a-z0-9-]*)=(.*)$/i.exec(token); let key = assignment?.[1].toLowerCase(), raw = assignment?.[2] ?? token;
     if (!key) {
       if (name === 'annotation') key = 'id';

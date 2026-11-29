@@ -38,12 +38,18 @@ vi.mock('@codemirror/state', async original => ({
   EditorState: {
     create(config: { doc: unknown }) { const doc = config.doc; return { doc: typeof doc === 'string' ? { toString: () => doc, length: doc.length } : doc }; },
   },
+  Compartment: class {
+    of(extension: unknown) { return extension; }
+    get() { return undefined; }
+    reconfigure(extension: unknown) { return extension; }
+  },
   Prec: { highest: (ext: unknown) => ext },
   Transaction: { addToHistory: { of: (v: unknown) => v } },
 }));
 vi.mock('@codemirror/commands', () => ({ undoDepth: () => 0 }));
 vi.mock('@codemirror/lang-markdown', () => ({ markdown: () => ({}) }));
 vi.mock('@/features/editor-md/sourcePlainBracket', () => ({ markdownPlainBracketExtension: {} }));
+vi.mock('@/features/editor-md/sourceDeclarativeLanguage', () => ({ declarativeSourceExtensions: [] }));
 // This host test replaces CM itself; real typing/keymap behavior is covered by typingAssist.test.
 vi.mock('@/features/editor-md/sourceTypingAssist', () => ({ sourceTypingAssist: [] }));
 vi.mock('@/features/editor-code/editorSettingsBinding', () => ({ liveEditorSettings: [] }));

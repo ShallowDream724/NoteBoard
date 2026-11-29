@@ -1,14 +1,22 @@
 import type { CompletionSource } from '@codemirror/autocomplete';
 import { isolateHistory } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
+import type { EditorState } from '@codemirror/state';
 import { authoringRegistry, commandSpec } from '../declarative/registry';
+
+const literalNodes = new Set(['FencedCode', 'CodeBlock', 'InlineCode', 'NBJsonBody', 'NBInlineLiteral', 'NBDisplayMath']);
+
+export function insideSourceLiteral(state: EditorState, position: number): boolean {
+  for (let node = syntaxTree(state).resolveInner(position, -1); node; node = node.parent!) {
+    if (literalNodes.has(node.name)) return true;
+  }
+  return false;
+}
 
 /** Completion reads the parser's catalog; adding a language command updates both
  * visual typing and the retained source editor without another keyword table. */
 export const authoringCompletionSource: CompletionSource = context => {
-  for (let node = syntaxTree(context.state).resolveInner(context.pos, -1); node; node = node.parent!) {
-    if (['FencedCode', 'CodeBlock', 'InlineCode'].includes(node.name)) return null;
-  }
+  if (insideSourceLiteral(context.state, context.pos)) return null;
   const line = context.state.doc.lineAt(context.pos), before = line.text.slice(0, context.pos - line.from);
   const block = /^(\s*:::\s*)([a-z]*)$/i.exec(before), inline = /\\([a-z]*)$/i.exec(before);
   if (block || inline) {

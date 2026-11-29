@@ -10,6 +10,10 @@ export const isDisplayMath = (delimiter: MathDelimiter): boolean => (
   delimiter === '$$' || delimiter === '\\['
 );
 
+export function ownLineMathFence(line: string): '$$' | '\\[' | '\\]' | undefined {
+  return /^ {0,3}(\$\$|\\\[|\\\])[ \t]*\r?$/.exec(line)?.[1] as '$$' | '\\[' | '\\]' | undefined;
+}
+
 export function isMathEscaped(source: string, offset: number): boolean {
   let count = 0;
   while (offset > 0 && source[--offset] === '\\') count++;

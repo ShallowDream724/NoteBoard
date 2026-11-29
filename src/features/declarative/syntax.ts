@@ -1,11 +1,18 @@
 import { Extension, type JSONContent, type MarkdownParseHelpers, type MarkdownToken } from '@tiptap/core';
 import { commandSpec, parseParameters } from './registry';
 import { followingBlockStart } from '../editor-md/markdownLexer';
-import { readMath } from '../editor-md/mathSyntax';
+import { mathClosingDelimiter, ownLineMathFence, readMath } from '../editor-md/mathSyntax';
 import { IMAGE_GRID_MAX_CELLS, IMAGE_GRID_MAX_COLUMNS } from '../../core/document/imageGrid';
 
 export interface Group { from: number; to: number; text: string }
 export interface InlineCommand { raw: string; name: string; parameters: string; groups: Group[]; error?: string }
+/** Offsets of command tokens, including delimiters still being typed. */
+export interface DelimitedGroup { from: number; close: number }
+export interface InlineCommandRanges {
+  nameTo?: number;
+  parameters?: DelimitedGroup;
+  groups: DelimitedGroup[];
+}
 const escaped = (source: string, index: number) => { let slashes = 0; while (index && source[--index] === '\\') slashes++; return slashes % 2 === 1; };
 
 /** Only a complete opaque region can hide braces from the outer group. */
@@ -39,13 +46,16 @@ function groupEnd(source: string, start: number, open: string, close: string): n
   }
   return -1;
 }
-export function readInlineCommand(source: string): InlineCommand | null {
+export function readInlineCommand(source: string, ranges?: InlineCommandRanges): InlineCommand | null {
   const opening = /^\\([a-z]+)(?=[[{])/i.exec(source); if (!opening) return null;
   const name = commandSpec(opening[1])?.name ?? opening[1].toLowerCase();
   let cursor = opening[0].length, parameters = ''; const groups: Group[] = [];
+  if (ranges) ranges.nameTo = cursor;
   const fail = (error: string): InlineCommand => ({ raw: source.split(/\r?\n[ \t]*\r?\n/)[0], name, parameters, groups, error });
   if (source[cursor] === '[') {
-    const close = groupEnd(source, cursor, '[', ']'); if (close < 0) return fail('参数未闭合');
+    const close = groupEnd(source, cursor, '[', ']');
+    if (ranges) ranges.parameters = { from: cursor, close };
+    if (close < 0) return fail('参数未闭合');
     parameters = source.slice(cursor + 1, close); cursor = close + 1;
   }
   const params = parseParameters(name, parameters, false);
@@ -53,7 +63,9 @@ export function readInlineCommand(source: string): InlineCommand | null {
   for (let group = 0; group < count; group++) {
     if (group || parameters) while (/[ \t]/.test(source[cursor] ?? '') && cursor < source.length) cursor++;
     if (source[cursor] !== '{') return fail('缺少内容组');
-    const close = groupEnd(source, cursor, '{', '}'); if (close < 0) return fail('内容组未闭合');
+    const close = groupEnd(source, cursor, '{', '}');
+    if (ranges) ranges.groups.push({ from: cursor, close });
+    if (close < 0) return fail('内容组未闭合');
     groups.push({ from: cursor + 1, to: close, text: source.slice(cursor + 1, close) }); cursor = close + 1;
   }
   return { raw: source.slice(0, cursor), name, parameters, groups, ...(params.error ? { error: params.error } : {}) };
@@ -72,27 +84,70 @@ export function maskAuthoringInline(source: string): string {
   parts.push(source.slice(previous)); return parts.join('');
 }
 export interface BlockCommand { raw: string; name: string; parameters: string; body: string; bodyFrom: number; closed: boolean }
-export function readBlockCommand(source: string): BlockCommand | null {
-  const opening = /^( {0,3})(:{3,})[ \t]+([a-z][a-z0-9-]*)([^\r\n]*)(?:\r?\n|$)/i.exec(source); if (!opening) return null;
-  const stack = [opening[2].length], baseIndent = opening[1].length;
-  const lines = /([^\n]*)(?:\n|$)/g; lines.lastIndex = opening[0].length;
-  let code: { marker: string; length: number } | null = null, math: string | null = null, line: RegExpExecArray | null;
-  while ((line = lines.exec(source)) && line[0]) {
-    const text = line[1].replace(/\r$/, ''), fence = /^ {0,3}(`{3,}|~{3,})/.exec(text);
-    if (code) { if (new RegExp(`^ {0,3}${code.marker}{${code.length},}[ \\t]*$`).test(text)) code = null; continue; }
-    if (math) { if (text.trim() === math) math = null; continue; }
-    if (fence) { code = { marker: fence[1][0], length: fence[1].length }; continue; }
-    if (/^ {0,3}(\$\$|\\\[)[ \t]*$/.test(text)) { math = text.trim() === '$$' ? '$$' : '\\]'; continue; }
-    const boundary = /^( {0,3})(:{3,})(?:[ \t]+([a-z][a-z0-9-]*)(?:[ \t].*)?|[ \t]*)$/i.exec(text);
-    if (!boundary || boundary[1].length !== baseIndent) continue;
-    if (boundary[3]) stack.push(boundary[2].length);
-    else {
-      const ancestor = stack.lastIndexOf(boundary[2].length); if (ancestor < 0) continue;
-      stack.length = ancestor;
-      if (!stack.length) return { raw: source.slice(0, lines.lastIndex), name: opening[3].toLowerCase(), parameters: opening[4].trim(), body: source.slice(opening[0].length, line.index), bodyFrom: opening[0].length, closed: true };
+export function blockCommandOpening(source: string) {
+  const opening = /^( {0,3})(:{3,})([ \t]+)([a-z][a-z0-9-]*)([^\r\n]*)(?:\r?\n|$)/i.exec(source);
+  if (!opening) return null;
+  const indent = opening[1].length;
+  const length = opening[2].length;
+  const nameFrom = indent + length + opening[3].length;
+  return {
+    indent, length, nameFrom,
+    name: opening[4].toLowerCase(), parameters: opening[5],
+    parametersFrom: nameFrom + opening[4].length, bodyFrom: opening[0].length,
+  };
+}
+
+/** Shared line-by-line matcher for authoring blocks. A marker in a fenced
+ * opaque region cannot close an authoring block. */
+export function blockCommandBoundary(opening: { indent: number; length: number }) {
+  const stack = [opening.length];
+  let code: string | null = null;
+  let math: string | null = null;
+  return (text: string): { from: number; to: number } | null => {
+    text = text.replace(/\r$/, '');
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(text);
+    if (code) {
+      if (fence?.[1].startsWith(code) && /^[ \t]*$/.test(text.slice(fence[0].length))) code = null;
+      return null;
     }
+    if (math) {
+      if (text.trim() === math) math = null;
+      return null;
+    }
+    if (fence) {
+      code = fence[1];
+      return null;
+    }
+    const mathFence = (text.includes('$') || text.includes('\\')) && ownLineMathFence(text);
+    if (mathFence === '$$' || mathFence === '\\[') {
+      math = mathClosingDelimiter(mathFence);
+      return null;
+    }
+    const boundary = /^( {0,3})(:{3,})(?:[ \t]+([a-z][a-z0-9-]*)(?:[ \t].*)?|[ \t]*)$/i.exec(text);
+    if (!boundary || boundary[1].length !== opening.indent) return null;
+    const length = boundary[2].length;
+    if (boundary[3]) stack.push(length);
+    else {
+      const ancestor = stack.lastIndexOf(length);
+      if (ancestor >= 0) stack.length = ancestor;
+      if (!stack.length) return { from: opening.indent, to: opening.indent + length };
+    }
+    return null;
+  };
+}
+
+export function readBlockCommand(source: string): BlockCommand | null {
+  const opening = blockCommandOpening(source);
+  if (!opening) return null;
+  const { name, bodyFrom } = opening;
+  const parameters = opening.parameters.trim();
+  const isClosing = blockCommandBoundary(opening);
+  const lines = /([^\n]*)(?:\n|$)/g;
+  lines.lastIndex = bodyFrom;
+  for (let line; (line = lines.exec(source)) && line[0];) {
+    if (isClosing(line[1])) return { raw: source.slice(0, lines.lastIndex), name, parameters, body: source.slice(bodyFrom, line.index), bodyFrom, closed: true };
   }
-  return { raw: source, name: opening[3].toLowerCase(), parameters: opening[4].trim(), body: source.slice(opening[0].length), bodyFrom: opening[0].length, closed: false };
+  return { raw: source, name, parameters, body: source.slice(bodyFrom), bodyFrom, closed: false };
 }
 
 type RichToken = MarkdownToken & { command: InlineCommand | BlockCommand; groupTokens?: MarkdownToken[][]; tokens?: MarkdownToken[] };

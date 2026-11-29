@@ -25,8 +25,9 @@ import { documentParser } from './documentExtensions';
 import { markdownMathPayload, markdownMathSelection } from './mathModePosition';
 import { focusedEditorControl } from './editorControlFocus';
 import { EditorView, keymap } from '@codemirror/view';
-import { EditorState, Prec, Transaction as CodeMirrorTransaction } from '@codemirror/state';
+import { Compartment, EditorState, Prec, Transaction as CodeMirrorTransaction, type Extension } from '@codemirror/state';
 import { undoDepth as codeMirrorUndoDepth } from '@codemirror/commands';
+import { bracketMatching } from '@codemirror/language';
 import { markdown } from '@codemirror/lang-markdown';
 import { sourceFormattingGrammar } from './sourceFormattingGrammar';
 import { undoDepth as prosemirrorUndoDepth } from '@tiptap/pm/history';
@@ -104,6 +105,11 @@ import { consumeInitialDocumentFocus } from '../../core/editor/initialDocumentFo
 // Mode/history synchronization is not an input event. It must never leave a
 // delayed source snapshot that can overwrite a subsequent undo/redo branch.
 import { sourceReplacement } from './sourceDocumentSync';
+
+const nativeSourceLanguage = new Compartment();
+const nativeRepairLanguage = bracketMatching();
+const pendingAuthoringLanguage = sourceTypingAssist;
+let authoringLanguage: Extension = pendingAuthoringLanguage;
 
 /** 回收恢复的 Markdown 视图状态形态（captureViewState 捕获） */
 type RestoredMarkdownViewState = {
@@ -384,10 +390,24 @@ export function TipTapEditor({ docKey, onEditorReady }: TipTapEditorProps) {
     const currentEditor = tipTapEditorRef.current;
     const schema = nativeAuthoring ? currentEditor?.schema ?? documentParser().schema : null;
     const directory = schema ? useDocumentStore.getState().getDocument(docKey)?.dirPath ?? '' : '';
+    const nativeLanguage = nativeAuthoring ? authoringLanguage : nativeRepairLanguage;
+    const loadAuthoringLanguage = (view: EditorView) => {
+      if (!nativeAuthoring || nativeLanguage !== pendingAuthoringLanguage) return;
+      void import('./sourceDeclarativeLanguage').then(({ declarativeSourceExtensions }) => {
+        authoringLanguage = declarativeSourceExtensions;
+        if (sourceViewRef.current === view && nativeSourceLanguage.get(view.state) === pendingAuthoringLanguage) {
+          view.dispatch({ effects: nativeSourceLanguage.reconfigure(authoringLanguage) });
+        }
+      }, error => console.error('Failed to load NoteBoard source syntax', error));
+    };
 
     // 已创建的源码编辑器必须复用；模式同步只更新视图，不得写入文件级或原生历史
     if (sourceViewRef.current) {
       const view = sourceViewRef.current;
+      if (nativeDocument && nativeSourceLanguage.get(view.state) !== nativeLanguage) {
+        view.dispatch({ effects: nativeSourceLanguage.reconfigure(nativeLanguage) });
+      }
+      loadAuthoringLanguage(view);
       if (schema) {
         if (!authoringSessionRef.current) {
           const authoredDocument = currentEditor && !hasMarkdownContentChanged(currentEditor, content) ? currentEditor.state.doc : undefined;
@@ -496,13 +516,12 @@ export function TipTapEditor({ docKey, onEditorReady }: TipTapEditorProps) {
             },
           },
         ])),
-        ...createBaseExtensions(useSettingsStore.getState().settings.editor),
+        ...createBaseExtensions({ ...useSettingsStore.getState().settings.editor, bracketMatching: !nativeDocument }),
         textAnalysisLifecycle,
         liveEditorSettings,
-        markdown({ extensions: sourceFormattingGrammar }), sourceTypingAssist,
-        ...(nativeDocument ? [] : [sourceStylesField]),
-        // 裸 `[文本]` 是普通正文时取消 CodeMirror 的链接下划线与括号框，真实链接保持高亮。
-        ...(nativeDocument ? [] : [markdownPlainBracketExtension]),
+        ...(nativeDocument ? [nativeSourceLanguage.of(nativeLanguage)] : [
+          markdown({ extensions: sourceFormattingGrammar }), sourceTypingAssist, sourceStylesField, markdownPlainBracketExtension,
+        ]),
         nbSyntaxHighlighting,
         nbEditorTheme,
         updateListener,
@@ -539,6 +558,7 @@ export function TipTapEditor({ docKey, onEditorReady }: TipTapEditorProps) {
     });
 
     sourceViewRef.current = view;
+    loadAuthoringLanguage(view);
     if (schema) {
       const session = new AuthoringSourceSession(view, schema, directory, content, serializedSource!, authoredDocument);
       authoringSessionRef.current = session; setSourceDocumentAdapter(view, session); session.bind();

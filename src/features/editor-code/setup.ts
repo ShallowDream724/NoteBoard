@@ -195,6 +195,7 @@ export interface BaseExtensionsOptions {
   tabSize?: number;
   insertSpaces?: boolean;
   showIndentGuides?: boolean;
+  bracketMatching?: boolean;
 }
 
 /**
@@ -228,7 +229,7 @@ export function createBaseExtensions(options?: BaseExtensionsOptions): Extension
     // 特殊字符高亮
     highlightSpecialChars(),
     // 括号匹配
-    bracketMatching(),
+    ...(options?.bracketMatching === false ? [] : [bracketMatching()]),
     // 闭合括号
     closeBrackets(),
     // 输入时自动缩进

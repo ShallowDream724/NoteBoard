@@ -10,6 +10,7 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
+import { NodeProp, type Tree } from '@lezer/common';
 
 const PLAIN_BRACKET_CLASS = 'nb-md-plain-bracket';
 const plainBracketDecoration = Decoration.mark({ class: PLAIN_BRACKET_CLASS });
@@ -28,11 +29,17 @@ function findPlainBracketRanges(view: EditorView): PlainBracketRange[] {
   const ranges: PlainBracketRange[] = [];
   const seen = new Set<string>();
 
-  for (const visibleRange of view.visibleRanges) {
-    tree.iterate({
-      from: visibleRange.from,
-      to: visibleRange.to,
+  const collect = (part: Tree, from: number, to: number, offset = 0) => {
+    part.iterate({
+      from: from - offset,
+      to: to - offset,
       enter(node) {
+        if (node.name === 'NBMarkdownBody') {
+          const mounted = node.tree?.prop(NodeProp.mounted);
+          if (mounted?.overlay?.[0]) collect(mounted.tree, from, to, offset + node.from + mounted.overlay[0].from);
+          return false;
+        }
+        if (node.name === 'NBJsonBody') return false;
         if (node.name !== 'Link') return;
 
         let linkMarkCount = 0;
@@ -44,13 +51,16 @@ function findPlainBracketRanges(view: EditorView): PlainBracketRange[] {
 
         // 裸 `[文本]` 只有首尾两个 LinkMark；带地址或引用标签的真实链接继续使用原高亮。
         if (linkMarkCount !== 2 || hasLinkTarget) return;
-        const key = `${node.from}:${node.to}`;
+        const absoluteFrom = node.from + offset;
+        const absoluteTo = node.to + offset;
+        const key = `${absoluteFrom}:${absoluteTo}`;
         if (seen.has(key)) return;
         seen.add(key);
-        ranges.push({ from: node.from, to: node.to });
+        ranges.push({ from: absoluteFrom, to: absoluteTo });
       },
     });
-  }
+  };
+  for (const { from, to } of view.visibleRanges) collect(tree, from, to);
 
   return ranges.sort((left, right) => left.from - right.from || left.to - right.to);
 }
@@ -74,7 +84,7 @@ const plainBracketPlugin = ViewPlugin.fromClass(
 
     /** 文档或可视区域变化后同步刷新，避免滚动后遗漏或保留过期装饰。 */
     update(update: ViewUpdate): void {
-      if (update.docChanged || update.viewportChanged) {
+      if (update.docChanged || update.viewportChanged || syntaxTree(update.startState) !== syntaxTree(update.state)) {
         this.decorations = buildPlainBracketDecorations(update.view);
       }
     }
@@ -86,10 +96,15 @@ const plainBracketPlugin = ViewPlugin.fromClass(
 
 const plainBracketTheme = EditorView.theme({
   // 覆盖 Markdown Link 高亮；裸方括号是普通正文，不应显示成可点击链接。
-  [`.${PLAIN_BRACKET_CLASS}, .${PLAIN_BRACKET_CLASS} *`]: {
+  [`.${PLAIN_BRACKET_CLASS}:not(.nb-src-token), .${PLAIN_BRACKET_CLASS} *:not(.nb-src-token)`]: {
     color: 'inherit !important',
+  },
+  [`.${PLAIN_BRACKET_CLASS}, .${PLAIN_BRACKET_CLASS} *`]: {
     textDecoration: 'none !important',
   },
+});
+
+const plainBracketMatchTheme = EditorView.theme({
   // 光标停在裸方括号旁时也不显示链接式方框；真实链接仍保留全局括号匹配反馈。
   [`.${PLAIN_BRACKET_CLASS}.cm-matchingBracket, .${PLAIN_BRACKET_CLASS} .cm-matchingBracket`]: {
     backgroundColor: 'transparent !important',
@@ -99,4 +114,5 @@ const plainBracketTheme = EditorView.theme({
 });
 
 /** Markdown 源码模式专用的普通方括号显示修正扩展。 */
-export const markdownPlainBracketExtension: Extension = [plainBracketPlugin, plainBracketTheme];
+export const markdownPlainBracketExtension: Extension = [plainBracketPlugin, plainBracketTheme, plainBracketMatchTheme];
+export const declarativePlainBracketExtension: Extension = [plainBracketPlugin, plainBracketTheme];
