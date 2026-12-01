@@ -6,7 +6,7 @@ Create a `WebSurface` on the thread that owns the desktop HWND when an HTML tab 
 
 Each buffer loads from a separate virtual HTTPS origin without a local server. WebView2 disables ordinary page scripts and host messaging, rejects other navigation, downloads and permissions, and serves the editor buffer directly. The renderer can request images and fonts beneath the saved file's canonical directory. Each local request checks its resource context, path and MIME type. Directory escapes, reparse points beneath the document directory, UNC paths and external URLs are unavailable. The response reader caps a local asset at 64 MiB. Empty or unsaved documents can still display inline styles and data images.
 
-The browser context menu keeps clipboard and selection commands. Ctrl+/ requests the native source editor. Hiding or closing a focused preview transfers focus to its native parent window.
+The browser context menu keeps clipboard and selection commands. Ctrl+/ requests the native source editor. Ctrl+W and Ctrl+Page Up or Page Down go to the native tab controls. Hiding or closing a focused preview transfers focus to its native parent window.
 
 Generated NoteBoard HTML also gets the existing export enhancement from one URL allowed by the response's CSP. Authored scripts stay blocked. The in-app viewer hides the export page's own print and download controls.
 

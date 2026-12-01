@@ -23,7 +23,8 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_OEM_2, VK_RWIN, VK_SHIFT,
+                GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_2, VK_PRIOR,
+                VK_RWIN, VK_SHIFT, VK_W,
             },
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
@@ -62,6 +63,9 @@ impl PreviewBounds {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreviewAction {
     ShowSource,
+    CloseTab,
+    PreviousTab,
+    NextTab,
 }
 
 /// A WebView2 controller parented to the native editor's HWND. All methods
@@ -604,9 +608,9 @@ fn attach_focus_handlers(
         let (Some(state), Some(args)) = (owner.upgrade(), args) else {
             return Ok(());
         };
-        if state.visible.get() && is_source_accelerator(&args)? {
+        if let Some(action) = preview_accelerator(&args)?.filter(|_| state.visible.get()) {
             unsafe { args.SetHandled(true)? };
-            state.action.set(Some(PreviewAction::ShowSource));
+            state.action.set(Some(action));
             (state.wake)();
         }
         Ok(())
@@ -632,9 +636,9 @@ fn focus_handler(
     }))
 }
 
-fn is_source_accelerator(
+fn preview_accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
-) -> WindowsResult<bool> {
+) -> WindowsResult<Option<PreviewAction>> {
     let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
     let mut physical = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
     let mut key = 0;
@@ -644,21 +648,31 @@ fn is_source_accelerator(
             kind,
             COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         args.PhysicalKeyStatus(&mut physical)?;
         args.VirtualKey(&mut key)?;
     }
-    // Match the physical slash key on other keyboard layouts, as in the
-    // stable HTML preview. Ignore AltGr, Windows modifiers and auto-repeat.
-    let slash = key == u32::from(VK_OEM_2.0)
-        || (physical.ScanCode == 0x35 && !physical.IsExtendedKey.as_bool());
-    Ok(slash
-        && !physical.WasKeyDown.as_bool()
-        && unsafe { GetKeyState(VK_CONTROL.0.into()) < 0 }
-        && [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+    if physical.WasKeyDown.as_bool()
+        || unsafe { GetKeyState(VK_CONTROL.0.into()) >= 0 }
+        || [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
             .iter()
-            .all(|key| unsafe { GetKeyState(key.0.into()) >= 0 }))
+            .any(|key| unsafe { GetKeyState(key.0.into()) < 0 })
+    {
+        return Ok(None);
+    }
+    // Chromium reports the physical slash key on other keyboard layouts.
+    if physical.ScanCode == 0x35 && !physical.IsExtendedKey.as_bool() {
+        key = u32::from(VK_OEM_2.0);
+    }
+    Ok([
+        (VK_OEM_2, PreviewAction::ShowSource),
+        (VK_W, PreviewAction::CloseTab),
+        (VK_PRIOR, PreviewAction::PreviousTab),
+        (VK_NEXT, PreviewAction::NextTab),
+    ]
+    .into_iter()
+    .find_map(|(shortcut, action)| (u32::from(shortcut.0) == key).then_some(action)))
 }
 
 fn restrict_context_menu(webview: &ICoreWebView2) -> WindowsResult<()> {
