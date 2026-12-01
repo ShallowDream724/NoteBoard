@@ -6,7 +6,7 @@
 
 如果同功能、同文档的实测证明 CPUI 对 NoteBoard 有显著收益，整体迁移列为首要重构任务。以现有功能、三个主题和完整操作流程为验收基线，已确认的体验改进单列。第一组对照选工作区打开和编辑长源码，同时测只用原生工具与打开网页编辑器后的成本。[Windows 小样实测与验收口径](architecture/cpui-windows-probe.md)
 
-工作区、NB/MD、图表、画板、HTML 预览和导出的引擎选择见[迁移规划草案](architecture/cpui-migration-plan.md)。草案列出正式动工前需要确定的产品边界。
+普通 NB/MD 的阅读与编辑连同 Mermaid 原生化；独立画板、HTML 预览和打印允许按需使用 WebView。Winc 作为参考，项目基于 NoteBoard 和 CPUI 演进。图种兼容基线与验收方式见[迁移规划](architecture/cpui-migration-plan.md)。
 
 ## 高优先级 · 让人能直接读写的 NB 源码
 
