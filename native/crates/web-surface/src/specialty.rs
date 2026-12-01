@@ -1,0 +1,381 @@
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde::Serialize;
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, FindWindowExW, GetWindowThreadProcessId, IsChild,
+                PostMessageW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+                SetWindowPos, ShowWindow, WM_CLOSE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+            },
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use crate::PreviewBounds;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrintKind {
+    Markdown,
+    Noteboard,
+}
+
+/// Immutable contents of the active editor. Native snapshots use the usual
+/// on-disk NB representation; the original path supplies asset resolution.
+#[derive(Serialize)]
+pub struct PrintSnapshot<'a> {
+    pub title: &'a str,
+    pub path: Option<&'a Path>,
+    pub kind: PrintKind,
+    pub source: &'a str,
+}
+
+/// Hosts a dedicated stable NoteBoard editor or export window. Keep the
+/// surface until the child process exits to honor its save-before-close flow.
+pub struct SpecialtySurface {
+    parent: HWND,
+    host: HWND,
+    shared: Arc<ChildState>,
+    bounds: Cell<PreviewBounds>,
+    visible: Cell<bool>,
+    placement: Cell<Option<(HWND, i32, i32)>>,
+}
+
+#[derive(Default)]
+struct ChildState {
+    process_id: AtomicU32,
+    exited: AtomicBool,
+    close_requested: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+enum Launch {
+    File(PathBuf),
+    Print {
+        title: String,
+        path: Option<PathBuf>,
+        kind: PrintKind,
+        source: String,
+    },
+}
+
+impl SpecialtySurface {
+    pub fn open_file(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        file: &Path,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if !file.is_absolute() || !file.is_file() {
+            return Err("需要可打开的本地文件".into());
+        }
+        let extension = file
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "md" | "markdown" | "nb" | "nbdoc") {
+            return Err("笔记应在当前窗口的原生编辑器中打开".into());
+        }
+        Self::open(
+            hwnd,
+            bounds,
+            companion,
+            Launch::File(file.to_path_buf()),
+            wake,
+        )
+    }
+
+    pub fn open_print(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        snapshot: PrintSnapshot<'_>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if snapshot.path.is_some_and(|path| !path.is_absolute()) {
+            return Err("打印文档路径需要是绝对路径".into());
+        }
+        Self::open(
+            hwnd,
+            bounds,
+            companion,
+            Launch::Print {
+                title: snapshot.title.to_owned(),
+                path: snapshot.path.map(Path::to_path_buf),
+                kind: snapshot.kind,
+                source: snapshot.source.to_owned(),
+            },
+            wake,
+        )
+    }
+
+    fn open(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        launch: Launch,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        let parent = HWND(hwnd as *mut _);
+        let owner = unsafe { GetWindowThreadProcessId(parent, None) };
+        if owner == 0 || owner != unsafe { GetCurrentThreadId() } {
+            return Err("专用视图需要当前 UI 线程的有效窗口".into());
+        }
+        let executable = companion_executable(companion)?;
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                bounds.x,
+                bounds.y,
+                bounds.width.max(0),
+                bounds.height.max(0),
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| error.to_string())?;
+        let shared = Arc::new(ChildState::default());
+        let status = shared.clone();
+        let host_raw = host.0 as isize;
+        let watcher = thread::Builder::new()
+            .name("noteboard-specialty".into())
+            .spawn(move || {
+                let host = HWND(host_raw as *mut _);
+                if let Err(error) = run_child(&executable, host, launch, &status, &wake) {
+                    status
+                        .error
+                        .lock()
+                        .expect("child error lock")
+                        .replace(error);
+                }
+                status.exited.store(true, Ordering::Release);
+                let _ = unsafe { PostMessageW(Some(host), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                wake();
+            });
+        if let Err(error) = watcher {
+            let _ = unsafe { DestroyWindow(host) };
+            return Err(error.to_string());
+        }
+        Ok(Self {
+            parent,
+            host,
+            shared,
+            bounds: Cell::new(bounds),
+            visible: Cell::new(false),
+            placement: Cell::new(None),
+        })
+    }
+
+    pub fn set_bounds(&self, bounds: PreviewBounds) -> Result<(), String> {
+        if self.has_exited() {
+            return Ok(());
+        }
+        let width = bounds.width.max(0);
+        let height = bounds.height.max(0);
+        if self.bounds.get() != bounds {
+            unsafe {
+                SetWindowPos(
+                    self.host,
+                    None,
+                    bounds.x,
+                    bounds.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            }
+            .map_err(|error| error.to_string())?;
+            self.bounds.set(bounds);
+        }
+        if let Some(child) = self.child_window() {
+            let placement = (child, width, height);
+            if self.placement.get() != Some(placement) {
+                unsafe {
+                    SetWindowPos(
+                        child,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                    )
+                }
+                .map_err(|error| error.to_string())?;
+                self.placement.set(Some(placement));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_visible(&self, visible: bool) -> Result<(), String> {
+        if !self.has_exited() && self.visible.replace(visible) != visible {
+            unsafe {
+                if !visible && IsChild(self.host, GetFocus()).as_bool() {
+                    let _ = SetFocus(Some(self.parent));
+                }
+                let _ = ShowWindow(self.host, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn request_close(&self) -> Result<(), String> {
+        if !self.has_exited() {
+            self.shared.close_requested.store(true, Ordering::Release);
+            if let Some(child) = self.child_window() {
+                close_if_requested(child, &self.shared).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.shared.exited.load(Ordering::Acquire)
+    }
+
+    pub fn has_child_window(&self) -> bool {
+        self.child_window().is_some()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.error.lock().expect("child error lock").take()
+    }
+
+    fn child_window(&self) -> Option<HWND> {
+        child_window(self.host, self.shared.process_id.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for SpecialtySurface {
+    fn drop(&mut self) {
+        let _ = self.request_close();
+    }
+}
+
+fn companion_executable(companion: Option<&Path>) -> Result<PathBuf, String> {
+    let executable = match companion {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(_) => return Err("专用视图程序路径需要是绝对路径".into()),
+        None => std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("noteboard.exe"),
+    };
+    if !executable.is_file() {
+        return Err(format!("找不到专用视图程序：{}", executable.display()));
+    }
+    Ok(executable)
+}
+
+fn run_child(
+    executable: &Path,
+    host: HWND,
+    launch: Launch,
+    state: &ChildState,
+    wake: impl Fn(),
+) -> Result<(), String> {
+    let mut command = Command::new(executable);
+    let parent = (host.0 as isize).to_string();
+    match &launch {
+        Launch::File(file) => {
+            command
+                .args(["--native-specialty-file", &parent])
+                .arg(file)
+                .stdin(Stdio::null());
+        }
+        Launch::Print { .. } => {
+            command
+                .args(["--native-specialty-print", &parent])
+                .stdin(Stdio::piped());
+        }
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let process_id = child.id();
+    state.process_id.store(process_id, Ordering::Release);
+    if let Launch::Print {
+        title,
+        path,
+        kind,
+        source,
+    } = launch
+    {
+        let stdin = child.stdin.take().expect("print request has a piped stdin");
+        let snapshot = PrintSnapshot {
+            title: &title,
+            path: path.as_deref(),
+            kind,
+            source: &source,
+        };
+        if let Err(error) = serde_json::to_writer(stdin, &snapshot) {
+            state
+                .error
+                .lock()
+                .expect("child error lock")
+                .replace(error.to_string());
+            wake();
+        }
+    }
+    let exit = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if let Some(window) = child_window(host, process_id) {
+            let _ = close_if_requested(window, state);
+            wake();
+            break child.wait().map_err(|error| error.to_string())?;
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
+    if !exit.success() {
+        return Err(format!("专用视图进程退出（{exit}）"));
+    }
+    Ok(())
+}
+
+fn child_window(host: HWND, process_id: u32) -> Option<HWND> {
+    if process_id == 0 {
+        return None;
+    }
+    let mut previous = None;
+    while let Ok(window) =
+        unsafe { FindWindowExW(Some(host), previous, PCWSTR::null(), PCWSTR::null()) }
+    {
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == process_id {
+            return Some(window);
+        }
+        previous = Some(window);
+    }
+    None
+}
+
+fn close_if_requested(window: HWND, state: &ChildState) -> windows::core::Result<()> {
+    if state.close_requested.swap(false, Ordering::AcqRel) {
+        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }?;
+    }
+    Ok(())
+}
