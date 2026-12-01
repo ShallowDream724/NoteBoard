@@ -1,0 +1,23 @@
+# 原生文档模型
+
+Markdown 与 NoteBoard v1 共用一个 UTF-8 正文缓冲区。桌面端通过 `Document::open` 读取磁盘正文，通过 `Document::empty` 新建。扩展名的识别和磁盘提交由调用方负责。
+
+## 编辑与视图
+
+- `source` 返回作者源码。MD 保留输入字节；NB 从帧生成可编辑投影，已有 `authoring.source` 通过语义对照后优先恢复。
+- `replace` 使用 UTF-8 字节范围，记录被删与插入的文本，撤销、重做和已保存的版本共用这条历史。底层连续字符串在中间插入时可能移动后缀。按键不解析 Markdown、复制整篇历史或编码 NB。
+- 已有 Rope 与原生输入法历史的编辑器在预览或保存时调用 `sync_source`。这个屏障只应用首尾对照后的改动，并使模型自己的旧撤销记录失效。已拥有历史的编辑器自行判断撤销回保存点。
+- `blocks` 返回独立的显示块；`block_slice` 缓存并借用当前版本的语义树。每块含原生节点、可读正文和作者源码范围；`block_at`、`anchor_at`、`resolve_anchor` 使用同一套字节坐标。块内锚点属于当前版本。源码分隔空行可用原光标偏移定位。
+- 可视操作只改目标节点，然后用 `authored_block` 替换这一块的源码范围。只有重新解析后仍与原节点等价时才使用简写，否则采用 NB 公开的 `::: native version=1` 保留块。
+
+## 文件兼容性
+
+`try_serialize` 负责保存前物化，失败时返回诊断。确认磁盘写入成功后再调用 `mark_saved`。损坏的原始文件仍可打开、查看与无修改往返；修改了保留块中的 JSON 后，必须恢复有效语法才能写回 NB。
+
+未改变的 NB 文件逐字节往返。改动时复用未改块及可定位的容器子帧，保留元数据、原始记录拼写、混合行尾和损坏的行；新增帧采用文档头的行尾。现有复杂 NB 节点仍携带属性、子项与标记。读取和保存屏障允许顺序扫描全文。
+
+显示模型覆盖 CommonMark 段落、标题、引用、强调、链接、代码、GFM 表格、任务清单、块和行内公式、Mermaid/PlantUML/Infographic 源码、图片，以及声明式折叠、提示、带图注的单图、宫格、轮播、带表注或列宽的表格。其他声明式块可以用 `authoringRaw` 保留。此层只提供语义与引用，不解析相对文件路径或执行图表渲染。
+
+## 验证
+
+从仓库根运行 `cargo test --manifest-path native/Cargo.toml -p noteboard-document`。已安装原 Web 项目的 Node 依赖时，运行 `node native/crates/document/tests/check-legacy.mjs`，将 Rust 实际编辑保存的示例送入现有 TypeScript 帧解码器与 TipTap schema，检查诊断、内容与再次序列化。

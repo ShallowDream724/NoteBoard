@@ -1,0 +1,317 @@
+//! Block forms shared with the declarative authoring language. Unsupported
+//! parameter combinations fall back to the full authored source.
+use crate::{children, markdown::node, ty};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> Option<Value> {
+    let (name, args) = label.split_once(char::is_whitespace).unwrap_or((label, ""));
+    let keys: &[&str] = match name {
+        "fold" => &["title", "open"],
+        "note" | "tip" | "important" | "warning" | "caution" => &["title", "icon", "bg", "border"],
+        "table" => &["size", "align", "widths"],
+        "pic" => &["grid", "align", "width"],
+        "slide" => &["align", "width", "print-cols"],
+        _ => return None,
+    };
+    let params = parameters(args, name, keys)?;
+    let mut c = body()?;
+    match name {
+        "fold" => {
+            let title = params.get("title")?;
+            if title.trim().is_empty() {
+                return None;
+            }
+            let open = match params.get("open").map(String::as_str) {
+                Some("true") => true,
+                None | Some("false") => false,
+                _ => return None,
+            };
+            if c.is_empty() {
+                c.push(node("paragraph", vec![]));
+            }
+            Some(json!({"type":"disclosure","attrs":{"title":title,"open":open},"content":c}))
+        }
+        "note" | "tip" | "important" | "warning" | "caution" => {
+            if c.is_empty() {
+                c.push(node("paragraph", vec![]));
+            }
+            let mut n = node("githubAlert", c);
+            let mut attrs = json!({"kind":name});
+            for (key, field) in [
+                ("title", "title"),
+                ("icon", "icon"),
+                ("bg", "backgroundColor"),
+                ("border", "borderColor"),
+            ] {
+                if let Some(v) = params.get(key) {
+                    attrs[field] = if matches!(key, "bg" | "border") {
+                        color(v)?.into()
+                    } else {
+                        v.clone().into()
+                    };
+                }
+            }
+            n["attrs"] = attrs;
+            Some(n)
+        }
+        "table" => {
+            let size = params
+                .get("size")
+                .map(|v| dimensions(v))
+                .unwrap_or(Some((0, 0)))?;
+            if c.is_empty() && size != (0, 0) {
+                let rows = (0..size.0)
+                    .map(|i| {
+                        node(
+                            "tableRow",
+                            vec![
+                                node(
+                                    if i == 0 { "tableHeader" } else { "tableCell" },
+                                    vec![node("paragraph", vec![])]
+                                );
+                                size.1
+                            ],
+                        )
+                    })
+                    .collect();
+                c.push(node("table", rows));
+            }
+            let mut table = captioned(c, "table")?;
+            let rows = table["content"].as_array_mut()?;
+            let width = children(rows.first()?).len();
+            if size != (0, 0) && (rows.len(), width) != size {
+                return None;
+            }
+            if let Some(widths) = params.get("widths") {
+                let widths: Vec<f64> = serde_json::from_str(widths).ok()?;
+                if widths.len() != width || widths.iter().any(|n| !n.is_finite() || *n <= 0.0) {
+                    return None;
+                }
+                for row in rows {
+                    for (cell, size) in row["content"].as_array_mut()?.iter_mut().zip(&widths) {
+                        cell["attrs"]["colwidth"] = json!([size]);
+                    }
+                }
+            }
+            if let Some(v) = params.get("align") {
+                table["attrs"]["tableAlign"] = alignment(v)?.into();
+            }
+            Some(table)
+        }
+        "pic" | "slide" => {
+            let align = alignment(params.get("align").map_or("center", String::as_str))?;
+            let width = params.get("width").map_or("100%", String::as_str);
+            let percent = width.strip_suffix('%')?.parse::<f64>().ok()?;
+            if !(0.0 < percent && percent <= 100.0) {
+                return None;
+            }
+            if name == "pic" && !params.contains_key("grid") {
+                let mut image = captioned(c, "image")?;
+                image["attrs"]["align"] = align.into();
+                image["attrs"]["width"] = width.into();
+                return Some(image);
+            }
+            let (capacity, columns) = if name == "pic" {
+                let (r, c) = dimensions(params.get("grid")?)?;
+                if c > 32 || r * c > 1024 {
+                    return None;
+                }
+                (Some(r * c), c)
+            } else {
+                let cols = params
+                    .get("print-cols")
+                    .map_or(Some(2), |c| c.parse::<usize>().ok())?;
+                if !(1..=32).contains(&cols) {
+                    return None;
+                }
+                (None, cols)
+            };
+            if c.len() > 1 {
+                return None;
+            }
+            let mut slots = vec![];
+            if let Some(list) = c.first() {
+                if !matches!(ty(list), "orderedList" | "bulletList") {
+                    return None;
+                }
+                for item in children(list) {
+                    slots.push(slot(item)?);
+                }
+            }
+            let count = capacity.unwrap_or(slots.len().max(1));
+            if slots.len() > count || count > 1024 {
+                return None;
+            }
+            slots.resize_with(count, || node("imageSlot", vec![]));
+            Some(
+                json!({"type":"imageCollection","attrs":{"layout":if name=="pic" {"grid"}else{"carousel"},"columns":columns,"align":align,"width":width},"content":slots}),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn dimensions(s: &str) -> Option<(usize, usize)> {
+    let (r, c) = s.split_once(['x', '*', '×'])?;
+    let (r, c) = (r.parse::<usize>().ok()?, c.parse::<usize>().ok()?);
+    (r > 0 && c > 0 && r.checked_mul(c)? <= 10000).then_some((r, c))
+}
+
+fn alignment(s: &str) -> Option<&'static str> {
+    match s {
+        "left" | "l" => Some("left"),
+        "center" | "m" | "middle" | "centre" => Some("center"),
+        "right" | "r" => Some("right"),
+        _ => None,
+    }
+}
+
+fn color(s: &str) -> Option<String> {
+    let hex = s.strip_prefix('#')?;
+    if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 | 8 => Some(s.to_ascii_lowercase()),
+        3 | 4 => Some(format!(
+            "#{}",
+            hex.chars()
+                .flat_map(|c| [c, c])
+                .collect::<String>()
+                .to_lowercase()
+        )),
+        _ => None,
+    }
+}
+
+fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, String>> {
+    let mut result = HashMap::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut escape = false;
+    let mut brackets = 0usize;
+    for ch in s.chars().chain(std::iter::once(' ')) {
+        if !quoted && brackets == 0 && ch.is_whitespace() {
+            if token.is_empty() {
+                continue;
+            }
+            let (k, v) = if let Some(pair) = token.split_once('=') {
+                pair
+            } else if token.starts_with('"') {
+                ("title", token.as_str())
+            } else if alignment(&token).is_some() {
+                ("align", token.as_str())
+            } else if token == "open" {
+                ("open", "true")
+            } else if token.ends_with('%') {
+                ("width", token.as_str())
+            } else if dimensions(&token).is_some() {
+                (
+                    if name == "table" { "size" } else { "grid" },
+                    token.as_str(),
+                )
+            } else {
+                return None;
+            };
+            if !allowed.contains(&k) {
+                return None;
+            }
+            let v = if v.starts_with('"') {
+                serde_json::from_str::<String>(v).ok()?
+            } else {
+                v.into()
+            };
+            if result
+                .insert(k.to_owned(), v.clone())
+                .is_some_and(|prev| prev != v)
+            {
+                return None;
+            }
+            token.clear();
+        } else {
+            if quoted {
+                if ch == '"' && !escape {
+                    quoted = false;
+                }
+                escape = ch == '\\' && !escape;
+            } else {
+                match ch {
+                    '"' => {
+                        quoted = true;
+                        escape = false;
+                    }
+                    '[' => brackets += 1,
+                    ']' => brackets = brackets.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+            token.push(ch);
+        }
+    }
+    (!quoted && brackets == 0).then_some(result)
+}
+
+fn captioned(mut c: Vec<Value>, kind: &str) -> Option<Value> {
+    if !(1..=2).contains(&c.len()) || ty(&c[0]) != kind {
+        return None;
+    }
+    let caption = if c.len() == 2 { Some(c.pop()?) } else { None };
+    let mut n = c.pop()?;
+    if let Some(caption) = caption {
+        if ty(&caption) != "paragraph" {
+            return None;
+        }
+        let c = children(&caption);
+        if c.iter().any(|n| !matches!(ty(n), "text" | "hardBreak")) {
+            return None;
+        }
+        let mut plain = String::new();
+        crate::visible(&caption, &mut plain);
+        n["attrs"]["caption"] = plain.into();
+        n["attrs"]["captionContent"] = c.into();
+    }
+    Some(n)
+}
+
+fn slot(item: &Value) -> Option<Value> {
+    let mut images = vec![];
+    let mut captions = vec![];
+    for n in children(item) {
+        match ty(n) {
+            "image" if images.is_empty() && captions.is_empty() => images.push(n.clone()),
+            "paragraph" => {
+                let mut c = children(n);
+                if c.first().is_some_and(|v| ty(v) == "image")
+                    && images.is_empty()
+                    && captions.is_empty()
+                {
+                    images.push(c[0].clone());
+                    c = &c[1..];
+                }
+                if !c.is_empty() {
+                    if images.is_empty() || c.iter().any(|v| !matches!(ty(v), "text" | "hardBreak"))
+                    {
+                        return None;
+                    }
+                    if !captions.is_empty() {
+                        captions.push(node("hardBreak", vec![]));
+                    }
+                    let mut nodes = c.to_vec();
+                    if ty(&nodes[0]) == "text"
+                        && let Some(s) =
+                            nodes[0]["text"].as_str().and_then(|s| s.strip_prefix('\n'))
+                    {
+                        nodes[0]["text"] = s.to_owned().into();
+                    }
+                    captions.extend(nodes.into_iter().filter(|v| v["text"] != ""));
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !captions.is_empty() {
+        images.push(node("paragraph", captions));
+    }
+    Some(node("imageSlot", images))
+}
