@@ -2,6 +2,10 @@
 
 桌面交互重点参考 [Winc](https://github.com/DEEIX-AI/Winc)。例如，外部文件发生变化时，Winc 根据当前文档是否有本地编辑、对应标签是否可见，分别处理重载和冲突提示。设计 NoteBoard 的文件操作时，同样要区分编辑器里的内容和磁盘版本，让用户看得出操作会保留哪一份。[Winc 的文件变更处理](https://github.com/DEEIX-AI/Winc/blob/d92e169e1ad59ee0512ce444d9adfd29a1ac541d/crates/winc-app/src/app/workspace/watch.rs#L322-L330)
 
+## 架构优先级 · CPUI 桌面迁移
+
+如果同功能、同文档的实测证明 CPUI 对 NoteBoard 有显著收益，整体迁移列为首要重构任务。以现有功能、三个主题和完整操作流程为验收基线，已确认的体验改进单列。第一组对照选工作区打开和编辑长源码，同时测只用原生工具与打开网页编辑器后的成本。[Windows 小样实测与验收口径](architecture/cpui-windows-probe.md)
+
 ## 高优先级 · 让人能直接读写的 NB 源码
 
 **状态（2026-12-01）**　已列入待办。待下一轮架构讨论后确定实施顺序。目标是让熟悉一点 Markdown 的人能读懂、改动并从头写出欢迎文档，也让 AI 用较少的 token 表达同一份内容。
