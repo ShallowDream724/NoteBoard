@@ -37,27 +37,41 @@ pub(crate) enum ResourceKind {
 
 pub(crate) struct PreviewDocument {
     url: Url,
-    directory: Option<PathBuf>,
+    asset_root: Option<PathBuf>,
     source: String,
     csp: String,
     runtime_url: Option<String>,
 }
 
 impl PreviewDocument {
-    pub(crate) fn new(saved_path: Option<&Path>, source: &str) -> Self {
+    pub(crate) fn new(
+        saved_path: Option<&Path>,
+        project_root: Option<&Path>,
+        source: &str,
+    ) -> Self {
         let host = format!("preview-{}.noteboard.invalid", Uuid::new_v4().simple());
         let mut url = Url::parse(&format!("https://{host}/")).expect("valid preview origin");
         let file_name = saved_path
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .unwrap_or("document.html");
-        url.path_segments_mut()
-            .expect("preview URL supports path segments")
-            .extend([ASSET_PREFIX, file_name]);
-        let directory = saved_path.and_then(Path::parent).and_then(local_directory);
+        let asset_base = saved_path
+            .and_then(Path::parent)
+            .and_then(local_directory)
+            .map(|directory| authorized_base(directory, project_root));
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .expect("preview URL supports path segments");
+            segments.push(ASSET_PREFIX);
+            if let Some((_, directory_segments)) = &asset_base {
+                segments.extend(directory_segments);
+            }
+            segments.push(file_name);
+        }
         let origin = url.origin().ascii_serialization();
-        let runtime_url =
-            generated_head_end(source).map(|_| format!("{origin}{EXPORT_RUNTIME_PATH}"));
+        let generated = generated_head_end(source);
+        let runtime_url = generated.map(|_| format!("{origin}{EXPORT_RUNTIME_PATH}"));
         let script_policy = runtime_url.as_ref().map_or_else(
             || "sandbox;".to_owned(),
             |runtime| {
@@ -68,7 +82,7 @@ impl PreviewDocument {
             "{script_policy} default-src 'none'; img-src {origin} data:; font-src {origin} data:; \
              style-src 'unsafe-inline'; base-uri {origin}; form-action 'none'; frame-ancestors 'none'"
         );
-        let source = match (generated_head_end(source), runtime_url.as_deref()) {
+        let source = match (generated, runtime_url.as_deref()) {
             (Some(head_end), Some(runtime_url)) => {
                 let (head, remaining) = source.split_at(head_end);
                 format!(
@@ -80,7 +94,7 @@ impl PreviewDocument {
         };
         Self {
             url,
-            directory,
+            asset_root: asset_base.map(|(root, _)| root),
             source,
             csp,
             runtime_url,
@@ -118,7 +132,7 @@ impl PreviewDocument {
         uri: &str,
         kind: ResourceKind,
     ) -> Option<(&'static str, Vec<u8>)> {
-        let directory = self.directory.as_ref()?;
+        let directory = self.asset_root.as_ref()?;
         let candidate = asset_path(&self.url, uri, directory)?;
         let mime = declared_mime(&candidate, kind)?;
 
@@ -156,6 +170,26 @@ impl PreviewDocument {
             .ok()?;
         (content.len() as u64 <= MAX_ASSET_BYTES).then_some((mime, content))
     }
+}
+
+fn authorized_base(directory: PathBuf, project_root: Option<&Path>) -> (PathBuf, Vec<String>) {
+    if let Some(root) = project_root.and_then(local_directory) {
+        if let Ok(relative) = directory.strip_prefix(&root) {
+            let segments = relative
+                .iter()
+                .map(|segment| {
+                    segment
+                        .to_str()
+                        .filter(|segment| valid_segment(segment))
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(segments) = segments {
+                return (root, segments);
+            }
+        }
+    }
+    (directory, Vec::new())
 }
 
 /// Match the generated prefix used by the stable browser preview. The
@@ -343,7 +377,7 @@ mod tests {
         fs::write(temp.path().join("private.svg"), svg).unwrap();
         let saved = root.join("document.html");
         fs::write(&saved, "saved").unwrap();
-        let preview = PreviewDocument::new(Some(&saved), "unsaved");
+        let preview = PreviewDocument::new(Some(&saved), None, "unsaved");
         assert_eq!(preview.html(), b"unsaved");
         let image = preview
             .url
@@ -415,7 +449,7 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
 
-        let preview = PreviewDocument::new(Some(&root.join("document.html")), "");
+        let preview = PreviewDocument::new(Some(&root.join("document.html")), None, "");
         let url = preview.url.join("linked/private.svg").unwrap();
         assert!(
             preview

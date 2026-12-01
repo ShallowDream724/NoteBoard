@@ -105,10 +105,21 @@ impl WebSurface {
     /// Display the in-memory editor buffer. The optional saved path supplies
     /// the base directory for local images and fonts.
     pub fn show_html(&self, saved_path: Option<&Path>, source: &str) -> Result<(), String> {
+        self.show_html_in_project(saved_path, None, source)
+    }
+
+    /// Display the editor buffer with image and font access beneath the
+    /// supplied project root when it contains the document directory.
+    pub fn show_html_in_project(
+        &self,
+        saved_path: Option<&Path>,
+        project_root: Option<&Path>,
+        source: &str,
+    ) -> Result<(), String> {
         if source.len() > u32::MAX as usize {
             return Err("HTML 源码超出预览引擎可加载的大小".into());
         }
-        let document = Rc::new(PreviewDocument::new(saved_path, source));
+        let document = Rc::new(PreviewDocument::new(saved_path, project_root, source));
         self.state.document.replace(Some(document.clone()));
         if let Some(active) = self.state.active() {
             self.state
@@ -726,13 +737,15 @@ mod tests {
     #[ignore = "requires the installed Windows WebView2 runtime and a desktop session"]
     fn loads_unsaved_html_and_isolates_export_runtime_from_authored_scripts() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("notes");
-        fs::create_dir(&root).unwrap();
-        let save_path = root.join("smoke.html");
+        let root = temp.path().join("笔记项目");
+        let section = root.join("文档 章节");
+        fs::create_dir_all(&section).unwrap();
+        let save_path = section.join("当前预览.html");
         let image = "<svg xmlns='http://www.w3.org/2000/svg' width='22' height='18'/>";
         fs::write(&save_path, "<body>saved buffer").unwrap();
-        fs::write(root.join("local.svg"), image).unwrap();
-        fs::write(temp.path().join("outside.svg"), image).unwrap();
+        fs::write(section.join("同级 图片.svg"), image).unwrap();
+        fs::write(root.join("上级 图片.svg"), image).unwrap();
+        fs::write(temp.path().join("根外 图片.svg"), image).unwrap();
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -783,11 +796,13 @@ mod tests {
         }
         .unwrap();
         surface
-            .show_html(
+            .show_html_in_project(
                 Some(&save_path),
+                Some(&root),
                 r#"<!doctype html><body data-contents="unsaved buffer">
-          <img id="local" src="local.svg" onload="document.body.dataset.ran = 'yes'">
-          <img id="outside" src="../outside.svg">
+          <img id="local" src="同级 图片.svg" onload="document.body.dataset.ran = 'yes'">
+          <img id="upper" src="../上级%20图片.svg">
+          <img id="outside" src="../../根外 图片.svg">
           <script>document.body.dataset.ran = 'yes'</script>
         "#,
             )
@@ -795,7 +810,7 @@ mod tests {
         pump_until(|| loaded.get());
 
         let inspect = w!("document.body.dataset.contents === 'unsaved buffer' && \
-            local.naturalWidth === 22 && outside.naturalWidth === 0 && !document.body.dataset.ran");
+            local.naturalWidth === 22 && upper.naturalWidth === 22 && outside.naturalWidth === 0 && !document.body.dataset.ran");
         assert_eq!(inspect_document(&active.webview, inspect), "true");
 
         // Same generated head and carousel DOM as the stable export smoke.
@@ -809,8 +824,8 @@ mod tests {
 </head><body>
 <nav class="export-page-actions"><button data-page-print>打印</button></nav>
 <main id="document"><div class="export-image-carousel">
-<div class="export-image-slot"><img src="local.svg" alt="甲"></div>
-<div class="export-image-slot"><img src="local.svg" alt="乙"></div>
+<div class="export-image-slot"><img src="同级 图片.svg" alt="甲"></div>
+<div class="export-image-slot"><img src="同级 图片.svg" alt="乙"></div>
 </div></main>
 </body></html>"#,
             )
