@@ -1,0 +1,1264 @@
+{
+  "measured_utc": "2026-12-02T14:04:54.799279+00:00",
+  "hardware": {
+    "os_version": "10.0.26100",
+    "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "ram_gib": 31.7,
+    "logical_cpus": 16,
+    "physical_cores": 8,
+    "webview2_version": "158.0.4370.45",
+    "display_adapters": [
+      "GameViewer Virtual Display Adapter",
+      "Intel(R) UHD Graphics",
+      "NVIDIA GeForce RTX 3060 Laptop GPU"
+    ]
+  },
+  "ocr_language": "zh-Hans-CN",
+  "viewport_dip": [
+    1100,
+    720
+  ],
+  "nominal_memory_points_s": [
+    6,
+    6.25,
+    6.5,
+    6.75,
+    7
+  ],
+  "builds": {
+    "stable": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "d438a4880530d59928d4c993c3369889d9ef06b032c96fe24445d74f097ffae2",
+      "payload_sha256": {
+        "noteboard.exe": "7ba280eca17bd1f7a670b0d94a5a23be8a4dace062e8b317922da61e51cc6706"
+      },
+      "source_revision": "c23a549b18f013e57ce6616bde8548015c693c46"
+    },
+    "candidate": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "5342cbce3c71f400b255a4af46975510e2bf5ddc813e85002161f78b2f0ea65f",
+      "payload_sha256": {
+        "noteboard-web.exe": "1c062b823f64ae35a69f1059b58f051748180752ac31bc946586d5507dfc7ed7",
+        "noteboard.exe": "d2fad68ffaa85f0580855767b4fce633d22a820d5ad025f6a49c2951f685e41f",
+        "pdfium.dll": "c77f05e64e9f096bf2f1259cb0223510463c895232e4aa4eca210a4f5c972341"
+      },
+      "source_revision": "89c53039f7f33f31d5ba355f12a506b82963a82b"
+    }
+  },
+  "workloads": {
+    "md": {
+      "bytes": 4670,
+      "sha256": "d3a04df235a301080015f7b4a0336c84d4be4fae17831a63e9c2ffe50498ded5"
+    },
+    "js": {
+      "bytes": 547819,
+      "sha256": "64c52082f683ee3ff3157ece361009e66b68f6e8fbb64c8511813a2d318fe3a6"
+    },
+    "html": {
+      "bytes": 164,
+      "sha256": "3069b2835ec21b37a6dfedca5a47515420b687295fc3d9825ca5fb8fa965b114"
+    }
+  },
+  "samples": [
+    {
+      "edition": "stable",
+      "file": "md",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 55.0,
+      "window_ms": 1863,
+      "readable_ms": 2581,
+      "snapshots": [
+        {
+          "time_s": 6.006,
+          "private_mib": 370.01171875,
+          "working_set_mib": 615.30859375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.279,
+          "private_mib": 369.921875,
+          "working_set_mib": 615.23046875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 369.92578125,
+          "working_set_mib": 615.234375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.772,
+          "private_mib": 369.875,
+          "working_set_mib": 615.41015625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.038,
+          "private_mib": 369.875,
+          "working_set_mib": 615.41015625,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 369.92,
+      "working_set_mib": 615.31,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "md",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 67.8,
+      "window_ms": 568,
+      "readable_ms": 842,
+      "snapshots": [
+        {
+          "time_s": 6.016,
+          "private_mib": 10.5625,
+          "working_set_mib": 41.453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.29,
+          "private_mib": 10.5625,
+          "working_set_mib": 41.453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.514,
+          "private_mib": 10.5625,
+          "working_set_mib": 41.453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.788,
+          "private_mib": 10.5625,
+          "working_set_mib": 41.453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.003,
+          "private_mib": 10.5625,
+          "working_set_mib": 41.453125,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.56,
+      "working_set_mib": 41.45,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "js",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 38.6,
+      "window_ms": 1679,
+      "readable_ms": 2362,
+      "snapshots": [
+        {
+          "time_s": 6.042,
+          "private_mib": 416.796875,
+          "working_set_mib": 657.51171875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.273,
+          "private_mib": 416.75390625,
+          "working_set_mib": 657.4765625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.508,
+          "private_mib": 416.34765625,
+          "working_set_mib": 657.359375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.791,
+          "private_mib": 416.46875,
+          "working_set_mib": 657.62109375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.018,
+          "private_mib": 416.55859375,
+          "working_set_mib": 657.8984375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 416.56,
+      "working_set_mib": 657.51,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "js",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 58.7,
+      "window_ms": 564,
+      "readable_ms": 832,
+      "snapshots": [
+        {
+          "time_s": 6.002,
+          "private_mib": 10.5390625,
+          "working_set_mib": 39.69140625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.294,
+          "private_mib": 10.5390625,
+          "working_set_mib": 39.69140625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.52,
+          "private_mib": 10.5390625,
+          "working_set_mib": 39.69140625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.5390625,
+          "working_set_mib": 39.69140625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.033,
+          "private_mib": 10.5390625,
+          "working_set_mib": 39.69140625,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.54,
+      "working_set_mib": 39.69,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "html",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 71.2,
+      "window_ms": 2262,
+      "readable_ms": 3333,
+      "snapshots": [
+        {
+          "time_s": 6.032,
+          "private_mib": 358.69140625,
+          "working_set_mib": 628.875,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.264,
+          "private_mib": 356.921875,
+          "working_set_mib": 627.1640625,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.542,
+          "private_mib": 356.9375,
+          "working_set_mib": 627.21875,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.772,
+          "private_mib": 356.88671875,
+          "working_set_mib": 627.171875,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 7.008,
+          "private_mib": 356.19140625,
+          "working_set_mib": 627.1796875,
+          "processes": 8,
+          "webviews": 7
+        }
+      ],
+      "private_mib": 356.92,
+      "working_set_mib": 627.18,
+      "processes": 8,
+      "webviews": 7
+    },
+    {
+      "edition": "candidate",
+      "file": "html",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 56.1,
+      "window_ms": 513,
+      "readable_ms": 1831,
+      "snapshots": [
+        {
+          "time_s": 6.007,
+          "private_mib": 197.51953125,
+          "working_set_mib": 420.6328125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.283,
+          "private_mib": 197.51953125,
+          "working_set_mib": 420.6328125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.513,
+          "private_mib": 197.484375,
+          "working_set_mib": 420.6015625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.793,
+          "private_mib": 197.484375,
+          "working_set_mib": 420.63671875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.017,
+          "private_mib": 197.484375,
+          "working_set_mib": 420.63671875,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 197.48,
+      "working_set_mib": 420.63,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "js",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 57.6,
+      "window_ms": 562,
+      "readable_ms": 810,
+      "snapshots": [
+        {
+          "time_s": 6.029,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.6328125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.296,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.6328125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.518,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.6328125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.788,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.6328125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.012,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.6328125,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.57,
+      "working_set_mib": 39.63,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "js",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 41.6,
+      "window_ms": 1734,
+      "readable_ms": 2366,
+      "snapshots": [
+        {
+          "time_s": 6.012,
+          "private_mib": 417.3125,
+          "working_set_mib": 657.93359375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.29,
+          "private_mib": 417.25390625,
+          "working_set_mib": 657.87890625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.514,
+          "private_mib": 416.87890625,
+          "working_set_mib": 657.8828125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.794,
+          "private_mib": 416.99609375,
+          "working_set_mib": 658.140625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.018,
+          "private_mib": 417.07421875,
+          "working_set_mib": 658.375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 417.07,
+      "working_set_mib": 657.93,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "html",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 60.1,
+      "window_ms": 410,
+      "readable_ms": 1769,
+      "snapshots": [
+        {
+          "time_s": 6.036,
+          "private_mib": 197.90625,
+          "working_set_mib": 420.80078125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.261,
+          "private_mib": 197.90625,
+          "working_set_mib": 420.80078125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.535,
+          "private_mib": 197.875,
+          "working_set_mib": 420.7734375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.759,
+          "private_mib": 197.87890625,
+          "working_set_mib": 420.8125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.032,
+          "private_mib": 197.8984375,
+          "working_set_mib": 420.82421875,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 197.9,
+      "working_set_mib": 420.8,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "stable",
+      "file": "html",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 37.7,
+      "window_ms": 1622,
+      "readable_ms": 2432,
+      "snapshots": [
+        {
+          "time_s": 6.029,
+          "private_mib": 369.609375,
+          "working_set_mib": 639.37890625,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.254,
+          "private_mib": 369.61328125,
+          "working_set_mib": 639.3828125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.523,
+          "private_mib": 368.59375,
+          "working_set_mib": 638.8828125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.793,
+          "private_mib": 368.6484375,
+          "working_set_mib": 639.19140625,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 7.013,
+          "private_mib": 368.71484375,
+          "working_set_mib": 639.234375,
+          "processes": 8,
+          "webviews": 7
+        }
+      ],
+      "private_mib": 368.71,
+      "working_set_mib": 639.23,
+      "processes": 8,
+      "webviews": 7
+    },
+    {
+      "edition": "candidate",
+      "file": "md",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 42.1,
+      "window_ms": 407,
+      "readable_ms": 613,
+      "snapshots": [
+        {
+          "time_s": 6.037,
+          "private_mib": 10.69140625,
+          "working_set_mib": 40.9375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.254,
+          "private_mib": 10.69140625,
+          "working_set_mib": 40.9375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.525,
+          "private_mib": 10.69140625,
+          "working_set_mib": 40.9375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.796,
+          "private_mib": 10.69140625,
+          "working_set_mib": 40.9375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.012,
+          "private_mib": 10.69140625,
+          "working_set_mib": 40.9375,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.69,
+      "working_set_mib": 40.94,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "md",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 19.4,
+      "window_ms": 1418,
+      "readable_ms": 2052,
+      "snapshots": [
+        {
+          "time_s": 6.048,
+          "private_mib": 391.5546875,
+          "working_set_mib": 636.49609375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.267,
+          "private_mib": 391.5546875,
+          "working_set_mib": 636.5,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.544,
+          "private_mib": 391.49609375,
+          "working_set_mib": 636.609375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.764,
+          "private_mib": 391.62890625,
+          "working_set_mib": 636.70703125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.033,
+          "private_mib": 391.65234375,
+          "working_set_mib": 636.87890625,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 391.55,
+      "working_set_mib": 636.61,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "stable",
+      "file": "html",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 38.1,
+      "window_ms": 1316,
+      "readable_ms": 2102,
+      "snapshots": [
+        {
+          "time_s": 6.006,
+          "private_mib": 375.2421875,
+          "working_set_mib": 645.67578125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.278,
+          "private_mib": 374.16796875,
+          "working_set_mib": 645.1328125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.55,
+          "private_mib": 374.16796875,
+          "working_set_mib": 645.16796875,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.766,
+          "private_mib": 374.31640625,
+          "working_set_mib": 645.41015625,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 7.037,
+          "private_mib": 374.2265625,
+          "working_set_mib": 645.3359375,
+          "processes": 8,
+          "webviews": 7
+        }
+      ],
+      "private_mib": 374.23,
+      "working_set_mib": 645.34,
+      "processes": 8,
+      "webviews": 7
+    },
+    {
+      "edition": "candidate",
+      "file": "html",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 30.3,
+      "window_ms": 460,
+      "readable_ms": 1677,
+      "snapshots": [
+        {
+          "time_s": 6.032,
+          "private_mib": 199.5859375,
+          "working_set_mib": 423.640625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.254,
+          "private_mib": 199.5859375,
+          "working_set_mib": 423.640625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.522,
+          "private_mib": 199.54296875,
+          "working_set_mib": 423.6171875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.796,
+          "private_mib": 199.515625,
+          "working_set_mib": 423.609375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.018,
+          "private_mib": 199.515625,
+          "working_set_mib": 423.609375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 199.54,
+      "working_set_mib": 423.62,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "stable",
+      "file": "md",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 39.5,
+      "window_ms": 1575,
+      "readable_ms": 2345,
+      "snapshots": [
+        {
+          "time_s": 6.02,
+          "private_mib": 424.88671875,
+          "working_set_mib": 669.33203125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.297,
+          "private_mib": 424.31640625,
+          "working_set_mib": 669.26171875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.524,
+          "private_mib": 424.203125,
+          "working_set_mib": 669.28125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.8,
+          "private_mib": 424.32421875,
+          "working_set_mib": 669.4296875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.022,
+          "private_mib": 424.41015625,
+          "working_set_mib": 669.6640625,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 424.32,
+      "working_set_mib": 669.33,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "md",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 46.4,
+      "window_ms": 510,
+      "readable_ms": 577,
+      "snapshots": [
+        {
+          "time_s": 6.025,
+          "private_mib": 10.96875,
+          "working_set_mib": 41.21875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.299,
+          "private_mib": 10.96875,
+          "working_set_mib": 41.21875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.516,
+          "private_mib": 10.96875,
+          "working_set_mib": 41.21875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.782,
+          "private_mib": 10.96875,
+          "working_set_mib": 41.21875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.005,
+          "private_mib": 10.96875,
+          "working_set_mib": 41.21875,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.97,
+      "working_set_mib": 41.22,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "js",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 54.3,
+      "window_ms": 1521,
+      "readable_ms": 2105,
+      "snapshots": [
+        {
+          "time_s": 6.013,
+          "private_mib": 399.93359375,
+          "working_set_mib": 643.48828125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.283,
+          "private_mib": 399.82421875,
+          "working_set_mib": 643.37890625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.527,
+          "private_mib": 399.765625,
+          "working_set_mib": 643.453125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.769,
+          "private_mib": 399.79296875,
+          "working_set_mib": 643.55859375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.007,
+          "private_mib": 399.859375,
+          "working_set_mib": 643.7734375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 399.82,
+      "working_set_mib": 643.49,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "js",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 40.0,
+      "window_ms": 562,
+      "readable_ms": 634,
+      "snapshots": [
+        {
+          "time_s": 6.039,
+          "private_mib": 10.52734375,
+          "working_set_mib": 39.59765625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.265,
+          "private_mib": 10.52734375,
+          "working_set_mib": 39.59765625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.537,
+          "private_mib": 10.52734375,
+          "working_set_mib": 39.59765625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.767,
+          "private_mib": 10.52734375,
+          "working_set_mib": 39.59765625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.045,
+          "private_mib": 10.52734375,
+          "working_set_mib": 39.59765625,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.53,
+      "working_set_mib": 39.6,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "candidate",
+      "file": "md",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 48.5,
+      "window_ms": 461,
+      "readable_ms": 518,
+      "snapshots": [
+        {
+          "time_s": 6.013,
+          "private_mib": 10.56640625,
+          "working_set_mib": 41.04296875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.292,
+          "private_mib": 10.56640625,
+          "working_set_mib": 41.04296875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.536,
+          "private_mib": 10.56640625,
+          "working_set_mib": 41.04296875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.769,
+          "private_mib": 10.56640625,
+          "working_set_mib": 41.046875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.004,
+          "private_mib": 10.56640625,
+          "working_set_mib": 41.046875,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.57,
+      "working_set_mib": 41.04,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "md",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 61.6,
+      "window_ms": 2056,
+      "readable_ms": 2811,
+      "snapshots": [
+        {
+          "time_s": 6.044,
+          "private_mib": 413.66015625,
+          "working_set_mib": 657.828125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.271,
+          "private_mib": 413.61328125,
+          "working_set_mib": 657.79296875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.505,
+          "private_mib": 413.48828125,
+          "working_set_mib": 657.6875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.787,
+          "private_mib": 412.92578125,
+          "working_set_mib": 657.69140625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.016,
+          "private_mib": 413.05859375,
+          "working_set_mib": 657.9609375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 413.49,
+      "working_set_mib": 657.79,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "js",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 42.6,
+      "window_ms": 411,
+      "readable_ms": 478,
+      "snapshots": [
+        {
+          "time_s": 6.043,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.62890625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.262,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.62890625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.531,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.62890625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.754,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.62890625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.028,
+          "private_mib": 10.5703125,
+          "working_set_mib": 39.62890625,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.57,
+      "working_set_mib": 39.63,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "file": "js",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 37.8,
+      "window_ms": 1894,
+      "readable_ms": 2618,
+      "snapshots": [
+        {
+          "time_s": 6.022,
+          "private_mib": 395.85546875,
+          "working_set_mib": 635.91015625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.26,
+          "private_mib": 395.80078125,
+          "working_set_mib": 635.859375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.55,
+          "private_mib": 395.390625,
+          "working_set_mib": 635.86328125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.792,
+          "private_mib": 395.39453125,
+          "working_set_mib": 636.01953125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.031,
+          "private_mib": 395.48046875,
+          "working_set_mib": 636.22265625,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 395.48,
+      "working_set_mib": 635.91,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "file": "html",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 62.9,
+      "window_ms": 617,
+      "readable_ms": 2207,
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 200.9296875,
+          "working_set_mib": 423.9375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.285,
+          "private_mib": 200.91015625,
+          "working_set_mib": 423.91796875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.514,
+          "private_mib": 200.91015625,
+          "working_set_mib": 423.91796875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.791,
+          "private_mib": 200.8671875,
+          "working_set_mib": 423.87890625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.017,
+          "private_mib": 200.87109375,
+          "working_set_mib": 423.8984375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 200.91,
+      "working_set_mib": 423.92,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "stable",
+      "file": "html",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 41.9,
+      "window_ms": 1784,
+      "readable_ms": 2874,
+      "snapshots": [
+        {
+          "time_s": 6.046,
+          "private_mib": 371.72265625,
+          "working_set_mib": 641.26953125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.283,
+          "private_mib": 371.63671875,
+          "working_set_mib": 641.1953125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.515,
+          "private_mib": 371.359375,
+          "working_set_mib": 641.1953125,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 6.795,
+          "private_mib": 370.2890625,
+          "working_set_mib": 640.7265625,
+          "processes": 8,
+          "webviews": 7
+        },
+        {
+          "time_s": 7.033,
+          "private_mib": 370.3203125,
+          "working_set_mib": 640.75390625,
+          "processes": 8,
+          "webviews": 7
+        }
+      ],
+      "private_mib": 371.36,
+      "working_set_mib": 641.2,
+      "processes": 8,
+      "webviews": 7
+    }
+  ]
+}
