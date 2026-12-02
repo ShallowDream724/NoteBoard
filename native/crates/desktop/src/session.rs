@@ -30,6 +30,8 @@ pub(crate) struct SavedTab {
     pub view: View,
     pub caret: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<noteboard_workspace::Encoding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_draft: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_utf16: Option<usize>,

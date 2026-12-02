@@ -13,6 +13,7 @@ mod office;
 mod palette;
 mod platform;
 mod preferences;
+mod recovery;
 mod reference;
 mod rich;
 mod session;

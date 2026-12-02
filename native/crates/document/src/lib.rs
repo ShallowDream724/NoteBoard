@@ -293,7 +293,6 @@ impl Document {
         self.saved = self.revision;
     }
 
-    /// Materialize disk bytes. Invalid edited preservation fences return diagnostics.
     /// Refresh native frame origins after a filesystem transaction updates
     /// metadata. The source buffer, cursor coordinates and undo stay intact.
     pub fn adopt_saved_disk(&mut self, disk: &str) {
@@ -303,11 +302,23 @@ impl Document {
         self.mark_saved();
     }
 
+    /// Materialize disk bytes. Invalid edited preservation fences return diagnostics.
     pub fn try_serialize(&self) -> Result<String, EditError> {
+        self.serialize_source(&self.source)
+    }
+
+    /// Serialize a current editor snapshot with this document's on-disk framing.
+    pub fn serialize_source(&self, source: &str) -> Result<String, EditError> {
         match &self.native {
-            Some(file) => file.serialize(&self.source),
-            None => Ok(self.source.clone()),
+            Some(file) => file.serialize(source),
+            None => Ok(source.to_owned()),
         }
+    }
+
+    /// The durable recovery seed preserves the original NB frame and metadata
+    /// independently of the editable source, which may be midway through a change.
+    pub fn recovery_origin(&self) -> Option<std::sync::Arc<str>> {
+        self.native.as_ref().map(|file| file.disk.clone())
     }
 
     /// For callers that already validated the source. User-facing save uses try_serialize.

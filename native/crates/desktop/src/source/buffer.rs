@@ -249,7 +249,6 @@ impl Buffer {
         self.dirty_from = Some(0);
         self.revision += 1;
         self.selection_history = Default::default();
-        self.selection_history = Default::default();
         self.group = None;
         self.auto_pairs.clear();
     }

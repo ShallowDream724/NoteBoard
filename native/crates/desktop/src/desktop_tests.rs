@@ -554,15 +554,20 @@ fn replace_text(harness: &mut Harness, id: crate::tab::TabId, old: &str, new: &s
 
 #[test]
 fn native_save_as_rebases_assets_in_disk_and_editor_history() {
-    verify_save_as_rebases_assets(false);
+    verify_save_as_rebases_assets(false, false);
 }
 
 #[test]
 fn linked_save_as_rebases_assets_in_both_files_and_editor_history() {
-    verify_save_as_rebases_assets(true);
+    verify_save_as_rebases_assets(true, false);
 }
 
-fn verify_save_as_rebases_assets(linked: bool) {
+#[test]
+fn recovered_note_save_as_uses_its_original_directory_for_images_and_markdown() {
+    verify_save_as_rebases_assets(true, true);
+}
+
+fn verify_save_as_rebases_assets(linked: bool, recovered: bool) {
     use noteboard_document::{Document, Format};
     let temp = tempfile::tempdir().unwrap();
     let origin = temp.path().join("origin");
@@ -596,6 +601,24 @@ fn verify_save_as_rebases_assets(linked: bool) {
     };
     harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
     let id = harness.app.active.unwrap();
+    if recovered {
+        let tab = harness.app.tab_mut(id).unwrap();
+        let staged_body = temp.path().join("staged-body");
+        let seed = temp.path().join("staged-native");
+        let mut staged = Document::open(Format::NoteBoard, &original);
+        staged.sync_source(&staged.source().replace("draft text", "draft text recovered")).unwrap();
+        fs::write(&staged_body, staged.source()).unwrap();
+        fs::write(&seed, &original).unwrap();
+        let snapshot = crate::recovery::Reopen { body: staged_body.clone(), native: Some(seed), ending: None, annotation: None };
+        let opened = crate::tab::OpenedTab::read_recovery(&snapshot, tab.format.kind, 1 << 20, 1 << 20).unwrap();
+        tab.restored_draft = Some(crate::tab::RestoredDraft {
+            identity: std::path::PathBuf::from("draft-id").join("note.nb"),
+            source: staged_body,
+            original: tab.path.take(),
+        });
+        tab.install(opened);
+        assert!(tab.path.is_none() && tab.dirty());
+    }
     replace_text(&mut harness, id, "draft", "edited");
     harness.context.input.shortcuts.push(Shortcut::command('s').shift());
     let save = harness.frame().file_dialog.expect("save as picker").0;
@@ -772,7 +795,11 @@ fn cut_and_copy_paste_replay_disk_operations_and_preserve_modified_copies() {
         fs::read_to_string(&target).unwrap(),
         "copy changed outside NoteBoard"
     );
-    assert!(harness.app.status.as_ref().is_some_and(|(_, error)| *error));
+    assert!(
+        harness.app.status.as_ref().is_some_and(|(_, error)| *error),
+        "an externally modified copy must report why undo was refused: {:?}",
+        harness.app.status
+    );
 }
 
 #[test]
@@ -791,6 +818,7 @@ fn recovered_draft_requires_a_new_path_and_leaves_the_staging_file_intact() {
             path: temp.path().join("未命名.md"),
             view: View::Source,
             caret: 0,
+            encoding: None,
             restored_draft: Some(stage.clone()),
             legacy_utf16: Some(3),
         },

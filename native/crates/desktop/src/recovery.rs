@@ -1,8 +1,11 @@
 //! Durable editor snapshots, independent of writes to the original document.
+pub(crate) mod locations;
+
 use crate::{
+    rich::AnnotationTarget,
     session::{SavedTab, Session, View},
     source::LineEnding,
-    tab::{Tab, TabId},
+    tab::{LoadedTab, Tab, TabId},
 };
 use cpui::{Ui, Waker};
 use noteboard_workspace::Encoding;
@@ -22,21 +25,39 @@ const IDLE: Duration = Duration::from_millis(650);
 const IDENTITY: &str = ".cpui-crash-draft";
 const VERSION: u8 = 1;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Revision {
+    editor: EditorRevision,
+    pub annotation: Option<EditorRevision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EditorRevision {
     source: (u64, Option<u64>),
     block: Option<(u64, Option<u64>)>,
+}
+
+impl EditorRevision {
+    pub(crate) fn of(loaded: &LoadedTab) -> Self {
+        Self {
+            source: (loaded.source.revision(), loaded.source.last_edit_order()),
+            block: loaded
+                .block
+                .as_ref()
+                .map(|block| (block.source.revision(), block.source.last_edit_order())),
+        }
+    }
 }
 
 impl Revision {
     pub fn of(tab: &Tab) -> Option<Self> {
         let loaded = tab.ready()?;
         Some(Self {
-            source: (loaded.source.revision(), loaded.source.last_edit_order()),
-            block: loaded
-                .block
+            editor: EditorRevision::of(loaded),
+            annotation: loaded
+                .note
                 .as_ref()
-                .map(|block| (block.source.revision(), block.source.last_edit_order())),
+                .and_then(|note| note.view.annotation_revision()),
         })
     }
 }
@@ -58,6 +79,17 @@ struct Metadata {
     ending: Option<LineEnding>,
     body: String,
     native: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    annotation: Option<AnnotationRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AnnotationRecord {
+    target: AnnotationTarget,
+    body: String,
+    caret: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +97,27 @@ pub(crate) struct Reopen {
     pub body: PathBuf,
     pub native: Option<PathBuf>,
     pub ending: Option<LineEnding>,
+    pub annotation: Option<ReopenAnnotation>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReopenAnnotation {
+    pub target: AnnotationTarget,
+    pub body: PathBuf,
+    pub caret: usize,
+}
+
+pub(crate) struct RecoveredAnnotation {
+    pub target: AnnotationTarget,
+    pub source: String,
+    pub caret: usize,
+}
+
+pub(crate) struct AnnotationSnapshot {
+    pub target: AnnotationTarget,
+    pub source: Rope,
+    pub block: Option<(Range<usize>, Rope)>,
+    pub caret: usize,
 }
 
 struct Snapshot {
@@ -72,6 +125,15 @@ struct Snapshot {
     source: Rope,
     block: Option<(Range<usize>, Rope)>,
     native: Option<Arc<str>>,
+    annotation: Option<AnnotationSnapshot>,
+}
+
+pub(crate) fn snapshot_block(loaded: &LoadedTab) -> Option<(Range<usize>, Rope)> {
+    loaded
+        .block
+        .as_ref()
+        .filter(|block| !block.source.is_saved())
+        .map(|block| (block.range.clone(), block.source.text_rope().clone()))
 }
 
 impl Snapshot {
@@ -99,17 +161,19 @@ impl Snapshot {
                 ending: loaded.source.output_line_ending(),
                 body: String::new(),
                 native: None,
+                storage: None,
+                annotation: None,
             },
             source: loaded.source.text_rope().clone(),
-            block: loaded
-                .block
-                .as_ref()
-                .filter(|block| !block.source.is_saved())
-                .map(|block| (block.range.clone(), block.source.text_rope().clone())),
+            block: snapshot_block(loaded),
             native: loaded
                 .note
                 .as_ref()
                 .and_then(|note| note.document.recovery_origin()),
+            annotation: loaded
+                .note
+                .as_ref()
+                .and_then(|note| note.view.snapshot_annotation()),
         })
     }
 }
@@ -126,13 +190,24 @@ struct State {
 
 struct Slot {
     manifest: PathBuf,
+    directory: PathBuf,
     state: Mutex<State>,
 }
 
 impl Slot {
     fn new(manifest: PathBuf, metadata: Option<Metadata>) -> Self {
+        let directory = metadata
+            .as_ref()
+            .and_then(|record| record.storage.clone())
+            .unwrap_or_else(|| {
+                manifest
+                    .parent()
+                    .expect("recovery manifest directory")
+                    .to_owned()
+            });
         Self {
             manifest,
+            directory,
             state: Mutex::new(State {
                 live: true,
                 published: metadata.map(|metadata| Published {
@@ -143,8 +218,22 @@ impl Slot {
         }
     }
 
+    fn at(manifest: PathBuf, directory: PathBuf) -> Self {
+        let mut slot = Self::new(manifest, None);
+        slot.directory = directory;
+        slot
+    }
+
     fn directory(&self) -> &Path {
-        self.manifest.parent().expect("recovery manifest directory")
+        &self.directory
+    }
+
+    fn has_published(&self) -> bool {
+        self.state
+            .lock()
+            .expect("recovery slot")
+            .published
+            .is_some()
     }
 
     fn reopen(&self) -> Option<Reopen> {
@@ -154,24 +243,18 @@ impl Slot {
             body: self.directory().join(&kept.body),
             native: kept.native.as_ref().map(|name| self.directory().join(name)),
             ending: kept.ending,
+            annotation: kept.annotation.as_ref().map(|draft| ReopenAnnotation {
+                target: draft.target.clone(),
+                body: self.directory().join(&draft.body),
+                caret: draft.caret,
+            }),
         })
     }
 
     fn write(&self, mut draft: Snapshot) -> io::Result<()> {
         let dir = self.directory();
-        if let Some((range, block)) = draft.block.take() {
-            let start = draft
-                .source
-                .try_byte_to_char(range.start)
-                .map_err(io::Error::other)?;
-            let end = draft
-                .source
-                .try_byte_to_char(range.end)
-                .map_err(io::Error::other)?;
-            draft.source.remove(start..end);
-            let text = block.to_string();
-            draft.source.insert(start, &text);
-        }
+        fs::create_dir_all(dir)?;
+        apply_snapshot_block(&mut draft.source, draft.block.take())?;
         let previous_native = draft.native.as_ref().and_then(|native| {
             let state = self.state.lock().expect("recovery slot");
             let current = state.published.as_ref()?;
@@ -179,13 +262,21 @@ impl Slot {
                 .then(|| current.metadata.native.clone())
                 .flatten()
         });
-        let source = blob(dir, "body-", |writer| {
-            writer.write_all(Encoding::Utf8Bom.bom())?;
-            for chunk in draft.source.chunks() {
-                writer.write_all(chunk.as_bytes())?;
-            }
-            Ok(())
-        })?;
+        let source = write_rope_blob(dir, "body-", &draft.source)?;
+        let annotation = draft
+            .annotation
+            .take()
+            .map(|mut annotation| {
+                apply_snapshot_block(&mut annotation.source, annotation.block.take())?;
+                let body = write_rope_blob(dir, "annotation-", &annotation.source)?;
+                draft.metadata.annotation = Some(AnnotationRecord {
+                    target: annotation.target,
+                    body: body.name.clone(),
+                    caret: annotation.caret,
+                });
+                Ok::<_, io::Error>(body)
+            })
+            .transpose()?;
         let native = draft
             .native
             .as_ref()
@@ -198,6 +289,7 @@ impl Slot {
             })
             .transpose()?;
         draft.metadata.body = source.name.clone();
+        draft.metadata.storage = (self.manifest.parent() != Some(dir)).then(|| dir.to_owned());
         draft.metadata.native = native
             .as_ref()
             .map(|blob| blob.name.clone())
@@ -213,6 +305,9 @@ impl Slot {
         if let Some(native) = native {
             native.commit();
         }
+        if let Some(annotation) = annotation {
+            annotation.commit();
+        }
         let old = state.published.replace(Published {
             metadata: draft.metadata,
             native: draft.native,
@@ -224,6 +319,9 @@ impl Slot {
                 .expect("published recovery")
                 .metadata;
             let _ = fs::remove_file(dir.join(old.metadata.body));
+            if let Some(annotation) = old.metadata.annotation {
+                let _ = fs::remove_file(dir.join(annotation.body));
+            }
             if old.metadata.native != new.native
                 && let Some(name) = old.metadata.native
             {
@@ -243,8 +341,9 @@ impl Slot {
                 Err(error) => return Err(error),
             }
             if let Some(published) = state.published.take() {
-                for name in
-                    std::iter::once(published.metadata.body).chain(published.metadata.native)
+                for name in std::iter::once(published.metadata.body)
+                    .chain(published.metadata.native)
+                    .chain(published.metadata.annotation.map(|draft| draft.body))
                 {
                     let _ = fs::remove_file(self.directory().join(name));
                 }
@@ -252,6 +351,30 @@ impl Slot {
         }
         Ok(())
     }
+}
+
+fn apply_snapshot_block(source: &mut Rope, block: Option<(Range<usize>, Rope)>) -> io::Result<()> {
+    if let Some((range, block)) = block {
+        let start = source
+            .try_byte_to_char(range.start)
+            .map_err(io::Error::other)?;
+        let end = source
+            .try_byte_to_char(range.end)
+            .map_err(io::Error::other)?;
+        source.remove(start..end);
+        source.insert(start, &block.to_string());
+    }
+    Ok(())
+}
+
+fn write_rope_blob(dir: &Path, prefix: &str, source: &Rope) -> io::Result<Blob> {
+    blob(dir, prefix, |writer| {
+        writer.write_all(Encoding::Utf8Bom.bom())?;
+        for chunk in source.chunks() {
+            writer.write_all(chunk.as_bytes())?;
+        }
+        Ok(())
+    })
 }
 
 struct Blob {
@@ -400,7 +523,11 @@ impl Recovery {
             let key = Path::new(IDENTITY)
                 .join(manifest.file_stem().expect("manifest name"))
                 .join(name);
-            let source = self.directory.join(&metadata.body);
+            let source = metadata
+                .storage
+                .as_deref()
+                .unwrap_or(&self.directory)
+                .join(&metadata.body);
             if previous_active
                 .as_ref()
                 .is_some_and(|path| path == &key || metadata.original.as_ref() == Some(path))
@@ -449,18 +576,33 @@ impl Recovery {
             .ok_or_else(|| io::Error::other("本次启动未启用恢复暂存"))?;
         let revision = Revision::of(tab).ok_or_else(|| io::Error::other("文档仍在读取"))?;
         let draft = Snapshot::of(tab).ok_or_else(|| io::Error::other("未取得可暂存正文"))?;
-        let slot = self.slots.entry(tab.id).or_insert_with(|| {
-            let epoch = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = self.directory.join(format!(
-                "draft-{}-{epoch}-{}.json",
-                std::process::id(),
-                tab.id
-            ));
-            Arc::new(Slot::new(path, None))
-        });
+        let current = self.slots.get(&tab.id);
+        let writing = self
+            .observed
+            .get(&tab.id)
+            .is_some_and(|record| record.writing.is_some());
+        let slot = if let Some(current) = current.filter(|slot| writing || slot.has_published()) {
+            current.clone()
+        } else {
+            let config = &noteboard_settings::load().file.staging_directory;
+            let directory = locations::bodies(config)?;
+            if let Some(current) = current.filter(|slot| slot.directory() == directory) {
+                current.clone()
+            } else {
+                let epoch = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let path = self.directory.join(format!(
+                    "draft-{}-{epoch}-{}.json",
+                    std::process::id(),
+                    tab.id
+                ));
+                let slot = Arc::new(Slot::at(path, directory));
+                self.slots.insert(tab.id, slot.clone());
+                slot
+            }
+        };
         self.next_ticket += 1;
         let ticket = self.next_ticket;
         writer
@@ -468,7 +610,7 @@ impl Recovery {
             .send(Job {
                 id: tab.id,
                 ticket,
-                slot: slot.clone(),
+                slot,
                 draft,
                 wake: ui.waker(),
             })
@@ -522,6 +664,9 @@ impl Recovery {
                 writing: None,
             });
             if state.revision != revision {
+                if state.revision.annotation.is_some() && revision.annotation.is_none() {
+                    state.due = Some(now);
+                }
                 state.revision = revision;
                 state.due.get_or_insert(now + IDLE);
             }
@@ -612,18 +757,26 @@ fn read_record(path: &Path) -> io::Result<Metadata> {
     let metadata: Metadata =
         serde_json::from_reader(io::Read::take(file, 65_536)).map_err(io::Error::other)?;
     let dir = path.parent().expect("recovery directory");
-    let blob_exists = |name: &str, prefix: &str| {
+    let valid_blob = |name: &str, prefix: &str| {
         name.starts_with(prefix)
             && Path::new(name).file_name().and_then(|value| value.to_str()) == Some(name)
-            && dir.join(name).is_file()
+            && (metadata.storage.is_some() || dir.join(name).is_file())
     };
     if metadata.version != VERSION
         || Path::new(&metadata.title).file_name().is_none()
-        || !blob_exists(&metadata.body, "body-")
+        || metadata
+            .storage
+            .as_deref()
+            .is_some_and(|storage| !locations::valid_body_directory(storage))
+        || !valid_blob(&metadata.body, "body-")
         || metadata
             .native
             .as_ref()
-            .is_some_and(|name| !blob_exists(name, "native-"))
+            .is_some_and(|name| !valid_blob(name, "native-"))
+        || metadata
+            .annotation
+            .as_ref()
+            .is_some_and(|draft| !valid_blob(&draft.body, "annotation-"))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -650,10 +803,13 @@ mod tests {
                 ending: None,
                 body: String::new(),
                 native: None,
+                storage: None,
+                annotation: None,
             },
             source: Rope::from_str(source),
             block: None,
             native,
+            annotation: None,
         }
     }
 
@@ -745,5 +901,137 @@ mod tests {
                 .contains("\"unknown\":17")
         );
         assert_eq!(fs::read_to_string(original).unwrap(), "外部保存");
+    }
+
+    #[test]
+    fn a_fixed_index_reopens_drafts_from_before_and_after_changing_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("index");
+        fs::create_dir(&index).unwrap();
+        let old = locations::bodies(root.path().join("旧址").to_str().unwrap()).unwrap();
+        let new = locations::bodies(root.path().join("新址").to_str().unwrap()).unwrap();
+        let legacy = Slot::new(index.join("draft-legacy.json"), None);
+        let existing = Slot::at(index.join("draft-existing.json"), old.clone());
+        let current = Slot::at(index.join("draft-current.json"), new.clone());
+        legacy
+            .write(snapshot("旧实现.txt", "本地索引正文", None))
+            .unwrap();
+        existing
+            .write(snapshot("调整前.txt", "切换前草稿", None))
+            .unwrap();
+        current
+            .write(snapshot("调整后.txt", "新位置草稿", None))
+            .unwrap();
+        existing
+            .write(snapshot("调整前.txt", "旧位置继续编辑", None))
+            .unwrap();
+        let plain_file = old.parent().unwrap().join("稳定版暂存.txt");
+        fs::write(&plain_file, "独立草稿").unwrap();
+        let mut recovery = Recovery {
+            directory: index.clone(),
+            ..Recovery::default()
+        };
+        let mut session = Session::default();
+
+        assert_eq!(recovery.restore(&mut session).unwrap(), 0);
+        for (id, (name, directory, expected)) in [
+            ("旧实现.txt", &index, "本地索引正文"),
+            ("调整前.txt", &old, "旧位置继续编辑"),
+            ("调整后.txt", &new, "新位置草稿"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let saved = session
+                .tabs
+                .iter()
+                .find(|tab| tab.path.ends_with(name))
+                .unwrap();
+            let id = (id + 1) as TabId;
+            recovery.claim(id, &saved.path);
+            let reopened = recovery.reopen(id).unwrap();
+            assert_eq!(reopened.body.parent(), Some(directory.as_path()));
+            assert_eq!(
+                noteboard_workspace::open_text_with_encoding(&reopened.body, Encoding::Utf8Bom)
+                    .unwrap()
+                    .1,
+                expected
+            );
+        }
+        assert_eq!(fs::read_to_string(plain_file).unwrap(), "独立草稿");
+    }
+
+    #[test]
+    fn clean_parent_and_unconfirmed_annotation_reopen_independently() {
+        use noteboard_document::SemanticAnchor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("正文.md");
+        fs::write(&original, "父文档").unwrap();
+        let opened = OpenedTab::read(
+            &original,
+            FileKind::Markdown,
+            None,
+            4096,
+            Some(4096),
+            |_, _| {},
+        )
+        .unwrap();
+        let mut tab = Tab::named(
+            1,
+            SavedTab {
+                path: original.clone(),
+                view: View::Note,
+                caret: 0,
+                encoding: None,
+                restored_draft: None,
+                legacy_utf16: None,
+            },
+        );
+        tab.install(opened);
+        let anchor = SemanticAnchor {
+            block_index: 0,
+            path: Vec::new(),
+            byte_in_value: 0,
+        };
+        let mut end = anchor.clone();
+        end.byte_in_value = "父".len();
+        let draft_text = "### 未确认正文\n\n```text\n完整代码\n```\n";
+        tab.ready_mut()
+            .unwrap()
+            .note
+            .as_mut()
+            .unwrap()
+            .view
+            .restore_annotation(RecoveredAnnotation {
+                target: AnnotationTarget::Selection(anchor.clone(), end.clone()),
+                source: draft_text.to_owned(),
+                caret: 5,
+            })
+            .unwrap();
+        assert!(tab.dirty() && tab.pending_annotation() && !tab.ready().unwrap().edited());
+
+        let manifest = dir.path().join("draft-annotation.json");
+        let slot = Slot::new(manifest.clone(), None);
+        slot.write(Snapshot::of(&tab).unwrap()).unwrap();
+        let restored = Slot::new(manifest.clone(), Some(read_record(&manifest).unwrap()))
+            .reopen()
+            .unwrap();
+        let sidecar = restored.annotation.as_ref().unwrap().body.clone();
+        let read = OpenedTab::read_recovery(&restored, FileKind::Markdown, 1, 4096).unwrap();
+        tab.install(read);
+        let current = Snapshot::of(&tab).unwrap();
+        assert_eq!(current.source.to_string(), "父文档");
+        let annotation = current.annotation.unwrap();
+        assert_eq!(annotation.source.to_string(), draft_text);
+        assert!(
+            matches!(annotation.target, AnnotationTarget::Selection(start, stop) if start == anchor && stop == end)
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), "父文档");
+
+        let slot = Slot::new(manifest.clone(), Some(read_record(&manifest).unwrap()));
+        slot.write(snapshot("正文.md", "父文档", None)).unwrap();
+        assert!(!sidecar.exists());
+        assert!(slot.reopen().unwrap().annotation.is_none());
     }
 }

@@ -1,4 +1,5 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum LineEnding {
     Lf,
     Crlf,
@@ -16,11 +17,9 @@ impl LineEnding {
 
     pub fn detect_rope(text: &ropey::Rope) -> Self {
         let mut bytes = text.bytes();
-        match bytes.find(|byte| matches!(byte, b'' | b'
-')) {
-            Some(b'') if bytes.next() == Some(b'
-') => Self::Crlf,
-            Some(b'') => Self::Cr,
+        match bytes.find(|byte| matches!(byte, b'\r' | b'\n')) {
+            Some(b'\r') if bytes.next() == Some(b'\n') => Self::Crlf,
+            Some(b'\r') => Self::Cr,
             _ => Self::Lf,
         }
     }
