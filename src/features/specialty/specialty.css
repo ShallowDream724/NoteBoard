@@ -1,0 +1,83 @@
+.specialty-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: var(--editor-surface);
+  color: var(--editor-fg);
+}
+
+.specialty-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--editor-border);
+}
+
+.specialty-toolbar strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.specialty-toolbar button,
+.specialty-close-dialog button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--editor-border);
+  border-radius: 5px;
+  padding: 5px 9px;
+  color: inherit;
+  background: var(--editor-surface);
+  white-space: nowrap;
+}
+
+.specialty-toolbar button:hover:not(:disabled),
+.specialty-close-dialog button:hover:not(:disabled) {
+  border-color: var(--editor-accent);
+}
+
+.specialty-toolbar button:disabled,
+.specialty-close-dialog button:disabled { opacity: .45; }
+
+.specialty-editor {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.specialty-editor > * { flex: 1; min-width: 0; min-height: 0; }
+
+.specialty-status {
+  padding: 24px;
+  color: var(--editor-fg);
+  background: var(--editor-surface);
+}
+
+.specialty-close-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  background: #0006;
+}
+
+.specialty-close-dialog {
+  width: min(460px, calc(100vw - 24px));
+  padding: 20px;
+  border: 1px solid var(--editor-border);
+  border-radius: 8px;
+  background: var(--editor-surface);
+}
+
+.specialty-close-dialog h2 { margin: 0 0 16px; font-size: 15px; overflow-wrap: anywhere; }
+.specialty-close-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }

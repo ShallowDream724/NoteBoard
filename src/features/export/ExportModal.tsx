@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
-import { Download, X, FileOutput } from 'lucide-react';
+import { Download, X, FileOutput, Printer } from 'lucide-react';
 import { captureDocument } from './capture';
 import { type ExportDocument, type ItemMode } from './model';
 import { usePdfJob } from './usePdfJob';
@@ -17,7 +17,16 @@ import { formatFileSize } from '../../core/formatFileSize';
 import { DraftNumberField } from './DraftNumberField';
 import './export.css';
 
-export function ExportModal({ docKey, onClose }: { docKey: string; onClose: () => void }) {
+type ExportCapture = (signal: AbortSignal) => Promise<ExportDocument>;
+type Props = {
+  docKey: string;
+  onClose: () => void;
+  capture?: ExportCapture;
+  onExported?: (path: string, warnings?: string) => Promise<void>;
+  onPrint?: (id: string, revision: number) => Promise<void>;
+};
+
+export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: Props) {
   const dialog = useRef<HTMLDivElement>(null);
   const [document, setDocument] = useState<ExportDocument | null>(null);
   const [captureStartedAt, setCaptureStartedAt] = useState(() => performance.now());
@@ -39,13 +48,14 @@ export function ExportModal({ docKey, onClose }: { docKey: string; onClose: () =
     setDocument(null); setCaptureStartedAt(performance.now());
     const controller = new AbortController();
     const current = { controller } as { controller: AbortController; pandoc?: string }; session.current = current;
-    void captureDocument(docKey, controller.signal).then(value => { if (!disposed) setDocument(value); }).catch(error => { if (!disposed) setError(String(error)); });
+    const pending = capture ? capture(controller.signal) : captureDocument(docKey, controller.signal);
+    void pending.then(value => { if (!disposed) setDocument(value); }).catch(error => { if (!disposed) setError(String(error)); });
     return () => {
       disposed = true; controller.abort();
       if (current.pandoc) void invoke('cancel_pandoc', { id: current.pandoc }).catch(() => {});
       if (session.current === current) session.current = null;
     };
-  }, [docKey]);
+  }, [docKey, capture]);
   useEffect(() => {
     const previous = window.document.activeElement as HTMLElement | null;
     dialog.current?.focus({ preventScroll: true });
@@ -115,8 +125,14 @@ export function ExportModal({ docKey, onClose }: { docKey: string; onClose: () =
         const source = await preparePandoc(document.source ?? document.markdown, signal, document.inputFormat, document.baseDirectory); signal.throwIfAborted();
         warnings = await invoke<string>('pandoc_export', { id, path, format, source, directory: document.baseDirectory, destination });
       }
-      onClose();
-      await presentExportedFile(destination, [...richDiagnostics, warnings].filter(Boolean).join('\n') || undefined);
+      const notices = [...richDiagnostics, warnings].filter(Boolean).join('\n') || undefined;
+      if (onExported) {
+        await onExported(destination, notices);
+        onClose();
+      } else {
+        onClose();
+        await presentExportedFile(destination, notices);
+      }
     } catch (error) { if (!signal.aborted) setError(String(error)); } finally {
       if (current.pandoc) { void invoke('cancel_pandoc', { id: current.pandoc }).catch(() => {}); current.pandoc = undefined; }
       savingRef.current = false;
@@ -172,6 +188,8 @@ export function ExportModal({ docKey, onClose }: { docKey: string; onClose: () =
     </> : <div className="export-empty"><FileOutput size={36}/><p>{format === 'md' ? 'Markdown 文档' : format === 'noteboard' ? 'NoteBoard 文档' : format === 'docx' ? '可编辑的 Word 文档' : format === 'latex' ? 'LaTeX 源文件' : '独立 HTML 文件'}</p></div>}</main></div>
     <footer><ExportDiagnostics message={footerMessage} details={diagnostics}>{pdfSummary}</ExportDiagnostics>
       {!!footerMessage && pdfSummary}
+      {onPrint && format === 'pdf' && <button className="export-primary" disabled={pdf.busy || !pdf.receipt || !!pdf.error || (blocked && !accepted)}
+        onClick={() => { if (pdf.receipt) void onPrint(pdf.receipt.id, pdf.receipt.revision).catch(reason => setError(String(reason))); }}><Printer size={16}/>打印</button>}
       <button className="export-primary" onClick={() => void download()} disabled={!document || saving || (format === 'pdf' && (pdf.busy || !pdf.receipt || !!pdf.error || (blocked && !accepted)))}><Download size={16}/>{saving ? '导出中…' : '导出'}</button></footer>
   </div></div>;
 }

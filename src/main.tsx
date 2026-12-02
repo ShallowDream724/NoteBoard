@@ -3,6 +3,8 @@
 
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import App from './App';
 import './styles/globals.css';
 import './styles/scrollbar.css';
@@ -26,11 +28,13 @@ applyCachedTypography();
 const disposeMediaGestures = installMediaGestureBoundary(document);
 if (import.meta.hot) import.meta.hot.dispose(disposeMediaGestures);
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+const root = createRoot(document.getElementById('root')!);
+if (isTauri() && getCurrentWindow().label === 'nb-native-specialty') {
+  const SpecialtyWindow = React.lazy(() => import('./features/specialty/SpecialtyWindow'));
+  root.render(<React.Suspense fallback={null}><SpecialtyWindow /></React.Suspense>);
+} else {
+  root.render(<React.StrictMode><App /></React.StrictMode>);
+}
 
 // 🔴 性能诊断：React 首帧提交的 rAF 代理标记（不等于 shell 可见，仅用于阶段归因）
 requestAnimationFrame(() => {

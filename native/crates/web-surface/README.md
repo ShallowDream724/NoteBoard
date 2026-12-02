@@ -12,7 +12,7 @@ Generated NoteBoard HTML also gets the existing export enhancement from one URL 
 
 ## Stable specialty editors and print
 
-`SpecialtySurface` creates a clipping child HWND and launches the adjacent `noteboard.exe` on activation. A development build may supply an absolute path to that executable. The Tauri host builds its dedicated window under the supplied HWND. Native placement uses client-relative physical pixels. Inactive tabs keep their host hidden so the stable editor can retain state. Send `request_close` and keep the surface until `has_exited` indicates the stable window has handled its close flow.
+`SpecialtySurface` creates a clipping child HWND and launches the adjacent `noteboard.exe` on activation. A development build may supply an absolute path to that executable. The Tauri host builds its dedicated window under the supplied HWND. Native placement uses client-relative physical pixels. Inactive tabs keep their host hidden so the stable editor can retain state. Send `request_close` and keep the surface until `has_exited` indicates the stable window has handled its close flow. When the user chooses to keep editing, `take_close_cancelled` releases the native close request and the tab stays open.
 
 The file invocation passes one absolute document path. The print invocation pipes a JSON snapshot with `title`, `path`, `kind` and `source`. Print receives the current editor contents and uses the original path to resolve resources. Markdown and NoteBoard file opens use the native editor.
 

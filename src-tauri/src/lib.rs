@@ -27,12 +27,24 @@ mod clipboard_files;
 #[cfg(windows)]
 mod win_clipboard;
 mod shell_open;
+#[cfg(windows)]
+mod specialty;
 
 use state::AppState;
 use std::sync::Mutex;
 
 /// 应用入口
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    if let Some(request) = specialty::request_from_cli() {
+        if let Err(error) = request.and_then(|request| specialty::run(context, request)) {
+            eprintln!("NoteBoard specialty window: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
+
     let app = tauri::Builder::default()
         // 🔴 single-instance 必须第一个注册
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -178,7 +190,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             window::manager::on_window_event(window, event)
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building NoteBoard application");
     #[cfg(windows)]
     {

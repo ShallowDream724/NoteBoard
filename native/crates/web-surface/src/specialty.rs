@@ -19,8 +19,9 @@ use windows::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, FindWindowExW, GetWindowThreadProcessId, IsChild,
-                PostMessageW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowPos, ShowWindow, WM_CLOSE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+                PostMessageW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WS_CHILD, WS_CLIPCHILDREN,
+                WS_CLIPSIBLINGS,
             },
         },
     },
@@ -255,6 +256,12 @@ impl SpecialtySurface {
 
     pub fn has_exited(&self) -> bool {
         self.shared.exited.load(Ordering::Acquire)
+    }
+
+    pub fn take_close_cancelled(&self) -> bool {
+        // Shared with the stable Tauri companion's authenticated host window.
+        !self.has_exited()
+            && unsafe { RemovePropW(self.host, w!("NoteBoard.Specialty.CloseCancelled")) }.is_ok()
     }
 
     pub fn has_child_window(&self) -> bool {

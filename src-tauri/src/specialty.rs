@@ -1,0 +1,459 @@
+//! The web editor is a separate child process with a single authorized document.
+
+mod window_host;
+
+use std::{ffi::OsString, io::Read, path::Path};
+
+use serde::{Deserialize, Serialize};
+use tauri::{
+    AppHandle, Context, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+};
+use tauri_plugin_fs::FsExt;
+use tokio::sync::Mutex;
+
+use self::window_host::Host;
+use crate::{
+    dto::{DocumentKind, DocumentPayload, Encoding, Eol, ExpectedDisk, WriteResult},
+    export, fsio, path as nbpath, settings,
+};
+
+const LABEL: &str = "nb-native-specialty";
+const MAX_PRINT_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) struct Request {
+    host: Host,
+    input: Input,
+}
+
+enum Input {
+    File(String),
+    Print(PrintSource),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrintSource {
+    title: String,
+    path: Option<String>,
+    kind: PrintKind,
+    source: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PrintKind {
+    Markdown,
+    Noteboard,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+enum Payload {
+    File { document: DocumentPayload },
+    Print { snapshot: PrintSource },
+}
+
+struct Session {
+    host: Host,
+    input: Input,
+    baseline: Mutex<Option<DocumentPayload>>,
+}
+
+pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next()?;
+    if mode != "--native-specialty-file" && mode != "--native-specialty-print" {
+        return None;
+    }
+    Some((|| {
+        let parent = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value != 0)
+            .ok_or("缺少有效的专用窗口宿主句柄")?;
+        let file_mode = mode == "--native-specialty-file";
+        let path = if file_mode {
+            Some(args.next().ok_or("缺少专用编辑文档路径")?)
+        } else {
+            None
+        };
+        if args.next().is_some() {
+            return Err("专用窗口启动参数过多".into());
+        }
+        let host = Host::authenticate(parent)?;
+        let input = match path {
+            Some(path) => Input::File(authorize_document_path(path)?),
+            None => Input::Print(read_print_source(std::io::stdin().lock())?),
+        };
+        Ok(Request { host, input })
+    })())
+}
+
+fn authorize_document_path(path: OsString) -> Result<String, String> {
+    let path = path.into_string().map_err(|_| "无法表示专用编辑文档路径")?;
+    if !Path::new(&path).is_absolute()
+        || !matches!(
+            crate::dto::kind_from_path(&path).0,
+            DocumentKind::Board
+                | DocumentKind::Drawio
+                | DocumentKind::Mindmap
+                | DocumentKind::Bitable
+        )
+    {
+        return Err("请使用专用编辑文档的绝对路径".into());
+    }
+    Ok(path)
+}
+
+fn read_print_source(reader: impl Read) -> Result<PrintSource, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_PRINT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_PRINT_BYTES {
+        return Err("打印文档数据过大".into());
+    }
+    let snapshot: PrintSource = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+    if snapshot
+        .path
+        .as_ref()
+        .is_some_and(|path| !Path::new(path).is_absolute())
+    {
+        return Err("打印文档路径必须为绝对路径".into());
+    }
+    Ok(snapshot)
+}
+
+pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), String> {
+    let Request { host, input } = request;
+    // This process mounts just its assigned editor. PDF rendering may create an
+    // additional invisible webview with its existing isolated job ID.
+    context.config_mut().app.windows.clear();
+    let dev_origin = cfg!(debug_assertions)
+        .then(|| context.config().build.dev_url.as_ref())
+        .flatten()
+        .map(|url| url.origin());
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Session {
+            host,
+            input,
+            baseline: Mutex::new(None),
+        })
+        .manage(export::ExportJobs::default())
+        .manage(export::pandoc::PandocJobs::default())
+        .setup(move |app| {
+            let (width, height) = host.client_size().map_err(std::io::Error::other)?;
+            let window =
+                WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
+                    .title("NoteBoard")
+                    .decorations(false)
+                    .resizable(false)
+                    .shadow(false)
+                    .skip_taskbar(true)
+                    .disable_drag_drop_handler()
+                    .parent_raw(host.window())
+                    .on_navigation(move |url| {
+                        matches!(
+                            (url.scheme(), url.host_str()),
+                            ("tauri", Some("localhost"))
+                                | ("http" | "https", Some("tauri.localhost"))
+                        ) || dev_origin
+                            .as_ref()
+                            .is_some_and(|origin| url.origin() == *origin)
+                    })
+                    .visible(false)
+                    .build()?;
+            window.set_position(PhysicalPosition::new(0, 0))?;
+            window.set_size(PhysicalSize::new(width, height))?;
+            window.show()?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            native_specialty_payload,
+            native_specialty_cancel_close,
+            native_specialty_print_preview,
+            write_document,
+            save_binary_file,
+            save_pdf,
+            pandoc_export,
+            settings::commands::load_settings,
+            settings::commands::patch_settings,
+            export::create_pdf,
+            export::update_pdf,
+            export::pdf_payload,
+            export::pdf_layout_started,
+            export::pdf_ready,
+            export::read_pdf,
+            export::release_pdf,
+            export::pandoc::begin_pandoc,
+            export::pandoc::cancel_pandoc,
+            crate::perf::commands::record_web_spans,
+            crate::perf::commands::is_perf_spans_enabled,
+        ])
+        .build(context)
+        .map_err(|error| error.to_string())?;
+    app.run_return(|app, event| {
+        if matches!(event, RunEvent::WindowEvent { ref label, event: WindowEvent::Destroyed, .. } if label == LABEL) {
+            export::release_owner(app, LABEL);
+            app.exit(0);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn native_specialty_payload(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<Payload, String> {
+    require_editor(&window)?;
+    match &session.input {
+        Input::Print(snapshot) => Ok(Payload::Print {
+            snapshot: snapshot.clone(),
+        }),
+        Input::File(path) => {
+            let mut baseline = session.baseline.lock().await;
+            if baseline.is_none() {
+                *baseline = Some(fsio::commands::read_document(path.clone(), None, None).await?);
+            }
+            Ok(Payload::File {
+                document: baseline.as_ref().expect("loaded").clone(),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+fn native_specialty_cancel_close(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<(), String> {
+    require_editor(&window)?;
+    session.host.cancel_close()
+}
+
+#[tauri::command]
+async fn write_document(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    path: String,
+    content: String,
+    encoding: Encoding,
+    eol: Eol,
+    create_only: Option<bool>,
+    expected_disk: Option<ExpectedDisk>,
+) -> Result<WriteResult, String> {
+    require_editor(&window)?;
+    if let Input::File(original) = &session.input {
+        if same_path(&path, original) {
+            let mut state = session.baseline.lock().await;
+            let baseline = state.as_mut().ok_or("原始文档仍在读取")?;
+            if baseline.readonly || create_only == Some(true) {
+                return Err("原始文档只读或需要重新打开".into());
+            }
+            let expected = ExpectedDisk {
+                mtime: baseline.mtime,
+                size: baseline.size,
+                encoding: baseline.encoding,
+                content: baseline.content.clone().ok_or("原始文档尚未加载")?,
+            };
+            let persisted = normalize_content(&content, eol);
+            let result = fsio::commands::write_document(
+                original.clone(),
+                content,
+                encoding,
+                eol,
+                None,
+                Some(expected),
+            )
+            .await?;
+            if result.ok {
+                baseline.content = Some(persisted);
+                baseline.size = result.size;
+                baseline.mtime = result.mtime;
+                baseline.encoding = encoding;
+                baseline.eol = eol;
+            }
+            return Ok(result);
+        }
+    }
+    allow_export(&window, &session, &path)?;
+    fsio::commands::write_document(path, content, encoding, eol, create_only, expected_disk).await
+}
+
+#[tauri::command]
+async fn save_binary_file(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    path: String,
+    data: Vec<u8>,
+) -> Result<WriteResult, String> {
+    allow_export(&window, &session, &path)?;
+    fsio::commands::save_binary_file(path, data).await
+}
+
+#[tauri::command]
+fn save_pdf(
+    app: AppHandle,
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    id: String,
+    revision: Option<u64>,
+    path: String,
+) -> Result<(), String> {
+    allow_export(&window, &session, &path)?;
+    export::save_pdf(app, window, id, revision, path)
+}
+
+#[tauri::command]
+async fn native_specialty_print_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    id: String,
+    revision: u64,
+) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_16, COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM,
+    };
+    use windows61::core::Interface;
+
+    require_editor(&window)?;
+    if !matches!(session.input, Input::Print(_)) {
+        return Err("打印预览未打开".into());
+    }
+    export::read_pdf(
+        app.clone(),
+        window,
+        id.clone(),
+        Some(revision),
+        None,
+        Some(1),
+    )?;
+    let preview = app
+        .get_webview_window(&format!("nb-export-{id}"))
+        .ok_or("打印预览已关闭")?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    preview
+        .with_webview(move |webview| {
+            let result = unsafe {
+                webview
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|core| core.cast::<ICoreWebView2_16>())
+                    .and_then(|core| core.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM))
+            };
+            let _ = send.send(result.map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    receive.await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn pandoc_export(
+    app: AppHandle,
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    id: String,
+    format: String,
+    source: String,
+    directory: String,
+    destination: String,
+) -> Result<String, String> {
+    allow_export(&window, &session, &destination)?;
+    let path = settings::commands::load_settings()?.export.pandoc_path;
+    export::pandoc::pandoc_export(
+        app,
+        window,
+        id,
+        path,
+        format,
+        source,
+        directory,
+        destination,
+    )
+    .await
+}
+
+fn require_editor(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == LABEL {
+        Ok(())
+    } else {
+        Err("无效的专用窗口".into())
+    }
+}
+
+fn allow_export(
+    window: &WebviewWindow,
+    session: &Session,
+    destination: &str,
+) -> Result<(), String> {
+    require_editor(window)?;
+    let is_source =
+        matches!(&session.input, Input::File(original) if same_path(original, destination));
+    let path = Path::new(destination);
+    if is_source || !path.is_absolute() || !window.fs_scope().is_allowed(path) {
+        return Err("请通过保存对话框选择导出位置".into());
+    }
+    Ok(())
+}
+
+fn same_path(left: &str, right: &str) -> bool {
+    nbpath::normalize_key(left).eq_ignore_ascii_case(&nbpath::normalize_key(right))
+}
+
+fn normalize_content(source: &str, eol: Eol) -> String {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    if eol == Eol::Crlf {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_launch_admits_only_absolute_specialty_paths() {
+        for name in ["a.excalidraw", "a.drawio", "a.mindmap", "a.bitable"] {
+            let path = format!(r"C:\笔记\{name}");
+            assert_eq!(authorize_document_path(path.clone().into()).unwrap(), path);
+        }
+        assert!(authorize_document_path("a.drawio".into()).is_err());
+        assert!(authorize_document_path(r"C:\笔记\a.md".into()).is_err());
+    }
+
+    #[test]
+    fn print_reads_the_supplied_snapshot_and_rejects_other_payloads() {
+        let data = br##"{"title":"Current","path":"C:\\notes\\a.md","kind":"markdown","source":"# Unsaved"}"##;
+        let value = read_print_source(data.as_slice()).unwrap();
+        assert_eq!(value.source, "# Unsaved");
+        assert_eq!(value.path.as_deref(), Some(r"C:\notes\a.md"));
+        assert!(read_print_source(
+            br#"{"title":"bad","path":null,"kind":"pdf","source":""}"#.as_slice()
+        )
+        .is_err());
+        assert!(read_print_source(
+            br#"{"title":"bad","path":"relative.md","kind":"markdown","source":""}"#.as_slice()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn normalizes_the_persisted_save_baseline_for_future_disk_checks() {
+        assert_eq!(
+            normalize_content("a\r\nb\nc\r", Eol::Crlf),
+            "a\r\nb\r\nc\r\n"
+        );
+        assert_eq!(normalize_content("a\r\nb\nc\r", Eol::Lf), "a\nb\nc\n");
+    }
+}
