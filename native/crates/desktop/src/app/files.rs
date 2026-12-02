@@ -23,9 +23,27 @@ pub(crate) struct Files {
 
 pub(crate) struct RenameInput {
     pub from: PathBuf,
+    pub intent: EntryNameIntent,
     pub name: String,
     pub focus: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EntryNameIntent {
+    Rename,
+    CreateFile,
+    CreateFolder,
+}
+
+impl EntryNameIntent {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Rename => "重命名",
+            Self::CreateFile => "新建文件",
+            Self::CreateFolder => "新建文件夹",
+        }
+    }
 }
 
 pub(super) enum FileTask {
@@ -91,6 +109,61 @@ impl FileTask {
 }
 
 impl Desktop {
+    pub fn locate_active_file(&mut self, ui: &Ui<'_>) {
+        let Some(path) = self.active_tab().and_then(|tab| tab.path.clone()) else {
+            return;
+        };
+        if self
+            .tree
+            .root
+            .as_ref()
+            .is_none_or(|root| !path.starts_with(root))
+        {
+            let Some(parent) = path.parent() else { return };
+            self.tree.reset(parent.to_path_buf());
+        }
+        self.tree.reveal(&path);
+        self.tree.locate = Some(path.clone());
+        self.select_file(path);
+        self.refresh_tree(ui);
+    }
+
+    pub fn start_create_entry(&mut self, folder: bool) {
+        let Some(root) = &self.tree.root else { return };
+        if !self.files.busy {
+            self.files.rename = Some(RenameInput {
+                from: root.clone(),
+                intent: if folder {
+                    EntryNameIntent::CreateFolder
+                } else {
+                    EntryNameIntent::CreateFile
+                },
+                name: String::new(),
+                focus: true,
+                error: None,
+            });
+        }
+    }
+
+    pub fn submit_entry_name(&mut self, input: &RenameInput, ui: &Ui<'_>) -> Result<(), String> {
+        match input.intent {
+            EntryNameIntent::Rename => self.rename_file(input.from.clone(), &input.name, ui),
+            intent => {
+                let name = file_actions::entry_name(input.name.trim())?.to_string();
+                self.submit_file_task(
+                    Action::Create,
+                    vec![Plan::Create {
+                        root: input.from.clone(),
+                        name,
+                        folder: matches!(intent, EntryNameIntent::CreateFolder),
+                    }],
+                    None,
+                    ui,
+                )
+            }
+        }
+    }
+
     pub fn select_file(&mut self, path: PathBuf) {
         self.files.selected = Some(path);
         self.files.focused = true;
@@ -113,6 +186,7 @@ impl Desktop {
             .into_owned();
         self.files.rename = Some(RenameInput {
             from: path,
+            intent: EntryNameIntent::Rename,
             name,
             focus: true,
             error: None,
@@ -323,6 +397,11 @@ impl Desktop {
     }
 
     fn check_file_move(&self, from: &Path, to: &Path) -> Result<(), String> {
+        if self.window.as_ref().is_some_and(|window| {
+            window.owned_elsewhere(from, true) || window.owned_elsewhere(to, true)
+        }) {
+            return Err("请先关闭其他窗口中涉及的文件。".into());
+        }
         for tab in &self.tabs {
             let Some(path) = &tab.path else { continue };
             let Some(target) = relocated_path(path, from, to) else {
@@ -467,7 +546,7 @@ impl Desktop {
         Ok(())
     }
 
-    pub(super) fn finish_file_task(&mut self, result: FileResult, ui: &Ui<'_>) {
+    pub(super) fn finish_file_task(&mut self, result: FileResult, ui: &mut Ui<'_>) {
         let FileResult {
             mut batch,
             mut changes,
@@ -479,7 +558,9 @@ impl Desktop {
         let untracked = changes
             .done
             .iter()
-            .filter(|change| change.receipt.is_none())
+            .filter(|change| {
+                change.receipt.is_none() && !matches!(change.effect, Effect::Create { .. })
+            })
             .count();
         let action = batch.action;
         let heading = format!(
@@ -533,6 +614,12 @@ impl Desktop {
                     self.files.selected = Some(path.clone());
                 }
                 Effect::Copy(path) => self.files.selected = Some(path.clone()),
+                Effect::Create { path, folder } => {
+                    self.files.selected = Some(path.clone());
+                    if !folder {
+                        self.open_file(path, ui);
+                    }
+                }
             }
         }
         if total > 0 {

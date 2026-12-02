@@ -7,15 +7,18 @@ use crate::{
     tree::TreeRow,
 };
 use cpui::{
-    App, CursorIcon, Font, IconName, Key, Rect, Response, Shortcut, Sizing, Style, Ui, Window,
+    App, CursorIcon, Font, FontKind, IconName, Key, Rect, Response, Shortcut, Sizing, Style, Ui, Window,
 };
 
 mod editor;
+mod explorer_scroll;
 mod navigation;
 mod source_format;
 mod source_status;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(windows)]
+mod window_chrome;
 
 #[cfg(test)]
 #[path = "desktop_tests.rs"]
@@ -24,9 +27,10 @@ mod tests;
 use crate::palette::ThemeName;
 use std::path::{Path, PathBuf};
 
-const HEADER: f32 = 38.0;
-const FOOTER: f32 = 28.0;
-const TREE_ROW: f32 = 28.0;
+const HEADER: f32 = 36.0;
+const FOOTER: f32 = 25.0;
+const TREE_HEADER: f32 = 30.0;
+const TREE_ROOT: f32 = 24.0;
 const LINE_DIALOG: &str = "line-number";
 const RENAME_DIALOG: &str = "rename-workspace-file";
 
@@ -70,6 +74,8 @@ enum TreeAction {
     Expand(PathBuf),
     Browse,
     Refresh,
+    Locate,
+    Create(bool),
     Select(PathBuf),
     Rename(PathBuf),
     Move(PathBuf),
@@ -81,6 +87,12 @@ enum TreeAction {
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_frame(ui);
+        let show_hidden = self.preferences.values().file.show_hidden_files;
+        if self.tree.show_hidden != show_hidden {
+            self.tree.show_hidden = show_hidden;
+            self.tree.reload(&[], &[]);
+            self.refresh_tree(ui);
+        }
         self.source_data_results(ui);
         self.navigation_frame();
         self.theme = self.preferences.sync_theme(ui, self.theme);
@@ -108,7 +120,7 @@ impl App for Desktop {
 
         let palette = self.theme.palette();
         let (width, height) = ui.window_size();
-        let body_height = (height - HEADER - FOOTER).max(1.0);
+        let body_height = (height - HEADER - FOOTER - 1.0).max(1.0);
         let mut embedded = None;
         let mut menu_open = false;
         ui.container(
@@ -172,6 +184,8 @@ impl App for Desktop {
                         }
                         TreeAction::Browse => self.prompt_folder(ui),
                         TreeAction::Refresh => self.refresh_tree(ui),
+                        TreeAction::Locate => self.locate_active_file(ui),
+                        TreeAction::Create(folder) => self.start_create_entry(folder),
                         TreeAction::Select(path) => self.select_file(path),
                         TreeAction::Rename(path) => self.start_rename(path),
                         TreeAction::Move(path) => self.prompt_move(path, ui),
@@ -181,6 +195,7 @@ impl App for Desktop {
                     }
                 }
             }
+            ui.separator();
             menu_open |= self.footer(ui, width, palette);
         });
 
@@ -315,13 +330,20 @@ impl Desktop {
     fn header(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
         let mut command = None;
         let mut menu_open = false;
+        #[cfg(windows)]
+        let chrome = crate::platform::window_handle()
+            .and_then(window_chrome::WindowChrome::attach);
+        #[cfg(windows)]
+        let caption_width = chrome.map_or(0.0, |_| window_chrome::CONTROLS_WIDTH);
+        #[cfg(not(windows))]
+        let caption_width = 0.0;
         ui.container(
             Style::row()
                 .items_center()
                 .size(width, HEADER)
                 .px(6)
                 .gap(3)
-                .bg(palette.bar),
+                .bg(palette.titlebar),
         )
         .children(|ui| {
             if ui
@@ -335,7 +357,7 @@ impl Desktop {
                 .ghost()
                 .small()
                 .w(29.0)
-                .tooltip("切换文件树  Ctrl+B")
+                .tooltip("切换文件树  Ctrl+Shift+B")
                 .clicked()
             {
                 self.sidebar_hidden = !self.sidebar_hidden;
@@ -377,10 +399,18 @@ impl Desktop {
             let extra_tools = if external.is_some() { 64.0 } else { 32.0 };
             menu_open |= self.tab_strip(
                 ui,
-                (width - 184.0 - extra_width - extra_tools).max(120.0),
+                (width - 184.0 - extra_width - extra_tools - caption_width).max(120.0),
                 palette,
             );
-            ui.spacer();
+            let (_, drag) = ui
+                .container(Style::row().fill())
+                .children_with_response(|_| ());
+            #[cfg(windows)]
+            if let Some(chrome) = chrome {
+                chrome.set_drag_region(Some(drag.rect()));
+            }
+            #[cfg(not(windows))]
+            let _ = drag;
             #[cfg(windows)]
             if self.specialties.closing_window
                 && ui.button("取消退出").ghost().small().w(62.0).clicked()
@@ -500,6 +530,10 @@ impl Desktop {
             {
                 self.preferences.open(ui);
             }
+            #[cfg(windows)]
+            if chrome.is_some_and(|chrome| chrome.controls(ui)) {
+                command = Some(Command::Quit);
+            }
         });
         if let Some(command) = command {
             self.command(command, ui);
@@ -508,7 +542,7 @@ impl Desktop {
     }
 
     fn sidebar(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         width: f32,
         height: f32,
@@ -517,6 +551,12 @@ impl Desktop {
         let mut action = None;
         let mut focused = false;
         let mut menu_open = false;
+        let typography = &self.preferences.values().typography;
+        let row_height = typography.explorer_line_height.clamp(18, 42) as f32;
+        let row_font = Font::new(
+            FontKind::Custom(1),
+            typography.explorer_font_size.clamp(10, 22) as f32,
+        );
         ui.container(
             Style::column()
                 .size(width, height)
@@ -524,71 +564,73 @@ impl Desktop {
                 .overflow_hidden(),
         )
         .children(|ui| {
-            ui.container(Style::row().items_center().size(width, 39).px(11).gap(2))
-                .children(|ui| {
-                    ui.text("资源管理器").font_semibold().text_size(13);
+            let has_root = self.tree.root.is_some();
+            let has_file = self.active_tab().and_then(|tab| tab.path.as_ref()).is_some();
+            ui.container(
+                Style::row().items_center().size(width, TREE_HEADER - 1.0).px(7).gap(2),
+            ).children(|ui| {
+                    ui.text(if width >= 205.0 { "资源管理器" } else { "文件" })
+                        .font_semibold()
+                        .text_size(13)
+                        .text_color(palette.tree_ink);
                     ui.spacer();
-                    if self.tree.root.is_some()
-                        && ui
-                            .button("刷新")
-                            .icon(IconName::Refresh)
+                    for (label, icon, item, enabled) in [
+                        ("定位当前打开的文件与目录", IconName::Locate, TreeAction::Locate, has_file),
+                        ("新建文件", IconName::FilePlus, TreeAction::Create(false), has_root),
+                        ("新建文件夹", IconName::FolderPlus, TreeAction::Create(true), has_root),
+                        ("刷新目录", IconName::Refresh, TreeAction::Refresh, has_root),
+                        ("打开文件夹", IconName::FolderOpen, TreeAction::Browse, true),
+                    ] {
+                        if ui.button(label)
+                            .icon(icon)
                             .icon_only()
                             .small()
                             .ghost()
-                            .tooltip("刷新文件列表")
+                            .w(22)
+                            .disabled(!enabled || self.files.busy)
+                            .tooltip(label)
                             .clicked()
-                    {
-                        action = Some(TreeAction::Refresh);
-                    }
-                    if ui
-                        .button("打开工作文件夹")
-                        .icon(IconName::FolderOpen)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .tooltip("打开工作文件夹")
-                        .clicked()
-                    {
-                        action = Some(TreeAction::Browse);
+                        {
+                            action = Some(item);
+                        }
                     }
                 });
+            ui.separator();
             if let Some(root) = &self.tree.root {
                 let name = root.file_name().map_or_else(
                     || display_path(root),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                let response = ui
-                    .container(
-                        Style::row()
-                            .items_center()
-                            .size(width, 34)
-                            .px(6)
-                            .bg(palette.bar),
-                    )
-                    .children(|ui| {
-                        ui.button(name)
-                            .icon(IconName::Folder)
-                            .ghost()
-                            .small()
-                            .w_fill()
-                            .tooltip(display_path(root))
-                            .response()
+                let full_path = display_path(root);
+                let (_, response) = ui.container(
+                    Style::row().items_center().size(width, TREE_ROOT - 1.0)
+                        .px(7).gap(5).bg(palette.sidebar),
+                )
+                    .hover(|style| style.bg(palette.tree_hover))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::FolderOpen).size(13).text_color(folder_color(palette));
+                        ui.text(name).text_size(12).truncate().w((width - 38.0).max(1.0))
+                            .text_color(palette.tree_ink).tooltip(full_path);
                     });
+                ui.separator();
                 if response.clicked() || response.secondary_clicked() {
                     action = Some(TreeAction::Select(root.clone()));
                 }
                 focused |= response.focused();
                 menu_open |= self.tree_menu(ui, &response, root, true, &mut action);
+                let viewport = explorer_scroll::ExplorerScroll::new(
+                    &mut self.tree,
+                    (height - TREE_HEADER - TREE_ROOT).max(1.0),
+                    row_height,
+                );
                 let active = self.active_tab().and_then(|tab| tab.path.as_deref());
                 let selected = self.files.selected.as_deref().or(active);
-                ui.key(("directory", self.tree.generation), |ui| {
-                    ui.list(self.tree.rows.len())
-                        .row_height(TREE_ROW)
-                        .w(width)
-                        .h((height - 73.0).max(1.0))
-                        .show(|ui, index| {
+                let next_scroll = ui.key(("directory", self.tree.generation), |ui| {
+                    viewport.show(ui, width, palette, |ui, index| {
                             let row = &self.tree.rows[index];
-                            let response = tree_item(ui, row, selected == Some(&row.path), palette);
+                            let response = tree_item(
+                                ui, row, selected == Some(&row.path), palette, row_height, row_font,
+                            );
                             focused |= response.focused();
                             if response.clicked()
                                 || ui.key_pressed_on(&response, Key::Enter)
@@ -606,8 +648,12 @@ impl Desktop {
                             }
                             menu_open |=
                                 self.tree_menu(ui, &response, &row.path, false, &mut action);
-                        });
+                        })
                 });
+                if !menu_open && let Some(scroll) = next_scroll {
+                    self.tree.scroll = scroll;
+                    ui.request_repaint();
+                }
             } else {
                 ui.container(Style::column().w_fill().px(14).py(16).gap(8))
                     .children(|ui| {
@@ -689,14 +735,17 @@ impl Desktop {
         let start = active_index.saturating_add(1).saturating_sub(count);
         let tab_width =
             ((width - 66.0) / self.tabs.len().clamp(1, count) as f32).clamp(102.0, 205.0);
+        let visible = (self.tabs.len() - start).min(count);
+        let strip_width = 41.0 + visible as f32 * (tab_width + 2.0)
+            + if self.tabs.len() > count { 29.0 } else { 0.0 };
         ui.container(
             Style::row()
                 .items_center()
-                .size(width, HEADER)
+                .size(strip_width.min(width), HEADER)
                 .pl(7)
                 .pr(4)
                 .gap(2)
-                .bg(palette.bar),
+                .bg(palette.titlebar),
         )
         .children(|ui| {
             for tab in self.tabs.iter().skip(start).take(count) {
@@ -708,17 +757,16 @@ impl Desktop {
                         .px(6)
                         .gap(5)
                         .rounded(5)
-                        .bg(if active { palette.paper } else { palette.bar });
+                        .bg(if active { palette.paper } else { palette.titlebar });
                     let (_, tap) = ui
                         .container(style)
                         .hover(|s| s.bg(if active { palette.paper } else { palette.hover }))
                         .children_with_response(|ui| {
-                            let ink = if active {
-                                palette.accent
-                            } else {
-                                palette.muted
-                            };
-                            ui.icon(tab.format.kind.icon()).size(15).text_color(ink);
+                            let (icon, ink) = tab.path.as_deref().map_or(
+                                (tab.format.kind.icon(), palette.accent),
+                                |path| file_icon(path, palette),
+                            );
+                            ui.icon(icon).size(15).text_color(ink);
                             ui.text(&tab.title)
                                 .text_size(13)
                                 .truncate()
@@ -886,7 +934,7 @@ impl Desktop {
                 .min_h(FOOTER)
                 .px(7)
                 .gap(5)
-                .bg(palette.bar),
+                .bg(palette.statusbar),
         )
         .children(|ui| {
             let path_width = (width * 0.24).clamp(122.0, 340.0);
@@ -1273,10 +1321,10 @@ impl Desktop {
 
     fn rename_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
         let Some(RenameInput {
-            from,
+            intent,
             name,
             focus,
-            error,
+            error, ..
         }) = &mut self.files.rename
         else {
             return false;
@@ -1286,7 +1334,8 @@ impl Desktop {
         }
         let mut submit = false;
         let mut cancel = false;
-        ui.dialog(RENAME_DIALOG).title("重命名").children(|ui| {
+        let title = intent.title();
+        ui.dialog(RENAME_DIALOG).title(title).children(|ui| {
             let input = ui
                 .text_input(name)
                 .w_fill()
@@ -1304,7 +1353,7 @@ impl Desktop {
                     cancel = ui.button("取消").ghost().clicked();
                     ui.spacer();
                     submit = ui
-                        .button("重命名")
+                        .button(title)
                         .primary()
                         .disabled(name.is_empty())
                         .clicked()
@@ -1312,17 +1361,15 @@ impl Desktop {
                 });
         });
         if submit {
-            let from = from.clone();
-            let name = name.clone();
-            match self.rename_file(from, &name, ui) {
+            let mut input = self.files.rename.take().expect("entry name dialog");
+            match self.submit_entry_name(&input, ui) {
                 Ok(()) => {
                     ui.close_dialog(RENAME_DIALOG);
                     self.files.rename = None;
                 }
                 Err(error) => {
-                    if let Some(input) = &mut self.files.rename {
-                        input.error = Some(error);
-                    }
+                    input.error = Some(error);
+                    self.files.rename = Some(input);
                 }
             }
         } else if cancel || !ui.is_dialog_open(RENAME_DIALOG) {
@@ -1493,55 +1540,59 @@ impl Desktop {
     }
 }
 
-fn tree_item(ui: &mut Ui<'_>, row: &TreeRow, selected: bool, palette: Palette) -> Response {
+fn tree_item(
+    ui: &mut Ui<'_>,
+    row: &TreeRow,
+    selected: bool,
+    palette: Palette,
+    row_height: f32,
+    font: Font,
+) -> Response {
     ui.key(&row.path, |ui| {
         let response = ui
-            .canvas(Sizing::FILL, TREE_ROW)
+            .canvas(Sizing::FILL, row_height)
             .keys(&[Key::Enter, Key::Space])
             .aria_role(cpui::accesskit::Role::TreeItem)
             .aria_label(&row.name)
             .paint(|painter| {
                 let (width, height) = painter.size();
+                let center = height * 0.5;
                 let response = painter.response();
                 if selected || response.hovered() {
                     let color = if selected {
-                        palette.selected
+                        palette.tree_selected
                     } else {
-                        palette.hover
+                        palette.tree_hover
                     };
-                    painter.rounded(
-                        Rect::new(4.0, 0.0, (width - 8.0).max(0.0), height),
-                        4.0,
-                        color,
-                    );
+                    painter.rounded(Rect::new(0.0, 0.0, width, height), 0.0, color);
                 }
-                let x = 10.0 + f32::from(row.depth.min(14)) * 12.0;
+                if selected {
+                    painter.rounded(Rect::new(0.0, 0.0, 2.0, height), 0.0, palette.accent);
+                }
+                let depth = row.depth.min(14);
+                let x = 9.0 + f32::from(depth) * 12.0;
+                let guide = if selected { palette.tree_muted } else { palette.border };
+                for level in 0..depth {
+                    let edge = 14.0 + f32::from(level) * 12.0;
+                    painter.line((edge, 0.0), (edge, height), 0.75, guide);
+                }
                 if row.is_dir {
                     let icon = if row.expanded {
                         IconName::ChevronDown
                     } else {
                         IconName::ChevronRight
                     };
-                    painter.icon(icon, Rect::new(x, 8.0, 12.0, 12.0), palette.muted);
+                    painter.icon(icon, Rect::new(x, center - 6.0, 12.0, 12.0), palette.tree_muted);
                 }
-                let kind = FileFormat::for_path(&row.path).kind;
-                let icon = if row.is_dir && row.expanded {
-                    IconName::FolderOpen
+                let (icon, color) = if row.is_dir && row.expanded {
+                    (IconName::FolderOpen, folder_color(palette))
                 } else if row.is_dir {
-                    IconName::Folder
+                    (IconName::Folder, folder_color(palette))
                 } else {
-                    kind.icon()
+                    file_icon(&row.path, palette)
                 };
-                painter.icon(
-                    icon,
-                    Rect::new(x + 15.0, 6.0, 16.0, 16.0),
-                    if row.is_dir || selected {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    },
-                );
-                let font = Font::ui(13.0);
+                painter.icon(icon, Rect::new(x + 15.0, center - 7.0, 14.0, 14.0), color);
+                let text_y = (height - font.size * 1.3).max(0.0) * 0.5;
                 let limit = (width - x - 44.0).max(0.0);
                 let mut name = row.name.as_str();
                 if painter.measure(font, name) > limit {
@@ -1551,9 +1602,9 @@ fn tree_item(ui: &mut Ui<'_>, row: &TreeRow, selected: bool, palette: Palette) -
                             break;
                         }
                     }
-                    painter.text(font, (x + 37.0, 6.0), format!("{name}…"), palette.ink);
+                    painter.text(font, (x + 34.0, text_y), format!("{name}…"), palette.tree_ink);
                 } else {
-                    painter.text(font, (x + 37.0, 6.0), name, palette.ink);
+                    painter.text(font, (x + 34.0, text_y), name, palette.tree_ink);
                 }
             });
         if response.hovered() {
@@ -1562,4 +1613,27 @@ fn tree_item(ui: &mut Ui<'_>, row: &TreeRow, selected: bool, palette: Palette) -
         }
         response
     })
+}
+
+fn folder_color(palette: Palette) -> cpui::Color {
+    cpui::Color::hex(if palette.dark { 0xf0aa72 } else { 0xc56e24 })
+}
+
+fn file_icon(path: &Path, palette: Palette) -> (IconName, cpui::Color) {
+    let format = FileFormat::for_path(path);
+    let extension = path.extension().and_then(|part| part.to_str()).unwrap_or("");
+    let default = format.kind.icon();
+    let (icon, color) = match (format.kind, format.language, extension.to_ascii_lowercase().as_str()) {
+        (FileKind::NoteBoard, _, _) => (default, 0x7362d8),
+        (FileKind::Markdown, _, _) | (FileKind::External, _, "doc" | "docx") => (IconName::FileText, 0x2783c6),
+        (FileKind::Html, _, _) => (IconName::Hash, 0xc66c2b),
+        (_, "json", _) => (IconName::Braces, 0xc66c2b),
+        (FileKind::Delimited, _, _) | (FileKind::External, _, "xls" | "xlsx") => (IconName::Table, 0x248b62),
+        (_, "python", _) => (IconName::FileCode, 0x267db3),
+        (_, "javascript" | "typescript", _) => (IconName::FileCode, 0xb48515),
+        (FileKind::External, _, "pdf") => (IconName::FileText, 0xca4954),
+        _ => return (default, palette.tree_muted),
+    };
+    let color = cpui::Color::hex(color);
+    (icon, if palette.dark { color.mix(palette.ink, 0.18) } else { color })
 }

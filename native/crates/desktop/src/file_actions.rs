@@ -39,8 +39,19 @@ pub(crate) struct Moved {
 }
 
 pub(crate) enum Plan {
-    Move { from: PathBuf, to: PathBuf },
-    Copy { from: PathBuf, directory: PathBuf },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Copy {
+        from: PathBuf,
+        directory: PathBuf,
+    },
+    Create {
+        root: PathBuf,
+        name: String,
+        folder: bool,
+    },
 }
 
 pub(crate) enum Effect {
@@ -48,6 +59,7 @@ pub(crate) enum Effect {
     Park(PathBuf),
     Restore(PathBuf),
     Copy(PathBuf),
+    Create { path: PathBuf, folder: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +67,7 @@ pub(crate) enum Action {
     Rename,
     Move,
     Copy,
+    Create,
 }
 
 pub(crate) struct Change {
@@ -138,6 +151,7 @@ impl Action {
             Self::Rename => "重命名",
             Self::Move => "移动",
             Self::Copy => "粘贴",
+            Self::Create => "新建",
         }
     }
 }
@@ -171,6 +185,24 @@ impl Plan {
                 Ok(Change {
                     effect: Effect::Copy(path),
                     receipt: receipt.map(Receipt::Copy),
+                })
+            }
+            Self::Create {
+                root: target,
+                name,
+                folder,
+            } => {
+                let directory = workspace_directory(root, &target)?;
+                let path = directory.join(entry_name(&name)?);
+                if folder {
+                    std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+                } else {
+                    noteboard_workspace::TextFile::create_new(&path, "")
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(Change {
+                    effect: Effect::Create { path, folder },
+                    receipt: None,
                 })
             }
         }
@@ -265,6 +297,10 @@ pub(crate) fn replay(mut entries: Vec<Receipt>, redo: bool) -> Changes {
 }
 
 pub(crate) fn rename_target(from: &Path, name: &str) -> Result<PathBuf, String> {
+    Ok(from.with_file_name(entry_name(name)?))
+}
+
+pub(crate) fn entry_name(name: &str) -> Result<&str, String> {
     let mut components = Path::new(name).components();
     if components.next() != Some(Component::Normal(OsStr::new(name)))
         || components.next().is_some()
@@ -275,7 +311,7 @@ pub(crate) fn rename_target(from: &Path, name: &str) -> Result<PathBuf, String> 
     {
         return Err("请输入有效的文件名。".into());
     }
-    Ok(from.with_file_name(name))
+    Ok(name)
 }
 
 fn workspace_directory(root: &Path, directory: &Path) -> Result<PathBuf, String> {
@@ -292,6 +328,34 @@ fn parent_identity(path: &Path) -> Result<String, String> {
         return Err("上级路径已不是文件夹。".into());
     }
     identity(parent).ok_or_else(|| "无法确认上级文件夹。".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_workspace_entries_and_keeps_existing_content() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = file_key(temporary.path()).unwrap();
+        let create = |name: &str, folder: bool| {
+            Plan::Create {
+                root: root.clone(),
+                name: name.to_owned(),
+                folder,
+            }
+            .execute(&root)
+        };
+        create("参考", true).unwrap();
+        create("原稿.txt", false).unwrap();
+        let original = root.join("原稿.txt");
+        std::fs::write(&original, "保留内容").unwrap();
+        assert!(create("原稿.txt", false).is_err());
+        assert!(create("参考", true).is_err());
+        assert!(create("../越界", false).is_err());
+        assert!(root.join("参考").is_dir());
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "保留内容");
+    }
 }
 
 fn prepare_move(

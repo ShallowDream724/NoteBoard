@@ -10,6 +10,9 @@ pub(crate) struct Tree {
     pub rows: Vec<TreeRow>,
     directories: BTreeMap<PathBuf, Option<Vec<DirectoryEntry>>>,
     pub generation: u64,
+    pub show_hidden: bool,
+    pub scroll: f32,
+    pub locate: Option<PathBuf>,
 }
 
 pub(crate) struct TreeRow {
@@ -37,6 +40,9 @@ impl Tree {
             rows: Vec::new(),
             directories,
             generation: 0,
+            show_hidden: false,
+            scroll: 0.0,
+            locate: None,
         }
     }
 
@@ -46,12 +52,16 @@ impl Tree {
 
     pub fn reset(&mut self, root: PathBuf) {
         let generation = self.generation.wrapping_add(1);
+        let show_hidden = self.show_hidden;
         *self = Self::new(Some(root), Vec::new());
         self.generation = generation;
+        self.show_hidden = show_hidden;
     }
 
     pub fn reload(&mut self, relocations: &[(PathBuf, PathBuf)], removed: &[PathBuf]) {
         let generation = self.generation.wrapping_add(1);
+        let show_hidden = self.show_hidden;
+        let locate = self.locate.take();
         let expanded = self
             .paths()
             .into_iter()
@@ -70,6 +80,8 @@ impl Tree {
             .collect();
         *self = Self::new(self.root.clone(), expanded);
         self.generation = generation;
+        self.show_hidden = show_hidden;
+        self.locate = locate;
     }
 
     pub fn toggle(&mut self, path: &Path) -> bool {

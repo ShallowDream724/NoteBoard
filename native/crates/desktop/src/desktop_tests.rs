@@ -64,7 +64,17 @@ impl Harness {
     }
 
     fn click_tree_row(&mut self, index: usize) {
-        self.click(90.0, HEADER + 39.0 + 34.0 + TREE_ROW * (index as f32 + 0.5));
+        let row = &self.app.tree.rows[index];
+        let path = row.path.clone();
+        let bounds = self.context.accessibility().nodes.iter()
+            .find(|(_, node)| {
+                node.role() == cpui::accesskit::Role::TreeItem && node.label() == Some(&row.name)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("visible workspace row");
+        self.click(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+        assert_eq!(self.app.files.selected.as_deref(), Some(path.as_path()));
+        assert!(self.app.files.focused);
     }
 
     fn save_dialog(&mut self) -> cpui::Id {
@@ -254,7 +264,7 @@ fn breadcrumb_drills_through_folders_with_the_sidebar_hidden() {
         target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
     };
     harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
-    harness.shortcut('b');
+    harness.click_label("切换文件树");
     assert!(harness.app.sidebar_hidden);
     harness.click_label("项目");
     harness.wait_until(|app| {
@@ -646,7 +656,8 @@ fn tree_rename_preserves_open_editor_and_interleaves_file_and_text_history() {
     });
     let id = harness.app.active.unwrap();
     harness.click_tree_row(0);
-    harness.key(Key::F2);
+    harness.context.input.shortcuts.push(Shortcut::new(Key::F2));
+    harness.frame();
     assert!(harness.app.files.rename.is_some());
     harness.key(Key::SelectAll);
     harness.context.input.text.push_str("重命名.txt");
