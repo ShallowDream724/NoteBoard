@@ -2,7 +2,7 @@ use crate::{
     platform::{preview_bounds, window_handle},
     tab::TabId,
 };
-use cpui::{Rect, Waker};
+use cpui::{Key, Rect, Ui, Waker};
 use noteboard_web_surface::{
     ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface,
 };
@@ -20,6 +20,7 @@ pub(crate) struct SpecialtyViews {
     pub document_images: HashMap<TabId, crate::app::image_edit::Pending>,
     pub closing_window: bool,
     pub waiting_for: Option<TabId>,
+    presentation: Option<Presentation>,
 }
 
 pub(crate) struct PrintRequest {
@@ -35,10 +36,19 @@ struct Child {
     visible: bool,
 }
 
+struct Presentation {
+    tab: TabId,
+    was_fullscreen: bool,
+}
+
 impl SpecialtyViews {
-    pub fn present(&mut self, active: Option<TabId>, visible: bool) {
+    pub fn present(&mut self, active: Option<TabId>, visible: bool) -> bool {
+        let mut cancelled = false;
         for (&id, entry) in &mut self.surfaces {
             let display = visible && Some(id) == active;
+            if !display && entry.surface.board_presentation_requested() {
+                cancelled |= entry.surface.cancel_board_presentation();
+            }
             if entry.visible != display {
                 match entry.surface.set_visible(display) {
                     Ok(()) => entry.visible = display,
@@ -48,6 +58,48 @@ impl SpecialtyViews {
                 }
             }
         }
+        cancelled
+    }
+
+    pub fn sync_presentation(&mut self, active: Option<TabId>, ui: &mut Ui<'_>) -> Option<TabId> {
+        let requested = active
+            .and_then(|id| self.surfaces.get(&id).map(|entry| (id, entry)))
+            .filter(|(_, entry)| entry.visible && entry.surface.board_presentation_requested())
+            .and_then(|(id, entry)| {
+                if self.closing_window || self.waiting_for.is_some() || ui.key_pressed(Key::Escape) {
+                    entry.surface.cancel_board_presentation();
+                    None
+                } else {
+                    Some(id)
+                }
+            });
+        if let Some(current) = self.presentation.take() {
+            if requested == Some(current.tab) {
+                self.presentation = Some(current);
+                return requested;
+            }
+            if let Some(entry) = self.surfaces.get(&current.tab) {
+                entry.surface.cancel_board_presentation();
+            }
+            ui.set_fullscreen(current.was_fullscreen);
+            ui.request_repaint();
+            return None;
+        }
+        if let Some(tab) = requested {
+            let was_fullscreen = ui.is_fullscreen();
+            if !was_fullscreen {
+                ui.set_fullscreen(true);
+            }
+            self.presentation = Some(Presentation { tab, was_fullscreen });
+        }
+        requested
+    }
+
+    pub fn take_presentation_tab_switch(&self, active: Option<TabId>) -> Option<bool> {
+        let surface = &self.surfaces.get(&active?)?.surface;
+        let reverse = surface.take_board_tab_switch()?;
+        (!self.closing_window && self.waiting_for.is_none() && surface.board_presentation_requested())
+            .then_some(reverse)
     }
 
     pub fn show(
@@ -151,6 +203,7 @@ impl SpecialtyViews {
         let Some(entry) = self.surfaces.get_mut(&id) else {
             return Ok(false);
         };
+        entry.surface.cancel_board_presentation();
         entry.surface.request_close()?;
         Ok(true)
     }

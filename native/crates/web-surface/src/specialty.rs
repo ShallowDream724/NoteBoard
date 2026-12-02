@@ -20,7 +20,7 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, FindWindowExW, GetWindowThreadProcessId, IsChild,
+                CreateWindowExW, DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId, IsChild,
                 PostMessageW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
                 SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WS_CHILD, WS_CLIPCHILDREN,
                 WS_CLIPSIBLINGS,
@@ -34,6 +34,8 @@ use crate::PreviewBounds;
 
 const EXPORT_RESULT_NAME: &str = "result.json";
 const MAX_EXPORT_RESULT_BYTES: u64 = 8 * 1024 * 1024;
+const BOARD_PRESENTATION: PCWSTR = w!("NoteBoard.Specialty.BoardPresentation");
+const BOARD_SWITCH_TAB: PCWSTR = w!("NoteBoard.Specialty.BoardSwitchTab");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -304,6 +306,27 @@ impl SpecialtySurface {
         // Shared with the stable Tauri companion's authenticated host window.
         !self.has_exited()
             && unsafe { RemovePropW(self.host, w!("NoteBoard.Specialty.CloseCancelled")) }.is_ok()
+    }
+
+    pub fn board_presentation_requested(&self) -> bool {
+        !self.has_exited() && !unsafe { GetPropW(self.host, BOARD_PRESENTATION) }.is_invalid()
+    }
+
+    pub fn cancel_board_presentation(&self) -> bool {
+        // The companion observes removal even when the board's WebView is hidden.
+        unsafe { RemovePropW(self.host, BOARD_PRESENTATION) }.is_ok()
+    }
+
+    /// true selects the previous tab, false selects the next.
+    pub fn take_board_tab_switch(&self) -> Option<bool> {
+        if self.has_exited() {
+            return None;
+        }
+        match unsafe { RemovePropW(self.host, BOARD_SWITCH_TAB) }.ok()?.0 as usize {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
 
     pub fn has_child_window(&self) -> bool {

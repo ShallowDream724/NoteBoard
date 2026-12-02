@@ -126,6 +126,14 @@ impl App for Desktop {
 
         let palette = self.theme.palette();
         let (width, height) = ui.window_size();
+        #[cfg(windows)]
+        let presentation = {
+            if let Some(reverse) = self.specialties.take_presentation_tab_switch(self.active) {
+                self.activate_next(reverse, ui);
+            }
+            let active = self.active.filter(|_| !self.quitting && self.pending_close.is_none());
+            self.specialties.sync_presentation(active, ui)
+        };
         let body_height = (height - HEADER - FOOTER - 1.0).max(1.0);
         let mut drop_layout = DropLayout {
             titlebar: Some(Rect::new(0.0, 0.0, width, HEADER)),
@@ -141,8 +149,22 @@ impl App for Desktop {
                 .overflow_hidden(),
         )
         .children(|ui| {
-            menu_open = self.header(ui, width, palette);
             self.files.focused = false;
+            #[cfg(windows)]
+            if let Some(id) = presentation {
+                if let Some(chrome) = crate::platform::window_handle()
+                    .and_then(window_chrome::WindowChrome::attach)
+                {
+                    chrome.set_drag_region(None);
+                }
+                embedded = Some(EmbeddedPane {
+                    id,
+                    kind: EmbeddedKind::Specialty,
+                    rect: Rect::new(0.0, 0.0, width, height),
+                });
+                return;
+            }
+            menu_open = self.header(ui, width, palette);
             if self.sidebar_hidden {
                 embedded = self.workspace_editor(ui, width, body_height, palette, &mut menu_open);
             } else {
@@ -246,6 +268,10 @@ impl App for Desktop {
         }
         drop_layout.blocked = closing || menu_open || rich_dialog || self.quitting
             || self.save_dialog.is_some() || self.move_dialog_open() || self.home.busy();
+        #[cfg(windows)]
+        if presentation.is_some() {
+            drop_layout.blocked = true;
+        }
         self.route_file_drops(ui, drop_layout);
         if !closing && rich_dialog
             && self.active_tab().is_some_and(Tab::pending_annotation)
@@ -1547,7 +1573,9 @@ impl Desktop {
     #[cfg(windows)]
     fn present_specialty(&mut self, ui: &mut Ui<'_>, pane: Option<EmbeddedPane>, visible: bool) {
         let id = pane.as_ref().map(|pane| pane.id);
-        self.specialties.present(id, visible && !self.quitting);
+        if self.specialties.present(id, visible && !self.quitting) {
+            ui.request_repaint();
+        }
         if let Some(pane) = pane {
             let path = self.tab(pane.id).and_then(|tab| tab.path.clone());
             if let Err(error) =

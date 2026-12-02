@@ -6,12 +6,14 @@ mod window_host;
 use std::{
     ffi::OsString,
     io::Read,
+    num::NonZeroU32,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Context, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
+    AppHandle, Context, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tauri_plugin_fs::FsExt;
@@ -236,6 +238,8 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         .invoke_handler(tauri::generate_handler![
             native_specialty_payload,
             native_specialty_cancel_close,
+            native_specialty_board_presentation,
+            native_specialty_board_switch_tab,
             native_specialty_print_preview,
             native_specialty_export_complete,
             image::native_specialty_image_read,
@@ -303,6 +307,48 @@ fn native_specialty_cancel_close(
 ) -> Result<(), String> {
     require_editor(&window)?;
     session.host.cancel_close()
+}
+
+fn board_host(window: &WebviewWindow, session: &Session) -> Result<Host, String> {
+    require_editor(window)?;
+    if matches!(&session.input, Input::File(path) if crate::dto::kind_from_path(path).0 == DocumentKind::Board) {
+        Ok(session.host)
+    } else {
+        Err("只有画板可进入演示模式".into())
+    }
+}
+
+#[tauri::command]
+fn native_specialty_board_presentation(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    request: Option<NonZeroU32>,
+) -> Result<(), String> {
+    let host = board_host(&window, &session)?;
+    host.set_board_presentation(request)?;
+    if let Some(request) = request {
+        // The shell may end presentation when the active tab or window changes.
+        tauri::async_runtime::spawn(async move {
+            while host.board_presentation() == Some(request) {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+            let _ = window.emit("nb://native-specialty-board-presentation-ended", request.get());
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn native_specialty_board_switch_tab(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    reverse: bool,
+) -> Result<(), String> {
+    let host = board_host(&window, &session)?;
+    if host.board_presentation().is_some() {
+        host.switch_board_tab(reverse)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

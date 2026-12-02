@@ -260,6 +260,7 @@ impl View {
         }
         #[cfg(target_arch = "wasm32")]
         let started = Instant::now();
+        ctx.window_fullscreen = surface.window.fullscreen().is_some();
         let mut output = ctx.draw(&mut surface.renderer, app);
         self.last_frame = Instant::now();
         #[cfg(target_arch = "wasm32")]

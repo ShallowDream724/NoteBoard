@@ -6,6 +6,7 @@ import { TooltipProvider } from '../../components/Tooltip';
 import { ToastContainer } from '../../components/Toast';
 import type { DocumentPayload } from '../../core/ipc/types';
 import { useDocumentStore } from '../../stores/documentStore';
+import { useLayoutStore } from '../../stores/layoutStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { showToast } from '../../stores/toastStore';
 import { useWindowStore } from '../../stores/windowStore';
@@ -84,6 +85,7 @@ export default function SpecialtyWindow() {
 
 function FileEditor({ doc }: { doc: SpecialtyDocument }) {
   const Editor = editors[doc.kind];
+  const presenting = useLayoutStore(state => doc.kind === 'board' && state.boardPresentationMode);
   const dirty = useWindowStore(state => state.getTab(doc.key)?.isDirty ?? false);
   const [saving, setSaving] = useState(false);
   const [closeState, setCloseState] = useState<'idle' | 'checking' | 'confirm'>('idle');
@@ -178,12 +180,12 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
     if (await save() && !hasUnsavedWork(doc.key)) await destroy();
   };
   return <div className="specialty-shell">
-    <header className="specialty-toolbar">
+    {!presenting && <header className="specialty-toolbar">
       <strong title={doc.key}>{doc.displayName}{dirty ? ' ●' : ''}</strong>
       <button type="button" onClick={() => void save()} disabled={doc.readonly || saving || closeState !== 'idle'} title="保存 (Ctrl+S)">
         <Save size={15} />{saving ? '保存中…' : '保存'}
       </button>
-    </header>
+    </header>}
     <main className="specialty-editor" inert={closeState !== 'idle'}>
       <Suspense fallback={<div className="specialty-status" role="status">正在加载编辑器…</div>}>
         <Editor docKey={doc.key} />

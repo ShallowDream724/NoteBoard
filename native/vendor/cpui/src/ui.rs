@@ -533,6 +533,11 @@ impl<'a> Ui<'a> {
         self.ctx.fullscreen = Some(fullscreen);
     }
 
+    /// Returns whether this window is currently in full screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.ctx.window_fullscreen
+    }
+
     /// Returns the files dropped onto the window this frame.
     ///
     /// # Examples
