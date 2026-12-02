@@ -229,6 +229,108 @@ fn desktop_can_save_a_note_while_a_pdf_is_pinned() {
     assert_eq!(std::fs::read(pdf_path).unwrap(), original_pdf);
 }
 
+#[test]
+fn reference_note_opens_its_images_and_routes_local_links() {
+    use crate::app::Desktop;
+
+    struct Workspace {
+        desktop: Desktop,
+        pin: Option<TabId>,
+    }
+
+    impl App for Workspace {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(id) = self.pin.take() {
+                self.desktop.open_reference(id, ui);
+            }
+            self.desktop.ui(ui);
+        }
+    }
+
+    fn position(ctx: &Context, label: &str) -> Option<(f32, f32)> {
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))?
+            .1
+            .bounds()?;
+        Some((
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        ))
+    }
+
+    fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut Workspace, label: &str) {
+        ctx.input.pointer = Some(position(ctx, label).unwrap());
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, app);
+        ctx.frame(target, app);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dir.path().join("reference.md");
+    let primary = dir.path().join("primary.txt");
+    let folder = dir.path().join("nested");
+    let linked = folder.join("linked.txt");
+    std::fs::create_dir(&folder).unwrap();
+    image::RgbaImage::from_pixel(80, 40, image::Rgba([225, 140, 70, 255]))
+        .save(folder.join("reference.png"))
+        .unwrap();
+    let markdown = format!(
+        "![Reference image](nested/reference.png)\n\n[Local file](nested/linked.txt)\n\n[Jump](#destination)\n\n{}# Destination\n",
+        "A paragraph preceding the destination.\n\n".repeat(80)
+    );
+    std::fs::write(&reference, &markdown).unwrap();
+    std::fs::write(&primary, "Unrelated primary document").unwrap();
+    std::fs::write(&linked, "Local file contents").unwrap();
+
+    let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1240., 780., 1.).unwrap();
+    let mut app = Workspace {
+        desktop: Desktop::new(vec![reference.clone(), primary], false),
+        pin: None,
+    };
+    ctx.frame(&mut target, &mut app);
+    let id = app
+        .desktop
+        .tabs
+        .iter()
+        .find(|tab| tab.path.as_ref() == Some(&reference))
+        .unwrap()
+        .id;
+    app.pin = Some(id);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ctx.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::Image && node.label() == Some("Reference image")
+    }) {
+        assert!(Instant::now() < deadline, "reference note did not render");
+        ctx.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(app.desktop.active_tab().unwrap().title, "primary.txt");
+    assert!(position(&ctx, "Destination").is_none());
+    click(&mut ctx, &mut target, &mut app, "Reference image");
+    assert!(position(&ctx, "返回文档").is_some());
+    click(&mut ctx, &mut target, &mut app, "返回文档");
+    assert_eq!(app.desktop.active_tab().unwrap().title, "primary.txt");
+
+    for label in ["Local file", "Jump"] {
+        click(&mut ctx, &mut target, &mut app, label);
+        assert_eq!(
+            app.desktop.active_tab().unwrap().path.as_ref(),
+            Some(&linked)
+        );
+        assert_eq!(app.desktop.reference.active(), Some(id));
+    }
+    assert!(position(&ctx, "Destination").is_some());
+    assert_eq!(std::fs::read_to_string(reference).unwrap(), markdown);
+}
+
 #[cfg(windows)]
 fn write_pdf(path: &Path, pages: usize) {
     use std::fmt::Write;

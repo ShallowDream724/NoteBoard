@@ -294,7 +294,7 @@ impl Desktop {
                 self.report(format!("无法更新正文：{error}"), true);
             }
             if let Some(href) = rich_link {
-                self.follow_rich_link(id, &href, ui);
+                self.follow_rich_link(id, &href, false, ui);
             }
             if let Some((action, path)) = external
                 && let Err(error) = action.perform(&path)
@@ -312,7 +312,13 @@ impl Desktop {
         })
     }
 
-    fn follow_rich_link(&mut self, id: TabId, href: &str, ui: &mut Ui<'_>) {
+    pub(super) fn follow_rich_link(
+        &mut self,
+        id: TabId,
+        href: &str,
+        reference: bool,
+        ui: &mut Ui<'_>,
+    ) {
         use crate::rich::links::{self, Target};
         use std::path::Path;
 
@@ -324,19 +330,23 @@ impl Desktop {
         match links::target(href, directory) {
             Ok(Target::External(url)) => links::open_external(&url),
             Ok(Target::Anchor(name)) => {
-                let target = self
-                    .tab_mut(id)
-                    .and_then(Tab::ready_mut)
-                    .and_then(|loaded| {
-                        let note = loaded.note.as_mut()?;
-                        let target = links::anchor(&note.document, &name)?;
-                        note.view.scroll_to_source(target);
-                        Some(())
-                    });
-                if target.is_none() {
-                    self.report(format!("找不到页内锚点：{name}"), true);
-                } else {
+                let offset = self
+                    .tab(id)
+                    .and_then(Tab::ready)
+                    .and_then(|loaded| links::anchor(&loaded.note.as_ref()?.document, &name));
+                if let Some(offset) = offset {
+                    if reference {
+                        self.reference.scroll_to_source(offset);
+                    } else if let Some(note) = self
+                        .tab_mut(id)
+                        .and_then(Tab::ready_mut)
+                        .and_then(|loaded| loaded.note.as_mut())
+                    {
+                        note.view.scroll_to_source(offset);
+                    }
                     ui.request_repaint();
+                } else {
+                    self.report(format!("找不到页内锚点：{name}"), true);
                 }
             }
             Ok(Target::File(path)) => {

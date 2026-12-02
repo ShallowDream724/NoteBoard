@@ -2,7 +2,7 @@ use crate::{
     Palette,
     file_preview::FilePreview,
     format::FileKind,
-    rich::RichView,
+    rich::{RichAction, RichView},
     tab::{Tab, TabContent, TabId},
 };
 use cpui::{IconName, Sizing, Style, Ui};
@@ -23,6 +23,7 @@ pub(crate) struct ReferencePane {
     recent: VecDeque<(TabId, FilePreview)>,
     note: Option<Box<RichView>>,
     retry: Option<TabId>,
+    link: Option<String>,
 }
 
 impl Default for ReferencePane {
@@ -34,6 +35,7 @@ impl Default for ReferencePane {
             recent: VecDeque::new(),
             note: None,
             retry: None,
+            link: None,
         }
     }
 }
@@ -80,6 +82,7 @@ impl ReferencePane {
         }
         self.note = None;
         self.retry = None;
+        self.link = None;
     }
 
     pub(crate) fn forget(&mut self, id: TabId) {
@@ -99,6 +102,16 @@ impl ReferencePane {
 
     pub(crate) fn take_retry(&mut self) -> Option<TabId> {
         self.retry.take()
+    }
+
+    pub(crate) fn take_link(&mut self) -> Option<String> {
+        self.link.take()
+    }
+
+    pub(crate) fn scroll_to_source(&mut self, offset: usize) {
+        if let Some(view) = &mut self.note {
+            view.scroll_to_source(offset);
+        }
     }
 
     /// Pass the loaded tab after its note model has synchronized with the current source.
@@ -253,7 +266,7 @@ impl ReferencePane {
                     let view = self
                         .note
                         .get_or_insert_with(|| Box::new(RichView::read_only()));
-                    let _ = view.show(
+                    if let Some(RichAction::FollowLink(href)) = view.show(
                         ui,
                         &note.document,
                         version,
@@ -261,8 +274,10 @@ impl ReferencePane {
                         0,
                         palette,
                         height,
-                        tab.path.as_deref(),
-                    );
+                        tab.resource_path(),
+                    ) {
+                        self.link = Some(href);
+                    }
                 } else {
                     show_source(ui, loaded.source.text_rope(), height);
                 }

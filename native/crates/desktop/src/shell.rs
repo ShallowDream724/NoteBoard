@@ -41,6 +41,7 @@ enum Command {
     OpenFolder,
     NewWindow,
     Separate(TabId),
+    OpenReference(TabId),
     New(FileKind),
     Save,
     SaveAs,
@@ -311,6 +312,7 @@ impl Desktop {
             Command::OpenFolder => self.prompt_folder(ui),
             Command::NewWindow => self.open_window(),
             Command::Separate(id) => self.separate_tab(id),
+            Command::OpenReference(id) => self.open_reference(id, ui),
             Command::New(kind) => self.new_tab(kind, ui),
             Command::Quit => self.request_close(CloseTarget::Window, ui),
             Command::Find => self.open_search(false),
@@ -527,6 +529,11 @@ impl Desktop {
                             .clicked()
                     {
                         command = Some(Command::Separate(id));
+                    }
+                    if let Some(tab) = self.active_tab().filter(|tab| crate::reference::ReferencePane::supports(tab))
+                        && ui.menu_item("在右侧打开").clicked()
+                    {
+                        command = Some(Command::OpenReference(tab.id));
                     }
                     #[cfg(windows)]
                     if self.active_tab().is_some_and(|tab| {
@@ -986,6 +993,9 @@ impl Desktop {
         }
         if let Some(id) = self.reference.take_retry() {
             self.load_tab(id, None, ui);
+        }
+        if let Some(href) = self.reference.take_link() {
+            self.follow_rich_link(id, &href, true, ui);
         }
         if closed {
             self.reference.close();
