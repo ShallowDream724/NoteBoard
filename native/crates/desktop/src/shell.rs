@@ -12,6 +12,7 @@ use cpui::{
 
 mod editor;
 mod explorer_scroll;
+mod home;
 mod navigation;
 mod source_format;
 mod source_status;
@@ -219,6 +220,7 @@ impl App for Desktop {
         let closing = self.close_dialog(ui)
             || self.line_dialog(ui)
             || self.rename_dialog(ui)
+            || self.home_dialog(ui)
             || self.source_status_dialogs(ui)
             || self.preferences.is_open(ui)
             || self.quick_access_dialog(ui);
@@ -756,7 +758,7 @@ impl Desktop {
         let mut reference = None;
         let mut separated = None;
         let mut closed = None;
-        let mut new_draft = None;
+        let mut new_action = None;
         let mut menu_open = false;
         let count = (((width - 66.0) / 140.0).floor() as usize).max(1);
         let active_index = self
@@ -867,25 +869,17 @@ impl Desktop {
                     .is_some();
             }
             let trigger = ui
-                .button("新建文档")
+                .button("新建或打开")
                 .icon(IconName::Plus)
                 .icon_only()
                 .ghost()
                 .small()
-                .tooltip("新建文档")
+                .tooltip("新建或打开")
                 .response();
             menu_open |= ui
                 .dropdown_menu(&trigger)
                 .children(|ui| {
-                    for (label, kind) in [
-                        ("Markdown    Ctrl+N", FileKind::Markdown),
-                        ("NoteBoard", FileKind::NoteBoard),
-                        ("纯文本", FileKind::Source),
-                    ] {
-                        if ui.menu_item(label).clicked() {
-                            new_draft = Some(kind);
-                        }
-                    }
+                    new_action = self.new_document_menu(ui);
                 })
                 .is_some();
         });
@@ -901,8 +895,8 @@ impl Desktop {
         if let Some(id) = closed {
             self.request_close(CloseTarget::Tab(id), ui);
         }
-        if let Some(kind) = new_draft {
-            self.new_tab(kind, ui);
+        if let Some(action) = new_action {
+            self.home_action(action, ui);
         }
         menu_open
     }
@@ -1162,72 +1156,6 @@ impl Desktop {
             .collect();
         if let Some(id) = self.preferences.autosave_due(ui, &candidates) {
             self.save(id, None, ui);
-        }
-    }
-
-    fn welcome(&mut self, ui: &mut Ui<'_>, width: f32, height: f32, palette: Palette) {
-        let mut command = None;
-        let mut sample = false;
-        ui.container(Style::column().size(width, height).center().bg(palette.bg))
-            .children(|ui| {
-                let width = (width - 42.0).clamp(250.0, 614.0);
-                ui.container(
-                    Style::column()
-                        .w(width)
-                        .p(27)
-                        .gap(16)
-                        .rounded(10)
-                        .border(1, palette.border)
-                        .bg(palette.paper),
-                )
-                .children(|ui| {
-                    ui.icon(IconName::FileText)
-                        .size(29)
-                        .text_color(palette.accent);
-                    ui.heading("欢迎使用 NoteBoard").text_size(25).font_semibold();
-                    ui.text("可以将文件拖到此处。").text_size(13).muted();
-                    ui.container(Style::row().items_center().w_fill().gap(8))
-                        .children(|ui| {
-                            if ui
-                                .button("打开文件")
-                                .icon(IconName::FolderOpen)
-                                .primary()
-                                .clicked()
-                            {
-                                command = Some(Command::OpenFiles);
-                            }
-                            if ui
-                                .button("打开文件夹")
-                                .icon(IconName::Folder)
-                                .outline()
-                                .clicked()
-                            {
-                                command = Some(Command::OpenFolder);
-                            }
-                        });
-                    ui.row().w_fill().flex_wrap().gap(7).children(|ui| {
-                        for (kind, label) in [
-                            (FileKind::NoteBoard, "新建 NoteBoard 文档"),
-                            (FileKind::Markdown, "新建 Markdown 笔记"),
-                            (FileKind::Source, "新建文本文档"),
-                        ] {
-                            if ui.button(label).icon(IconName::Plus).outline().small().clicked() {
-                                command = Some(Command::New(kind));
-                            }
-                        }
-                    });
-                    sample = ui
-                        .button("浏览功能示例")
-                        .icon(IconName::FileText)
-                        .ghost()
-                        .clicked();
-                });
-            });
-        if let Some(command) = command {
-            self.command(command, ui);
-        }
-        if sample {
-            self.open_showcase(ui);
         }
     }
 

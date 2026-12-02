@@ -25,6 +25,7 @@ use std::{
 mod closing;
 pub(crate) mod document_images;
 mod files;
+pub(crate) mod home;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
 mod instance_app_tests;
@@ -58,6 +59,7 @@ pub(crate) struct Desktop {
     pub theme: ThemeName,
     pub preferences: crate::preferences::Preferences,
     pub navigation: crate::navigation::Navigator,
+    pub home: home::Home,
     pub reference: crate::reference::ReferencePane,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
@@ -129,6 +131,7 @@ enum Work {
         String,
     ),
     Files(files::FileTask),
+    CreateSpecialty(PathBuf, home::NewDocument),
 }
 
 struct ReadRequest {
@@ -151,6 +154,7 @@ enum Completed {
     Save(TabId, TextFile, Option<Encoding>, io::Result<Option<LinkedSaved>>),
     SaveAs(TabId, Option<Encoding>, io::Result<(TextFile, Option<LinkedSaved>)>),
     Files(files::FileResult),
+    CreateSpecialty(io::Result<PathBuf>),
 }
 
 impl Work {
@@ -261,6 +265,7 @@ impl Work {
                 };
                 Completed::Files(result)
             }
+            Self::CreateSpecialty(path, entry) => Completed::CreateSpecialty(home::create_specialty(path, entry)),
         };
         if output.send(result).is_ok() {
             waker.wake();
@@ -350,6 +355,7 @@ impl Desktop {
             theme: session.theme,
             preferences,
             navigation: crate::navigation::Navigator::new(restore),
+            home: home::Home::new(restore),
             reference: crate::reference::ReferencePane::default(),
             soft_wrap,
             tabs,
@@ -510,6 +516,7 @@ impl Desktop {
                     Err(error) => self.finish_save(id, Err(error), ui),
                 },
                 Completed::Files(result) => self.finish_file_task(result, ui),
+                Completed::CreateSpecialty(result) => self.finish_create_specialty(result, ui),
             }
         }
         if let Some(id) = self.active
@@ -520,6 +527,7 @@ impl Desktop {
         }
 
         self.poll_external(ui);
+        self.home_picker_result(ui);
         if let Some(paths) = ui.file_dialog_result(OPEN_FILES) {
             self.open_paths(paths.to_vec(), ui);
         }
@@ -644,6 +652,10 @@ impl Desktop {
         }
         match file_key(&path) {
             Ok(canonical) => {
+                if self.tree.root.as_ref() != Some(&canonical) {
+                    self.remember_workspace();
+                }
+                self.home.opened_workspace(&canonical);
                 self.tree.reset(canonical);
                 self.files.selected = None;
                 self.sidebar_hidden = false;
@@ -751,6 +763,7 @@ impl Desktop {
     }
 
     pub fn show_home(&mut self) {
+        self.remember_workspace();
         self.suspend_active_preview();
         self.active = None;
         self.search = Search::default();
@@ -1400,6 +1413,7 @@ impl Desktop {
     }
 
     pub fn write_session(&mut self) {
+        self.remember_workspace();
         for tab in &self.tabs {
             let unread = tab.restored_draft.is_some() && tab.ready().is_none();
             if let Err(error) = self.recovery.close(tab.id, unread) {

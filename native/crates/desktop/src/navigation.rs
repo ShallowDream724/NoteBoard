@@ -307,6 +307,15 @@ impl Navigator {
         self.recent_changed = true;
     }
 
+    pub fn forget(&mut self, path: &Path) {
+        let before = self.recent.len();
+        self.recent.retain(|prior| prior != path);
+        if self.recent.len() != before {
+            self.recent_changed = true;
+            self.save_recent();
+        }
+    }
+
     pub fn save_recent(&self) {
         if self.persist
             && self.recent_changed

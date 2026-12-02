@@ -12,7 +12,7 @@ pub(crate) enum View {
     Delimited,
 }
 
-#[derive(Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct Session {
     pub root: Option<PathBuf>,
@@ -24,7 +24,7 @@ pub(crate) struct Session {
     pub sidebar_width: Option<f32>,
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(crate) struct SavedTab {
     pub path: PathBuf,
     pub view: View,

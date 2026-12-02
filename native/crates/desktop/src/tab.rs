@@ -83,6 +83,13 @@ pub(crate) struct BlockDraft {
 }
 
 impl Tab {
+    pub(crate) fn restore_reading_state(&mut self, saved: &SavedTab) {
+        self.view = saved.view;
+        self.caret = saved.caret;
+        self.preferred_encoding = saved.encoding;
+        self.legacy_utf16 = saved.legacy_utf16;
+    }
+
     #[cfg(windows)]
     pub fn print_preview(id: TabId, title: &str) -> Self {
         Self::specialty_tab(id, format!("打印预览 · {title}"))

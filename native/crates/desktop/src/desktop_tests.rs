@@ -5,6 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "shell/home_tests.rs"]
+mod home_tests;
+
 struct Harness {
     app: Desktop,
     context: Context,
