@@ -174,10 +174,14 @@ pub struct Status {
 }
 
 pub fn probe(configured: &str) -> Status {
+    probe_with_process(configured, &Process::default())
+}
+
+pub fn probe_with_process(configured: &str, process: &Process) -> Status {
     let mut command = command(configured);
     let path = command.get_program().to_string_lossy().into_owned();
     match run(
-        &Process::default(),
+        process,
         command.arg("--version"),
         Vec::new(),
         Duration::from_secs(10),

@@ -67,6 +67,10 @@ impl Inbox {
         true
     }
 
+    pub fn resume(&self) {
+        self.lock().closing = false;
+    }
+
     #[cfg(windows)]
     pub(super) fn push(&self, paths: Vec<PathBuf>, bytes: usize) -> Result<(), PushError> {
         let waker = {

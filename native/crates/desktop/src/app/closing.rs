@@ -39,6 +39,9 @@ pub(super) struct StagingClose {
 
 impl Desktop {
     pub fn review_close_request(&mut self, target: CloseTarget) -> bool {
+        if matches!(target, CloseTarget::Window) && self.update_prevents_ordinary_close() {
+            return false;
+        }
         if self.staging_close.is_some() {
             return false;
         }
@@ -97,7 +100,7 @@ impl Desktop {
         self.files.busy || saving
     }
 
-    fn dirty_documents(&self, target: CloseTarget) -> Vec<DirtyDocument> {
+    pub(super) fn dirty_documents(&self, target: CloseTarget) -> Vec<DirtyDocument> {
         self.tabs
             .iter()
             .filter(|tab| {
@@ -142,6 +145,9 @@ impl Desktop {
         }
         if matches!(review.target, CloseTarget::Window) {
             self.window_review = review.documents;
+            if self.approved_update_close(ui) {
+                return;
+            }
         }
         self.close_unchecked(review.target, ui);
     }

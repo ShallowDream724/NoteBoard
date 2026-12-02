@@ -286,7 +286,8 @@ impl Work {
 
 impl Desktop {
     pub fn new(paths: Vec<PathBuf>, restore: bool) -> Self {
-        let preferences = crate::preferences::Preferences::load();
+        let mut preferences = crate::preferences::Preferences::load();
+        preferences.configure_updates(restore);
         let should_restore = restore && preferences.values().file.restore_session;
         let soft_wrap = preferences.values().editor.soft_wrap;
         let (mut session, mut status) = match should_restore.then(Session::load) {
@@ -421,8 +422,7 @@ impl Desktop {
                 let image = self.specialties.images.get(&id).cloned();
                 let document_image = self.specialties.document_images.remove(&id);
                 let expected = self.specialties.waiting_for == Some(id);
-                let keep = expected
-                    && self.specialties.closing_window
+                let keep = (expected && self.specialties.closing_window || self.update_committing())
                     && self.tab(id).is_some_and(|tab| tab.path.is_some());
                 if keep {
                     self.specialties.forget(id);

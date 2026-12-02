@@ -9,3 +9,32 @@ pub use release::{
     check_for_updates,
 };
 pub use staging::{DownloadProgress, DownloadTarget, prepare, prepared_version};
+
+/// Consults the operating system's connectivity state without sending a request.
+pub fn network_available() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Networking::NetworkListManager::{
+                INetworkListManager, NLM_CONNECTIVITY_DISCONNECTED, NetworkListManager,
+            },
+            System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+        };
+        // Query on a worker. If the local service is unavailable, let the HTTP check decide.
+        unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return true;
+            }
+            let available =
+                CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL)
+                    .and_then(|manager| manager.GetConnectivity())
+                    .map_or(true, |flags| flags != NLM_CONNECTIVITY_DISCONNECTED);
+            CoUninitialize();
+            available
+        }
+    }
+    #[cfg(not(windows))]
+    true
+}

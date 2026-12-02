@@ -93,6 +93,27 @@ impl Preferences {
         &self.values
     }
 
+    pub(crate) fn configure_updates(&mut self, restore: bool) {
+        self.update = update::Updates::new(restore);
+    }
+
+    pub(crate) fn share_updates_with(&mut self, existing: &Self) {
+        self.update = existing.update.clone();
+    }
+
+    pub(crate) fn update_frame(&mut self, ui: &mut Ui<'_>) {
+        self.update.tick(ui, &self.values.updates.ignored_version);
+    }
+
+    pub(crate) fn update_status(&mut self, ui: &mut Ui<'_>) {
+        if self.update.status(ui, &self.values.updates.ignored_version) {
+            self.page = Page::About;
+            if self.draft.is_none() {
+                self.open(ui);
+            }
+        }
+    }
+
     pub(crate) fn accept_window_settings(&mut self, values: Settings, ui: &mut Ui<'_>) {
         apply_typefaces(&self.values.typography, &values.typography, ui);
         self.bindings = Bindings::new(&values.shortcuts);
@@ -196,6 +217,16 @@ impl Preferences {
         self.update.take_close_request()
     }
 
+    pub(crate) fn update_restart_armed(&self) -> bool {
+        self.update.restart_armed()
+    }
+
+    pub(crate) fn dismiss_for_update(&self, ui: &mut Ui<'_>) {
+        if ui.is_dialog_open(DIALOG) {
+            ui.close_dialog(DIALOG);
+        }
+    }
+
     pub(crate) fn cancel_update_close(&mut self) {
         self.update.cancel_close();
     }
@@ -210,7 +241,6 @@ impl Preferences {
     }
 
     pub(crate) fn ui(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
-        self.update.poll();
         self.guide.frame(ui, theme);
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -285,7 +315,6 @@ impl Preferences {
                             Page::About => {
                                 ignore = self.update.ui(
                                     ui,
-                                    version(),
                                     &self.values.updates.ignored_version,
                                 );
                                 self.font_pack.ui(ui);
@@ -343,6 +372,9 @@ impl Preferences {
             ui.close_dialog(DIALOG);
             self.draft = None;
             ui.request_repaint();
+        }
+        if close || self.page != Page::Export {
+            self.pandoc.leave();
         }
     }
 }

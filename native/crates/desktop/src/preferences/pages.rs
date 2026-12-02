@@ -4,7 +4,10 @@ use noteboard_settings::{
     EditorSettings, FileSettings, NavigationPanelMode, TableColumnResizeMode, TypographySettings,
 };
 use noteboard_workspace::pandoc::{self, Status};
-use std::sync::mpsc;
+use std::{
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
 
 const PANDOC_PICKER: &str = "preferences-pandoc-program";
 const WIDTHS: &[(&str, &str)] = &[
@@ -111,29 +114,63 @@ pub(super) fn files(ui: &mut Ui<'_>, f: &mut FileSettings) {
 
 #[derive(Default)]
 pub(super) struct Pandoc {
-    pending: Option<mpsc::Receiver<Status>>,
+    pending: Option<PandocProbe>,
     result: Option<Status>,
     checked: Option<String>,
+    check_at: Option<Instant>,
     selecting: bool,
     error: Option<String>,
 }
 
+struct PandocProbe {
+    process: Arc<pandoc::Process>,
+    response: mpsc::Receiver<Status>,
+}
+
+impl Drop for PandocProbe {
+    fn drop(&mut self) {
+        self.process.cancel();
+    }
+}
+
 impl Pandoc {
-    fn check(&mut self, ui: &Ui<'_>, path: &str) {
-        let (send, receive) = mpsc::channel();
-        let path = path.trim().to_owned();
-        self.checked = Some(path.clone());
+    const EDIT_DELAY: Duration = Duration::from_millis(300);
+
+    fn observe(&mut self, path: &str, now: Instant, immediate: bool) {
+        let path = path.trim();
+        if !immediate && self.checked.as_deref() == Some(path) {
+            return;
+        }
+        let first = self.checked.is_none();
+        self.checked = Some(path.to_owned());
+        self.check_at = Some(if immediate || first { now } else { now + Self::EDIT_DELAY });
+        self.pending = None;
         self.result = None;
         self.error = None;
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.pending = None;
+        self.result = None;
+        self.checked = None;
+        self.check_at = None;
+        self.error = None;
+    }
+
+    fn check(&mut self, ui: &Ui<'_>) {
+        let (send, receive) = mpsc::channel();
+        let path = self.checked.clone().expect("scheduled Pandoc path");
+        let process = Arc::new(pandoc::Process::default());
+        let worker = process.clone();
         let wake = ui.waker();
         match std::thread::Builder::new()
             .name("NoteBoard Pandoc probe".into())
             .spawn(move || {
-                if send.send(pandoc::probe(&path)).is_ok() {
+                if send.send(pandoc::probe_with_process(&path, &worker)).is_ok() {
                     wake.wake();
                 }
             }) {
-            Ok(_) => self.pending = Some(receive),
+            Ok(_) => self.pending = Some(PandocProbe { process, response: receive }),
             Err(error) => self.error = Some(error.to_string()),
         }
     }
@@ -141,7 +178,7 @@ impl Pandoc {
     pub(super) fn ui(&mut self, ui: &mut Ui<'_>, path: &mut String) {
         ui.text("PDF 可直接导出，Word、HTML 和 LaTeX 使用 Pandoc。");
         field(ui, "Pandoc 路径", path, "留空时自动查找");
-        let mut check = self.checked.is_none();
+        let mut check = false;
         ui.row().gap(4.).children(|ui| {
             if ui
                 .button("选择程序")
@@ -162,7 +199,6 @@ impl Pandoc {
                 .button("检查")
                 .small()
                 .ghost()
-                .disabled(self.pending.is_some())
                 .clicked();
             if !path.is_empty() && ui.button("自动查找").small().ghost().clicked() {
                 path.clear();
@@ -183,11 +219,18 @@ impl Pandoc {
                 check = true;
             }
         }
-        if check {
-            self.check(ui, path);
+        let now = Instant::now();
+        self.observe(path, now, check);
+        if let Some(at) = self.check_at {
+            if at <= now {
+                self.check_at = None;
+                self.check(ui);
+            } else {
+                ui.request_repaint_after(at.saturating_duration_since(now));
+            }
         }
         if let Some(pending) = &self.pending {
-            match pending.try_recv() {
+            match pending.response.try_recv() {
                 Ok(result) => {
                     self.result = Some(result);
                     self.pending = None;
@@ -199,12 +242,9 @@ impl Pandoc {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.checked.as_deref() != Some(path.trim()) {
-            return;
-        }
         if let Some(error) = &self.error {
             ui.text(error).muted();
-        } else if self.pending.is_some() {
+        } else if self.pending.is_some() || self.check_at.is_some() {
             ui.text("正在查找 Pandoc…").muted();
         } else if let Some(result) = &self.result {
             if result.available {
@@ -216,5 +256,34 @@ impl Pandoc {
                 ui.text("未找到可运行的 Pandoc，请选择程序或安装。").muted();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pandoc_edits_debounce_and_cancel_a_probe_for_the_previous_path() {
+        let now = Instant::now();
+        let mut pandoc = Pandoc::default();
+        pandoc.observe(" old.exe  ", now, false);
+        assert_eq!(pandoc.checked.as_deref(), Some("old.exe"));
+        assert_eq!(pandoc.check_at, Some(now));
+        let process = Arc::new(pandoc::Process::default());
+        let (send, response) = mpsc::channel();
+        pandoc.pending = Some(PandocProbe { process: process.clone(), response });
+
+        pandoc.observe("new", now, false);
+        assert!(process.check().is_err());
+        assert!(send.send(Status { available: true, version: "old".into(), resolved_path: None }).is_err());
+        assert_eq!(pandoc.check_at, Some(now + Pandoc::EDIT_DELAY));
+        let second = now + Duration::from_millis(100);
+        pandoc.observe("new.exe", second, false);
+        assert_eq!(pandoc.check_at, Some(second + Pandoc::EDIT_DELAY));
+        pandoc.observe("new.exe", second, true);
+        assert_eq!(pandoc.check_at, Some(second));
+        pandoc.leave();
+        assert!(pandoc.check_at.is_none());
     }
 }

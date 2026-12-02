@@ -93,6 +93,7 @@ enum TreeAction {
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_frame(ui);
+        self.preferences.update_frame(ui);
         let show_hidden = self.preferences.values().file.show_hidden_files;
         if self.tree.show_hidden != show_hidden {
             self.tree.show_hidden = show_hidden;
@@ -241,13 +242,9 @@ impl App for Desktop {
             && self.pending_close.is_none()
             && self.preferences.take_update_close_request()
         {
-            if self.last_window() {
-                self.request_close(CloseTarget::Window, ui);
-            } else {
-                self.preferences.cancel_update_close();
-                self.report("请先关闭其他 NoteBoard 窗口，再安装更新。", false);
-            }
+            self.begin_update_close(ui);
         }
+        let update_wait = self.update_wait_dialog(ui);
         let closing = self.linked_dialog(ui)
             || self.close_dialog(ui)
             || self.line_dialog(ui)
@@ -255,7 +252,8 @@ impl App for Desktop {
             || self.home_dialog(ui)
             || self.source_status_dialogs(ui)
             || self.preferences.is_open(ui)
-            || self.quick_access_dialog(ui);
+            || self.quick_access_dialog(ui)
+            || update_wait;
         let rich_dialog = self.active_tab().filter(|tab| tab.view == View::Note)
             .and_then(Tab::ready).and_then(|loaded| loaded.note.as_ref())
             .is_some_and(|note| note.view.dialog_open(ui));
@@ -326,6 +324,9 @@ impl App for Desktop {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
+        if self.cancel_on_system_close() {
+            return false;
+        }
         if !self.review_close_request(CloseTarget::Window) {
             return false;
         }
@@ -1093,6 +1094,7 @@ impl Desktop {
                     .tooltip(status);
             }
             ui.spacer();
+            self.preferences.update_status(ui);
             if let Some(preview) = self.active.and_then(|id| self.tab_mut(id))
                 .filter(|tab| !tab.parked).and_then(|tab| tab.preview.as_mut()) {
                     let svg_source = preview.svg_source_mode();
@@ -1229,6 +1231,9 @@ impl Desktop {
 
     fn close_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
         let Some(review) = &self.pending_close else {
+            if ui.is_dialog_open(CLOSE_DIALOG) {
+                ui.close_dialog(CLOSE_DIALOG);
+            }
             return false;
         };
         if !ui.is_dialog_open(CLOSE_DIALOG) {

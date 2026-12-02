@@ -630,6 +630,11 @@ impl<'a> Ui<'a> {
         self.ctx.repaint = true;
     }
 
+    /// Requests a single redraw after the delay without animating intervening frames.
+    pub fn request_repaint_after(&mut self, delay: std::time::Duration) {
+        self.ctx.wake_at(self.ctx.now() + delay);
+    }
+
     /// Replaces the application's shared fonts on the next frame.
     /// A failed load preserves the current fonts.
     pub fn set_fonts(&mut self, fonts: cpui_render::FontSet) {

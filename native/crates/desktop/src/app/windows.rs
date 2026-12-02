@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod update_close;
+use update_close::{UpdateReview, WindowUpdate};
+
 #[derive(Clone, Copy)]
 enum Open {
     Empty,
@@ -30,6 +33,7 @@ struct Route {
     waker: Option<Waker>,
     closed: bool,
     opened: bool,
+    update: WindowUpdate,
     #[cfg(windows)]
     native: Option<isize>,
 }
@@ -39,6 +43,7 @@ struct Registry {
     next_tab: TabId,
     inbox: Option<Inbox>,
     dispatch: Window,
+    update_requested: Option<Window>,
 }
 
 #[derive(Clone)]
@@ -156,6 +161,7 @@ pub(crate) struct Windows {
     exit_signal: Arc<AtomicI32>,
     settings: noteboard_settings::Settings,
     recent: VecDeque<PathBuf>,
+    update_review: Option<UpdateReview>,
 }
 
 impl Windows {
@@ -171,6 +177,7 @@ impl Windows {
             next_tab: desktop.next_id,
             inbox,
             dispatch: Window::MAIN,
+            update_requested: None,
         }));
         desktop.window = Some(Connection {
             id: Window::MAIN,
@@ -188,6 +195,7 @@ impl Windows {
             exit_signal,
             settings,
             recent,
+            update_review: None,
         };
         app.publish_paths(Window::MAIN);
         app
@@ -254,6 +262,7 @@ impl Windows {
         desktop.startup_paths = None;
         if let Some(base) = base {
             desktop.persist_session = base.persist_session;
+            desktop.preferences.share_updates_with(&base.preferences);
             desktop.theme = base.theme;
             desktop.navigation = crate::navigation::Navigator::new(base.persist_session);
             desktop.home = super::home::Home::new(base.persist_session);
@@ -317,6 +326,7 @@ impl Windows {
     }
 
     fn dispatch(&mut self, id: Window, ui: &mut Ui<'_>) {
+        let reviewing_update = self.update_review.is_some();
         let desktop = &mut self.desktop.get_mut(&id).expect("registered window").1;
         {
             let mut registry = self.registry.borrow_mut();
@@ -350,7 +360,10 @@ impl Windows {
                 if registry.dispatch == id {
                     #[cfg(windows)]
                     inbox.remember_window();
-                    let incoming = inbox.take(ui.waker(), ready);
+                    let incoming = inbox.take(ui.waker(), ready || reviewing_update);
+                    if reviewing_update && !incoming.is_empty() {
+                        desktop.preferences.cancel_update_close();
+                    }
                     registry
                         .routes
                         .get_mut(&id)
@@ -360,7 +373,7 @@ impl Windows {
                 }
             }
             let route = registry.routes.get_mut(&id).expect("registered window");
-            if ready {
+            if ready && !reviewing_update {
                 (route.activate.take(), std::mem::take(&mut route.launches))
             } else {
                 (None, VecDeque::new())
@@ -400,6 +413,11 @@ impl App for Windows {
             }
             std::mem::swap(&mut desktop.navigation.recent, &mut self.recent);
             self.dispatch(id, ui);
+            self.update_review_frame(id, ui);
+            if self.registry.borrow().routes[&id].closed {
+                ui.close_window();
+                return;
+            }
             let desktop = &mut self.desktop.get_mut(&id).expect("registered window").1;
             desktop.ui(ui);
             std::mem::swap(&mut desktop.navigation.recent, &mut self.recent);
