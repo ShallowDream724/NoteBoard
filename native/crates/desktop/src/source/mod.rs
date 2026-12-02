@@ -273,8 +273,9 @@ impl SourceEditor {
             .map(|language| diagnostics::Revision(language, self.revision()))
     }
 
-    fn diagnostic(&self) -> Option<&diagnostics::Diagnostic> {
-        self.diagnostics.issue(self.diagnostic_revision()?)
+    fn diagnostics(&self) -> &[diagnostics::Diagnostic] {
+        self.diagnostic_revision()
+            .map_or(&[], |key| self.diagnostics.issues(key))
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -565,7 +566,7 @@ impl SourceEditor {
         let mut clipboard = None;
         let mut repaint = false;
         let mut text_cursor = false;
-        let mut hovered_diagnostic = false;
+        let mut hovered_diagnostic = None;
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
@@ -680,7 +681,7 @@ impl SourceEditor {
         if text_cursor {
             ui.set_cursor(CursorIcon::Text);
         }
-        if hovered_diagnostic && let Some(issue) = self.diagnostic() {
+        if let Some(issue) = hovered_diagnostic.and_then(|index| self.diagnostics().get(index)) {
             ui.tooltip(&response, &issue.message);
         }
         let revision = self.diagnostic_revision();
@@ -1297,7 +1298,7 @@ impl SourceEditor {
         visible: Range<usize>,
         ime: Option<Ime<'_>>,
         pointer: Option<(f32, f32)>,
-    ) -> bool {
+    ) -> Option<usize> {
         p.rect(Rect::new(0.0, 0.0, area.width, area.height), palette.paper);
         p.opaque();
         let caret = self.caret();
@@ -1313,8 +1314,8 @@ impl SourceEditor {
         let guide = if appearance.guides { cell * self.buffer.indentation.width as f32 } else { 0.0 };
         let mut caret_for_suggestions = None;
         let revision = self.diagnostic_revision();
-        let diagnostic = revision.and_then(|key| self.diagnostics.issue(key));
-        let mut hovered_diagnostic = false;
+        let diagnostics = revision.map_or(&[][..], |key| self.diagnostics.issues(key));
+        let mut hovered_diagnostic = None;
         for row in visible.clone() {
             let Visual { line: number, part } = self.display.at(row);
             let y = area.y(row, self.view.top);
@@ -1363,19 +1364,25 @@ impl SourceEditor {
                 let x2 = origin + line.x(span.end.min(visual_end) - start) + tail;
                 fill_horizontal(p, clipped.clone(), x1..x2, y, area.row_height, palette.selected);
             }
-            if let Some(issue) = diagnostic {
+            let first = diagnostics.partition_point(|issue| issue.bytes.end < visual_start);
+            for (offset, issue) in diagnostics[first..].iter().enumerate() {
                 let span = &issue.bytes;
                 let at_end = span.is_empty() && last_part && span.start == visual_end;
+                if span.start >= selection_end && !at_end {
+                    break;
+                }
                 if at_end || span.start < selection_end && span.end > visual_start {
                     let left = origin + line.x(span.start.max(visual_start).min(visual_end) - start);
                     let right = origin + line.x(span.end.min(visual_end) - start);
                     let right = right.max(left + if at_end { cell * 0.5 } else { 3.0 });
                     let color = p.theme().danger;
                     fill_horizontal(p, clipped.clone(), left..right, y + area.row_height - 3.0, 2.0, color);
-                    hovered_diagnostic |= pointer.is_some_and(|(x, py)| {
+                    if pointer.is_some_and(|(x, py)| {
                         clipped.contains(&x) && (left..right).contains(&x)
                             && (y..y + area.row_height).contains(&py)
-                    });
+                    }) {
+                        hovered_diagnostic = Some(first + offset);
+                    }
                 }
             }
             if p.response().focused()
@@ -1700,6 +1707,40 @@ mod tests {
             );
             ui.button("下一个");
         }
+    }
+
+    #[test]
+    fn native_syntax_yaml_paints_two_errors_from_one_automatic_pass() {
+        use std::time::{Duration, Instant};
+
+        let input = "第一处: @错误\n正常: true\n第二处: @另一个错误\n";
+        let mut pane = Pane { editor: SourceEditor::new(input), focus: true };
+        pane.editor.set_language("yaml");
+        let theme = Theme::light();
+        let danger = theme.danger;
+        let rgb = [danger.r, danger.g, danger.b]
+            .into_iter()
+            .fold(0, |color, x| (color << 8) | (x * 255.).round() as u32);
+        let mut context = Context::new(theme);
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.editor.diagnostics().is_empty() {
+            assert!(Instant::now() < deadline);
+            context.frame(&mut target, &mut pane);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pane.editor.diagnostics().len(), 2);
+        context.frame(&mut target, &mut pane);
+        let snapshot = target.snapshot();
+        let mut marks = 0;
+        let mut previous = false;
+        for pixels in snapshot.pixels.chunks_exact(snapshot.width as usize) {
+            let marked = pixels.iter().any(|pixel| pixel & 0x00ff_ffff == rgb);
+            marks += usize::from(marked && !previous);
+            previous = marked;
+        }
+        assert_eq!(marks, 2);
+        assert_eq!(pane.editor.text(), input);
     }
 
     #[test]

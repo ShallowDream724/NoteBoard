@@ -8,6 +8,8 @@ use cpui::Waker;
 use ropey::Rope;
 use serde::de::{Deserialize, IgnoredAny};
 
+mod yaml;
+
 pub(super) const XML_DTD_MESSAGE: &str = "含 DTD 的 XML 请使用外部校验或格式化工具。";
 const IDLE: Duration = Duration::from_millis(500);
 
@@ -47,18 +49,7 @@ impl Language {
                 };
                 Problem::Syntax(Diagnostic::at(input, byte, error.to_string()))
             }),
-            Self::Yaml => {
-                let source = without_bom(input);
-                // Consume syntax events without resolving aliases or converting scalar values.
-                for document in serde_yaml::Deserializer::from_str(source) {
-                    IgnoredAny::deserialize(document).map_err(|error| {
-                        let byte = input.len() - source.len()
-                            + error.location().map_or(0, |location| location.index());
-                        Problem::Syntax(Diagnostic::at(input, byte, error.to_string()))
-                    })?;
-                }
-                Ok(())
-            }
+            Self::Yaml => yaml::first(input).map_or(Ok(()), |issue| Err(Problem::Syntax(issue))),
             Self::Xml => {
                 let source = without_bom(input);
                 match roxmltree::Document::parse(source) {
@@ -94,6 +85,19 @@ impl Language {
         match self {
             Self::Json | Self::Yaml => 512 * 1024,
             Self::Xml => 256 * 1024,
+        }
+    }
+
+    fn diagnostics(self, input: &str) -> Vec<Diagnostic> {
+        if input.trim().is_empty() {
+            return Vec::new();
+        }
+        if self == Self::Yaml {
+            return yaml::diagnostics(input);
+        }
+        match self.validate(input) {
+            Err(Problem::Syntax(issue)) => vec![issue],
+            _ => Vec::new(),
         }
     }
 }
@@ -148,16 +152,16 @@ pub(super) struct Diagnostics {
     observed: Option<Revision>,
     due: Option<Instant>,
     wake_at: Option<Instant>,
-    pending: Option<(Revision, Receiver<Option<Diagnostic>>)>,
-    issue: Option<(Revision, Diagnostic)>,
+    pending: Option<(Revision, Receiver<Vec<Diagnostic>>)>,
+    issues: Option<(Revision, Vec<Diagnostic>)>,
 }
 
 impl Diagnostics {
-    pub fn issue(&self, revision: Revision) -> Option<&Diagnostic> {
-        self.issue
+    pub fn issues(&self, revision: Revision) -> &[Diagnostic] {
+        self.issues
             .as_ref()
             .filter(|(key, _)| *key == revision)
-            .map(|(_, issue)| issue)
+            .map_or(&[], |(_, issues)| issues)
     }
 
     pub fn update(&mut self, revision: Option<Revision>, source: &Rope, waker: Waker) -> bool {
@@ -165,7 +169,7 @@ impl Diagnostics {
         let now = Instant::now();
         if self.observed != revision {
             self.observed = revision;
-            self.issue = None;
+            self.issues = None;
             self.due = revision.map(|_| now + IDLE);
         }
         if self.wake_at.is_some_and(|at| at <= now) {
@@ -175,10 +179,10 @@ impl Diagnostics {
         let mut repaint = false;
         if let Some((key, receiver)) = &self.pending {
             match receiver.try_recv() {
-                Ok(issue) => {
+                Ok(issues) => {
                     if Some(*key) == revision {
-                        self.issue = issue.map(|issue| (*key, issue));
-                        repaint = self.issue.is_some();
+                        repaint = !issues.is_empty();
+                        self.issues = Some((*key, issues));
                     }
                     self.pending = None;
                 }
@@ -194,15 +198,8 @@ impl Diagnostics {
                 if std::thread::Builder::new()
                     .name("noteboard-source-diagnostics".into())
                     .spawn(move || {
-                        let input = snapshot.to_string();
-                        let issue = if input.trim().is_empty() {
-                            None
-                        } else if let Err(Problem::Syntax(issue)) = revision.0.validate(&input) {
-                            Some(issue)
-                        } else {
-                            None
-                        };
-                        if output.send(issue).is_ok() {
+                        let issues = revision.0.diagnostics(&snapshot.to_string());
+                        if output.send(issues).is_ok() {
                             waker.wake();
                         }
                     })
@@ -245,20 +242,22 @@ mod tests {
         assert!(!diagnostics.update(Some(old), &invalid, waker.clone()));
         events.recv_timeout(Duration::from_secs(4)).unwrap();
         assert!(diagnostics.update(Some(old), &invalid, waker.clone()));
-        let issue = diagnostics.issue(old).unwrap();
+        let [issue] = diagnostics.issues(old) else {
+            panic!("expected one JSON diagnostic");
+        };
         let token = invalid.byte_slice(issue.bytes.clone());
         assert_eq!(token, "@");
 
         let valid = Rope::from_str("标题: [1, 2]");
         let new = Revision(Language::Yaml, 1);
-        assert!(diagnostics.issue(new).is_none());
+        assert!(diagnostics.issues(new).is_empty());
         assert!(!diagnostics.update(Some(new), &valid, waker.clone()));
-        assert!(diagnostics.issue(old).is_none());
+        assert!(diagnostics.issues(old).is_empty());
         events.recv_timeout(Duration::from_secs(4)).unwrap();
         assert!(!diagnostics.update(Some(new), &valid, waker.clone()));
         events.recv_timeout(Duration::from_secs(4)).unwrap();
         assert!(!diagnostics.update(Some(new), &valid, waker));
-        assert!(diagnostics.issue(new).is_none());
+        assert!(diagnostics.issues(new).is_empty());
     }
 
     #[test]

@@ -24,6 +24,8 @@ noteboard-settings = { path = "../settings" }
 noteboard-update = { path = "../update" }
 noteboard-workspace = { path = "../workspace" }
 notify = "8.2"
+oneyaml-core = "1.2.0"
+oneyaml-syntax = "0.2.0"
 percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
