@@ -1399,6 +1399,47 @@ mod tests {
     use noteboard_document::Format;
 
     #[test]
+    fn rich_ime_preedit_keeps_cross_paragraph_selection_until_one_commit() {
+        let source = "左甲\n\n乙右";
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, source),
+            action: None,
+        };
+        let start = pane.document.semantic_anchor_at("左".len()).unwrap();
+        let end = pane.document.semantic_anchor_at("左甲\n\n乙".len()).unwrap();
+        pane.view.restore_selection(0, (start.clone(), end.clone()));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(640.0, 420.0, 2.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        pane.action = None;
+        let original_version = pane.document.revision();
+        context.input.preedit = "zhong".into();
+        context.input.preedit_cursor = Some((2, 2));
+        let composing = context.frame(&mut target, &mut pane);
+        assert!(composing.ime);
+        assert!(pane.action.is_none());
+        assert_eq!(pane.document.revision(), original_version);
+        assert_eq!(pane.view.editor.selection(), Some(&(start.clone(), end.clone())));
+        context.input.preedit.clear();
+        context.input.preedit_cursor = None;
+        context.input.text.push_str("中");
+        context.frame(&mut target, &mut pane);
+        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+            panic!("IME commit must produce one replacement");
+        };
+        assert_eq!((from.clone(), to.clone()), (start, end));
+        pane.document.replace_rich_selection(&from, &to, &text).unwrap();
+        assert_eq!(pane.document.source(), "左中右");
+        context.frame(&mut target, &mut pane);
+        assert!(!matches!(pane.action, Some(RichAction::ReplaceSelection { .. })));
+        assert!(pane.document.undo());
+        assert_eq!(pane.document.source(), source);
+    }
+
+    #[test]
     fn switching_from_nested_table_source_centers_the_rich_caret() {
         let source = format!(
             "{}| 指标 | 数值 |\n| --- | --- |\n| 目标内容 | 一 |\n\n{}",
@@ -1596,7 +1637,7 @@ mod tests {
             let action = self.view.show(
                 ui,
                 &self.document,
-                0,
+                self.document.revision(),
                 0,
                 0,
                 ThemeName::ChenGuang.palette(),
