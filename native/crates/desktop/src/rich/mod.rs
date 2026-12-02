@@ -151,6 +151,10 @@ impl RichView {
         self.viewer = None;
     }
 
+    pub(crate) fn statistics_selection(&self) -> Option<&(SemanticAnchor, SemanticAnchor)> {
+        self.editor.selection().filter(|(from, to)| from != to)
+    }
+
     pub(crate) fn open_find(&mut self) {
         self.navigation.open_find();
     }
