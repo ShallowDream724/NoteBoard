@@ -1,7 +1,7 @@
 use crate::{
     Block, attr, children, display,
     markdown::{node, raw},
-    ty,
+    positions, ty,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -96,7 +96,7 @@ pub(crate) fn resolve(source: &str, blocks: &mut Vec<Block>) {
                     }
                     let mut body = node("annotationBody", take_children(&mut n));
                     body["attrs"] = json!({"id":id});
-                    notes.bodies.push(body);
+                    notes.bodies.push(positions::tracked(body, block.range));
                 } else {
                     output.push(display(block.range, raw(attr(&n, "raw"))));
                 }
@@ -105,7 +105,7 @@ pub(crate) fn resolve(source: &str, blocks: &mut Vec<Block>) {
             "_authorExplain" => {
                 let id = attr(&n, "ref").to_owned();
                 let is_direct = id.is_empty();
-                let target = output.last_mut().and_then(|b| b.node.as_mut());
+                let target = output.last_mut();
                 let eligible = !previous_definition
                     && !children(&n).iter().any(contains_ref)
                     && (is_direct
@@ -114,21 +114,26 @@ pub(crate) fn resolve(source: &str, blocks: &mut Vec<Block>) {
                                 .iter()
                                 .all(|n| ty(n) == "paragraph" && children(n).is_empty())));
                 if eligible
-                    && let Some(target) = target.filter(|n| {
-                        !matches!(ty(n), "annotationStore" | "authoringRaw" | "nativeError")
-                            && n["attrs"]["annotationId"].is_null()
+                    && let Some(target) = target.filter(|b| {
+                        b.node.as_ref().is_some_and(|n| {
+                            !matches!(ty(n), "annotationStore" | "authoringRaw" | "nativeError")
+                                && n["attrs"]["annotationId"].is_null()
+                        })
                     })
                 {
                     let id = if is_direct {
                         let id = notes.next();
                         let mut body = node("annotationBody", take_children(&mut n));
                         body["attrs"] = json!({"id":id});
-                        notes.bodies.push(body);
+                        notes
+                            .bodies
+                            .push(positions::tracked(body, block.range.clone()));
                         id
                     } else {
                         id
                     };
-                    target["attrs"]["annotationId"] = id.into();
+                    target.node.as_mut().unwrap()["attrs"]["annotationId"] = id.into();
+                    target.extension_end = Some(block.range.end);
                 } else {
                     output.push(display(block.range, raw(attr(&n, "raw"))));
                 }
@@ -208,7 +213,11 @@ impl Notes {
                 let id = if ref_id.is_empty() {
                     let id = self.next();
                     let body = c["body"].take();
-                    self.bodies.push(json!({"type":"annotationBody","attrs":{"id":id},"content":[{"type":"paragraph","content":body}]}));
+                    let body = json!({"type":"annotationBody","attrs":{"id":id},"content":[{"type":"paragraph","content":body}]});
+                    self.bodies.push(match positions::tracked_range(&c) {
+                        Some(range) => positions::tracked(body, range),
+                        None => body,
+                    });
                     id
                 } else {
                     ref_id.into()

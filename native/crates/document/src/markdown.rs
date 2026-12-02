@@ -167,6 +167,8 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
                         range,
                         node: None,
                         spans: vec![],
+                        annotation_ranges: vec![],
+                        extension_end: None,
                     });
                     normal_start = cursor;
                     continue;
@@ -761,6 +763,6 @@ pub(crate) fn project(n: &Value) -> String {
     }
 }
 
-fn reserve(n: &Value) -> String {
+pub(crate) fn reserve(n: &Value) -> String {
     format!("::: native version=1\n{}\n:::", n)
 }

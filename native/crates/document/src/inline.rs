@@ -372,9 +372,11 @@ fn expand(
         } else {
             None
         };
-        return Some(vec![
+        let start = groups[0].start - (c.groups[0].start - c.range.start);
+        return Some(vec![positions::tracked(
             json!({"type":"_authorNote","attrs":{"ref":id,"raw":raw},"content":anchor,"body":body}),
-        ]);
+            start..start + raw.len(),
+        )]);
     }
     for n in &mut anchor {
         let marks = n

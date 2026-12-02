@@ -24,6 +24,11 @@ pub(crate) fn tracked(mut n: Value, range: Range<usize>) -> Value {
     n
 }
 
+pub(crate) fn tracked_range(n: &Value) -> Option<Range<usize>> {
+    let marker = n.get(SOURCE)?.as_array()?;
+    Some(marker.first()?.as_u64()? as usize..marker.get(1)?.as_u64()? as usize)
+}
+
 pub(crate) fn offset(n: &mut Value, base: usize) {
     if let Some(a) = n.get_mut(SOURCE).and_then(Value::as_array_mut) {
         for p in a.iter_mut().take(2) {
@@ -78,14 +83,35 @@ pub(crate) fn collect(source: &str, block: &mut Block) {
     let Some(n) = &mut block.node else {
         return;
     };
-    gather(source, n, &mut vec![], &mut block.spans);
+    gather(
+        source,
+        n,
+        &mut vec![],
+        &mut block.spans,
+        &mut block.annotation_ranges,
+    );
     block.spans.sort_by_key(|s| s.source.start);
 }
 
-fn gather(source: &str, n: &mut Value, path: &mut Vec<usize>, spans: &mut Vec<Span>) {
+fn gather(
+    source: &str,
+    n: &mut Value,
+    path: &mut Vec<usize>,
+    spans: &mut Vec<Span>,
+    annotation_ranges: &mut Vec<(usize, Range<usize>)>,
+) {
+    if ty(n) == "annotationBody"
+        && let (Some(&index), Some(range)) = (path.first(), tracked_range(n))
+    {
+        annotation_ranges.push((index, range));
+    }
     let marker = n.as_object_mut().and_then(|m| m.remove(SOURCE));
     if let Some(a) = marker.as_ref().and_then(Value::as_array)
-        && let (Some(start), Some(end), Some(val)) = (a[0].as_u64(), a[1].as_u64(), value(n))
+        && let (Some(start), Some(end), Some(val)) = (
+            a.first().and_then(Value::as_u64),
+            a.get(1).and_then(Value::as_u64),
+            value(n),
+        )
         && let Some(raw) = source.get(start as usize..end as usize)
     {
         let offset = start as usize;
@@ -120,7 +146,7 @@ fn gather(source: &str, n: &mut Value, path: &mut Vec<usize>, spans: &mut Vec<Sp
         .enumerate()
     {
         path.push(i);
-        gather(source, c, path, spans);
+        gather(source, c, path, spans, annotation_ranges);
         path.pop();
     }
 }
@@ -317,11 +343,16 @@ impl JsonRanges<'_> {
         Some(())
     }
     fn object(&mut self, n: &mut Value, attributes: bool) -> Option<()> {
+        self.space();
+        let start = self.p;
         if !self.eat(b'{') {
             return None;
         }
         loop {
             if self.eat(b'}') {
+                if !attributes && ty(n) == "annotationBody" {
+                    n[SOURCE] = json!([self.base + start, self.base + self.p]);
+                }
                 return Some(());
             }
             let key = self.string()?;
@@ -362,6 +393,9 @@ impl JsonRanges<'_> {
                 self.skip()?;
             }
             if self.eat(b'}') {
+                if !attributes && ty(n) == "annotationBody" {
+                    n[SOURCE] = json!([self.base + start, self.base + self.p]);
+                }
                 return Some(());
             }
             if !self.eat(b',') {

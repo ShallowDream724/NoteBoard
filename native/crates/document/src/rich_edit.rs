@@ -1,0 +1,565 @@
+use crate::{
+    Block, Document, EditError, SemanticAnchor, children, markdown, native, node_at, node_at_mut,
+    set_children, ty, visible,
+};
+use serde_json::Value;
+use std::ops::Range;
+
+impl Document {
+    /// Replace a visual selection with plain text. Newlines create paragraphs.
+    /// Code blocks receive the literal text, including newlines.
+    pub fn replace_rich_selection(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+        text: &str,
+    ) -> Result<SemanticAnchor, EditError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let fragments = normalized
+            .split('\n')
+            .map(|line| {
+                let content = (!line.is_empty()).then(|| markdown::text(line));
+                markdown::node("paragraph", content.into_iter().collect())
+            })
+            .collect::<Vec<_>>();
+        self.replace_selection(start, end, &fragments, Some(&normalized))
+    }
+
+    /// Replace a visual selection with structural clipboard blocks. Paragraphs
+    /// join the selection edges, while headings, lists and other blocks remain distinct.
+    pub fn replace_rich_selection_with_nodes(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+        nodes: &[Value],
+    ) -> Result<SemanticAnchor, EditError> {
+        if nodes.iter().any(|node| {
+            !native::has_shape(node)
+                || matches!(ty(node), "text" | "hardBreak" | "mathInline" | "doc")
+        }) {
+            return Err(EditError("剪贴板中包含无效的富文本块。".into()));
+        }
+        self.replace_selection(start, end, nodes, None)
+    }
+
+    /// Plain text in reading order, separated by line breaks at block boundaries.
+    pub fn rich_selection_text(
+        &self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+    ) -> Result<String, EditError> {
+        let (start, end) = ordered(start, end);
+        let blocks = self.block_slice();
+        if blocks.is_empty() && empty_document(start) && empty_document(end) {
+            return Ok(String::new());
+        }
+        let left = Point::read(self, start)?;
+        let right = Point::read(self, end)?;
+        let mut output = Vec::new();
+        for (index, block) in blocks
+            .iter()
+            .enumerate()
+            .take(end.block_index + 1)
+            .skip(start.block_index)
+        {
+            let Some(node) = &block.node else { continue };
+            let begin = (index == start.block_index).then_some(&left);
+            let finish = (index == end.block_index).then_some(&right);
+            copy_text(node, &mut vec![], begin, finish, &mut output);
+        }
+        Ok(output.join("\n"))
+    }
+
+    fn replace_selection(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+        nodes: &[Value],
+        plain: Option<&str>,
+    ) -> Result<SemanticAnchor, EditError> {
+        let mut route = Vec::new();
+        let (start, end) = ordered(start, end);
+        if self.block_slice().is_empty() && empty_document(start) && empty_document(end) {
+            if nodes.is_empty() || plain == Some("") {
+                return Ok(start.clone());
+            }
+            let paste = join_edges(
+                &markdown::node("paragraph", vec![]),
+                &markdown::node("paragraph", vec![]),
+                vec![],
+                vec![],
+                nodes,
+            );
+            return self.commit_selection(self.source().len()..self.source().len(), paste, &[]);
+        }
+        let left = Point::read(self, start)?;
+        let right = Point::read(self, end)?;
+        let left_root = self.block_slice()[start.block_index].node.as_ref().unwrap();
+        let right_root = self.block_slice()[end.block_index].node.as_ref().unwrap();
+        let left_node = node_at(left_root, &left.path).unwrap();
+        let right_node = node_at(right_root, &right.path).unwrap();
+        let left_parts = slice(left_node, 0..left.offset);
+        let right_parts = slice(right_node, right.offset..inline_len(right_node));
+        let shared = start.block_index == end.block_index && left.path == right.path;
+        let mut paste = if shared && ty(left_node) == "codeBlock" {
+            let inserted = plain.ok_or_else(|| EditError("代码块支持粘贴纯文本。".into()))?;
+            let mut text = String::new();
+            for n in left_parts {
+                visible(&n, &mut text);
+            }
+            text.push_str(inserted);
+            let offset = text.len();
+            for n in right_parts {
+                visible(&n, &mut text);
+            }
+            let mut block = left_node.clone();
+            let contents = (!text.is_empty()).then(|| markdown::text(&text));
+            set_children(&mut block, contents.into_iter().collect());
+            Paste {
+                nodes: vec![block],
+                index: 0,
+                offset,
+            }
+        } else {
+            join_edges(left_node, right_node, left_parts, right_parts, nodes)
+        };
+
+        if let (Some((&start_child, parent)), Some((&end_child, end_parent))) =
+            (left.path.split_last(), right.path.split_last())
+            && start.block_index == end.block_index
+            && parent == end_parent
+        {
+            let mut root = left_root.clone();
+            let parent_node = node_at_mut(&mut root, parent).unwrap();
+            let mut content = children(parent_node).to_vec();
+            // Item content starts with a paragraph for legacy TipTap readers.
+            if start_child == 0
+                && matches!(ty(parent_node), "listItem" | "taskItem")
+                && ty(&paste.nodes[0]) != "paragraph"
+            {
+                paste.nodes.insert(0, markdown::node("paragraph", vec![]));
+                paste.index += 1;
+            }
+            content.splice(start_child..=end_child, paste.nodes);
+            set_children(parent_node, content);
+            route.extend_from_slice(parent);
+            route.push(start_child + paste.index);
+            paste.nodes = vec![root];
+            paste.index = 0;
+        } else if !left.path.is_empty() || !right.path.is_empty() {
+            if start.block_index != end.block_index || nodes.iter().any(|n| ty(n) != "paragraph") {
+                return Err(EditError(
+                    "此选区跨越不同的容器，无法在此插入富文本块。".into(),
+                ));
+            }
+            let mut root = left_root.clone();
+            let mut inserted = vec![];
+            for (index, paragraph) in nodes.iter().enumerate() {
+                if index > 0 {
+                    inserted.push(markdown::node("hardBreak", vec![]));
+                }
+                inserted.extend_from_slice(children(paragraph));
+            }
+            let offset = left.offset + inserted.iter().map(part_len).sum::<usize>();
+            edit_scoped(&mut root, &mut vec![], &left, &right, &mut inserted);
+            paste = Paste {
+                nodes: vec![root],
+                index: 0,
+                offset,
+            };
+            route = left.path;
+        }
+        let range = self.block_slice()[start.block_index].range.start
+            ..self.block_slice()[end.block_index].edit_range().end;
+        self.commit_selection(range, paste, &route)
+    }
+
+    fn commit_selection(
+        &mut self,
+        range: Range<usize>,
+        paste: Paste,
+        path: &[usize],
+    ) -> Result<SemanticAnchor, EditError> {
+        let edit = project_change(self, range, &paste.nodes)?;
+        let block_index = edit.indices[paste.index];
+        let block = &edit.blocks[block_index];
+        let target = node_at(block.node.as_ref().unwrap(), path).ok_or_else(selection_error)?;
+        let mut anchor = SemanticAnchor {
+            block_index,
+            path: path.to_vec(),
+            byte_in_value: 0,
+        };
+        let mut offset = paste.offset;
+        for (index, child) in children(target).iter().enumerate() {
+            let length = part_len(child);
+            if offset <= length {
+                anchor.path.push(index);
+                anchor.byte_in_value = offset;
+                break;
+            }
+            offset -= length;
+        }
+        edit.commit(self)?;
+        Ok(anchor)
+    }
+}
+
+fn selection_error() -> EditError {
+    EditError("富文本选区已变化或无法映射到正文。".into())
+}
+
+fn empty_document(anchor: &SemanticAnchor) -> bool {
+    anchor.block_index == 0 && anchor.path.is_empty() && anchor.byte_in_value == 0
+}
+
+fn ordered<'a>(
+    a: &'a SemanticAnchor,
+    b: &'a SemanticAnchor,
+) -> (&'a SemanticAnchor, &'a SemanticAnchor) {
+    if (a.block_index, &a.path, a.byte_in_value) <= (b.block_index, &b.path, b.byte_in_value) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+struct Point {
+    path: Vec<usize>,
+    offset: usize,
+}
+
+impl Point {
+    fn read(document: &Document, anchor: &SemanticAnchor) -> Result<Self, EditError> {
+        let root = document
+            .block_slice()
+            .get(anchor.block_index)
+            .and_then(|b| b.node.as_ref())
+            .ok_or_else(selection_error)?;
+        if ty(root) == "annotationStore" {
+            return Err(selection_error());
+        }
+        if let Some(n) = node_at(root, &anchor.path)
+            && text_block(n)
+            && children(n).is_empty()
+            && anchor.byte_in_value == 0
+        {
+            return Ok(Self {
+                path: anchor.path.clone(),
+                offset: 0,
+            });
+        }
+        let (&index, path) = anchor.path.split_last().ok_or_else(selection_error)?;
+        let parent = node_at(root, path)
+            .filter(|n| text_block(n))
+            .ok_or_else(selection_error)?;
+        let leaf = children(parent).get(index).ok_or_else(selection_error)?;
+        let byte = anchor.byte_in_value;
+        let valid = if ty(leaf) == "text" {
+            leaf["text"]
+                .as_str()
+                .is_some_and(|s| s.is_char_boundary(byte))
+        } else {
+            byte == 0 || byte == part_len(leaf)
+        };
+        if !valid {
+            return Err(selection_error());
+        }
+        let offset = byte
+            + children(parent)[..index]
+                .iter()
+                .map(part_len)
+                .sum::<usize>();
+        Ok(Self {
+            path: path.to_vec(),
+            offset,
+        })
+    }
+}
+
+fn text_block(n: &Value) -> bool {
+    matches!(ty(n), "paragraph" | "heading" | "codeBlock")
+}
+
+fn part_len(n: &Value) -> usize {
+    match ty(n) {
+        "text" => n["text"].as_str().map_or(0, str::len),
+        "mathInline" => crate::attr(n, "latex").len().max(1),
+        "image" => crate::attr(n, "alt").len().max(1),
+        _ => 1,
+    }
+}
+
+fn inline_len(n: &Value) -> usize {
+    children(n).iter().map(part_len).sum()
+}
+
+fn slice(n: &Value, range: Range<usize>) -> Vec<Value> {
+    let mut cursor = 0;
+    let mut parts = Vec::new();
+    for c in children(n) {
+        let length = part_len(c);
+        let start = range.start.saturating_sub(cursor).min(length);
+        let end = range.end.saturating_sub(cursor).min(length);
+        cursor += length;
+        if start == end {
+            continue;
+        }
+        let mut piece = c.clone();
+        if ty(c) == "text" {
+            piece["text"] = c["text"].as_str().unwrap()[start..end].into();
+        }
+        parts.push(piece);
+    }
+    parts
+}
+
+fn copy_text(
+    node: &Value,
+    path: &mut Vec<usize>,
+    begin: Option<&Point>,
+    end: Option<&Point>,
+    out: &mut Vec<String>,
+) {
+    if ty(node) == "annotationStore"
+        || begin.is_some_and(|p| path.as_slice() < p.path.as_slice() && !p.path.starts_with(path))
+        || end.is_some_and(|p| path.as_slice() > p.path.as_slice())
+    {
+        return;
+    }
+    if text_block(node) {
+        let range = begin.filter(|p| p.path == *path).map_or(0, |p| p.offset)
+            ..end
+                .filter(|p| p.path == *path)
+                .map_or_else(|| inline_len(node), |p| p.offset);
+        let mut content = String::new();
+        for n in slice(node, range) {
+            visible(&n, &mut content);
+        }
+        out.push(content);
+    } else if children(node).is_empty() {
+        let mut content = String::new();
+        visible(node, &mut content);
+        if !content.is_empty() {
+            out.push(content);
+        }
+    } else {
+        for (index, child) in children(node).iter().enumerate() {
+            path.push(index);
+            copy_text(child, path, begin, end, out);
+            path.pop();
+        }
+    }
+}
+
+fn edit_scoped(
+    node: &mut Value,
+    path: &mut Vec<usize>,
+    begin: &Point,
+    end: &Point,
+    inserted: &mut Vec<Value>,
+) {
+    if text_block(node) && begin.path <= *path && *path <= end.path {
+        let mut result = Vec::new();
+        if begin.path == *path {
+            result = slice(node, 0..begin.offset);
+            result.append(inserted);
+        }
+        if end.path == *path {
+            result.extend(slice(node, end.offset..inline_len(node)));
+        }
+        set_children(node, result);
+    } else if let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) {
+        for (index, child) in content.iter_mut().enumerate() {
+            path.push(index);
+            edit_scoped(child, path, begin, end, inserted);
+            path.pop();
+        }
+    }
+}
+
+struct Paste {
+    nodes: Vec<Value>,
+    index: usize,
+    offset: usize,
+}
+
+fn join_edges(
+    left: &Value,
+    right: &Value,
+    mut prefix: Vec<Value>,
+    suffix: Vec<Value>,
+    nodes: &[Value],
+) -> Paste {
+    if nodes.is_empty() || (nodes.len() == 1 && ty(&nodes[0]) == "paragraph") {
+        let mut block = if prefix.is_empty()
+            && suffix.is_empty()
+            && ty(left) == "paragraph"
+            && left.get("attrs").is_none()
+        {
+            nodes.first().cloned().unwrap_or_else(|| left.clone())
+        } else {
+            left.clone()
+        };
+        if let Some(inserted) = nodes.first() {
+            prefix.extend_from_slice(children(inserted));
+        }
+        let offset = prefix.iter().map(part_len).sum();
+        prefix.extend(suffix);
+        set_children(&mut block, prefix);
+        return Paste {
+            nodes: vec![block],
+            index: 0,
+            offset,
+        };
+    }
+    let mut output = nodes.to_vec();
+    if !prefix.is_empty() {
+        let mut edge = left.clone();
+        if ty(&output[0]) == "paragraph" && ty(left) != "codeBlock" {
+            prefix.extend_from_slice(children(&output[0]));
+            set_children(&mut edge, prefix);
+            output[0] = edge;
+        } else {
+            set_children(&mut edge, prefix);
+            output.insert(0, edge);
+        }
+    }
+    let last = output.last_mut().unwrap();
+    let offset = if text_block(last) && (suffix.is_empty() || ty(last) == "paragraph") {
+        let offset = inline_len(last);
+        if !suffix.is_empty() {
+            let mut content = children(last).to_vec();
+            content.extend(suffix);
+            set_children(last, content);
+        }
+        offset
+    } else {
+        let mut trailing = if suffix.is_empty() {
+            markdown::node("paragraph", vec![])
+        } else {
+            right.clone()
+        };
+        set_children(&mut trailing, suffix);
+        output.push(trailing);
+        0
+    };
+    Paste {
+        index: output.len() - 1,
+        nodes: output,
+        offset,
+    }
+}
+
+/// Serialize against the surrounding document. Adjacent authored list blocks,
+/// for example, can otherwise merge when joined with blank lines.
+pub(crate) struct ProjectedEdit {
+    source: String,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) indices: Vec<usize>,
+}
+
+impl ProjectedEdit {
+    pub(crate) fn commit(self, document: &mut Document) -> Result<(), EditError> {
+        document.set_source(&self.source)?;
+        let _ = document.view.set(self.blocks);
+        Ok(())
+    }
+}
+
+pub(crate) fn project_change(
+    document: &Document,
+    range: Range<usize>,
+    nodes: &[Value],
+) -> Result<ProjectedEdit, EditError> {
+    let source = document.source();
+    let (before, after) = (&source[..range.start], &source[range.end..]);
+    let eol = if source
+        .find('\n')
+        .is_some_and(|i| source[..i].ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut projections: Vec<_> = nodes.iter().map(markdown::project).collect();
+    let retained_annotations: Vec<_> = document
+        .block_slice()
+        .iter()
+        .filter_map(|b| {
+            b.node
+                .as_ref()
+                .filter(|n| ty(n) == "annotationStore")
+                .map(|n| (b, n))
+        })
+        .flat_map(|(block, node)| {
+            block
+                .annotation_ranges
+                .iter()
+                .filter_map(|(index, authored)| {
+                    (range.start <= authored.start && authored.end <= range.end)
+                        .then(|| children(node)[*index].clone())
+                })
+        })
+        .collect();
+    let definitions = (!retained_annotations.is_empty())
+        .then(|| markdown::project(&markdown::node("annotationStore", retained_annotations)));
+    for _ in 0..3 {
+        let mut candidate = before.to_owned();
+        let mut starts = Vec::with_capacity(nodes.len());
+        if !before.is_empty() && !before.ends_with('\n') && range.is_empty() {
+            candidate.push_str(eol);
+        }
+        for (index, block) in projections.iter().enumerate() {
+            if index > 0 {
+                candidate.push_str(eol);
+                candidate.push_str(eol);
+            }
+            starts.push(candidate.len());
+            push_source(&mut candidate, block, eol);
+        }
+        if let Some(definitions) = &definitions {
+            candidate.push_str(eol);
+            candidate.push_str(eol);
+            push_source(&mut candidate, definitions, eol);
+        }
+        candidate.push_str(after);
+        let blocks = markdown::parse(&candidate);
+        let indices: Vec<_> = starts
+            .iter()
+            .zip(nodes)
+            .map(|(&start, expected)| {
+                let first = blocks.partition_point(|b| b.range.start < start);
+                blocks[first..]
+                    .iter()
+                    .take_while(|b| b.range.start == start)
+                    .position(|b| {
+                        b.node
+                            .as_ref()
+                            .is_some_and(|n| native::equivalent(n, expected))
+                    })
+                    .map(|index| first + index)
+            })
+            .collect();
+        if indices.iter().all(Option::is_some) {
+            return Ok(ProjectedEdit {
+                source: candidate,
+                blocks,
+                indices: indices.into_iter().flatten().collect(),
+            });
+        }
+        for (index, matched) in indices.iter().enumerate() {
+            if matched.is_none() {
+                projections[index] = markdown::reserve(&nodes[index]);
+            }
+        }
+    }
+    Err(selection_error())
+}
+
+fn push_source(candidate: &mut String, block: &str, eol: &str) {
+    if eol == "\n" {
+        candidate.push_str(block);
+    } else {
+        candidate.push_str(&block.replace('\n', eol));
+    }
+}

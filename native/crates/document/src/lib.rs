@@ -7,6 +7,9 @@ mod positions;
 pub use positions::SemanticAnchor;
 mod markdown;
 mod native;
+mod rich_edit;
+mod table;
+pub use table::TableEdit;
 
 use serde_json::Value;
 use std::{cell::OnceCell, fmt, ops::Range};
@@ -42,6 +45,14 @@ pub struct Block {
     /// Public NB-style tree, including marks, children and resource attributes.
     pub node: Option<Value>,
     pub(crate) spans: Vec<positions::Span>,
+    pub(crate) annotation_ranges: Vec<(usize, Range<usize>)>,
+    pub(crate) extension_end: Option<usize>,
+}
+
+impl Block {
+    fn edit_range(&self) -> Range<usize> {
+        self.range.start..self.extension_end.unwrap_or(self.range.end)
+    }
 }
 
 /// Position within a displayed block in the same revision. Includes authored
@@ -243,6 +254,26 @@ impl Document {
     pub fn is_dirty(&self) -> bool {
         self.saved != self.revision
     }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Transfer one completed model edit to an editor that owns its own history.
+    pub fn take_latest_edit(&mut self, previous_revision: u64) -> Option<(Range<usize>, String)> {
+        let patch = self.undo.last()?;
+        if patch.before != previous_revision || self.revision != patch.after {
+            return None;
+        }
+        let patch = self.undo.pop().unwrap();
+        self.undo.clear();
+        self.redo.clear();
+        Some((
+            patch.start..patch.start + patch.removed.len(),
+            patch.inserted,
+        ))
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = self.revision;
     }
@@ -283,6 +314,25 @@ fn ty(n: &Value) -> &str {
 }
 fn children(n: &Value) -> &[Value] {
     n["content"].as_array().map_or(&[], Vec::as_slice)
+}
+fn node_at<'a>(mut n: &'a Value, path: &[usize]) -> Option<&'a Value> {
+    for &index in path {
+        n = children(n).get(index)?;
+    }
+    Some(n)
+}
+fn node_at_mut<'a>(mut n: &'a mut Value, path: &[usize]) -> Option<&'a mut Value> {
+    for &index in path {
+        n = n.get_mut("content")?.as_array_mut()?.get_mut(index)?;
+    }
+    Some(n)
+}
+fn set_children(n: &mut Value, content: Vec<Value>) {
+    if content.is_empty() {
+        n.as_object_mut().unwrap().remove("content");
+    } else {
+        n["content"] = Value::Array(content);
+    }
 }
 fn attr<'a>(n: &'a Value, key: &str) -> &'a str {
     n["attrs"][key].as_str().unwrap_or("")
@@ -333,5 +383,7 @@ fn display(range: Range<usize>, n: Value) -> Block {
         text,
         node: Some(n),
         spans: Vec::new(),
+        annotation_ranges: Vec::new(),
+        extension_end: None,
     }
 }
