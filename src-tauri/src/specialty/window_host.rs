@@ -24,23 +24,6 @@ use windows::{
 
 const BOARD_PRESENTATION: PCWSTR = w!("NoteBoard.Specialty.BoardPresentation");
 const BOARD_SWITCH_TAB: PCWSTR = w!("NoteBoard.Specialty.BoardSwitchTab");
-const UPDATE_CLOSE_READY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReady");
-const UPDATE_CLOSE_REQUEST: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseRequest");
-const UPDATE_CLOSE_REPLY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReply");
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum UpdateClosePhase {
-    Prepare,
-    Abort,
-    Commit,
-}
-
-#[derive(Clone, Copy, serde::Serialize)]
-pub(super) struct UpdateCloseCommand {
-    pub(super) token: u32,
-    pub(super) phase: UpdateClosePhase,
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Host {
@@ -75,36 +58,6 @@ impl Host {
 
     pub(super) fn cancel_close(self) -> Result<(), String> {
         self.signal(w!("NoteBoard.Specialty.CloseCancelled"), Some(1))
-    }
-
-    pub(super) fn update_close_ready(self) -> Result<(), String> {
-        self.signal(UPDATE_CLOSE_READY, Some(1))
-    }
-
-    pub(super) fn update_close_command(self) -> Result<Option<UpdateCloseCommand>, String> {
-        self.client_size()?;
-        let request = unsafe { GetPropW(HWND(self.hwnd as *mut _), UPDATE_CLOSE_REQUEST) }.0 as usize;
-        let phase = match request & 3 {
-            1 => UpdateClosePhase::Prepare,
-            2 => UpdateClosePhase::Abort,
-            3 => UpdateClosePhase::Commit,
-            _ => return Ok(None),
-        };
-        let token = (request >> 2) as u32;
-        Ok(Some(UpdateCloseCommand { token, phase }))
-    }
-
-    pub(super) fn update_close_reply(self, token: u32, approved: bool) -> Result<(), String> {
-        let Some(command) = self.update_close_command()?.filter(|command| command.token == token) else {
-            return Ok(());
-        };
-        let reply = match command.phase {
-            UpdateClosePhase::Prepare if approved => 1,
-            UpdateClosePhase::Prepare => 2,
-            UpdateClosePhase::Abort if !approved => 3,
-            _ => return Ok(()),
-        };
-        self.signal(UPDATE_CLOSE_REPLY, Some(((token as usize) << 2) | reply))
     }
 
     pub(super) fn set_board_presentation(self, request: Option<NonZeroU32>) -> Result<(), String> {
