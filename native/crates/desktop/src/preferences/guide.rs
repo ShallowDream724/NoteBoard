@@ -9,7 +9,6 @@ const GUIDE: &str = include_str!("../../../../../skills/noteboard-authoring/SKIL
 #[derive(Default)]
 pub(super) struct Guide {
     editor: Option<SourceEditor>,
-    choosing: bool,
     writing: Option<mpsc::Receiver<std::io::Result<()>>>,
     message: Option<(String, bool)>,
 }
@@ -21,17 +20,12 @@ impl Guide {
     }
 
     pub(super) fn is_open(&self, ui: &Ui<'_>) -> bool {
-        ui.is_dialog_open(DIALOG) || self.choosing
+        ui.is_dialog_open(DIALOG)
     }
 
     pub(super) fn frame(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
-        if self.choosing
-            && let Some(paths) = ui.file_dialog_result(SAVE)
-        {
-            self.choosing = false;
-            if let Some(path) = paths.first() {
-                self.save(path.clone(), ui);
-            }
+        if let Some(path) = ui.file_dialog_result(SAVE).and_then(|paths| paths.first()) {
+            self.save(path.clone(), ui);
         }
         if let Some(writing) = &self.writing {
             match writing.try_recv() {
@@ -83,7 +77,7 @@ impl Guide {
 
     pub(super) fn content(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
         ui.text("把这份 Skill 交给 AI，让它用 Markdown 和 NoteBoard 声明式语法生成可编辑内容。");
-        let busy = self.writing.is_some() || self.choosing;
+        let busy = self.writing.is_some();
         ui.row().items_center().gap(8.).children(|ui| {
             if ui
                 .button("复制完整 Skill")
@@ -101,7 +95,6 @@ impl Guide {
                 .disabled(busy)
                 .clicked()
             {
-                self.choosing = true;
                 self.message = None;
                 ui.show_file_dialog(
                     SAVE,
