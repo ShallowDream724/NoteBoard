@@ -295,6 +295,7 @@ impl Desktop {
             return;
         };
         let Some(note) = &loaded.note else { return };
+        let history = [self.can_replay_history(false), self.can_replay_history(true)];
         let action = ui
             .container(
                 Style::row()

@@ -387,6 +387,23 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn can_replay_history(&self, redo: bool) -> bool {
+        let editor = self.active_tab().filter(|tab| !tab.parked).and_then(|tab| {
+            let loaded = tab.ready()?;
+            loaded
+                .block
+                .as_ref()
+                .map_or(&loaded.source, |block| &block.source)
+                .history_order(redo)
+        });
+        let file = self
+            .tree
+            .root
+            .as_ref()
+            .and_then(|root| self.files.history.latest(root, redo));
+        !self.files.busy && (editor.is_some() || file.is_some())
+    }
+
     pub fn history(&mut self, redo: bool, ui: &Ui<'_>) {
         if self.files.busy {
             return;
@@ -442,15 +459,6 @@ impl Desktop {
         let batch = self
             .files
             .history
-    pub(crate) fn can_replay_history(&self, redo: bool) -> bool {
-        let editor = self.active_tab().filter(|tab| !tab.parked).and_then(|tab| {
-            let loaded = tab.ready()?;
-            loaded.block.as_ref().map_or(&loaded.source, |block| &block.source).history_order(redo)
-        });
-        let file = self.tree.root.as_ref().and_then(|root| self.files.history.latest(root, redo));
-        !self.files.busy && (editor.is_some() || file.is_some())
-    }
-
             .take(&root, redo)
             .expect("checked latest file history");
         self.files.busy = true;

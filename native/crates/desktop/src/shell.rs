@@ -1104,17 +1104,6 @@ impl Desktop {
                     ui.container(Style::row().items_center().w_fill().gap(8))
                         .children(|ui| {
                             if ui
-                    ui.row().w_fill().flex_wrap().gap(7).children(|ui| {
-                        for (kind, label) in [
-                            (FileKind::NoteBoard, "新建 NoteBoard 文档"),
-                            (FileKind::Markdown, "新建 Markdown 笔记"),
-                            (FileKind::Source, "新建文本文档"),
-                        ] {
-                            if ui.button(label).icon(IconName::Plus).outline().small().clicked() {
-                                command = Some(Command::New(kind));
-                            }
-                        }
-                    });
                                 .button("打开文件")
                                 .icon(IconName::FolderOpen)
                                 .primary()
@@ -1131,6 +1120,17 @@ impl Desktop {
                                 command = Some(Command::OpenFolder);
                             }
                         });
+                    ui.row().w_fill().flex_wrap().gap(7).children(|ui| {
+                        for (kind, label) in [
+                            (FileKind::NoteBoard, "新建 NoteBoard 文档"),
+                            (FileKind::Markdown, "新建 Markdown 笔记"),
+                            (FileKind::Source, "新建文本文档"),
+                        ] {
+                            if ui.button(label).icon(IconName::Plus).outline().small().clicked() {
+                                command = Some(Command::New(kind));
+                            }
+                        }
+                    });
                     sample = ui
                         .button("浏览功能示例")
                         .icon(IconName::FileText)
