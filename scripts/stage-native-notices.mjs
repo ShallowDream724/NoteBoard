@@ -1,7 +1,7 @@
 // Keep the upstream notices with the exact packages Cargo resolved for this executable.
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 async function packageNotices(pkg) {
   const root = dirname(pkg.manifest_path);
@@ -39,7 +39,12 @@ export async function stageNativeNotices(root, runtime) {
       if (dep.dep_kinds.some(k => k.kind === null)) linked.add(dep.pkg);
     }
   }
-  const packages = graph.packages.filter(p => p.source && linked.has(p.id)).sort((a, b) => a.id.localeCompare(b.id, 'en'));
+  const vendor = join(root, 'native', 'vendor');
+  const packages = graph.packages.filter(pkg => {
+    if (!linked.has(pkg.id)) return false;
+    const fromVendor = relative(vendor, pkg.manifest_path);
+    return pkg.source || (!isAbsolute(fromVendor) && !fromVendor.startsWith('..' + sep));
+  }).sort((a, b) => a.id.localeCompare(b.id, 'en'));
   const parts = [];
   for (const pkg of packages) parts.push(await packageNotices(pkg));
   const dir = join(runtime, 'licenses');

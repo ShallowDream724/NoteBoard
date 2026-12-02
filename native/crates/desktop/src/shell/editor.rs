@@ -36,25 +36,23 @@ impl Desktop {
             let kind = self.tab(id).map(|tab| tab.format.kind);
             if self.tab(id).is_some_and(|tab| tab.parked) {
                 self.search.focused = false;
-                let can_redo = self.tab(id).and_then(|tab| tab.path.as_deref())
+                let can_redo = self
+                    .tab(id)
+                    .and_then(|tab| tab.path.as_deref())
                     .is_some_and(|path| self.can_restore_import(path));
-                ui.container(
-                    Style::column()
-                        .size(width, height)
-                        .center()
-                        .gap(8),
-                )
-                .children(|ui| {
-                    ui.heading("已撤销粘贴");
-                    if can_redo {
-                        ui.text("重做粘贴可恢复此文件。").muted();
-                    }
-                });
+                ui.container(Style::column().size(width, height).center().gap(8))
+                    .children(|ui| {
+                        ui.heading("已撤销粘贴");
+                        if can_redo {
+                            ui.text("重做粘贴可恢复此文件。").muted();
+                        }
+                    });
                 return None;
             }
             let ready = self.tab(id).is_some_and(|tab| tab.ready().is_some());
             let rich_presentation = crate::rich::Presentation::new(self.preferences.values());
             let saving = self.files.busy || self.saving.contains(&id);
+            let height = (height - self.external_banner(ui, id)).max(1.0);
             let tool_height = if ready && self.tab(id).is_some_and(|tab| tab.view == View::Note) {
                 TOOLS
             } else {
@@ -83,9 +81,13 @@ impl Desktop {
             let mut rich_link = None;
             let mut encoding = None;
             let mut retry = false;
+            let mut open_large = false;
+            let mut cancel_large = false;
             let mut external = None;
             #[cfg(windows)]
             let mut edit_image = false;
+            #[cfg(windows)]
+            let mut edit_document_image = None;
             #[cfg(windows)]
             if kind == Some(FileKind::Specialty) {
                 if let Some(error) = self.specialties.errors.get(&id) {
@@ -141,7 +143,7 @@ impl Desktop {
                     return;
                 }
                 let view = tab.view;
-                let path = tab.path.clone();
+                let path = tab.resource_path().map(ToOwned::to_owned);
                 let title = tab.title.clone();
                 let delimited = tab.delimited.as_mut();
                 match &mut tab.content {
@@ -153,6 +155,18 @@ impl Desktop {
                             .children(|ui| {
                                 ui.spinner().size(17);
                                 ui.text("正在打开文件…").muted();
+                            });
+                    }
+                    TabContent::LargeFile { size, .. } => {
+                        ui.container(Style::column().size(width, height).center().gap(12))
+                            .children(|ui| {
+                                ui.heading("打开大文件");
+                                ui.text(format_args!("{title} · {:.1} MB", *size as f64 / (1024. * 1024.)))
+                                    .w((width - 48.).clamp(1., 460.)).truncate();
+                                ui.row().gap(8.).children(|ui| {
+                                    cancel_large = ui.button("取消").ghost().clicked();
+                                    open_large = ui.button("继续打开").primary().clicked();
+                                });
                             });
                     }
                     TabContent::Failed(error) => {
@@ -256,6 +270,14 @@ impl Desktop {
                                     }
                                 }
                                 View::Note => {
+                                    if loaded.awaiting_markdown() {
+                                        ui.container(Style::row().size(width, height).center().gap(10))
+                                            .children(|ui| {
+                                                ui.spinner().size(17);
+                                                ui.text("正在排版文档…").muted();
+                                            });
+                                        return;
+                                    }
                                     let panel = if loaded.block.is_some() {
                                         block_panel(ui, loaded, width, height, palette)
                                     } else {
@@ -273,8 +295,8 @@ impl Desktop {
                                         selection.start
                                     };
                                     if let Some(note) = &mut loaded.note {
-                                        note.view.set_shortcuts(&bindings);
                                         note.view.configure(rich_presentation);
+                                        note.view.set_shortcuts(&bindings);
                                     }
                                     if focus
                                         && loaded.block.is_none()
@@ -297,6 +319,10 @@ impl Desktop {
                                         match action {
                                             crate::rich::RichAction::FollowLink(href) => {
                                                 rich_link = Some(href);
+                                            }
+                                            #[cfg(windows)]
+                                            crate::rich::RichAction::EditImage(target) => {
+                                                edit_document_image = Some(target);
                                             }
                                             action => {
                                                 if let Err(error) = handle_rich_action(loaded, action) {
@@ -334,9 +360,18 @@ impl Desktop {
             if retry || encoding.is_some() {
                 self.load_tab(id, encoding, ui);
             }
+            if open_large {
+                self.approve_large_file(id, ui);
+            } else if cancel_large {
+                self.request_close(crate::app::CloseTarget::Tab(id), ui);
+            }
             #[cfg(windows)]
             if edit_image {
                 self.edit_image(id, ui);
+            }
+            #[cfg(windows)]
+            if let Some(target) = edit_document_image {
+                self.edit_document_image(id, target, ui);
             }
             embedded
         })

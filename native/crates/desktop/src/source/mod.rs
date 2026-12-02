@@ -21,8 +21,8 @@ use cpui::{Color, CursorIcon, Font, Ime, Key, Painter, Rect, Shortcut, Ui, acces
 
 use crate::palette::Palette;
 
-pub(crate) use self::authoring::supports as supports_shortcut;
 use self::buffer::{Buffer, Edit};
+pub(crate) use self::authoring::supports as supports_shortcut;
 use self::completion::Suggestions;
 pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
@@ -103,12 +103,12 @@ pub(crate) struct SourceEditor {
     comparison: Option<(Vec<Range<usize>>, cpui::Color)>,
     comparison_focused: bool,
     buffer: Buffer,
-    read_only: bool,
     bindings: crate::preferences::Bindings,
     code_shortcuts: bool,
     markdown_shortcuts: bool,
     presentation: Presentation,
     custom_indentation: bool,
+    read_only: bool,
     lines: Lines,
     syntax: Syntax,
     language: String,
@@ -140,12 +140,12 @@ impl SourceEditor {
             comparison_focused: false,
             display: Display::new(buffer.line_count()),
             buffer,
-            read_only: false,
             bindings: crate::preferences::Bindings::default(),
             code_shortcuts: true,
             markdown_shortcuts: false,
             presentation: Presentation::default(),
             custom_indentation: false,
+            read_only: false,
             lines: Lines::default(),
             syntax: Syntax::new(),
             language: "markdown".into(),
