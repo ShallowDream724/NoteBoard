@@ -61,8 +61,8 @@ fn windows_pdf_reads_a_file_and_renders_only_the_requested_page() {
     std::fs::write(&path, &bytes).unwrap();
     let pdf = noteboard_preview::pdf::PdfFile::open(&path).unwrap();
     assert_eq!(pdf.len().unwrap(), 2);
-    let (w, h) = pdf.page_size(1).unwrap();
-    assert!((w / h - 2.0).abs() < 0.01);
+    let size = pdf.page_size(1).unwrap();
+    assert!((size.width / size.height - 2.0).abs() < 0.01);
     let out = pdf.render(1, 160).unwrap();
     assert_eq!((out.width, out.height), (160, 80));
     let px = 4 * (40 * 160 + 80);
