@@ -17,6 +17,7 @@ struct Harness {
 enum Action {
     Approve,
     GoTo(usize),
+    Save,
 }
 
 struct Frame {
@@ -29,6 +30,7 @@ impl App for Frame {
         match self.action.take() {
             Some(Action::Approve) => self.app.approve_large_file(self.app.active.unwrap(), ui),
             Some(Action::GoTo(line)) => self.app.go_to_line(line),
+            Some(Action::Save) => assert!(self.app.save(self.app.active.unwrap(), None, ui)),
             None => {}
         }
         self.app.ui(ui);
@@ -58,7 +60,9 @@ impl Harness {
         while !expect(&self.project.app) {
             assert!(
                 Instant::now() < deadline,
-                "desktop text operation did not complete"
+                "desktop text operation did not complete, status {:?}, saving {:?}",
+                self.project.app.status,
+                self.project.app.saving,
             );
             self.frame();
             thread::sleep(Duration::from_millis(3));
@@ -75,6 +79,68 @@ impl Harness {
         self.frame();
         self.wait(|app| !app.active_tab().unwrap().dirty());
     }
+
+    fn wait_for_label(&mut self, label: &str) -> (f32, f32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.frame();
+            let accessibility = self.context.accessibility();
+            if let Some(bounds) = accessibility
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+            {
+                return (
+                    ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                    ((bounds.y0 + bounds.y1) * 0.5) as f32,
+                );
+            }
+            assert!(Instant::now() < deadline, "missing footer item {label}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn click_label(&mut self, label: &str) {
+        self.context.input.pointer = Some(self.wait_for_label(label));
+        self.context.input.pressed = true;
+        self.context.input.down = true;
+        self.frame();
+        self.context.input.down = false;
+        self.context.input.released = true;
+        self.frame();
+        self.frame();
+    }
+}
+
+#[test]
+fn visual_note_footer_counts_prose_and_applies_the_line_ending_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("样本.md");
+    fs::write(
+        &path,
+        "# Hi **中**\r\n\r\nSee [now](https://example.invalid).\r\n",
+    )
+    .unwrap();
+    let mut harness = Harness::new(path.clone(), None);
+    harness.ready();
+    assert_eq!(harness.project.app.active_tab().unwrap().view, View::Note);
+    harness.wait_for_label("10 字符 · 4 字词");
+    harness.wait_for_label("已保存");
+    harness.click_label("UTF-8");
+    harness.wait_for_label("通过编码重新打开…");
+    harness.context.input.keys.push(Key::Escape);
+    harness.frame();
+    harness.click_label("CRLF");
+    harness.click_label("LF");
+    harness.wait_for_label("未保存");
+    harness.project.action = Some(Action::Save);
+    harness.wait(|app| !app.active_tab().unwrap().dirty());
+    harness.wait_for_label("已保存");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "# Hi **中**\n\nSee [now](https://example.invalid).\n"
+    );
 }
 
 #[test]
@@ -123,7 +189,8 @@ fn opens_minified_javascript_and_can_edit_at_the_end() {
     harness.context.input.command = true;
     harness.frame();
     let caret = harness
-        .project.app
+        .project
+        .app
         .active_tab()
         .unwrap()
         .ready()
@@ -176,7 +243,8 @@ fn large_markdown_approval_only_applies_to_the_observed_size() {
     );
     assert!(
         harness
-            .project.app
+            .project
+            .app
             .active_tab()
             .unwrap()
             .ready()
