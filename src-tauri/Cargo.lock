@@ -2566,6 +2566,8 @@ dependencies = [
  "font-kit",
  "log",
  "lopdf",
+ "noteboard-settings",
+ "noteboard-update",
  "noteboard-workspace",
  "png 0.18.1",
  "reqwest 0.12.28",
@@ -2593,6 +2595,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "noteboard-settings"
+version = "0.1.0"
+dependencies = [
+ "noteboard-workspace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noteboard-update"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "noteboard-workspace"
 version = "0.1.0"
 dependencies = [
@@ -2601,6 +2625,7 @@ dependencies = [
  "encoding_rs",
  "same-file",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "trash",

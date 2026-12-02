@@ -4,21 +4,19 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::{io::AsyncWriteExt, sync::watch};
 use url::Url;
 
-use super::commands::{build_release_http_client, GITHUB_REPO_URL};
+use super::release::{GITHUB_REPO_URL, build_release_http_client};
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-const PROGRESS_EVENT: &str = "noteboard-update-download-progress";
 const UPDATE_DIRECTORY: &str = "update-installer";
 const INSTALLER_FILENAME: &str = "noteboard-update.exe";
 const PARTIAL_FILENAME: &str = "noteboard-update.part";
@@ -112,30 +110,45 @@ impl Installer {
         Ok((count == self.size && format!("{:x}", hash.finalize()) == self.sha256).then_some(file))
     }
 
-    fn emit_progress(&self, app: &AppHandle, downloaded_bytes: u64, complete: bool) {
-        #[derive(Clone, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Progress<'a> {
-            version: &'a str,
-            downloaded_bytes: u64,
-            total_bytes: u64,
-            percent: u32,
-        }
-
+    fn emit_progress(&self, target: &DownloadTarget, downloaded_bytes: u64, complete: bool) {
         let percent = if complete {
             100
         } else {
             ((u128::from(downloaded_bytes) * 100 / u128::from(self.size)) as u32).min(99)
         };
-        let _ = app.emit(
-            PROGRESS_EVENT,
-            Progress {
-                version: &self.version,
-                downloaded_bytes,
-                total_bytes: self.size,
-                percent,
-            },
-        );
+        (target.progress)(DownloadProgress {
+            version: self.version.clone(),
+            downloaded_bytes,
+            total_bytes: self.size,
+            percent,
+        });
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub version: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u32,
+}
+
+#[derive(Clone)]
+pub struct DownloadTarget {
+    directory: PathBuf,
+    progress: Arc<dyn Fn(DownloadProgress) + Send + Sync>,
+}
+
+impl DownloadTarget {
+    pub fn new(
+        directory: PathBuf,
+        progress: impl Fn(DownloadProgress) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            directory,
+            progress: Arc::new(progress),
+        }
     }
 }
 
@@ -178,7 +191,7 @@ pub(super) fn offer(installer: Option<Installer>) {
     }
 }
 
-pub(super) async fn prepare(app: AppHandle, version: &str) -> PreparationResult {
+pub async fn prepare(app: DownloadTarget, version: &str) -> PreparationResult {
     loop {
         let (mut result, same_installer) = {
             let mut state = update_state();
@@ -205,7 +218,7 @@ pub(super) async fn prepare(app: AppHandle, version: &str) -> PreparationResult 
                     result: receiver.clone(),
                 });
                 // The shared work survives the initiating window closing.
-                tauri::async_runtime::spawn(prepare_installer(app.clone(), installer, sender));
+                tokio::task::spawn(prepare_installer(app.clone(), installer, sender));
                 (receiver, true)
             }
         };
@@ -220,7 +233,7 @@ pub(super) async fn prepare(app: AppHandle, version: &str) -> PreparationResult 
     }
 }
 
-pub(super) fn prepared_version() -> Option<String> {
+pub fn prepared_version() -> Option<String> {
     update_state()
         .prepared
         .as_ref()
@@ -256,7 +269,7 @@ pub(super) fn prepared_installer(version: &str) -> Result<VerifiedInstaller, Str
 }
 
 async fn prepare_installer(
-    app: AppHandle,
+    app: DownloadTarget,
     installer: Installer,
     sender: watch::Sender<Option<PreparationResult>>,
 ) {
@@ -314,11 +327,8 @@ impl StagedInstaller {
     }
 }
 
-async fn stage(app: &AppHandle, installer: &Installer) -> Result<StagedInstaller, String> {
-    let app_directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| error.to_string())?;
+async fn stage(app: &DownloadTarget, installer: &Installer) -> Result<StagedInstaller, String> {
+    let app_directory = app.directory.clone();
     let directory = app_directory.join(UPDATE_DIRECTORY);
     let destination = directory.join(INSTALLER_FILENAME);
     let partial = directory.join(PARTIAL_FILENAME);
@@ -326,7 +336,7 @@ async fn stage(app: &AppHandle, installer: &Installer) -> Result<StagedInstaller
         let installer = installer.clone();
         let destination = destination.clone();
         let partial = partial.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             fs::create_dir_all(&app_directory).map_err(|error| error.to_string())?;
             check_directory(&app_directory)?;
             match fs::create_dir(&directory) {
@@ -396,7 +406,7 @@ impl DownloadError {
 }
 
 async fn download(
-    app: &AppHandle,
+    app: &DownloadTarget,
     installer: &Installer,
     path: &Path,
     use_system_proxy: bool,

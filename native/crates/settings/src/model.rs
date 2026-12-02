@@ -11,7 +11,7 @@ use super::pdf_preferences::{self, PdfPagePreferences};
 // Client revisions never allocate revisions and cannot replace this snapshot.
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 
-pub(crate) fn app_data_dir() -> PathBuf {
+pub fn app_data_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());
@@ -444,7 +444,8 @@ fn recommended_fonts_patch(current: &TypographySettings, expected: Option<&Typog
 /// choice made while installation was running always wins over that installation.
 pub fn apply_recommended_fonts(expected: Option<&TypographySettings>) -> Result<Settings, String> {
     let mut state = SETTINGS.lock().unwrap();
-    let current = state.get_or_insert_with(read_from_disk);
+    let _transaction = lock_settings()?;
+    let current = state.insert(read_from_disk());
     let typography = recommended_fonts_patch(&current.typography, expected);
     if typography.as_object().is_some_and(|fields| fields.is_empty()) { return Ok(current.clone()); }
     commit_patch(current, &serde_json::json!({ "typography": typography }), persist)
@@ -463,10 +464,27 @@ fn persist(settings: &Settings) -> Result<(), String> {
     let path = settings_path();
 
     // 原子写
-    crate::fsio::write::atomic_write(&path, json.as_bytes())
+    noteboard_workspace::write_state(&path, json.as_bytes())
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+// The native and specialty hosts may edit settings at the same time. A lock
+// on the stable sibling file covers reading the latest revision and replacing
+// settings.json, whose identity changes at each atomic write.
+fn lock_settings() -> Result<std::fs::File, String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("settings.lock"))
+        .map_err(|error| error.to_string())?;
+    file.lock().map_err(|error| error.to_string())?;
+    Ok(file)
 }
 
 fn next_revision(current: &Settings) -> Result<u64, String> {
@@ -509,7 +527,7 @@ fn patched(current: &Settings, patch: &serde_json::Value) -> Result<Settings, St
     let mut updated: Settings = serde_json::from_value(value).map_err(|e| format!("设置值无效: {e}"))?;
     updated.image_editor.validate()?;
     updated.export.pdf.validate()?;
-    crate::shortcut_probe::validate_overrides(&updated.shortcuts.overrides)?;
+    crate::shortcuts::validate_overrides(&updated.shortcuts.overrides)?;
     updated.revision = next_revision(current)?;
     Ok(updated)
 }
@@ -523,17 +541,19 @@ fn commit_patch(current: &mut Settings, patch: &serde_json::Value, write: impl F
 
 pub fn patch(patch: serde_json::Value) -> Result<Settings, String> {
     let mut state = SETTINGS.lock().unwrap();
-    commit_patch(state.get_or_insert_with(read_from_disk), &patch, persist)
+    let _transaction = lock_settings()?;
+    commit_patch(state.insert(read_from_disk()), &patch, persist)
 }
 
 /// Legacy whole-document callers must match the authoritative revision. New
 /// clients use patch() so unrelated edits from another window are retained.
 pub fn save(settings: &mut Settings) -> Result<u64, String> {
-    crate::shortcut_probe::validate_overrides(&settings.shortcuts.overrides)?;
+    crate::shortcuts::validate_overrides(&settings.shortcuts.overrides)?;
     settings.image_editor.validate()?;
     settings.export.pdf.validate()?;
     let mut state = SETTINGS.lock().unwrap();
-    let current = state.get_or_insert_with(read_from_disk);
+    let _transaction = lock_settings()?;
+    let current = state.insert(read_from_disk());
     if settings.revision != current.revision { return Err("设置已在其他窗口更新，请重新载入后保存".into()); }
     let mut updated = settings.clone(); updated.revision = next_revision(current)?;
     persist(&updated)?;

@@ -27,6 +27,8 @@ semver = "1"
 encoding_rs = "0.8"
 chardetng = "0.1"
 noteboard-workspace = { path = "../native/crates/workspace" }
+noteboard-settings = { path = "../native/crates/settings" }
+noteboard-update = { path = "../native/crates/update" }
 trash = "5"
 tempfile = "3"
 lopdf = { version = "0.45", default-features = false }
