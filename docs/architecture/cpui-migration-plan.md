@@ -26,7 +26,7 @@
 
 原生 Windows 入口在 `native/crates/desktop`。仓库根目录执行 `npm run build:native -- --debug` 生成可联测的原生主程序、网页专用程序及 PDFium。`npm run build:native -- --bundle` 生成 NSIS 安装包。安装包保留 `noteboard.exe` 作为系统文件关联的目标，按需启动同目录 `noteboard-web.exe`。开发目录里的两个对应文件分别叫 `noteboard-cpui.exe` 和 `noteboard.exe`。候选安装包与原有桌面的构建目录分开。
 
-普通 NB、Markdown 和图片使用原生视图。Windows 独立桌面在空配置和 200% 显示缩放下冷开 NB 样本，显示了中文流程图、行内根式及块级积分，八秒采样内仅出现调试控制台宿主。晨光、琥珀和墨夜另有正文样例。Windows x64 发行构建已对比 1.0.5 与 `89c5303` 打开 Markdown、JavaScript 及本地 HTML 的可读时间和进程树内存。两组构建的样本与测量方法见[发行构建性能报告](../benchmarks/README.md)。
+普通 NB、Markdown 和图片使用原生视图。Windows 独立桌面在空配置和 200% 显示缩放下冷开 NB 样本，显示了中文流程图、行内根式及块级积分，八秒采样内仅出现调试控制台宿主。晨光、琥珀和墨夜另有正文样例。Windows x64 发行构建已对比 1.0.5 与原生候选打开 Markdown、JavaScript 及本地 HTML 的可读时间和进程树内存。两组构建的样本与测量方法见[发行构建性能报告](../benchmarks/README.md)。
 
 专用视图使用真实 Windows 子窗口。将原始 NSIS 候选解出后，以安装后的名称启动，已验证同目录画板宿主保存矩形以及 HTML 读取同级中文图片。另用隔离 NSIS 模板从 1.0.5 覆盖升级并自动启动 CPUI，恢复两个标签及原 NB 正文。真实安装环境和线上更新链路的待验项见[设置与更新](settings-and-updates.md#cpui-桌面端)。
 
