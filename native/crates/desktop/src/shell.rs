@@ -601,19 +601,29 @@ impl Desktop {
                     || display_path(root),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                let full_path = display_path(root);
-                let (_, response) = ui.container(
-                    Style::row().items_center().size(width, TREE_ROOT - 1.0)
-                        .px(7).gap(5).bg(palette.sidebar),
-                )
-                    .hover(|style| style.bg(palette.tree_hover))
-                    .children_with_response(|ui| {
-                        ui.icon(IconName::FolderOpen).size(13).text_color(folder_color(palette));
-                        ui.text(name).text_size(12).truncate().w((width - 38.0).max(1.0))
-                            .text_color(palette.tree_ink).tooltip(full_path);
+                let selected_root = self.files.selected.as_ref() == Some(root);
+                let response = ui.canvas(width, TREE_ROOT - 1.0)
+                    .focusable()
+                    .keys(&[Key::Enter, Key::Space])
+                    .aria_role(cpui::accesskit::Role::Button)
+                    .aria_label(&name)
+                    .paint(|painter| {
+                        if selected_root || painter.response().hovered() {
+                            let color = if selected_root { palette.tree_selected } else { palette.tree_hover };
+                            painter.rounded(Rect::new(0.0, 0.0, width, TREE_ROOT - 1.0), 0.0, color);
+                        }
+                        painter.icon(IconName::FolderOpen, Rect::new(7.0, 5.0, 13.0, 13.0), folder_color(palette));
+                        let font = Font::ui(12.0);
+                        tree_label(painter, font, (25.0, 4.0), width - 32.0, &name, palette.tree_ink);
                     });
+                if response.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                    ui.tooltip(&response, display_path(root));
+                }
                 ui.separator();
-                if response.clicked() || response.secondary_clicked() {
+                if response.clicked() || response.secondary_clicked()
+                    || ui.key_pressed_on(&response, Key::Enter) || ui.key_pressed_on(&response, Key::Space)
+                {
                     action = Some(TreeAction::Select(root.clone()));
                 }
                 focused |= response.focused();
@@ -1593,19 +1603,7 @@ fn tree_item(
                 };
                 painter.icon(icon, Rect::new(x + 15.0, center - 7.0, 14.0, 14.0), color);
                 let text_y = (height - font.size * 1.3).max(0.0) * 0.5;
-                let limit = (width - x - 44.0).max(0.0);
-                let mut name = row.name.as_str();
-                if painter.measure(font, name) > limit {
-                    while let Some((boundary, _)) = name.char_indices().next_back() {
-                        name = &name[..boundary];
-                        if painter.measure(font, name) + 12.0 <= limit {
-                            break;
-                        }
-                    }
-                    painter.text(font, (x + 34.0, text_y), format!("{name}…"), palette.tree_ink);
-                } else {
-                    painter.text(font, (x + 34.0, text_y), name, palette.tree_ink);
-                }
+                tree_label(painter, font, (x + 34.0, text_y), width - x - 44.0, &row.name, palette.tree_ink);
             });
         if response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
@@ -1613,6 +1611,31 @@ fn tree_item(
         }
         response
     })
+}
+
+fn tree_label(
+    painter: &mut cpui::Painter<'_>,
+    font: Font,
+    at: (f32, f32),
+    width: f32,
+    mut title: &str,
+    color: cpui::Color,
+) {
+    if painter.measure(font, title) <= width {
+        painter.text(font, at, title, color);
+        return;
+    }
+    let limit = width - painter.measure(font, "…");
+    if limit < 0.0 {
+        return;
+    }
+    while let Some((boundary, _)) = title.char_indices().next_back() {
+        title = &title[..boundary];
+        if painter.measure(font, title) <= limit {
+            break;
+        }
+    }
+    painter.text(font, at, format!("{title}…"), color);
 }
 
 fn folder_color(palette: Palette) -> cpui::Color {

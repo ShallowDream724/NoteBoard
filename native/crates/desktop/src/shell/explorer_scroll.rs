@@ -47,7 +47,12 @@ impl ExplorerScroll {
         let row_width = (width - bar_width).max(1.0);
         let mut drag = None;
         let (_, viewport) = ui
-            .container(Style::row().size(width, self.height).overflow_hidden())
+            .container(
+                Style::row()
+                    .items_start()
+                    .size(width, self.height)
+                    .overflow_hidden(),
+            )
             .children_with_response(|ui| {
                 let offset = self.rows.start as f32 * self.row_height - self.scroll;
                 ui.container(Style::column().w(row_width).offset(0.0, offset))
