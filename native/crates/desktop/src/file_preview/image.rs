@@ -62,7 +62,7 @@ impl Background {
 }
 
 #[derive(Clone, Copy)]
-struct Viewport {
+pub(crate) struct Viewport {
     area: (f32, f32),
     image: (f32, f32),
     focus: (f32, f32),
@@ -81,7 +81,12 @@ impl Default for Viewport {
 }
 
 impl Viewport {
-    fn scale(self) -> f32 {
+    pub(crate) fn set_geometry(&mut self, area: (f32, f32), image: (f32, f32)) {
+        self.area = area;
+        self.image = image;
+    }
+
+    pub(crate) fn scale(self) -> f32 {
         self.zoom.unwrap_or_else(|| {
             let fit_width = (self.area.0 - 48.).max(1.);
             let fit_height = (self.area.1 - 48.).max(1.);
@@ -91,7 +96,7 @@ impl Viewport {
         })
     }
 
-    fn rect(self) -> Rect {
+    pub(crate) fn rect(self) -> Rect {
         let scale = self.scale();
         let w = self.image.0 * scale;
         let h = self.image.1 * scale;
@@ -110,7 +115,7 @@ impl Viewport {
         )
     }
 
-    fn zoom_at(&mut self, factor: f32, (x, y): (f32, f32)) {
+    pub(crate) fn zoom_at(&mut self, factor: f32, (x, y): (f32, f32)) {
         let old = self.rect();
         let point = ((x - old.x) / old.w, (y - old.y) / old.h);
         let scale = self.scale();
@@ -123,7 +128,7 @@ impl Viewport {
         self.clamp_focus();
     }
 
-    fn pan(&mut self, dx: f32, dy: f32) {
+    pub(crate) fn pan(&mut self, dx: f32, dy: f32) {
         let fitted = self.rect();
         self.focus = (
             (self.area.0 / 2. - fitted.x - dx) / fitted.w,
@@ -140,11 +145,11 @@ impl Viewport {
         );
     }
 
-    fn center(self) -> (f32, f32) {
+    pub(crate) fn center(self) -> (f32, f32) {
         (self.area.0 / 2., self.area.1 / 2.)
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.zoom = None;
         self.focus = (0.5, 0.5);
     }

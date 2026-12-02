@@ -26,42 +26,7 @@ pub(crate) fn rasterize(
     cancelled: &impl Fn() -> bool,
 ) -> Result<RenderedImage, RenderError> {
     checkpoint(cancelled)?;
-    if svg.len() > MAX_SVG_BYTES {
-        return Err(RenderError::Limit("排版结果过大"));
-    }
-    let mut options = usvg::Options {
-        font_family: "sans-serif".into(),
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
-            resolve_data: Box::new(|mime, data, _| {
-                // Only embedded PNGs with bounded IHDR dimensions reach the decoder.
-                let header = data.get(..24)?;
-                if mime != "image/png" || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
-                    return None;
-                }
-                let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
-                let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
-                if width == 0 || height == 0 || width > 2048 || height > 2048 {
-                    return None;
-                }
-                Some(usvg::ImageKind::PNG(data))
-            }),
-        },
-        ..usvg::Options::default()
-    };
-    if svg.contains("<text") {
-        options.fontdb = Arc::clone(FONTS.get_or_init(|| {
-            let mut fonts = usvg::fontdb::Database::new();
-            fonts.load_system_fonts();
-            if cfg!(windows) {
-                fonts.set_sans_serif_family("Arial");
-            }
-            Arc::new(fonts)
-        }));
-    }
-    checkpoint(cancelled)?;
-    let tree = usvg::Tree::from_str(&svg, &options)
-        .map_err(|error| RenderError::Svg(error.to_string()))?;
+    let tree = parse_svg(&svg)?;
     checkpoint(cancelled)?;
     let size = tree.size();
     // Reserve enough pixels for rounding both dimensions up to integers.
@@ -103,4 +68,51 @@ pub(crate) fn rasterize(
         logical_height: (size.height() * base).ceil(),
         rgba,
     })
+}
+
+/// Serialize a self-contained static vector image using the same content as the preview.
+pub fn export_svg(svg: &str) -> Result<String, RenderError> {
+    let tree = parse_svg(svg)?;
+    let output = tree.to_string(&usvg::WriteOptions::default());
+    if output.len() > MAX_SVG_BYTES {
+        return Err(RenderError::Limit("SVG 导出结果过大"));
+    }
+    Ok(output)
+}
+
+fn parse_svg(svg: &str) -> Result<usvg::Tree, RenderError> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err(RenderError::Limit("排版结果过大"));
+    }
+    let mut options = usvg::Options {
+        font_family: "sans-serif".into(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|mime, data, _| {
+                // Only embedded PNGs with bounded IHDR dimensions reach the decoder.
+                let header = data.get(..24)?;
+                if mime != "image/png" || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+                    return None;
+                }
+                let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+                let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+                if width == 0 || height == 0 || width > 2048 || height > 2048 {
+                    return None;
+                }
+                Some(usvg::ImageKind::PNG(data))
+            }),
+        },
+        ..usvg::Options::default()
+    };
+    if svg.contains("<text") {
+        options.fontdb = Arc::clone(FONTS.get_or_init(|| {
+            let mut fonts = usvg::fontdb::Database::new();
+            fonts.load_system_fonts();
+            if cfg!(windows) {
+                fonts.set_sans_serif_family("Arial");
+            }
+            Arc::new(fonts)
+        }));
+    }
+    usvg::Tree::from_str(svg, &options).map_err(|error| RenderError::Svg(error.to_string()))
 }

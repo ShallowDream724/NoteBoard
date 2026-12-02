@@ -5,6 +5,8 @@ mod assets;
 mod commands;
 mod editing;
 mod infographic;
+mod diagrams;
+mod viewer;
 mod inline;
 pub(crate) mod links;
 mod markers;
@@ -20,8 +22,9 @@ pub(crate) use welcome::first_run_showcase;
 
 use crate::palette::Palette;
 pub(crate) use annotations::Target as AnnotationTarget;
-use assets::{Flavor, Key as MediaKey, Preview, Rendition};
-use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Sizing, Ui};
+use assets::{Flavor, Key as MediaKey, Preview};
+pub(crate) use diagrams::standalone_diagram;
+use cpui::{Color, CursorIcon, Font, IconName, Rect, Sizing, Ui};
 pub(crate) use editing::RichAction;
 use editing::{FORM_DIALOG, Form};
 use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
@@ -48,7 +51,8 @@ pub(crate) struct RichView {
     visible_blocks: Vec<usize>,
     three_line_tables: bool,
     page: usize,
-    viewer: Option<ImageViewer>,
+    viewer: Option<viewer::Viewer>,
+    media_actions: viewer::Actions,
     form: Option<Form>,
     scroll_target: Option<usize>,
     target_end: Option<usize>,
@@ -57,12 +61,6 @@ pub(crate) struct RichView {
     insert: Option<commands::InsertDraft>,
     navigation: navigation::Navigation,
     annotation: Option<annotations::Draft>,
-}
-
-struct ImageViewer {
-    bitmap: Arc<Rendition>,
-    title: String,
-    zoom: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +84,8 @@ struct Draw<'a, 'view> {
     raw: &'a str,
     path: Vec<usize>,
     ordered_level: usize,
-    viewer: &'view mut Option<ImageViewer>,
+    viewer: &'view mut Option<viewer::Viewer>,
+    media_actions: &'view mut viewer::Actions,
     form: &'view mut Option<Form>,
     action: &'view mut Option<RichAction>,
     editor: &'view mut selection::Editor,
@@ -114,6 +113,7 @@ impl RichView {
             three_line_tables: false,
             page: 0,
             viewer: None,
+            media_actions: viewer::Actions::default(),
             form: None,
             scroll_target: None,
             target_end: None,
@@ -379,8 +379,12 @@ impl RichView {
                 ui.close_dialog(FORM_DIALOG);
             }
         }
-        if self.viewer.is_some() {
-            self.show_viewer(ui, palette, area_height);
+        self.media_actions.poll(ui);
+        if let Some(viewer) = &mut self.viewer {
+            if viewer.show(ui, palette, area_height, &mut self.media_actions, document_path, true) {
+                self.viewer = None;
+                ui.request_repaint();
+            }
             return None;
         }
         let mut action = None;
@@ -535,6 +539,7 @@ impl RichView {
                                                 path: Vec::new(),
                                                 ordered_level: 0,
                                                 viewer: &mut self.viewer,
+                                                media_actions: &mut self.media_actions,
                                                 form: &mut self.form,
                                                 action: &mut action,
                                                 editor: &mut self.editor,
@@ -595,80 +600,6 @@ impl RichView {
         action
     }
 
-    fn show_viewer(&mut self, ui: &mut Ui<'_>, palette: Palette, area_height: f32) {
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        let mut close = ui.key_pressed(Key::Escape);
-        ui.column()
-            .w_fill()
-            .h(area_height.max(0.0))
-            .bg(palette.bg)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(48)
-                    .px(14)
-                    .gap(6)
-                    .items_center()
-                    .bg(palette.bar)
-                    .children(|ui| {
-                        if ui.button("返回文档").ghost().clicked() {
-                            close = true;
-                        }
-                        ui.text(&viewer.title)
-                            .text_color(palette.ink)
-                            .w_fill()
-                            .truncate();
-                        if ui.button("－").ghost().tooltip("缩小").clicked() {
-                            viewer.zoom = (viewer.zoom * 0.8).max(0.25);
-                        }
-                        if ui
-                            .button(format!("{}%", (viewer.zoom * 100.0).round() as u32))
-                            .ghost()
-                            .tooltip("适合窗口")
-                            .clicked()
-                        {
-                            viewer.zoom = 1.0;
-                        }
-                        if ui.button("＋").ghost().tooltip("放大").clicked() {
-                            viewer.zoom = (viewer.zoom * 1.25).min(4.0);
-                        }
-                    });
-                ui.scroll()
-                    .w_fill()
-                    .h((area_height - 48.0).max(1.0))
-                    .children(|ui| {
-                        let width = (ui.available_width() - 32.0).max(1.0);
-                        let (w, h) = viewer.bitmap.logical_size;
-                        let fit =
-                            (width / w as f32).min(((area_height - 80.0).max(1.0)) / h as f32);
-                        let scale = fit * viewer.zoom;
-                        ui.column().w_fill().p(16).items_center().children(|ui| {
-                            let (width_at_zoom, height_at_zoom) =
-                                (w as f32 * scale, h as f32 * scale);
-                            if width_at_zoom > width {
-                                ui.scroll()
-                                    .flex_row()
-                                    .w_fill()
-                                    .h(height_at_zoom + 10.0)
-                                    .children(|ui| {
-                                        ui.image(&viewer.bitmap.bitmap)
-                                            .size(width_at_zoom, height_at_zoom)
-                                            .alt(&viewer.title);
-                                    });
-                            } else {
-                                ui.image(&viewer.bitmap.bitmap)
-                                    .size(width_at_zoom, height_at_zoom)
-                                    .alt(&viewer.title);
-                            }
-                        });
-                    });
-            });
-        if close {
-            self.viewer = None;
-        }
-    }
 }
 
 impl Draw<'_, '_> {
@@ -1400,12 +1331,13 @@ impl Draw<'_, '_> {
                         ui.set_cursor(CursorIcon::Pointer);
                         ui.tooltip(&image, "点击查看大图");
                     }
-                    if image.clicked() {
-                        *self.viewer = Some(ImageViewer {
+                    let open = key.diagram_stem().is_some_and(|stem| self.media_tools(ui, &bitmap, stem));
+                    if open || image.clicked() {
+                        *self.viewer = Some(viewer::Viewer::new(
                             bitmap,
-                            title: label.into(),
-                            zoom: 1.0,
-                        });
+                            label,
+                            key.diagram_stem().unwrap_or("图片"),
+                        ));
                         ui.request_repaint();
                     }
                 });
@@ -1420,6 +1352,14 @@ impl Draw<'_, '_> {
             }
             Preview::Disabled => {}
         }
+    }
+
+    fn media_tools(&mut self, ui: &mut Ui<'_>, bitmap: &Arc<assets::Rendition>, stem: &str) -> bool {
+        ui.row().gap(4).items_center().children(|ui| {
+            let open = viewer::enlarge(ui);
+            self.media_actions.buttons(ui, bitmap, stem, self.content.path);
+            open
+        })
     }
 
     fn math(&mut self, ui: &mut Ui<'_>, formula: &str, display: bool, alignment: &str) {
@@ -1452,51 +1392,31 @@ impl Draw<'_, '_> {
             code_panel(ui, source, "mermaid", palette);
             return;
         }
-        let key = match language.as_str() {
-            "mermaid" | "mmd" => MediaKey::Diagram(
-                source.into(),
-                Flavor::Mermaid,
-                true,
-                theme(palette),
-                self.content.dpi,
-            ),
-            "plantuml" | "puml" => MediaKey::PlantUml(source.trim().into(), self.content.dpi),
-            "infographic" | "ig" => {
-                infographic::show(ui, source, palette);
-                return;
+        if matches!(language.as_str(), "infographic" | "ig") {
+            if let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi) {
+                match diagrams::request(ui, &key) {
+                    Preview::Ready(bitmap) => {
+                        if self.media_tools(ui, &bitmap, "infographic") {
+                            *self.viewer = Some(viewer::Viewer::new(bitmap, label, "infographic"));
+                            ui.request_repaint();
+                        }
+                    }
+                    Preview::Error(error) => {
+                        ui.text(format_args!("无法生成整图：{error}")).text_sm().muted();
+                    }
+                    _ => {}
+                }
             }
-            _ => {
-                code_panel(ui, source, &language, palette);
-                return;
-            }
-        };
-        let plant = matches!(key, MediaKey::PlantUml(..));
-        let label = if plant { "PlantUML" } else { "Mermaid" };
-        let mut source_hash = DefaultHasher::new();
-        source.hash(&mut source_hash);
-        let choice = ("plantuml-online", source_hash.finish());
-        let allowed = !plant || ui.local(choice, || false);
-        let result = assets::request(ui, key.clone(), allowed);
-        if matches!(result, Preview::Disabled) {
-            code_panel(ui, source, label, palette);
-            if ui
-                .button("启用在线预览")
-                .outline()
-                .small()
-                .tooltip("将此图源码发送至 plantuml.com 渲染")
-                .clicked()
-            {
-                ui.local_mut(choice, || false, |value| *value = true);
-                ui.request_repaint();
-            }
+            infographic::show(ui, source, palette);
             return;
         }
-        if plant && allowed && ui.button("关闭在线预览").ghost().small().clicked() {
-            ui.local_mut(choice, || false, |value| *value = false);
-            ui.request_repaint();
-        }
-        if matches!(result, Preview::Error(_)) {
-            code_panel(ui, source, label, palette);
+        let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi) else {
+            code_panel(ui, source, &language, palette);
+            return;
+        };
+        let result = diagrams::request(ui, &key);
+        if matches!(result, Preview::Error(_) | Preview::Disabled) {
+            code_panel(ui, source, &language, palette);
         }
         let available = ui.available_width().max(1.0);
         self.preview(ui, result, &key, label, available, 520.0, Some("center"));

@@ -24,6 +24,7 @@ pub(super) enum Key {
     Data(Arc<str>),
     Diagram(Arc<str>, Flavor, bool, u8, u16),
     PlantUml(Arc<str>, u16),
+    Infographic(Arc<str>, bool, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,10 +34,20 @@ pub(super) enum Flavor {
 }
 
 impl Key {
+    pub(super) fn diagram_stem(&self) -> Option<&'static str> {
+        match self {
+            Self::Diagram(_, Flavor::Mermaid, ..) => Some("mermaid"),
+            Self::PlantUml(..) => Some("plantuml"),
+            Self::Infographic(..) => Some("infographic"),
+            _ => None,
+        }
+    }
+
     fn storage_bytes(&self) -> usize {
         match self {
             Self::Diagram(source, _, _, _, _)
             | Self::PlantUml(source, _)
+            | Self::Infographic(source, _, _)
             | Self::Data(source)
             | Self::Remote(source) => source.len(),
             Self::File(path) => path.as_os_str().len(),
@@ -88,6 +99,8 @@ pub(super) enum Preview {
 pub(super) struct Rendition {
     pub bitmap: Bitmap,
     pub logical_size: (f32, f32),
+    pub svg: Option<String>,
+    pub svg_is_static: bool,
 }
 
 impl Rendition {
@@ -96,16 +109,20 @@ impl Rendition {
         Self {
             bitmap,
             logical_size: (w as f32, h as f32),
+            svg: None,
+            svg_is_static: false,
         }
     }
 
-    fn rendered(rendered: RenderedImage) -> Result<Self, String> {
+    pub(super) fn rendered(rendered: RenderedImage) -> Result<Self, String> {
         let logical_size = (rendered.logical_width, rendered.logical_height);
         let bitmap = Bitmap::from_rgba(rendered.width, rendered.height, rendered.rgba)
             .ok_or_else(|| "渲染尺寸无效".to_owned())?;
         Ok(Self {
             bitmap,
             logical_size,
+            svg: Some(rendered.svg),
+            svg_is_static: false,
         })
     }
 }
@@ -128,7 +145,7 @@ impl Cache {
         let bytes = match &preview {
             Preview::Ready(bitmap) => {
                 let (w, h) = bitmap.bitmap.size();
-                w as usize * h as usize * 4
+                w as usize * h as usize * 4 + bitmap.svg.as_ref().map_or(0, String::len)
             }
             _ => 0,
         } + key.storage_bytes();
@@ -197,14 +214,35 @@ fn pool(size: usize) -> mpsc::SyncSender<Job> {
 
 pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
     let mut cache = CACHE.lock().unwrap();
-    if let Some(result) = cache.get(&key) {
-        if allowed || matches!(result, Preview::Ready(_)) {
-            return result;
-        }
+    let current = cache.get(&key);
+    if let Some(result @ Preview::Ready(_)) = current {
+        return result;
     }
-    if !allowed {
+    let previous = if let Key::PlantUml(source, _) = &key {
+        let cached = cache.entries.iter().find_map(|(entry, value)| match entry {
+            Key::PlantUml(other, _)
+                if other == source && matches!(value.preview, Preview::Ready(_)) =>
+            {
+                Some(entry.clone())
+            }
+            _ => None,
+        });
+        cached.as_ref().and_then(|cached| cache.get(cached))
+    } else {
+        None
+    };
+    if current.is_some()
+        && let Some(previous) = previous
+    {
+        return previous;
+    }
+    if !allowed && previous.is_none() {
         return Preview::Disabled;
     }
+    if let Some(result) = current {
+        return result;
+    }
+    let visible = previous.unwrap_or(Preview::Pending);
     if key.storage_bytes() > PENDING_BYTES {
         return Preview::Error("预览内容过大".into());
     }
@@ -215,12 +253,28 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
         .map(|entry| entry.bytes)
         .sum::<usize>();
     if key.storage_bytes().saturating_add(pending) > PENDING_BYTES {
-        return Preview::Pending;
+        return visible;
     }
+    let cached = match &visible {
+        Preview::Ready(image) => Some(image.clone()),
+        _ => None,
+    };
+    let queue = if cached.is_none() && matches!(key, Key::Remote(_) | Key::PlantUml(..)) {
+        &*NETWORK
+    } else {
+        &*LOCAL
+    };
     let (worker_key, waker) = (key.clone(), ui.waker());
     let run = Box::new(move |worker: &mut Worker| {
-        let rendered =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.load(&worker_key)));
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match (&worker_key, cached) {
+                (Key::PlantUml(_, dpi), Some(image)) => raster_svg(
+                    image.svg.as_deref().ok_or("缺少已缓存的 SVG")?.as_bytes(),
+                    *dpi,
+                ),
+                _ => worker.load(&worker_key),
+            }
+        }));
         let result = match rendered {
             Ok(Ok(bitmap)) => Preview::Ready(Arc::new(bitmap)),
             Ok(Err(message)) => Preview::Error(message.into()),
@@ -232,15 +286,10 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
         CACHE.lock().unwrap().insert(worker_key, result);
         waker.wake();
     });
-    let queue = if matches!(key, Key::Remote(_) | Key::PlantUml(..)) {
-        &*NETWORK
-    } else {
-        &*LOCAL
-    };
     if queue.try_send(run).is_ok() {
         cache.insert(key, Preview::Pending);
     }
-    Preview::Pending
+    visible
 }
 
 pub(super) fn retry(key: &Key) {
@@ -254,7 +303,6 @@ pub(super) fn retry(key: &Key) {
     }
 }
 
-#[cfg(test)]
 pub(super) fn ready(key: &Key) -> bool {
     matches!(CACHE.lock().unwrap().get(key), Some(Preview::Ready(_)))
 }
@@ -312,6 +360,20 @@ impl Worker {
                     return Err("PlantUML 语法或格式错误".into());
                 }
                 raster_svg(&svg, *dpi)
+            }
+            Key::Infographic(source, dark, dpi) => {
+                let font = if cfg!(windows) {
+                    "Microsoft YaHei, Arial"
+                } else {
+                    "sans-serif"
+                };
+                let svg = super::infographic::svg(source, *dark, font)?;
+                let svg = String::from_utf8(svg).map_err(|error| error.to_string())?;
+                let rendered = rasterize_svg_at_scale(svg, f32::from(*dpi) / 96.0)
+                    .map_err(|error| error.to_string())?;
+                let mut rendition = Rendition::rendered(rendered)?;
+                rendition.svg_is_static = true;
+                Ok(rendition)
             }
         }
     }
@@ -474,4 +536,48 @@ fn plantuml_url(source: &str) -> Result<String, String> {
         }
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plantuml_can_use_a_cached_image_without_network_consent_at_a_new_dpi() {
+        struct Probe(Option<Preview>);
+        let source: Arc<str> = "@startuml\nalice -> bob: cached in test\n@enduml".into();
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><rect width="24" height="12" fill="black"/></svg>"#;
+        let cached = Arc::new(raster_svg(svg, 96).unwrap());
+        CACHE
+            .lock()
+            .unwrap()
+            .insert(Key::PlantUml(source, 96), Preview::Ready(cached.clone()));
+        impl cpui::App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let key = Key::PlantUml(
+                    "@startuml\nalice -> bob: cached in test\n@enduml".into(),
+                    192,
+                );
+                self.0 = Some(request(ui, key, false));
+            }
+        }
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        let mut frame = cpui::Offscreen::new(200., 100., 1.).unwrap();
+        let mut probe = Probe(None);
+        context.frame(&mut frame, &mut probe);
+        let Some(Preview::Ready(reused)) = &probe.0 else {
+            panic!("cached PlantUML should stay available offline")
+        };
+        assert!(Arc::ptr_eq(&cached, reused));
+        assert!(reused.svg.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !matches!(&probe.0, Some(Preview::Ready(image)) if image.bitmap.size() == (48, 24)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cached SVG did not re-rasterize"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            context.frame(&mut frame, &mut probe);
+        }
+    }
 }

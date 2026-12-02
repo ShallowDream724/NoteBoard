@@ -5,6 +5,7 @@ use std::{
 };
 
 mod image;
+pub(crate) use image::Viewport;
 use image::ImageView;
 
 #[cfg(windows)]

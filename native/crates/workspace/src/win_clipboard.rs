@@ -135,6 +135,25 @@ pub fn write_bitmap(
     dib.give_to_clipboard(CF_DIBV5)
 }
 
+/// Copy an SVG as vector data and text for applications that do not read the SVG format.
+pub fn write_svg(owner: usize, svg: &str) -> Result<(), String> {
+    let svg_format = unsafe { RegisterClipboardFormatW(windows::core::w!("image/svg+xml")) };
+    if svg_format == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let text: Vec<_> = svg
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut vector = OwnedGlobal::from_bytes(svg.as_bytes())?;
+    let mut text = OwnedGlobal::from_bytes(&text)?;
+    let _clipboard = Clipboard::open(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|error| error.to_string())?;
+    vector.give_to_clipboard(svg_format)?;
+    text.give_to_clipboard(UNICODE_TEXT)
+}
+
 fn fill_dib_v5(dib: &mut [u8], width: i32, height: i32, bytes: u32, rgba: &[u8]) {
     // BITMAPV5HEADER. Negative height keeps the source's top-down row order.
     dib[..4].copy_from_slice(&(DIB_V5_HEADER as u32).to_le_bytes());
