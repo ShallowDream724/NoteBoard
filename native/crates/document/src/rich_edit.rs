@@ -471,8 +471,15 @@ pub(crate) fn project_change(
     range: Range<usize>,
     nodes: &[Value],
 ) -> Result<ProjectedEdit, EditError> {
+    project_changes(document, &[(range, nodes)])
+}
+
+/// Ranges contain whole top-level blocks and are ordered without overlap.
+pub(crate) fn project_changes(
+    document: &Document,
+    changes: &[(Range<usize>, &[Value])],
+) -> Result<ProjectedEdit, EditError> {
     let source = document.source();
-    let (before, after) = (&source[..range.start], &source[range.end..]);
     let eol = if source
         .find('\n')
         .is_some_and(|i| source[..i].ends_with('\r'))
@@ -481,8 +488,9 @@ pub(crate) fn project_change(
     } else {
         "\n"
     };
-    let mut projections: Vec<_> = nodes.iter().map(markdown::project).collect();
-    let retained_annotations: Vec<_> = document
+    let expected: Vec<_> = changes.iter().flat_map(|(_, nodes)| nodes.iter()).collect();
+    let mut projections: Vec<_> = expected.iter().map(|n| markdown::project(n)).collect();
+    let annotations: Vec<_> = document
         .block_slice()
         .iter()
         .filter_map(|b| {
@@ -495,38 +503,62 @@ pub(crate) fn project_change(
             block
                 .annotation_ranges
                 .iter()
-                .filter_map(|(index, authored)| {
-                    (range.start <= authored.start && authored.end <= range.end)
-                        .then(|| children(node)[*index].clone())
-                })
+                .map(|(index, authored)| (authored, &children(node)[*index]))
         })
         .collect();
-    let definitions = (!retained_annotations.is_empty())
-        .then(|| markdown::project(&markdown::node("annotationStore", retained_annotations)));
+    let definitions: Vec<_> = changes
+        .iter()
+        .map(|(range, _)| {
+            let retained: Vec<_> = annotations
+                .iter()
+                .filter_map(|(authored, node)| {
+                    (range.start <= authored.start && authored.end <= range.end)
+                        .then(|| (*node).clone())
+                })
+                .collect();
+            (!retained.is_empty())
+                .then(|| markdown::project(&markdown::node("annotationStore", retained)))
+        })
+        .collect();
     for _ in 0..3 {
-        let mut candidate = before.to_owned();
-        let mut starts = Vec::with_capacity(nodes.len());
-        if !before.is_empty() && !before.ends_with('\n') && range.is_empty() {
-            candidate.push_str(eol);
-        }
-        for (index, block) in projections.iter().enumerate() {
-            if index > 0 {
-                candidate.push_str(eol);
+        let mut candidate = String::with_capacity(source.len());
+        let mut starts = Vec::with_capacity(expected.len());
+        let mut cursor = 0;
+        let mut values = projections.iter();
+        for ((range, nodes), definitions) in changes.iter().zip(&definitions) {
+            candidate.push_str(&source[cursor..range.start]);
+            if !candidate.is_empty() && !candidate.ends_with('\n') && range.is_empty() {
                 candidate.push_str(eol);
             }
-            starts.push(candidate.len());
-            push_source(&mut candidate, block, eol);
+            for (index, (node, block)) in nodes
+                .iter()
+                .zip(values.by_ref().take(nodes.len()))
+                .enumerate()
+            {
+                if index > 0 {
+                    candidate.push_str(eol);
+                    candidate.push_str(eol);
+                    if ty(&nodes[index - 1]) == "orderedList" && ty(node) == "orderedList" {
+                        candidate.push_str(markdown::LIST_BOUNDARY);
+                        candidate.push_str(eol);
+                        candidate.push_str(eol);
+                    }
+                }
+                starts.push(candidate.len());
+                push_source(&mut candidate, block, eol);
+            }
+            if let Some(definitions) = definitions {
+                candidate.push_str(eol);
+                candidate.push_str(eol);
+                push_source(&mut candidate, definitions, eol);
+            }
+            cursor = range.end;
         }
-        if let Some(definitions) = &definitions {
-            candidate.push_str(eol);
-            candidate.push_str(eol);
-            push_source(&mut candidate, definitions, eol);
-        }
-        candidate.push_str(after);
+        candidate.push_str(&source[cursor..]);
         let blocks = markdown::parse(&candidate);
         let indices: Vec<_> = starts
             .iter()
-            .zip(nodes)
+            .zip(&expected)
             .map(|(&start, expected)| {
                 let first = blocks.partition_point(|b| b.range.start < start);
                 blocks[first..]
@@ -549,7 +581,7 @@ pub(crate) fn project_change(
         }
         for (index, matched) in indices.iter().enumerate() {
             if matched.is_none() {
-                projections[index] = markdown::reserve(&nodes[index]);
+                projections[index] = markdown::reserve(expected[index]);
             }
         }
     }

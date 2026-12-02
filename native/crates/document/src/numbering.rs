@@ -1,0 +1,890 @@
+use crate::{
+    Document, EditError, SemanticAnchor, attr, children, markdown, node_at, node_at_mut,
+    rich_edit::project_changes, set_children, ty, visible,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NumberingStyle {
+    #[default]
+    Decimal,
+    Circle,
+    Box,
+    Chinese,
+    Paren,
+    UpperRoman,
+    LowerRoman,
+    UpperAlpha,
+    LowerAlpha,
+}
+
+impl NumberingStyle {
+    pub fn from_attr(value: &str) -> Self {
+        match value {
+            "circle" => Self::Circle,
+            "box" => Self::Box,
+            "chinese" => Self::Chinese,
+            "paren" => Self::Paren,
+            "upper-roman" => Self::UpperRoman,
+            "lower-roman" => Self::LowerRoman,
+            "upper-alpha" => Self::UpperAlpha,
+            "lower-alpha" => Self::LowerAlpha,
+            _ => Self::Decimal,
+        }
+    }
+
+    pub fn as_attr(self) -> &'static str {
+        match self {
+            Self::Decimal => "decimal",
+            Self::Circle => "circle",
+            Self::Box => "box",
+            Self::Chinese => "chinese",
+            Self::Paren => "paren",
+            Self::UpperRoman => "upper-roman",
+            Self::LowerRoman => "lower-roman",
+            Self::UpperAlpha => "upper-alpha",
+            Self::LowerAlpha => "lower-alpha",
+        }
+    }
+
+    pub fn format(self, value: u64) -> String {
+        match self {
+            Self::Circle | Self::Box => value.to_string(),
+            Self::Paren => format!("({value})"),
+            Self::Chinese => format!("{}、", chinese(value)),
+            Self::UpperRoman | Self::LowerRoman if (1..4000).contains(&value) => {
+                let text = roman(value);
+                format!(
+                    "{}.",
+                    if self == Self::UpperRoman {
+                        text.to_ascii_uppercase()
+                    } else {
+                        text
+                    }
+                )
+            }
+            Self::UpperAlpha | Self::LowerAlpha if value > 0 => {
+                let mut remaining = value;
+                let mut digits = Vec::new();
+                let base = if self == Self::UpperAlpha { b'A' } else { b'a' };
+                while remaining > 0 {
+                    remaining -= 1;
+                    digits.push(char::from(base + (remaining % 26) as u8));
+                    remaining /= 26;
+                }
+                digits.reverse();
+                digits.push('.');
+                digits.into_iter().collect()
+            }
+            _ => format!("{value}."),
+        }
+    }
+}
+
+fn roman(mut value: u64) -> String {
+    let mut result = String::new();
+    for (amount, symbol) in [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ] {
+        while value >= amount {
+            value -= amount;
+            result.push_str(symbol);
+        }
+    }
+    result
+}
+
+fn chinese(value: u64) -> String {
+    if !(1..=9999).contains(&value) {
+        return value.to_string();
+    }
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let mut result = String::new();
+    let mut zero = false;
+    for (divisor, suffix) in [(1000, "千"), (100, "百"), (10, "十"), (1, "")] {
+        let digit = (value / divisor % 10) as usize;
+        if digit == 0 {
+            zero |= !result.is_empty();
+            continue;
+        }
+        if zero {
+            result.push(DIGITS[0]);
+        }
+        if digit != 1 || divisor != 10 || !result.is_empty() {
+            result.push(DIGITS[digit]);
+        }
+        result.push_str(suffix);
+        zero = false;
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberingEdit {
+    Toggle,
+    Continue,
+    Restart(u64),
+    Style(NumberingStyle),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberingContext {
+    pub start: u64,
+    pub next: Option<u64>,
+    pub style: NumberingStyle,
+    pub previous_style: NumberingStyle,
+    pub previous_text: String,
+    pub current_text: String,
+}
+
+fn numbering_error() -> EditError {
+    EditError("此选区无法进行编号操作。".into())
+}
+
+struct Target {
+    block: usize,
+    path: Vec<usize>,
+    item: usize,
+    level: usize,
+}
+
+impl Target {
+    fn read(document: &Document, anchor: &SemanticAnchor, only_ordered: bool) -> Option<Self> {
+        let root = document
+            .block_slice()
+            .get(anchor.block_index)?
+            .node
+            .as_ref()?;
+        let mut result = None;
+        let mut level = 0;
+        for depth in 0..=anchor.path.len() {
+            let path = &anchor.path[..depth];
+            let n = node_at(root, path)?;
+            if ty(n) == "orderedList" {
+                level += 1;
+            }
+            if !children(n).is_empty()
+                && (ty(n) == "orderedList"
+                    || (!only_ordered && matches!(ty(n), "bulletList" | "taskList")))
+            {
+                let item = anchor.path.get(depth).copied().unwrap_or(0);
+                if item < children(n).len() {
+                    result = Some(Self {
+                        block: anchor.block_index,
+                        path: path.to_vec(),
+                        item,
+                        level,
+                    });
+                }
+            }
+        }
+        result
+    }
+}
+
+struct Scope<'a> {
+    document: &'a Document,
+    block: usize,
+    parent: Vec<usize>,
+    nested: Option<&'a [Value]>,
+    slot: usize,
+}
+
+impl<'a> Scope<'a> {
+    fn new(document: &'a Document, block: usize, path: &[usize]) -> Option<Self> {
+        if let Some((&slot, parent)) = path.split_last() {
+            let root = document.block_slice().get(block)?.node.as_ref()?;
+            let nested = Some(children(node_at(root, parent)?));
+            return Some(Self {
+                document,
+                block,
+                nested,
+                parent: parent.to_vec(),
+                slot,
+            });
+        }
+        Some(Self {
+            document,
+            block,
+            nested: None,
+            parent: vec![],
+            slot: block,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.nested
+            .map_or_else(|| self.document.block_slice().len(), <[Value]>::len)
+    }
+
+    fn at(&self, index: usize) -> Option<&'a Value> {
+        if let Some(nested) = self.nested {
+            nested.get(index)
+        } else {
+            self.document.block_slice().get(index)?.node.as_ref()
+        }
+    }
+
+    fn previous(&self, index: usize) -> Option<(usize, &'a Value)> {
+        (0..index)
+            .rev()
+            .find_map(|index| self.at(index).filter(|n| ordered(n)).map(|n| (index, n)))
+    }
+
+    fn next(&self, index: usize) -> impl Iterator<Item = (usize, &'a Value)> + '_ {
+        (index + 1..self.len())
+            .filter_map(|index| self.at(index).filter(|n| ordered(n)).map(|n| (index, n)))
+    }
+}
+
+type Changes = BTreeMap<usize, Vec<Value>>;
+
+impl Document {
+    pub fn numbering_context(&self, anchor: &SemanticAnchor) -> Option<NumberingContext> {
+        let target = Target::read(self, anchor, true)?;
+        let scope = Scope::new(self, target.block, &target.path)?;
+        let list = scope.at(scope.slot)?;
+        let style = displayed_style(list, target.level);
+        let item = target.item;
+        let previous = scope.previous(scope.slot);
+        let (next, previous_style, previous_text) = if item > 0 {
+            (
+                Some(start_of(list).saturating_add(item as u64)),
+                style,
+                summary(children(list).get(item - 1)),
+            )
+        } else if let Some((_, prior)) = previous {
+            (
+                Some(end_of(prior)),
+                displayed_style(prior, target.level),
+                summary(children(prior).last()),
+            )
+        } else {
+            (None, style, String::new())
+        };
+        Some(NumberingContext {
+            start: start_of(list).saturating_add(item as u64),
+            next,
+            style,
+            previous_style,
+            previous_text,
+            current_text: summary(children(list).get(item)),
+        })
+    }
+
+    /// Apply a numbering command to the current semantic selection in one edit.
+    pub fn edit_numbering(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+        operation: NumberingEdit,
+    ) -> Result<SemanticAnchor, EditError> {
+        let (start, end) = ordered_selection(start, end);
+        if let NumberingEdit::Style(style) = operation
+            && start != end
+        {
+            return self.style_numbered_selection(start, end, style);
+        }
+        let toggle = operation == NumberingEdit::Toggle;
+        let Some(target) = Target::read(self, start, !toggle) else {
+            return if toggle {
+                self.wrap_numbered_paragraphs(start, end)
+            } else {
+                Err(numbering_error())
+            };
+        };
+        let scope = Scope::new(self, target.block, &target.path).ok_or_else(numbering_error)?;
+        let original = scope.at(scope.slot).ok_or_else(numbering_error)?;
+        let mut edits = Changes::new();
+        let rest_offset = (target.path.len() + 1).min(start.path.len());
+        let rest = &start.path[rest_offset..];
+        let mut cursor = Cursor {
+            slot: scope.slot,
+            segment: 0,
+            path: vec![],
+            byte: start.byte_in_value,
+        };
+
+        if let NumberingEdit::Style(style) = operation {
+            style_group(&scope, style, &mut edits);
+            cursor.path.push(target.item);
+            cursor.path.extend_from_slice(rest);
+        } else {
+            let mut fragments = Vec::new();
+            if target.item > 0 {
+                fragments.push(segment(original, 0, target.item));
+            }
+            cursor.segment = fragments.len();
+            if toggle {
+                let finish = Target::read(self, end, false)
+                    .filter(|target_end| {
+                        target_end.block == target.block && target_end.path == target.path
+                    })
+                    .map_or(target.item, |target_end| target_end.item);
+                let limit = finish + 1;
+                if ordered(original) {
+                    let content_index = rest.first().copied().unwrap_or(0);
+                    cursor.segment += content_index;
+                    cursor.path.extend_from_slice(rest.get(1..).unwrap_or(&[]));
+                    for item in &children(original)[target.item..limit] {
+                        fragments.extend_from_slice(children(item));
+                    }
+                } else {
+                    fragments.push(make_ordered(
+                        children(original)[target.item..limit]
+                            .iter()
+                            .map(convert_item)
+                            .collect(),
+                    ));
+                    cursor.path.push(0);
+                    cursor.path.extend_from_slice(rest);
+                }
+                let retained = target.item;
+                if limit < children(original).len() {
+                    let mut suffix = segment(original, limit, children(original).len());
+                    if ordered(original) {
+                        set_start(
+                            &mut suffix,
+                            start_of(original).saturating_add(retained as u64),
+                        );
+                        if retained == 0 {
+                            set_mode(&mut suffix, attr(original, "numbering"));
+                        }
+                    }
+                    fragments.push(suffix);
+                }
+            } else {
+                let mut suffix = segment(original, target.item, children(original).len());
+                let (start, mode) = match operation {
+                    NumberingEdit::Continue => (
+                        self.numbering_context(start)
+                            .and_then(|c| c.next)
+                            .ok_or_else(numbering_error)?,
+                        "continue",
+                    ),
+                    NumberingEdit::Restart(value) if (1..=999_999_999).contains(&value) => {
+                        (value, "restart")
+                    }
+                    _ => return Err(numbering_error()),
+                };
+                set_start(&mut suffix, start);
+                set_mode(&mut suffix, mode);
+                fragments.push(suffix);
+                cursor.path.push(0);
+                cursor.path.extend_from_slice(rest);
+            }
+            keep_first_paragraph(&scope, &mut fragments, &mut cursor);
+            renumber_following(&scope, original, &fragments, &mut edits);
+            edits.insert(scope.slot, fragments);
+        }
+        let plan = plan_scope(&scope, edits, cursor, start)?;
+        plan.commit(self)
+    }
+
+    fn wrap_numbered_paragraphs(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+    ) -> Result<SemanticAnchor, EditError> {
+        if self.block_slice().is_empty() && start.block_index == 0 && start.path.is_empty() {
+            let node = make_ordered(vec![markdown::node(
+                "listItem",
+                vec![markdown::node("paragraph", vec![])],
+            )]);
+            let at = self.source().len();
+            let edit = project_changes(self, &[(at..at, &[node])])?;
+            let anchor = SemanticAnchor {
+                block_index: edit.indices[0],
+                path: vec![0, 0],
+                byte_in_value: 0,
+            };
+            edit.commit(self)?;
+            return Ok(anchor);
+        }
+        let path = paragraph_path(self, start).ok_or_else(numbering_error)?;
+        let end_path = paragraph_path(self, end).ok_or_else(numbering_error)?;
+        let scope = Scope::new(self, start.block_index, path).ok_or_else(numbering_error)?;
+        let last = Scope::new(self, end.block_index, end_path).ok_or_else(numbering_error)?;
+        if scope.nested.is_some() != last.nested.is_some()
+            || (scope.nested.is_some()
+                && (scope.block != last.block || scope.parent != last.parent))
+        {
+            return Err(numbering_error());
+        }
+        let mut items = Vec::new();
+        for slot in scope.slot..=last.slot {
+            let n = scope
+                .at(slot)
+                .filter(|n| ty(n) == "paragraph")
+                .ok_or_else(numbering_error)?;
+            items.push(markdown::node("listItem", vec![n.clone()]));
+        }
+        let mut edits = Changes::new();
+        edits.insert(scope.slot, vec![make_ordered(items)]);
+        for slot in scope.slot + 1..=last.slot {
+            edits.insert(slot, vec![]);
+        }
+        let mut route = vec![0, 0];
+        route.extend_from_slice(&start.path[path.len()..]);
+        let cursor = Cursor {
+            slot: scope.slot,
+            segment: 0,
+            path: route,
+            byte: start.byte_in_value,
+        };
+        let plan = plan_scope(&scope, edits, cursor, start)?;
+        plan.commit(self)
+    }
+
+    fn style_numbered_selection(
+        &mut self,
+        start: &SemanticAnchor,
+        end: &SemanticAnchor,
+        style: NumberingStyle,
+    ) -> Result<SemanticAnchor, EditError> {
+        let blocks = self.block_slice();
+        let roots = blocks
+            .get(start.block_index..=end.block_index)
+            .ok_or_else(numbering_error)?;
+        let mut changes = Changes::new();
+        let mut mapped = start.clone();
+        let mut first_segment = None;
+        for (offset, block) in roots.iter().enumerate() {
+            let index = start.block_index + offset;
+            let Some(root) = &block.node else { continue };
+            if ty(root) == "annotationStore" {
+                continue;
+            }
+            let parts = style_selection(root, index, &mut vec![], start, end, style);
+            if offset == 0 {
+                let target = leaf_ordinal(root, &start.path, &mut 0, &mut vec![]);
+                if let Some(mut target) = target {
+                    for (segment, part) in parts.iter().enumerate() {
+                        if let Some(path) = leaf_path(part, &mut target, &mut vec![]) {
+                            mapped.path = path;
+                            first_segment = Some(segment);
+                            break;
+                        }
+                    }
+                }
+            }
+            if parts.len() != 1 || parts[0] != *root {
+                changes.insert(index, parts);
+            }
+        }
+        if changes.is_empty() {
+            return Ok(start.clone());
+        }
+        if let Some(segment) = first_segment.filter(|_| changes.contains_key(&start.block_index)) {
+            return Plan {
+                changes,
+                index: segment,
+                anchor: mapped,
+            }
+            .commit(self);
+        }
+        let changes: Vec<_> = changes
+            .iter()
+            .map(|(block, nodes)| (blocks[*block].edit_range(), nodes.as_slice()))
+            .collect();
+        project_changes(self, &changes)?.commit(self)?;
+        Ok(start.clone())
+    }
+}
+
+fn ordered(n: &Value) -> bool {
+    ty(n) == "orderedList"
+}
+fn continues(n: &Value) -> bool {
+    attr(n, "numbering") == "continue"
+}
+fn start_of(n: &Value) -> u64 {
+    n["attrs"]["start"].as_u64().filter(|&v| v > 0).unwrap_or(1)
+}
+fn end_of(n: &Value) -> u64 {
+    start_of(n).saturating_add(children(n).len() as u64)
+}
+
+fn displayed_style(n: &Value, level: usize) -> NumberingStyle {
+    match attr(n, "numberStyle") {
+        "" if level >= 3 => NumberingStyle::LowerRoman,
+        "" if level == 2 => NumberingStyle::UpperAlpha,
+        style => NumberingStyle::from_attr(style),
+    }
+}
+
+fn summary(n: Option<&Value>) -> String {
+    let Some(n) = n else { return String::new() };
+    let mut text = String::new();
+    visible(children(n).first().unwrap_or(n), &mut text);
+    text.chars().take(180).collect()
+}
+
+fn ordered_selection<'a>(
+    a: &'a SemanticAnchor,
+    b: &'a SemanticAnchor,
+) -> (&'a SemanticAnchor, &'a SemanticAnchor) {
+    if anchor_key(a) <= anchor_key(b) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn anchor_key(a: &SemanticAnchor) -> (usize, &[usize], usize) {
+    (a.block_index, &a.path, a.byte_in_value)
+}
+
+fn set_start(list: &mut Value, start: u64) {
+    if start != 1 || list["attrs"].get("start").is_some() {
+        list["attrs"]["start"] = start.into();
+    }
+}
+
+fn set_mode(list: &mut Value, mode: &str) {
+    if !mode.is_empty() {
+        list["attrs"]["numbering"] = mode.into();
+    } else if let Some(attrs) = list.get_mut("attrs").and_then(Value::as_object_mut) {
+        attrs.remove("numbering");
+    }
+}
+
+fn segment(list: &Value, from: usize, to: usize) -> Value {
+    let mut copy = list.clone();
+    set_children(&mut copy, children(list)[from..to].to_vec());
+    if from > 0 && ordered(list) {
+        set_start(&mut copy, start_of(list).saturating_add(from as u64));
+        set_mode(&mut copy, "continue");
+    }
+    if from > 0
+        && let Some(attrs) = copy.get_mut("attrs").and_then(Value::as_object_mut)
+    {
+        attrs.remove("annotationId");
+    }
+    copy
+}
+
+fn make_ordered(items: Vec<Value>) -> Value {
+    markdown::node("orderedList", items)
+}
+
+fn convert_item(item: &Value) -> Value {
+    let mut item = item.clone();
+    item["type"] = "listItem".into();
+    if let Some(attrs) = item.get_mut("attrs").and_then(Value::as_object_mut) {
+        attrs.remove("checked");
+    }
+    item
+}
+
+fn paragraph_path<'a>(document: &Document, anchor: &'a SemanticAnchor) -> Option<&'a [usize]> {
+    let root = document
+        .block_slice()
+        .get(anchor.block_index)?
+        .node
+        .as_ref()?;
+    (0..=anchor.path.len())
+        .rev()
+        .map(|depth| &anchor.path[..depth])
+        .find(|path| node_at(root, path).is_some_and(|node| ty(node) == "paragraph"))
+}
+
+fn style_group(scope: &Scope<'_>, style: NumberingStyle, edits: &mut Changes) {
+    let mut first = scope.slot;
+    while scope.at(first).is_some_and(continues) {
+        let Some((index, _)) = scope.previous(first) else {
+            break;
+        };
+        first = index;
+    }
+    for (index, node) in scope
+        .at(first)
+        .into_iter()
+        .map(|n| (first, n))
+        .chain(scope.next(first).take_while(|(_, n)| continues(n)))
+    {
+        if attr(node, "numberStyle") != style.as_attr() {
+            let mut node = node.clone();
+            node["attrs"]["numberStyle"] = style.as_attr().into();
+            edits.insert(index, vec![node]);
+        }
+    }
+}
+
+fn renumber_following(
+    scope: &Scope<'_>,
+    original: &Value,
+    fragments: &[Value],
+    edits: &mut Changes,
+) {
+    let mut expected = fragments
+        .iter()
+        .rev()
+        .find(|node| ordered(node))
+        .map(end_of);
+    let removed_head = expected.is_none() && ordered(original) && !continues(original);
+    if expected.is_none() {
+        expected = scope.previous(scope.slot).map(|(_, n)| end_of(n));
+    }
+    for (index, node) in scope.next(scope.slot).take_while(|(_, n)| continues(n)) {
+        let mut replacement = node.clone();
+        if removed_head && edits.is_empty() {
+            set_mode(&mut replacement, attr(original, "numbering"));
+            set_start(&mut replacement, start_of(original));
+        } else if let Some(value) = expected {
+            set_start(&mut replacement, value);
+        }
+        expected = Some(end_of(&replacement));
+        if &replacement != node {
+            edits.insert(index, vec![replacement]);
+        }
+    }
+}
+
+struct Cursor {
+    slot: usize,
+    segment: usize,
+    path: Vec<usize>,
+    byte: usize,
+}
+
+fn keep_first_paragraph(scope: &Scope<'_>, pieces: &mut Vec<Value>, cursor: &mut Cursor) {
+    let parent = scope
+        .document
+        .block_slice()
+        .get(scope.block)
+        .and_then(|b| b.node.as_ref())
+        .and_then(|node| node_at(node, &scope.parent));
+    if scope.slot == 0
+        && scope.nested.is_some()
+        && parent.is_some_and(|p| matches!(ty(p), "taskItem" | "listItem"))
+        && pieces.first().is_some_and(|n| ty(n) != "paragraph")
+    {
+        pieces.insert(0, markdown::node("paragraph", vec![]));
+        cursor.segment += 1;
+    }
+}
+
+struct Plan {
+    changes: Changes,
+    index: usize,
+    anchor: SemanticAnchor,
+}
+
+fn plan_scope(
+    scope: &Scope<'_>,
+    mut changes: Changes,
+    cursor: Cursor,
+    original: &SemanticAnchor,
+) -> Result<Plan, EditError> {
+    changes.retain(|slot, fragments| fragments.len() != 1 || scope.at(*slot) != fragments.first());
+    if changes.is_empty() {
+        return Ok(Plan {
+            changes,
+            index: 0,
+            anchor: original.clone(),
+        });
+    }
+    if let Some(siblings) = scope.nested {
+        let mut output = Vec::new();
+        let mut route = scope.parent.clone();
+        for (index, n) in siblings.iter().enumerate() {
+            if index == cursor.slot {
+                route.push(output.len() + cursor.segment);
+                route.extend_from_slice(&cursor.path);
+            }
+            if let Some(fragment) = changes.remove(&index) {
+                output.extend(fragment);
+            } else {
+                output.push(n.clone());
+            }
+        }
+        let mut root = scope.document.block_slice()[scope.block]
+            .node
+            .clone()
+            .unwrap();
+        set_children(
+            node_at_mut(&mut root, &scope.parent).ok_or_else(numbering_error)?,
+            output,
+        );
+        return Ok(Plan {
+            changes: BTreeMap::from([(scope.block, vec![root])]),
+            index: 0,
+            anchor: SemanticAnchor {
+                block_index: scope.block,
+                path: route,
+                byte_in_value: cursor.byte,
+            },
+        });
+    }
+    if !changes.contains_key(&cursor.slot) {
+        let original = scope.at(cursor.slot).ok_or_else(numbering_error)?;
+        changes.insert(cursor.slot, vec![original.clone()]);
+    }
+    let index = changes
+        .range(..cursor.slot)
+        .map(|(_, n)| n.len())
+        .sum::<usize>()
+        + cursor.segment;
+    Ok(Plan {
+        changes,
+        index,
+        anchor: SemanticAnchor {
+            block_index: scope.block,
+            path: cursor.path,
+            byte_in_value: cursor.byte,
+        },
+    })
+}
+
+impl Plan {
+    fn commit(mut self, document: &mut Document) -> Result<SemanticAnchor, EditError> {
+        if self.changes.is_empty() {
+            return Ok(self.anchor);
+        }
+        let blocks = document.block_slice();
+        let changes: Vec<_> = self
+            .changes
+            .iter()
+            .map(|(block, nodes)| (blocks[*block].edit_range(), nodes.as_slice()))
+            .collect();
+        let edit = project_changes(document, &changes)?;
+        self.anchor.block_index = *edit.indices.get(self.index).ok_or_else(numbering_error)?;
+        edit.commit(document)?;
+        Ok(self.anchor)
+    }
+}
+
+fn style_selection(
+    node: &Value,
+    block: usize,
+    path: &mut Vec<usize>,
+    start: &SemanticAnchor,
+    end: &SemanticAnchor,
+    style: NumberingStyle,
+) -> Vec<Value> {
+    if (block == start.block_index
+        && path.as_slice() < start.path.as_slice()
+        && !start.path.starts_with(path))
+        || (block == end.block_index && path.as_slice() > end.path.as_slice())
+        || children(node).is_empty()
+    {
+        return vec![node.clone()];
+    }
+    let mut content = Vec::new();
+    let mut selected = Vec::new();
+    for (index, child) in children(node).iter().enumerate() {
+        path.push(index);
+        if ordered(node) {
+            selected.push(
+                attr(node, "numberStyle") != style.as_attr()
+                    && children(child)
+                        .iter()
+                        .enumerate()
+                        .any(|(index, paragraph)| {
+                            path.push(index);
+                            let overlaps = text_overlap(paragraph, block, path, start, end);
+                            path.pop();
+                            overlaps
+                        }),
+            );
+        }
+        content.extend(style_selection(child, block, path, start, end, style));
+        path.pop();
+    }
+    if !selected.contains(&true) {
+        let mut copy = node.clone();
+        set_children(&mut copy, content);
+        return vec![copy];
+    }
+    let mut output = Vec::new();
+    let mut from = 0;
+    for group in selected.chunk_by(|a, b| a == b) {
+        let to = from + group.len();
+        let mut piece = segment(node, from, to);
+        set_children(&mut piece, content[from..to].to_vec());
+        if group[0] {
+            piece["attrs"]["numberStyle"] = style.as_attr().into();
+        }
+        output.push(piece);
+        from = to;
+    }
+    output
+}
+
+fn text_overlap(
+    node: &Value,
+    block: usize,
+    path: &[usize],
+    start: &SemanticAnchor,
+    end: &SemanticAnchor,
+) -> bool {
+    if !matches!(ty(node), "paragraph" | "heading" | "codeBlock") {
+        return false;
+    }
+    if children(node).is_empty() {
+        return anchor_key(start) <= (block, path, 0) && (block, path, 0) < anchor_key(end);
+    }
+    let mut first = path.to_vec();
+    first.push(0);
+    let mut last = path.to_vec();
+    last.push(children(node).len() - 1);
+    let mut text = String::new();
+    visible(children(node).last().unwrap(), &mut text);
+    anchor_key(start) < (block, last.as_slice(), text.len().max(1))
+        && (block, first.as_slice(), 0) < anchor_key(end)
+}
+
+fn leaf_ordinal(
+    node: &Value,
+    target: &[usize],
+    index: &mut usize,
+    path: &mut Vec<usize>,
+) -> Option<usize> {
+    if children(node).is_empty() {
+        let result = (path.as_slice() == target).then_some(*index);
+        *index += 1;
+        return result;
+    }
+    for (child_index, child) in children(node).iter().enumerate() {
+        path.push(child_index);
+        let located = leaf_ordinal(child, target, index, path);
+        path.pop();
+        if located.is_some() {
+            return located;
+        }
+    }
+    None
+}
+
+fn leaf_path(node: &Value, index: &mut usize, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+    if children(node).is_empty() {
+        if *index == 0 {
+            return Some(path.clone());
+        }
+        *index -= 1;
+        return None;
+    }
+    for (child_index, child) in children(node).iter().enumerate() {
+        path.push(child_index);
+        let located = leaf_path(child, index, path);
+        path.pop();
+        if located.is_some() {
+            return located;
+        }
+    }
+    None
+}

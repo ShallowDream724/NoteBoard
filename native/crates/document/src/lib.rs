@@ -7,8 +7,10 @@ mod positions;
 pub use positions::SemanticAnchor;
 mod markdown;
 mod native;
+mod numbering;
 mod rich_edit;
 mod table;
+pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
 pub use table::TableEdit;
 
 use serde_json::Value;

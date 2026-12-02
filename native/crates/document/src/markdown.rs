@@ -3,6 +3,8 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use serde_json::{Value, json};
 use std::ops::Range;
 
+pub(crate) const LIST_BOUNDARY: &str = "<!-- noteboard-list-boundary -->";
+
 pub(super) fn text(s: &str) -> Value {
     json!({"type":"text","text":s})
 }
@@ -510,6 +512,7 @@ fn finish(f: Frame<'_>, source: &str) -> Vec<Value> {
         Tag::Emphasis => return marked(c, json!({"type":"italic"})),
         Tag::Strong => return marked(c, json!({"type":"bold"})),
         Tag::Strikethrough => return marked(c, json!({"type":"strike"})),
+        Tag::HtmlBlock if source.trim() == LIST_BOUNDARY => return vec![],
         Tag::Link { dest_url, .. } => {
             return marked(c, json!({"type":"link","attrs":{"href":&*dest_url}}));
         }
