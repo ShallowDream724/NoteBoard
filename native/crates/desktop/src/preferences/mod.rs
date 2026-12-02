@@ -72,6 +72,11 @@ impl Preferences {
         &self.values
     }
 
+    pub(crate) fn accept_window_settings(&mut self, values: Settings) {
+        self.bindings = Bindings::new(&values.shortcuts);
+        self.values = values;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_large_file_threshold_for_test(&mut self, limit_mb: u32) {
         self.values.file.large_file_confirm_mb = limit_mb;

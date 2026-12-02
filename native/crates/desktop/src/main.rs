@@ -43,15 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let desktop = app::Desktop::new(paths, restore);
     #[cfg(windows)]
-    let desktop = {
-        let mut desktop = desktop;
-        if let Some(activation) = &activation {
-            desktop.attach_instance(activation.inbox());
-        }
-        desktop
-    };
+    let inbox = activation.as_ref().map(|activation| activation.inbox());
+    #[cfg(not(windows))]
+    let inbox = None;
+    let desktop = app::Desktop::new(paths, restore);
     let exit_signal = desktop.preferences.exit_signal();
     let mut options = Options::new(TITLE)
         .size(1200, 790)
@@ -63,7 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(icon) = Bitmap::from_png(include_bytes!("../../../../src-tauri/icons/32x32.png")) {
         options = options.icon(icon);
     }
-    cpui::run(options, desktop)?;
+    let windows = app::windows::Windows::new(desktop, options.clone(), inbox);
+    cpui::run(options, windows)?;
     let requested_exit = exit_signal.load(std::sync::atomic::Ordering::Acquire);
     if requested_exit != 0 {
         std::process::exit(requested_exit);

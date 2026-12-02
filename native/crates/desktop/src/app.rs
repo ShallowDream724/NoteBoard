@@ -33,6 +33,7 @@ mod large_text_tests;
 mod linked;
 mod external;
 mod source_status;
+pub(crate) mod windows;
 pub(crate) use files::{MOVE_FOLDER, RenameInput};
 pub(crate) use source_status::EncodingAction;
 
@@ -46,7 +47,9 @@ const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 pub(crate) struct Desktop {
     startup_paths: Option<Vec<PathBuf>>,
     startup_showcase: bool,
+    #[cfg(all(test, windows))]
     instance: Option<crate::instance::Inbox>,
+    window: Option<windows::Connection>,
     next_id: TabId,
     persist_session: bool,
     pub(super) recovery: Recovery,
@@ -336,7 +339,9 @@ impl Desktop {
         Self {
             startup_paths: Some(paths),
             startup_showcase,
+            #[cfg(all(test, windows))]
             instance: None,
+            window: None,
             next_id,
             persist_session: restore,
             recovery,
@@ -542,14 +547,16 @@ impl Desktop {
         if !dropped.is_empty() {
             self.open_paths(dropped, ui);
         }
+        #[cfg(all(test, windows))]
         self.receive_file_launches(ui);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     pub(crate) fn attach_instance(&mut self, inbox: crate::instance::Inbox) {
         self.instance = Some(inbox);
     }
 
+    #[cfg(all(test, windows))]
     fn receive_file_launches(&mut self, ui: &mut Ui<'_>) {
         let Some(inbox) = &self.instance else {
             return;
@@ -564,17 +571,12 @@ impl Desktop {
         if requests.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        crate::instance::bring_to_front();
+        if let Some(hwnd) = crate::platform::window_handle() {
+            crate::instance::raise_window(hwnd);
+        }
         for paths in requests {
             self.open_paths(paths, ui);
         }
-    }
-
-    pub(crate) fn prepare_instance_exit(&self) -> bool {
-        self.instance
-            .as_ref()
-            .is_none_or(crate::instance::Inbox::close_when_idle)
     }
 
     fn queue(&self, work: Work, ui: &Ui<'_>) {
@@ -663,6 +665,9 @@ impl Desktop {
                 return None;
             }
         };
+        if self.window.as_ref().is_some_and(|window| window.raise_owner(&path)) {
+            return None;
+        }
         if let Some(tab) = self
             .tabs
             .iter()
@@ -677,8 +682,7 @@ impl Desktop {
         {
             return Some(id);
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_tab_id();
         let kind = FileFormat::for_path(&path).kind;
         self.tabs.push(Tab::named(
             id,
@@ -698,6 +702,12 @@ impl Desktop {
         if let Some(id) = self.register_file(path) {
             self.activate(id, ui);
         }
+    }
+
+    pub(crate) fn open_comparison(&mut self, ui: &Ui<'_>) {
+        let id = self.next_tab_id();
+        self.tabs.push(Tab::comparison(id, self.preferences.values().editor.soft_wrap));
+        self.activate(id, ui);
     }
 
     pub fn activate(&mut self, id: TabId, ui: &Ui<'_>) {
@@ -887,8 +897,7 @@ impl Desktop {
     }
 
     pub fn new_tab(&mut self, kind: FileKind, ui: &Ui<'_>) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_tab_id();
         let mut tab = Tab::draft(id, FileFormat::draft(kind));
         if let Some(loaded) = tab.ready_mut() {
             loaded.source.set_soft_wrap(self.soft_wrap);
@@ -960,8 +969,7 @@ impl Desktop {
             return;
         }
         let title = tab.title.clone();
-        let editor_id = self.next_id;
-        self.next_id += 1;
+        let editor_id = self.next_tab_id();
         self.tabs.push(Tab::image_editor(editor_id, &title));
         self.specialties.images.insert(editor_id, path);
         self.activate(editor_id, ui);
@@ -1117,6 +1125,10 @@ impl Desktop {
                 self.report("此路径已有保存操作在进行。", true);
                 return false;
             }
+            if self.window.as_ref().is_some_and(|window| window.owned_elsewhere(path, false)) {
+                self.report("该文件已在另一个窗口打开。", true);
+                return false;
+            }
         }
         if !protect_original && target
             .as_ref()
@@ -1163,6 +1175,12 @@ impl Desktop {
                 return false;
             }
         };
+        if associated.as_ref().is_some_and(|path| {
+            self.window.as_ref().is_some_and(|window| window.owned_elsewhere(path, false))
+        }) {
+            self.report("关联 Markdown 正在其他窗口打开。", true);
+            return false;
+        }
         let sibling = self.tabs.iter().find(|tab| {
             tab.id != id
                 && associated

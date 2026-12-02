@@ -11,7 +11,7 @@ use cpui::Waker;
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::{Startup, bring_to_front, show_error, start};
+pub(crate) use windows::{Startup, raise_window, show_error, start};
 
 #[derive(Clone, Default)]
 pub(crate) struct Inbox(Arc<Mutex<Queue>>);
@@ -33,11 +33,7 @@ impl Inbox {
 
     #[cfg(windows)]
     pub fn remember_window(&self) {
-        if self.window().is_none()
-            && let Some(hwnd) = crate::platform::window_handle()
-        {
-            self.lock().window = Some(hwnd);
-        }
+        self.lock().window = crate::platform::window_handle();
     }
 
     #[cfg(windows)]

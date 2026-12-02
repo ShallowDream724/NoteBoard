@@ -37,6 +37,8 @@ const RENAME_DIALOG: &str = "rename-workspace-file";
 enum Command {
     OpenFiles,
     OpenFolder,
+    NewWindow,
+    Separate(TabId),
     New(FileKind),
     Save,
     SaveAs,
@@ -207,7 +209,12 @@ impl App for Desktop {
             && self.pending_close.is_none()
             && self.preferences.take_update_close_request()
         {
-            self.request_close(CloseTarget::Window, ui);
+            if self.last_window() {
+                self.request_close(CloseTarget::Window, ui);
+            } else {
+                self.preferences.cancel_update_close();
+                self.report("请先关闭其他 NoteBoard 窗口，再安装更新。", false);
+            }
         }
         let closing = self.close_dialog(ui)
             || self.line_dialog(ui)
@@ -251,11 +258,8 @@ impl App for Desktop {
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
         if self.quitting && self.confirm_window_exit(ui) {
-            if self.prepare_instance_exit() {
-                self.navigation.save_recent();
-                self.write_session();
-                self.preferences.finish_exit();
-                ui.quit();
+            if self.finish_window_close() {
+                ui.close_window();
             } else {
                 self.quitting = false;
                 ui.request_repaint();
@@ -272,13 +276,12 @@ impl App for Desktop {
             self.specialties.closing_window = true;
             return false;
         }
-        if !self.prepare_instance_exit() {
-            return false;
+        if self.managed_window() {
+            self.quitting = true;
+            false
+        } else {
+            self.finish_window_close()
         }
-        self.navigation.save_recent();
-        self.write_session();
-        self.preferences.finish_exit();
-        true
     }
 }
 
@@ -287,6 +290,8 @@ impl Desktop {
         match command {
             Command::OpenFiles => self.prompt_files(ui),
             Command::OpenFolder => self.prompt_folder(ui),
+            Command::NewWindow => self.open_window(),
+            Command::Separate(id) => self.separate_tab(id),
             Command::New(kind) => self.new_tab(kind, ui),
             Command::Quit => self.request_close(CloseTarget::Window, ui),
             Command::Find => self.open_search(false),
@@ -487,6 +492,22 @@ impl Desktop {
                         if ui.menu_item(label).disabled(!enabled).clicked() {
                             command = Some(item);
                         }
+                    }
+                    let new_window = ui.menu_item("新建窗口").disabled(!self.managed_window());
+                    let new_window = if let Some(binding) = self.preferences.bindings().first("window.new") {
+                        new_window.shortcut(binding)
+                    } else {
+                        new_window
+                    };
+                    if new_window.clicked() {
+                        command = Some(Command::NewWindow);
+                    }
+                    if let Some(id) = self.active
+                        && ui.menu_item("在独立新窗口中打开")
+                            .disabled(!self.can_separate(id))
+                            .clicked()
+                    {
+                        command = Some(Command::Separate(id));
                     }
                     #[cfg(windows)]
                     if self.active_tab().is_some_and(|tab| {
@@ -733,6 +754,7 @@ impl Desktop {
     fn tab_strip(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
         let mut activated = None;
         let mut reference = None;
+        let mut separated = None;
         let mut closed = None;
         let mut new_draft = None;
         let mut menu_open = false;
@@ -780,12 +802,7 @@ impl Desktop {
                             ui.text(&tab.title)
                                 .text_size(13)
                                 .truncate()
-                                .w(tab_width - 62.0)
-                                .tooltip(
-                                    tab.path
-                                        .as_deref()
-                                        .map_or_else(|| tab.title.clone(), display_path),
-                                );
+                                .w(tab_width - 62.0);
                             if tab.dirty() {
                                 ui.text("●").text_size(9).text_color(palette.accent);
                             }
@@ -802,6 +819,7 @@ impl Desktop {
                                 closed = Some(tab.id);
                             }
                         });
+                    ui.tooltip(&tap, tab.path.as_deref().map_or_else(|| tab.title.clone(), display_path));
                     if tap.hovered() {
                         ui.set_cursor(CursorIcon::Pointer);
                     }
@@ -817,6 +835,12 @@ impl Desktop {
                                 .clicked()
                             {
                                 reference = Some(tab.id);
+                            }
+                            if ui.menu_item("在独立新窗口中打开")
+                                .disabled(!self.can_separate(tab.id))
+                                .clicked()
+                            {
+                                separated = Some(tab.id);
                             }
                         })
                         .is_some();
@@ -855,7 +879,7 @@ impl Desktop {
                 .children(|ui| {
                     for (label, kind) in [
                         ("Markdown    Ctrl+N", FileKind::Markdown),
-                        ("NoteBoard    Ctrl+Shift+N", FileKind::NoteBoard),
+                        ("NoteBoard", FileKind::NoteBoard),
                         ("纯文本", FileKind::Source),
                     ] {
                         if ui.menu_item(label).clicked() {
@@ -867,6 +891,9 @@ impl Desktop {
         });
         if let Some(id) = activated {
             self.activate(id, ui);
+        }
+        if let Some(id) = separated {
+            self.separate_tab(id);
         }
         if let Some(id) = reference {
             self.open_reference(id, ui);
@@ -1463,10 +1490,10 @@ impl Desktop {
         } else if (!self.search.open || !self.search.focused) && pressed("edit.undo") {
             self.history(false, ui);
             ui.request_repaint();
+        } else if self.managed_window() && pressed("window.new") {
+            self.command(Command::NewWindow, ui);
         } else if command('n') {
             self.command(Command::New(FileKind::Markdown), ui);
-        } else if ui.shortcut_pressed(Shortcut::command('n').shift()) {
-            self.command(Command::New(FileKind::NoteBoard), ui);
         } else if command('q') {
             self.command(Command::Quit, ui);
         } else if ui.shortcut_pressed(Shortcut::command('g').alt()) {

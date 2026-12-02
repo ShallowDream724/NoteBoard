@@ -14,6 +14,7 @@ use serde_json::json;
 const FILES: &[&str] = &[
     "workspace.quickOpen",
     "workspace.commandPalette",
+    "window.new",
     "file.open",
     "file.openFolder",
     "file.save",

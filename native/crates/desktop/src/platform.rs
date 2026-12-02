@@ -143,31 +143,71 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 pub(crate) fn window_handle() -> Option<isize> {
+    FRAME_WINDOW.with(|window| window.get().unwrap_or_else(|| find_window(TITLE)))
+}
+
+#[cfg(windows)]
+thread_local! {
+    static FRAME_WINDOW: std::cell::Cell<Option<Option<isize>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_window<R>(title: &str, draw: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    {
+        struct Restore(Option<Option<isize>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FRAME_WINDOW.with(|window| window.set(self.0));
+            }
+        }
+        let _restore = Restore(FRAME_WINDOW.with(|window| window.replace(Some(find_window(title)))));
+        draw()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        draw()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_foreground_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    window_handle().is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() } as isize)
+}
+
+#[cfg(windows)]
+fn find_window(expected: &str) -> Option<isize> {
+    struct Lookup<'a> {
+        expected: &'a str,
+        hwnd: Option<isize>,
+    }
     unsafe extern "system" fn exact_title(hwnd: isize, data: isize) -> i32 {
+        let lookup = unsafe { &mut *(data as *mut Lookup<'_>) };
         let mut title = [0u16; 64];
         let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
         if len > 0
             && title[..len as usize]
                 .iter()
                 .copied()
-                .eq(TITLE.encode_utf16())
+                .eq(lookup.expected.encode_utf16())
         {
             // EnumThreadWindows invokes its callback synchronously on the owner thread.
-            unsafe { (data as *mut isize).write(hwnd) };
+            lookup.hwnd = Some(hwnd);
             return 0;
         }
         1
     }
 
-    let mut hwnd = 0isize;
+    let mut lookup = Lookup { expected, hwnd: None };
     unsafe {
         EnumThreadWindows(
             GetCurrentThreadId(),
             exact_title,
-            &mut hwnd as *mut isize as isize,
+            &mut lookup as *mut Lookup<'_> as isize,
         );
     }
-    (hwnd != 0).then_some(hwnd)
+    lookup.hwnd
 }
 
 #[cfg(windows)]

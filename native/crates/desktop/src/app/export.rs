@@ -41,8 +41,7 @@ impl Desktop {
                 return;
             }
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_tab_id();
         let title = format!("{} · {}", intent.title(), request.title);
         self.tabs.push(Tab::specialty_tab(id, title));
         self.specialties.prints.insert(id, request);

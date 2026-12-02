@@ -100,6 +100,12 @@ impl External {
         matches!(self.issues.get(&id), Some(Issue::Deleted))
     }
 
+    pub(super) fn transfer_blocked(&self, id: TabId) -> bool {
+        self.issues.contains_key(&id)
+            || self.changed.contains(&id)
+            || self.pending.is_some_and(|(tab, _)| tab == id)
+    }
+
     pub fn blocks_save(&self, id: TabId) -> bool {
         let unresolved = self.issues.contains_key(&id)
             && !self.is_deleted(id)

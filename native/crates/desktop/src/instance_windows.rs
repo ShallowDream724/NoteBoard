@@ -476,11 +476,8 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-pub(crate) fn bring_to_front() {
-    let Some(hwnd) = crate::platform::window_handle().map(|value| value as HWND) else {
-        return;
-    };
-    restore_window(hwnd);
+pub(crate) fn raise_window(hwnd: isize) {
+    restore_window(hwnd as HWND);
 }
 
 fn restore_window(hwnd: HWND) {

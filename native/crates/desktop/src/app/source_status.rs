@@ -26,6 +26,14 @@ pub(crate) struct DecodeRequest {
     revision: u64,
 }
 
+impl SourceFormats {
+    pub(super) fn is_reading(&self, id: TabId) -> bool {
+        self.reading.contains(&id)
+            || self.choice.is_some_and(|(tab, _)| tab == id)
+            || self.confirm_reopen.as_ref().is_some_and(|request| request.id == id)
+    }
+}
+
 impl Desktop {
     pub(crate) fn can_edit_source_format(&mut self, id: TabId, require_write: bool) -> bool {
         if self.files.busy

@@ -571,6 +571,36 @@ impl Recovery {
         }
         Ok(())
     }
+
+    pub(crate) fn secondary(&self) -> io::Result<Self> {
+        if !self.available() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            directory: self.directory.clone(),
+            writer: Some(Writer::start()?),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn is_writing(&self, id: TabId) -> bool {
+        self.observed
+            .get(&id)
+            .is_some_and(|state| state.writing.is_some())
+    }
+
+    pub(crate) fn transfer(&mut self, id: TabId, destination: &mut Self) {
+        debug_assert!(!self.is_writing(id));
+        if let Some(slot) = self.slots.remove(&id) {
+            destination.slots.insert(id, slot);
+        }
+        if let Some(observed) = self.observed.remove(&id) {
+            destination.observed.insert(id, observed);
+        }
+        if self.retained.remove(&id) {
+            destination.retained.insert(id);
+        }
+    }
 }
 
 pub(crate) fn managed(identity: &Path) -> bool {

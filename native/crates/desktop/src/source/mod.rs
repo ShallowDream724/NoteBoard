@@ -216,6 +216,10 @@ impl SourceEditor {
         self.view.composing
     }
 
+    pub(crate) fn transfer_blocked(&self) -> bool {
+        self.is_composing() || self.data_format.is_some()
+    }
+
     pub(crate) fn line_ending(&self) -> LineEnding {
         self.buffer.line_ending()
     }
