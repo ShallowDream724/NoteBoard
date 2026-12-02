@@ -299,7 +299,7 @@ impl Drop for SpecialtySurface {
     }
 }
 
-fn companion_executable(companion: Option<&Path>) -> Result<PathBuf, String> {
+pub fn companion_executable(companion: Option<&Path>) -> Result<PathBuf, String> {
     let executable = match companion {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(_) => return Err("专用视图程序路径需要是绝对路径".into()),

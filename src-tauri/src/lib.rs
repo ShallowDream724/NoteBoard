@@ -35,6 +35,10 @@ use std::sync::Mutex;
 
 /// 应用入口
 pub fn run() {
+    #[cfg(windows)]
+    if let Some(status) = font_pack::run_native_command() {
+        std::process::exit(status);
+    }
     let context = tauri::generate_context!();
     #[cfg(windows)]
     if let Some(request) = specialty::request_from_cli() {

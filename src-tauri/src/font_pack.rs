@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use noteboard_workspace::font_pack::{
+    FONT_FILES, FONT_PACK_ID, FONT_PACK_VERSION, pack_version_dir, verify_installed_pack,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
@@ -29,8 +32,6 @@ use crate::{
     updater::commands::{build_direct_http_client, build_update_http_client},
 };
 
-const FONT_PACK_ID: &str = "core";
-const FONT_PACK_VERSION: &str = "1.0.0";
 const FONT_PACK_RELEASE_TAG: &str = "fonts-v1.0.0";
 const FONT_PACK_ASSET_NAME: &str = "NoteBoard-fontpack-core-v1.0.0.zip";
 const FONT_PACK_DOWNLOAD_URL: &str = "https://github.com/CrazyFigure/NoteBoard/releases/download/fonts-v1.0.0/NoteBoard-fontpack-core-v1.0.0.zip";
@@ -43,47 +44,6 @@ const FONT_PACK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const FONT_PACK_PROGRESS_EVENT: &str = "noteboard-font-pack-download-progress";
 const FONT_PACK_CHANGED_EVENT: &str = "noteboard-font-pack-changed";
 const FONT_PACK_PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
-
-#[derive(Clone, Copy)]
-struct FontFileSpec {
-    name: &'static str,
-    size: u64,
-    sha256: &'static str,
-}
-
-// 文件清单固定在应用版本内：即使 GitHub 资产被替换，也必须逐文件大小与哈希完全一致。
-const FONT_FILES: &[FontFileSpec] = &[
-    FontFileSpec {
-        name: "JetBrainsMono-Bold.woff2",
-        size: 94_588,
-        sha256: "c503cc5ec5f8b2c7666b7ecda1adf44bd45f2e6579b2eba0fc292150416588a2",
-    },
-    FontFileSpec {
-        name: "JetBrainsMono-BoldItalic.woff2",
-        size: 98_152,
-        sha256: "3a013466c0eee979fb9d42c2d7a8887cd3645dc8b897cfc5b71781cf982efc5a",
-    },
-    FontFileSpec {
-        name: "JetBrainsMono-Italic.woff2",
-        size: 95_864,
-        sha256: "cb6a1b246318ed3885d7dffa14a2609297fe80e9b8e500bea33b52fa312a36a4",
-    },
-    FontFileSpec {
-        name: "JetBrainsMono-Regular.woff2",
-        size: 92_164,
-        sha256: "a9cb1cd82332b23a47e3a1239d25d13c86d16c4220695e34b243effa999f45f2",
-    },
-    FontFileSpec {
-        name: "MapleMonoNormal-NF-CN-Bold.ttf",
-        size: 17_957_868,
-        sha256: "ab69a5e2abc5de7c031d2409f674e7a5957ae88f50c5d4ecb07c8e84f79ece07",
-    },
-    FontFileSpec {
-        name: "MapleMonoNormal-NF-CN-Regular.ttf",
-        size: 18_102_808,
-        sha256: "0a02d131cf514418c560b516fe53094a1b2ac94a54771cd817b44d61a924ed9b",
-    },
-];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,54 +66,7 @@ fn font_pack_error(code: &str, detail: impl AsRef<str>) -> String {
 /// 发布版把可重新下载的大体积资源放入 LOCALAPPDATA，普通卸载和覆盖升级均可保留；
 /// 开发版继续使用 NoteBoard 配置目录，避免调试构建误用已安装应用的正式字体缓存。
 fn font_packs_root_dir() -> PathBuf {
-    if !cfg!(debug_assertions) && cfg!(windows) {
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local_appdata.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed)
-                    .join("com.crazyfigure.noteboard")
-                    .join("font-packs");
-            }
-        }
-    }
-    app_data_dir().join("font-packs")
-}
-
-fn pack_version_dir(root: &Path) -> PathBuf {
-    root.join(FONT_PACK_ID).join(FONT_PACK_VERSION)
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file =
-        fs::File::open(path).map_err(|error| font_pack_error("read", error.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let size = file
-            .read(&mut buffer)
-            .map_err(|error| font_pack_error("read", error.to_string()))?;
-        if size == 0 {
-            break;
-        }
-        hasher.update(&buffer[..size]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// 每次启动校验完整大小与 SHA-256，不能只凭目录存在就把字体二进制交给 WebView。
-fn verify_installed_pack(version_dir: &Path) -> Result<(), String> {
-    for spec in FONT_FILES {
-        let path = version_dir.join("fonts").join(spec.name);
-        let metadata =
-            fs::metadata(&path).map_err(|_| font_pack_error("missing_file", spec.name))?;
-        if !metadata.is_file() || metadata.len() != spec.size {
-            return Err(font_pack_error("invalid_file", spec.name));
-        }
-        if sha256_file(&path)? != spec.sha256 {
-            return Err(font_pack_error("invalid_file", spec.name));
-        }
-    }
-    Ok(())
+    noteboard_workspace::font_pack::root(&app_data_dir())
 }
 
 fn face(version_dir: &Path, family: &str, weight: &str, style: &str, file: &str) -> FontPackFace {
@@ -171,50 +84,10 @@ fn face(version_dir: &Path, family: &str, weight: &str, style: &str, file: &str)
 
 /// 字体族与旧版 CSS 声明完全一致，已有用户设置无需迁移即可继续生效。
 fn build_font_faces(version_dir: &Path) -> Vec<FontPackFace> {
-    vec![
-        face(
-            version_dir,
-            "JetBrains Mono",
-            "400",
-            "normal",
-            "JetBrainsMono-Regular.woff2",
-        ),
-        face(
-            version_dir,
-            "JetBrains Mono",
-            "400",
-            "italic",
-            "JetBrainsMono-Italic.woff2",
-        ),
-        face(
-            version_dir,
-            "JetBrains Mono",
-            "700",
-            "normal",
-            "JetBrainsMono-Bold.woff2",
-        ),
-        face(
-            version_dir,
-            "JetBrains Mono",
-            "700",
-            "italic",
-            "JetBrainsMono-BoldItalic.woff2",
-        ),
-        face(
-            version_dir,
-            "Maple Mono Normal NF CN",
-            "400",
-            "normal",
-            "MapleMonoNormal-NF-CN-Regular.ttf",
-        ),
-        face(
-            version_dir,
-            "Maple Mono Normal NF CN",
-            "700",
-            "normal",
-            "MapleMonoNormal-NF-CN-Bold.ttf",
-        ),
-    ]
+    FONT_FILES
+        .iter()
+        .map(|spec| face(version_dir, spec.family, spec.weight, spec.style, spec.name))
+        .collect()
 }
 
 fn build_status(root: &Path) -> FontPackStatus {
@@ -291,11 +164,7 @@ fn collect_file_identity(version_dir: &Path) -> Vec<(String, u64, Option<SystemT
         .map(|spec| {
             let path = version_dir.join("fonts").join(spec.name);
             match fs::metadata(&path) {
-                Ok(meta) => (
-                    spec.name.to_string(),
-                    meta.len(),
-                    meta.modified().ok(),
-                ),
+                Ok(meta) => (spec.name.to_string(), meta.len(), meta.modified().ok()),
                 Err(_) => (spec.name.to_string(), 0, None),
             }
         })
@@ -396,9 +265,9 @@ fn emit_changed(app_handle: &AppHandle, status: &FontPackStatus) {
 
 /// 流式下载到唯一临时文件，并以固定上限约束 Content-Length 与实际接收字节数。
 async fn download_archive(
-    app_handle: &AppHandle,
     client: &reqwest::Client,
     archive_path: &Path,
+    progress: &mut impl FnMut(FontPackDownloadProgressEvent),
 ) -> Result<(), String> {
     let mut response = client
         .get(FONT_PACK_DOWNLOAD_URL)
@@ -435,14 +304,11 @@ async fn download_archive(
                     .min(100.0)
                     .round() as u32
             });
-            let _ = app_handle.emit(
-                FONT_PACK_PROGRESS_EVENT,
-                &FontPackDownloadProgressEvent {
-                    downloaded_bytes,
-                    total_bytes,
-                    percent,
-                },
-            );
+            progress(FontPackDownloadProgressEvent {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            });
             last_emit = Instant::now();
         }
     }
@@ -452,14 +318,11 @@ async fn download_archive(
     if downloaded_bytes == 0 {
         return Err(font_pack_error("archive_size", "empty"));
     }
-    let _ = app_handle.emit(
-        FONT_PACK_PROGRESS_EVENT,
-        &FontPackDownloadProgressEvent {
-            downloaded_bytes,
-            total_bytes: total_bytes.or(Some(downloaded_bytes)),
-            percent: Some(100),
-        },
-    );
+    progress(FontPackDownloadProgressEvent {
+        downloaded_bytes,
+        total_bytes: total_bytes.or(Some(downloaded_bytes)),
+        percent: Some(100),
+    });
     Ok(())
 }
 
@@ -608,14 +471,25 @@ pub async fn download_font_pack(app_handle: AppHandle) -> Result<FontPackStatus,
     {
         let guard = pack_verification().lock().unwrap();
         if let Some(cache) = guard.cached.as_ref() {
-            if cache_is_valid(cache, &root, guard.generation)
-                && cache.status.state == "ready"
-            {
+            if cache_is_valid(cache, &root, guard.generation) && cache.status.state == "ready" {
                 return Ok(cache.status.clone());
             }
         }
     }
-    fs::create_dir_all(&root).map_err(|error| font_pack_error("write", error.to_string()))?;
+    let status = download_and_install(&root, |event| {
+        let _ = app_handle.emit(FONT_PACK_PROGRESS_EVENT, &event);
+    })
+    .await?;
+    store_cache(status.clone(), &root);
+    emit_changed(&app_handle, &status);
+    Ok(status)
+}
+
+async fn download_and_install(
+    root: &Path,
+    mut progress: impl FnMut(FontPackDownloadProgressEvent),
+) -> Result<FontPackStatus, String> {
+    fs::create_dir_all(root).map_err(|error| font_pack_error("write", error.to_string()))?;
     // 每次操作使用独立临时文件，多窗口同时请求不会互删下载中的数据。
     let archive_path = root.join(format!(
         "{FONT_PACK_ID}-{FONT_PACK_VERSION}-{}.zip.download",
@@ -624,12 +498,12 @@ pub async fn download_font_pack(app_handle: AppHandle) -> Result<FontPackStatus,
 
     let client = build_update_http_client(FONT_PACK_DOWNLOAD_TIMEOUT)
         .map_err(|error| font_pack_error("download", error))?;
-    let first_attempt = download_archive(&app_handle, &client, &archive_path).await;
+    let first_attempt = download_archive(&client, &archive_path, &mut progress).await;
     let download_result = match first_attempt {
         Err(error) if error.contains("403") => {
             let direct_client = build_direct_http_client(FONT_PACK_DOWNLOAD_TIMEOUT)
                 .map_err(|direct_error| font_pack_error("download", direct_error))?;
-            download_archive(&app_handle, &direct_client, &archive_path).await
+            download_archive(&direct_client, &archive_path, &mut progress).await
         }
         result => result,
     };
@@ -639,18 +513,14 @@ pub async fn download_font_pack(app_handle: AppHandle) -> Result<FontPackStatus,
     }
 
     let install_path = archive_path.clone();
-    let install_root = root.clone();
+    let install_root = root.to_owned();
     let install_result = tauri::async_runtime::spawn_blocking(move || {
         install_archive_atomically(&install_path, &install_root)
     })
     .await
     .map_err(|error| font_pack_error("install", error.to_string()))?;
     let _ = fs::remove_file(&archive_path);
-    let status = install_result?;
-    // S06：安装路径已在 blocking 上下文完成全量验证，直接写入新缓存（generation 递增）
-    store_cache(status.clone(), &root);
-    emit_changed(&app_handle, &status);
-    Ok(status)
+    install_result
 }
 
 /// 导入离线字体包仍执行同一份大小与哈希校验，不能绕过固定清单信任根。
@@ -660,19 +530,13 @@ pub async fn import_font_pack(
     source_path: String,
 ) -> Result<FontPackStatus, String> {
     let source = PathBuf::from(source_path.trim());
-    let metadata =
-        fs::metadata(&source).map_err(|error| font_pack_error("read", error.to_string()))?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > FONT_PACK_ARCHIVE_MAX_BYTES {
-        return Err(font_pack_error("archive_size", "import"));
-    }
     let root = font_packs_root_dir();
     let install_path = source.clone();
     let install_root = root.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || {
-        install_archive_atomically(&install_path, &install_root)
-    })
-    .await
-    .map_err(|error| font_pack_error("install", error.to_string()))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || import_archive(&install_path, &install_root))
+            .await
+            .map_err(|error| font_pack_error("install", error.to_string()))??;
     // S06：安装路径已完成全量验证，写入新缓存
     store_cache(status.clone(), &root);
     emit_changed(&app_handle, &status);
@@ -683,14 +547,30 @@ pub async fn import_font_pack(
 #[tauri::command]
 pub fn remove_font_pack(app_handle: AppHandle) -> Result<FontPackStatus, String> {
     let root = font_packs_root_dir();
-    let version_dir = pack_version_dir(&root);
+    let status = remove_pack(&root)?;
+    invalidate_cache();
+    emit_changed(&app_handle, &status);
+    Ok(status)
+}
+
+fn import_archive(path: &Path, root: &Path) -> Result<FontPackStatus, String> {
+    let metadata =
+        fs::metadata(path).map_err(|error| font_pack_error("read", error.to_string()))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > FONT_PACK_ARCHIVE_MAX_BYTES {
+        return Err(font_pack_error("archive_size", "import"));
+    }
+    install_archive_atomically(path, root)
+}
+
+fn remove_pack(root: &Path) -> Result<FontPackStatus, String> {
+    let version_dir = pack_version_dir(root);
     match fs::remove_dir_all(&version_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(font_pack_error("remove", error.to_string())),
     }
     // 清理由历史失败或中断留下的下载文件，只触碰当前字体包命名空间。
-    if let Ok(entries) = fs::read_dir(&root) {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let path = entry.path();
             let is_download = path
@@ -705,11 +585,34 @@ pub fn remove_font_pack(app_handle: AppHandle) -> Result<FontPackStatus, String>
             }
         }
     }
-    // S06：删除使缓存失效（generation 递增），目录已不存在无需再验证
-    invalidate_cache();
-    let status = status_snapshot("missing");
-    emit_changed(&app_handle, &status);
-    Ok(status)
+    Ok(status_snapshot("missing"))
+}
+
+#[cfg(windows)]
+pub(crate) fn run_native_command() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.as_os_str() != "--native-font-pack" {
+        return None;
+    }
+    let root = font_packs_root_dir();
+    let result = match (
+        args.next().as_deref().and_then(|arg| arg.to_str()),
+        args.next(),
+        args.next(),
+    ) {
+        (Some("download"), None, None) => {
+            tauri::async_runtime::block_on(download_and_install(&root, |_| {}))
+        }
+        (Some("import"), Some(path), None) if Path::new(&path).is_absolute() => {
+            import_archive(Path::new(&path), &root)
+        }
+        (Some("remove"), None, None) => remove_pack(&root),
+        _ => Err(font_pack_error("invalid_command", "")),
+    };
+    let mut output = std::io::stdout().lock();
+    let written = serde_json::to_writer(&mut output, &result.map(|status| status.state)).is_ok()
+        && output.flush().is_ok();
+    Some(if written { 0 } else { 2 })
 }
 
 #[cfg(test)]
@@ -746,18 +649,7 @@ mod tests {
         let font_source_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("src")
-            .join("assets")
-            .join("fonts");
-        for spec in FONT_FILES {
-            let path = font_source_dir.join(spec.name);
-            let metadata = fs::metadata(&path).expect("字体包源文件应存在");
-            assert_eq!(metadata.len(), spec.size, "字体大小不匹配：{}", spec.name);
-            assert_eq!(
-                sha256_file(&path).expect("字体包源文件应可读取"),
-                spec.sha256,
-                "字体哈希不匹配：{}",
-                spec.name
-            );
-        }
+            .join("assets");
+        verify_installed_pack(&font_source_dir).expect("字体包源文件必须符合安装清单");
     }
 }
