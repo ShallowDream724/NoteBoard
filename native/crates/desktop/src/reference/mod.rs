@@ -234,6 +234,9 @@ impl ReferencePane {
 
     fn show_text(&mut self, ui: &mut Ui<'_>, tab: &Tab, height: f32, palette: Palette) {
         match &tab.content {
+            TabContent::Comparison(_) => {
+                ui.text("请在文本对比标签中查看。").muted();
+            }
             TabContent::Dormant | TabContent::Loading => {
                 self.note = None;
                 ui.text("正在加载预览…").muted();

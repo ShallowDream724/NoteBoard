@@ -49,6 +49,7 @@ pub(crate) enum TabContent {
     },
     Failed(String),
     Ready(Box<LoadedTab>),
+    Comparison(Box<crate::text_diff::Comparison>),
 }
 
 pub(crate) struct LoadedTab {
@@ -83,6 +84,13 @@ pub(crate) struct BlockDraft {
 }
 
 impl Tab {
+    pub(crate) fn comparison(id: TabId, title: String, comparison: crate::text_diff::Comparison) -> Self {
+        let mut tab = Self::draft(id, FileFormat::draft(FileKind::Source));
+        tab.title = title;
+        tab.content = TabContent::Comparison(Box::new(comparison));
+        tab
+    }
+
     pub(crate) fn restore_reading_state(&mut self, saved: &SavedTab) {
         self.view = saved.view;
         self.caret = saved.caret;

@@ -99,6 +99,8 @@ impl From<&cpui::Input> for Input {
 }
 
 pub(crate) struct SourceEditor {
+    comparison: Option<(Vec<Range<usize>>, cpui::Color)>,
+    comparison_focused: bool,
     buffer: Buffer,
     read_only: bool,
     bindings: crate::preferences::Bindings,
@@ -132,6 +134,8 @@ impl SourceEditor {
 
     fn with_buffer(buffer: Buffer) -> Self {
         Self {
+            comparison: None,
+            comparison_focused: false,
             display: Display::new(buffer.line_count()),
             buffer,
             read_only: false,
@@ -159,12 +163,43 @@ impl SourceEditor {
         self.buffer.rope().to_string()
     }
 
+    pub(crate) fn set_comparison_rows(
+        &mut self,
+        changed: Vec<Range<usize>>,
+        fill: cpui::Color,
+        folds: Vec<Range<usize>>,
+    ) {
+        self.comparison = Some((changed, fill));
+        self.display.replace_folds(folds);
+    }
+
+    pub(crate) fn comparison_focused(&self) -> bool {
+        self.comparison_focused
+    }
+
+    pub(crate) fn comparison_top_line(&self) -> usize {
+        self.display.at((self.view.top / f64::from(self.presentation.row_height)) as usize).line
+    }
+
+    pub(crate) fn comparison_scroll_to(&mut self, line: usize) {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.view.top = self.display.first(line) as f64 * f64::from(self.presentation.row_height);
+    }
+
     pub(crate) fn text_rope(&self) -> &ropey::Rope {
         self.buffer.rope()
     }
 
     pub(crate) fn read_only(source: &str, language: &str) -> Self {
         let mut editor = Self::new(source);
+        editor.set_language(language);
+        editor.read_only = true;
+        editor
+    }
+
+    pub(crate) fn read_only_rope(source: ropey::Rope, language: &str) -> Self {
+        let ending = LineEnding::detect_rope(&source);
+        let mut editor = Self::from_rope(source, ending);
         editor.set_language(language);
         editor.read_only = true;
         editor
@@ -521,6 +556,7 @@ impl SourceEditor {
         if focus || pending_focus {
             ui.focus(&response);
         }
+        self.comparison_focused = focus || pending_focus || response.focused();
         if let Some(clipboard) = clipboard {
             ui.copy_text(clipboard);
         }
@@ -1146,6 +1182,12 @@ impl SourceEditor {
         for row in visible.clone() {
             let Visual { line: number, part } = self.display.at(row);
             let y = area.y(row, self.view.top);
+            if let Some((ranges, color)) = &self.comparison {
+                let after = ranges.partition_point(|range| range.end <= number);
+                if ranges.get(after).is_some_and(|range| range.contains(&number)) {
+                    p.rect(Rect::new(0.0, y, area.track_x, area.row_height), *color);
+                }
+            }
             let glyph_y = y + glyph_top;
             let start = self.buffer.line_start(number);
             let end = self.buffer.line_end(number);

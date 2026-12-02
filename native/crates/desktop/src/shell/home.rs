@@ -18,6 +18,8 @@ pub(super) enum Action {
     OpenFiles,
     OpenFolder,
     Staging,
+    CompareText,
+    Favorites,
     Example,
     Guide,
     Recent(PathBuf),
@@ -141,6 +143,13 @@ impl Desktop {
     }
 
     pub(super) fn home_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
+        if ui.is_dialog_open(crate::favorites::DIALOG) {
+            let active = self.active_tab().and_then(|tab| tab.path.clone());
+            if let Some(path) = self.favorites.show(ui, active.as_deref()) {
+                self.open_file(&path, ui);
+            }
+            return true;
+        }
         if !ui.is_dialog_open(FORMATS_DIALOG) {
             return false;
         }
@@ -172,6 +181,8 @@ impl Desktop {
             Action::OpenFiles => self.prompt_files(ui),
             Action::OpenFolder => self.prompt_folder(ui),
             Action::Staging => self.open_staging_area(ui),
+            Action::CompareText => self.open_comparison(ui),
+            Action::Favorites => self.favorites.open(ui),
             Action::Example => self.open_showcase(ui),
             Action::Guide => self.preferences.open_guide(ui),
             Action::Recent(path) => self.open_file(&path, ui),
@@ -225,11 +236,13 @@ fn disclosure(ui: &mut Ui<'_>, label: &'static str, default_open: bool) -> bool 
     }
 }
 
-fn open_actions() -> [(&'static str, IconName, Action); 3] {
+fn open_actions() -> [(&'static str, IconName, Action); 5] {
     [
         ("打开文件", IconName::Search, Action::OpenFiles),
         ("打开文件夹", IconName::FolderOpen, Action::OpenFolder),
         ("打开暂存区", IconName::Archive, Action::Staging),
+        ("文本对比", IconName::ArrowLeftRight, Action::CompareText),
+        ("收藏夹", IconName::Star, Action::Favorites),
     ]
 }
 

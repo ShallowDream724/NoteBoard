@@ -2,6 +2,7 @@
 
 mod app;
 mod file_actions;
+mod favorites;
 mod file_preview;
 mod format;
 mod history;
@@ -21,6 +22,7 @@ mod source;
 #[cfg(windows)]
 mod specialty;
 mod tab;
+mod text_diff;
 mod tree;
 
 use cpui::{Bitmap, Locale, Options};

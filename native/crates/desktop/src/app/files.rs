@@ -484,6 +484,13 @@ impl Desktop {
     }
 
     pub fn history(&mut self, redo: bool, ui: &Ui<'_>) {
+        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id))
+            && let crate::tab::TabContent::Comparison(comparison) = &mut tab.content
+        {
+            comparison.history(redo);
+            ui.waker().wake();
+            return;
+        }
         if self.files.busy {
             return;
         }

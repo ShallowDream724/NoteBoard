@@ -60,6 +60,7 @@ pub(crate) struct Desktop {
     pub preferences: crate::preferences::Preferences,
     pub navigation: crate::navigation::Navigator,
     pub home: home::Home,
+    pub favorites: crate::favorites::Manager,
     pub reference: crate::reference::ReferencePane,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
@@ -356,6 +357,7 @@ impl Desktop {
             preferences,
             navigation: crate::navigation::Navigator::new(restore),
             home: home::Home::new(restore),
+            favorites: crate::favorites::Manager::default(),
             reference: crate::reference::ReferencePane::default(),
             soft_wrap,
             tabs,
@@ -717,8 +719,26 @@ impl Desktop {
     }
 
     pub(crate) fn open_comparison(&mut self, ui: &Ui<'_>) {
+        let comparison = crate::text_diff::Comparison::new(self.preferences.values().editor.soft_wrap);
+        self.push_comparison("文本对比".into(), comparison, ui);
+    }
+
+    pub(crate) fn open_external_text_comparison(
+        &mut self,
+        title: &str,
+        disk: ropey::Rope,
+        current: ropey::Rope,
+        ui: &Ui<'_>,
+    ) {
+        let comparison = crate::text_diff::Comparison::frozen(
+            disk, current, self.preferences.values().editor.soft_wrap,
+        );
+        self.push_comparison(format!("文本对比 · {title}"), comparison, ui);
+    }
+
+    fn push_comparison(&mut self, title: String, comparison: crate::text_diff::Comparison, ui: &Ui<'_>) {
         let id = self.next_tab_id();
-        self.tabs.push(Tab::comparison(id, self.preferences.values().editor.soft_wrap));
+        self.tabs.push(Tab::comparison(id, title, comparison));
         self.activate(id, ui);
     }
 
