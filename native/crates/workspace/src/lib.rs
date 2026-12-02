@@ -4,6 +4,7 @@ mod file;
 #[cfg(windows)]
 pub mod file_clipboard;
 pub mod fsops;
+pub mod native_bundle;
 pub mod read;
 pub mod text_codec;
 #[cfg(windows)]

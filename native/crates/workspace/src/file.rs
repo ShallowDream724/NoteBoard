@@ -91,15 +91,42 @@ impl TextFile {
         self.encoding
     }
 
+    pub(crate) fn matches_raw_version(&self, size: u64, hash: &str) -> bool {
+        self.expected.size == size
+            && self.expected.sha256.iter().copied().enumerate().all(|(i, byte)| {
+                u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok() == Some(byte)
+            })
+    }
+
+    pub(crate) fn from_committed(path: PathBuf, encoding: Encoding, size: u64, hash: &str) -> Self {
+        let mut sha256 = [0; 32];
+        for (i, byte) in sha256.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).expect("journal SHA-256");
+        }
+        Self {
+            path: dunce::simplified(&path).to_owned(),
+            encoding,
+            expected: DiskVersion { size, sha256 },
+        }
+    }
+
     /// Publishes a new UTF-8 document once; never overwrites an existing file.
     pub fn create_new(path: &Path, text: &str) -> io::Result<Self> {
+        Self::create_new_as_encoding(path, text, Encoding::Utf8)
+    }
+
+    pub fn create_new_as_encoding(path: &Path, text: &str, encoding: Encoding) -> io::Result<Self> {
         let absolute = target_key(path)?;
-        let tmp = prepare(&absolute, &[], text.as_bytes())?;
+        let body = text_codec::encode_body(text, encoding).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} 无法无损保存部分字符。", encoding.label()))
+        })?;
+        let bom = encoding.bom();
+        let tmp = prepare(&absolute, bom, &body)?;
         tmp.persist_noclobber(&absolute).map_err(|e| e.error)?;
         Ok(Self {
             path: absolute,
-            expected: DiskVersion::of(&[], text.as_bytes()),
-            encoding: Encoding::Utf8,
+            expected: DiskVersion::of(bom, &body),
+            encoding,
         })
     }
 
@@ -153,10 +180,9 @@ impl TextFile {
             // The path mutex spans both validation and rename, including in another NoteBoard process.
             #[cfg(windows)]
             drop(current);
-            crate::fsops::guarded_rename::persist_document(tmp.into_temp_path(), &self.path)
-                .map_err(|error| {
-                    io::Error::new(error.kind(), format!("无法原子替换文件：{error}"))
-                })?;
+            crate::fsops::guarded_rename::persist_document(tmp.into_temp_path(), &self.path).map_err(|error| {
+                io::Error::new(error.kind(), format!("无法原子替换文件：{error}"))
+            })?;
         }
         self.expected = next;
         self.encoding = encoding;

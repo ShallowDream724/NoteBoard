@@ -156,24 +156,8 @@ pub fn write_with_encoding_mode(
     Ok((size, mtime))
 }
 
-pub(super) fn check_expected_disk(path: &Path, expected: &ExpectedDisk) -> Result<(), WriteError> {
-    let metadata_matches = || {
-        std::fs::metadata(path).is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.len() == expected.size
-                && read::metadata_mtime(&metadata) == expected.mtime
-        })
-    };
-    if metadata_matches()
-        && read::read_file_with_limit(path, Some(expected.size), Some(expected.encoding)).is_ok_and(
-            |disk| {
-                disk.size == expected.size
-                    && disk.mtime == expected.mtime
-                    && disk.content == expected.content
-            },
-        )
-        && metadata_matches()
-    {
+fn check_expected_disk(path: &Path, expected: &ExpectedDisk) -> Result<(), WriteError> {
+    if expected.matches(path) {
         Ok(())
     } else {
         Err(WriteError::Conflict {

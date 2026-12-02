@@ -116,14 +116,7 @@ pub struct WriteResult {
     pub error: Option<WriteError>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExpectedDisk {
-    pub mtime: i64,
-    pub size: u64,
-    pub encoding: Encoding,
-    pub content: String,
-}
+pub use noteboard_workspace::native_bundle::ExpectedDisk;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "kebab-case")]

@@ -203,7 +203,7 @@ fn decode_legacy_candidate(bytes: &[u8]) -> Result<(String, Encoding), FileReadE
 }
 
 /// 探测行尾符
-fn detect_eol(content: &str) -> Eol {
+pub fn detect_eol(content: &str) -> Eol {
     let has_crlf = content.contains("\r\n");
     let has_lf = content.contains('\n') && !has_crlf;
     let lf_count = content.matches('\n').count();

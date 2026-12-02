@@ -12,7 +12,8 @@
 | `documentSession` | 每文档串行写队列、会话代际、保存基线与脏态 |
 | `nativePersistence`、`nativeSaveAs` | 同一快照的 NB/MD 投影、路径重定位、版本条件 |
 | `nativeSaveCommit` | 保存回执同步；保留 I/O 期间新输入，更新关联标签 |
-| Rust `fsio/native_documents` | 暂存、备份、成对提交、版本复验、失败回滚及启动恢复 |
+| Rust `noteboard-workspace::native_bundle` | 暂存、备份、成对提交、版本复验、失败回滚及启动恢复，Tauri 命令直接调用此协调器 |
+| CPUI `linked_save` | 使用原生文档树生成 Markdown 投影，按已打开的原始字节版本提交并刷新关联标签 |
 | `linkedMarkdownUpdates` | 外部关联文件检查、冲突状态和已接受版本回执 |
 | `linkedMarkdownUpdatesMerge` / Worker | 有基准的局部文字合并；不猜测结构对应关系 |
 | `markdownAssociationIndex` | 目录头部批读与文件树分组；不持有正文 |
@@ -48,6 +49,8 @@ NB 的 `@meta.markdown` 保存相对路径、规范化文本 SHA-256 和投影�
 6. 只有实际写入的快照成为磁盘基线。最后等待期间的输入在同步身份提交边界再次读取，保留在新文档里并保持未保存状态。
 
 成对提交是可恢复事务，不是跨文件的文件系统原子操作。正常成功保存会清理恢复副本；明确删除的原 MD 归档到应用恢复区 `native-recovery/removed-sources`，不参与后续未完成事务扫描。第一次文件读取前完成一次启动恢复检查。
+
+CPUI 在同一个 I/O worker 准备并保存配对内容。已打开且有修改的关联 Markdown 会阻止提交，正在执行配对写入的关联标签暂时锁定。两份文件完成后，NB 的帧基线采用实际提交版本，干净的关联标签重新读取磁盘。Windows 上两个桌面入口复用同一恢复目录和进程间协调锁。关联 Markdown 保留原编码与主要行尾格式，正文携带的本地引用在不同目录间解析到原有路径。
 
 暂存仍只写内部恢复区。不保存不再写入两端，也不撤回之前已经成功的保存。
 

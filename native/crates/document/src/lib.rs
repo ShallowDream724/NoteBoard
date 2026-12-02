@@ -8,6 +8,7 @@ pub use positions::SemanticAnchor;
 mod markdown;
 mod native;
 mod numbering;
+mod portable;
 mod rich_edit;
 mod table;
 pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
@@ -281,6 +282,15 @@ impl Document {
     }
 
     /// Materialize disk bytes. Invalid edited preservation fences return diagnostics.
+    /// Refresh native frame origins after a filesystem transaction updates
+    /// metadata. The source buffer, cursor coordinates and undo stay intact.
+    pub fn adopt_saved_disk(&mut self, disk: &str) {
+        if self.native.is_some() {
+            self.native = Some(native::NativeFile::open(disk).0);
+        }
+        self.mark_saved();
+    }
+
     pub fn try_serialize(&self) -> Result<String, EditError> {
         match &self.native {
             Some(file) => file.serialize(&self.source),
