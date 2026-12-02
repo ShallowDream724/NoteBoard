@@ -32,6 +32,8 @@ Markdown 代码围栏根据声明语言着色，包括嵌套在 `::: fold` 等�
 
 复制操作复用 `copyText`。保存操作复用 `exportBlobWithDialog`：Tauri 走系统另存为和现有 Rust 写盘封装，浏览器走 Blob 下载。取消保存不提示成功，失败显示具体原因，忙碌期间禁用重复操作。指南只读文本区允许直接选择全文。维护语法时同步检查 registry、SKILL 例子及解析回归，避免软件与对外编写约定分叉。
 
+Windows 原生端的主页和设置共用同一份编译时内嵌文本。系统另存为将 `SKILL.md` 的原始字节写入所选位置，取消后可以重新打开另存为。
+
 ## 验证
 
 `test/authoring-guide/authoringGuide.test.tsx` 通过 mock 文件出口覆盖同源全文复制、保存入口、取消和失败反馈，不写用户文件。Skill 使用 skill-creator 的 `quick_validate.py` 检查元数据与完整性；`skillExamples.test.ts` 提取指南里的 `noteboard` 示例，经过实际共享解析器检查零诊断、布局与说明模型，并验证精确行内样式与嵌套颜色。
