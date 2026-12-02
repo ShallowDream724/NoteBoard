@@ -35,10 +35,7 @@ impl Desktop {
         {
             return false;
         }
-        let Some(tab) = self
-            .tab(id)
-            .filter(|tab| !tab.parked && tab.view == View::Source)
-        else {
+        let Some(tab) = self.tab(id).filter(|tab| !tab.parked) else {
             return false;
         };
         let Some(loaded) = tab.ready() else {

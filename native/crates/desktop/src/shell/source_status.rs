@@ -83,7 +83,7 @@ pub(super) enum SourceAction {
     Encoding(EncodingAction),
 }
 
-pub(super) fn status(ui: &mut Ui<'_>, tab: &Tab, busy: bool) -> (bool, Option<SourceAction>) {
+fn code_controls(ui: &mut Ui<'_>, tab: &Tab, busy: bool) -> (bool, Option<SourceAction>) {
     let Some(loaded) = tab.ready() else {
         return (false, None);
     };
@@ -186,7 +186,24 @@ pub(super) fn status(ui: &mut Ui<'_>, tab: &Tab, busy: bool) -> (bool, Option<So
         })
         .is_some();
 
-    let ending = source.line_ending();
+    (open, picked)
+}
+
+pub(super) fn status(
+    ui: &mut Ui<'_>,
+    tab: &Tab,
+    busy: bool,
+    source_mode: bool,
+) -> (bool, Option<SourceAction>) {
+    let Some(loaded) = tab.ready() else {
+        return (false, None);
+    };
+    let (mut open, mut picked) = if source_mode {
+        code_controls(ui, tab, busy)
+    } else {
+        (false, None)
+    };
+    let ending = loaded.source.line_ending();
     let trigger = ui
         .button(ending.label())
         .small()

@@ -20,12 +20,14 @@ pub(crate) struct FileFormat {
     pub kind: FileKind,
     pub language: &'static str,
     pub delimiter: Option<Delimiter>,
+    prose: bool,
 }
 
 const PLAIN: FileFormat = FileFormat {
     kind: FileKind::Source,
     language: "plaintext",
     delimiter: None,
+    prose: true,
 };
 
 #[derive(Deserialize)]
@@ -43,6 +45,14 @@ struct CatalogEntry {
 }
 
 impl FileFormat {
+    pub fn is_code(self, language: &str) -> bool {
+        match self.kind {
+            FileKind::Source => !self.prose || language != "plaintext",
+            FileKind::Html | FileKind::Delimited => true,
+            _ => false,
+        }
+    }
+
     pub fn source_language(self) -> &'static str {
         if self.kind == FileKind::NoteBoard {
             "noteboard"
@@ -96,6 +106,9 @@ impl FileFormat {
             kind,
             language: &entry.language,
             delimiter: entry.delimiter.as_deref().and_then(Delimiter::from_marker),
+            prose: entry.language == "plaintext"
+                && (matches!(extension, "txt" | "text")
+                    || matches!(name.as_str(), "license" | "licence" | "copying" | "authors")),
         }
     }
 
@@ -109,6 +122,7 @@ impl FileFormat {
             kind,
             language,
             delimiter: (kind == FileKind::Delimited).then_some(Delimiter::Comma),
+            prose: kind == FileKind::Source,
         }
     }
 }
