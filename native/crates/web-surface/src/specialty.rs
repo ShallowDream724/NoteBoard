@@ -1,5 +1,7 @@
 use std::{
     cell::Cell,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -10,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -30,6 +32,9 @@ use windows::{
 
 use crate::PreviewBounds;
 
+const EXPORT_RESULT_NAME: &str = "result.json";
+const MAX_EXPORT_RESULT_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PrintKind {
@@ -45,6 +50,12 @@ pub struct PrintSnapshot<'a> {
     pub path: Option<&'a Path>,
     pub kind: PrintKind,
     pub source: &'a str,
+}
+
+#[derive(Deserialize)]
+pub struct ExportResult {
+    pub path: PathBuf,
+    pub warnings: Option<String>,
 }
 
 /// Hosts a dedicated stable NoteBoard editor or export window. Keep the
@@ -64,6 +75,7 @@ struct ChildState {
     exited: AtomicBool,
     close_requested: AtomicBool,
     error: Mutex<Option<String>>,
+    export: Mutex<Option<ExportResult>>,
 }
 
 enum Launch {
@@ -272,6 +284,10 @@ impl SpecialtySurface {
         self.shared.error.lock().expect("child error lock").take()
     }
 
+    pub fn take_export(&self) -> Option<ExportResult> {
+        self.shared.export.lock().expect("child export lock").take()
+    }
+
     fn child_window(&self) -> Option<HWND> {
         child_window(self.host, self.shared.process_id.load(Ordering::Acquire))
     }
@@ -314,6 +330,7 @@ fn run_child(
 ) -> Result<(), String> {
     let mut command = Command::new(executable);
     let parent = (host.0 as isize).to_string();
+    let mut reply = None;
     match &launch {
         Launch::File(file) => {
             command
@@ -322,9 +339,15 @@ fn run_child(
                 .stdin(Stdio::null());
         }
         Launch::Print { .. } => {
+            let directory = tempfile::Builder::new()
+                .prefix("noteboard-export-")
+                .tempdir()
+                .map_err(|error| error.to_string())?;
             command
                 .args(["--native-specialty-print", &parent])
+                .arg(directory.path().join(EXPORT_RESULT_NAME))
                 .stdin(Stdio::piped());
+            reply = Some(directory);
         }
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -367,7 +390,25 @@ fn run_child(
     if !exit.success() {
         return Err(format!("专用视图进程退出（{exit}）"));
     }
+    if let Some(directory) = reply {
+        let result = read_export_result(&directory.path().join(EXPORT_RESULT_NAME))?;
+        *state.export.lock().expect("child export lock") = result;
+    }
     Ok(())
+}
+
+fn read_export_result(path: &Path) -> Result<Option<ExportResult>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let result: ExportResult = serde_json::from_reader(file.take(MAX_EXPORT_RESULT_BYTES))
+        .map_err(|error| error.to_string())?;
+    if !result.path.is_absolute() {
+        return Err("导出结果路径必须为绝对路径".into());
+    }
+    Ok(Some(result))
 }
 
 fn child_window(host: HWND, process_id: u32) -> Option<HWND> {

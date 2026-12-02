@@ -3,7 +3,7 @@ use crate::{
     tab::TabId,
 };
 use cpui::{Rect, Waker};
-use noteboard_web_surface::{PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface};
+use noteboard_web_surface::{ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -102,7 +102,7 @@ impl SpecialtyViews {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> Vec<TabId> {
+    pub fn poll(&mut self) -> Vec<(TabId, Option<ExportResult>)> {
         let mut ended = Vec::new();
         self.surfaces.retain(|&id, entry| {
             if entry.surface.take_close_cancelled() && self.waiting_for == Some(id) {
@@ -113,7 +113,7 @@ impl SpecialtyViews {
                 self.errors.insert(id, error);
             }
             if entry.surface.has_exited() {
-                ended.push(id);
+                ended.push((id, entry.surface.take_export()));
                 return false;
             }
             true

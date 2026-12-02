@@ -6,5 +6,5 @@ mod document;
 mod specialty;
 mod surface;
 
-pub use specialty::{PrintKind, PrintSnapshot, SpecialtySurface};
+pub use specialty::{ExportResult, PrintKind, PrintSnapshot, SpecialtySurface};
 pub use surface::{PreviewAction, PreviewBounds, WebSurface};

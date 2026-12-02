@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { Save } from 'lucide-react';
 import { TooltipProvider } from '../../components/Tooltip';
 import { ToastContainer } from '../../components/Toast';
@@ -213,8 +212,12 @@ function PrintPreview({ snapshot }: { snapshot: PrintSource }) {
     const result = await prepareDocument(snapshot.source, snapshot.title, directory, signal, snapshot.kind);
     return { ...result, source: snapshot.source, inputFormat: snapshot.kind };
   }, [snapshot]);
-  const exported = useCallback(async (path: string) => {
-    await revealItemInDir(path).catch(() => showToast('文件已导出：' + path, 'success'));
+  const exported = useCallback(async (path: string, warnings?: string) => {
+    try {
+      await invoke<void>('native_specialty_export_complete', { path, warnings });
+    } catch (error) {
+      throw new Error('文件已导出，可在保存位置打开。' + String(error));
+    }
   }, []);
   const print = useCallback((id: string, revision: number) =>
     invoke<void>('native_specialty_print_preview', { id, revision }), []);

@@ -3,7 +3,11 @@
 mod image;
 mod window_host;
 
-use std::{ffi::OsString, io::Read, path::Path};
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -21,10 +25,12 @@ use crate::{
 
 const LABEL: &str = "nb-native-specialty";
 const MAX_PRINT_BYTES: u64 = 64 * 1024 * 1024;
+const EXPORT_RESULT_NAME: &str = "result.json";
 
 pub(super) struct Request {
     host: Host,
     input: Input,
+    export_reply: Option<PathBuf>,
 }
 
 enum Input {
@@ -61,6 +67,7 @@ struct Session {
     host: Host,
     input: Input,
     baseline: Mutex<Option<DocumentPayload>>,
+    export_reply: Option<PathBuf>,
 }
 
 pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
@@ -83,6 +90,17 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
         } else {
             None
         };
+        let export_reply = if file_mode {
+            None
+        } else {
+            let path = args.next().map(PathBuf::from).ok_or("缺少导出结果路径")?;
+            if !path.is_absolute()
+                || path.file_name().and_then(|name| name.to_str()) != Some(EXPORT_RESULT_NAME)
+            {
+                return Err("无效的导出结果路径".into());
+            }
+            Some(path)
+        };
         if args.next().is_some() {
             return Err("专用窗口启动参数过多".into());
         }
@@ -91,7 +109,11 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
             Some(path) => authorize_input(path)?,
             None => Input::Print(read_print_source(std::io::stdin().lock())?),
         };
-        Ok(Request { host, input })
+        Ok(Request {
+            host,
+            input,
+            export_reply,
+        })
     })())
 }
 
@@ -140,7 +162,11 @@ fn read_print_source(reader: impl Read) -> Result<PrintSource, String> {
 }
 
 pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), String> {
-    let Request { host, input } = request;
+    let Request {
+        host,
+        input,
+        export_reply,
+    } = request;
     // This process mounts just its assigned editor. PDF rendering may create an
     // additional invisible webview with its existing isolated job ID.
     context.config_mut().app.windows.clear();
@@ -156,6 +182,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             host,
             input,
             baseline: Mutex::new(None),
+            export_reply,
         })
         .manage(export::ExportJobs::default())
         .manage(export::pandoc::PandocJobs::default())
@@ -190,6 +217,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             native_specialty_payload,
             native_specialty_cancel_close,
             native_specialty_print_preview,
+            native_specialty_export_complete,
             image::native_specialty_image_read,
             image::native_specialty_image_draft,
             image::native_specialty_store_image_draft,
@@ -398,6 +426,32 @@ async fn pandoc_export(
     .await
 }
 
+#[tauri::command]
+async fn native_specialty_export_complete(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    path: String,
+    warnings: Option<String>,
+) -> Result<(), String> {
+    let reply = session.export_reply.clone().ok_or("导出预览未打开")?;
+    allow_export(&window, &session, &path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&path).is_file() {
+            return Err("无法打开导出的文件".into());
+        }
+        #[derive(Serialize)]
+        struct ResultMessage {
+            path: String,
+            warnings: Option<String>,
+        }
+        let bytes = serde_json::to_vec(&ResultMessage { path, warnings })
+            .map_err(|error| error.to_string())?;
+        fsio::write::atomic_write(&reply, &bytes).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn require_editor(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == LABEL {
         Ok(())
@@ -412,10 +466,16 @@ fn allow_export(
     destination: &str,
 ) -> Result<(), String> {
     require_editor(window)?;
-    let is_source =
-        matches!(&session.input, Input::File(original) if same_path(original, destination));
+    let original = match &session.input {
+        Input::File(path) => Some(path.as_str()),
+        Input::Print(snapshot) => snapshot.path.as_deref(),
+        Input::Image(_) => None,
+    };
+    if original.is_some_and(|path| same_path(path, destination)) {
+        return Err("请选择其他位置，导出文件不能覆盖当前文档。".into());
+    }
     let path = Path::new(destination);
-    if is_source || !path.is_absolute() || !window.fs_scope().is_allowed(path) {
+    if !path.is_absolute() || !window.fs_scope().is_allowed(path) {
         return Err("请通过保存对话框选择导出位置".into());
     }
     Ok(())
