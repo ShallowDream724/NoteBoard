@@ -1,0 +1,196 @@
+{
+  "measured_utc": "2026-12-02T16:02:26.392592+00:00",
+  "hardware": {
+    "os_version": "10.0.26100",
+    "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "ram_gib": 31.7,
+    "logical_cpus": 16,
+    "physical_cores": 8,
+    "webview2_version": "158.0.4370.45",
+    "display_adapters": [
+      "GameViewer Virtual Display Adapter",
+      "Intel(R) UHD Graphics",
+      "NVIDIA GeForce RTX 3060 Laptop GPU"
+    ]
+  },
+  "builds": {
+    "stable": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "d438a4880530d59928d4c993c3369889d9ef06b032c96fe24445d74f097ffae2",
+      "payload_sha256": {
+        "noteboard.exe": "7ba280eca17bd1f7a670b0d94a5a23be8a4dace062e8b317922da61e51cc6706"
+      },
+      "source_revision": "c23a549b18f013e57ce6616bde8548015c693c46"
+    },
+    "candidate": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "53fe05ff60af3d77eae26e81de776ef2fdeb9a3dbb53005944ff6339e0e26e28",
+      "payload_sha256": {
+        "noteboard-web.exe": "1ab9c84aca35c9885099c143b1ff802a0c78c8e8e95e4b8891db19cd5a76e0d6",
+        "noteboard.exe": "1f0fe1fddd8015c41aecda973f0716c8ab79b8d430739f4b055999cbc4a78273",
+        "pdfium.dll": "c77f05e64e9f096bf2f1259cb0223510463c895232e4aa4eca210a4f5c972341"
+      },
+      "source_revision": "14a381829b8ee21458cf1b989c014627bf9afdb6"
+    }
+  },
+  "viewport_dip": [
+    1100,
+    720
+  ],
+  "ocr_language": "zh-Hans-CN",
+  "workload": {
+    "bytes": 547819,
+    "sha256": "64c52082f683ee3ff3157ece361009e66b68f6e8fbb64c8511813a2d318fe3a6",
+    "lines": 10000
+  },
+  "injected_text": "qabench",
+  "navigation_pause_ms": 65.0,
+  "character_hold_ms": 60.0,
+  "character_gap_ms": 120.0,
+  "save_pause_ms": 80.0,
+  "disk_poll_ms": 5.0,
+  "samples": [
+    {
+      "edition": "stable",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 72.8,
+      "workflow_ms": 1496.813,
+      "save_ms": 69.681,
+      "save_dispatch_ms": 1.336,
+      "preparation_ms": 1425.796,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "CDP Input.dispatchKeyEvent (unawaited)",
+      "capture": "CDP screenshot"
+    },
+    {
+      "edition": "candidate",
+      "trial": 1,
+      "dpi": 192,
+      "background_cpu_percent": 82.0,
+      "workflow_ms": 1512.341,
+      "save_ms": 23.807,
+      "save_dispatch_ms": 0.181,
+      "preparation_ms": 1488.353,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "Win32 PostMessage",
+      "capture": "PrintWindow"
+    },
+    {
+      "edition": "candidate",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 77.9,
+      "workflow_ms": 1441.14,
+      "save_ms": 23.71,
+      "save_dispatch_ms": 0.092,
+      "preparation_ms": 1417.338,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "Win32 PostMessage",
+      "capture": "PrintWindow"
+    },
+    {
+      "edition": "stable",
+      "trial": 2,
+      "dpi": 192,
+      "background_cpu_percent": 78.5,
+      "workflow_ms": 1509.9,
+      "save_ms": 87.252,
+      "save_dispatch_ms": 0.885,
+      "preparation_ms": 1421.763,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "CDP Input.dispatchKeyEvent (unawaited)",
+      "capture": "CDP screenshot"
+    },
+    {
+      "edition": "stable",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 99.2,
+      "workflow_ms": 1539.857,
+      "save_ms": 80.179,
+      "save_dispatch_ms": 1.754,
+      "preparation_ms": 1457.925,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "CDP Input.dispatchKeyEvent (unawaited)",
+      "capture": "CDP screenshot"
+    },
+    {
+      "edition": "candidate",
+      "trial": 3,
+      "dpi": 192,
+      "background_cpu_percent": 79.8,
+      "workflow_ms": 1456.731,
+      "save_ms": 22.508,
+      "save_dispatch_ms": 0.148,
+      "preparation_ms": 1434.075,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "Win32 PostMessage",
+      "capture": "PrintWindow"
+    },
+    {
+      "edition": "candidate",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 70.8,
+      "workflow_ms": 1429.943,
+      "save_ms": 13.552,
+      "save_dispatch_ms": 0.115,
+      "preparation_ms": 1416.276,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "Win32 PostMessage",
+      "capture": "PrintWindow"
+    },
+    {
+      "edition": "stable",
+      "trial": 4,
+      "dpi": 192,
+      "background_cpu_percent": 81.9,
+      "workflow_ms": 1467.793,
+      "save_ms": 45.674,
+      "save_dispatch_ms": 2.569,
+      "preparation_ms": 1419.55,
+      "exact_bytes": true,
+      "visual_end_marker": true,
+      "input_transport": "CDP Input.dispatchKeyEvent (unawaited)",
+      "capture": "CDP screenshot"
+    }
+  ],
+  "summary": {
+    "workflow_ms": {
+      "stable": {
+        "median": 1503.357,
+        "minimum": 1467.793,
+        "maximum": 1539.857,
+        "median_absolute_deviation": 21.054
+      },
+      "candidate": {
+        "median": 1448.936,
+        "minimum": 1429.943,
+        "maximum": 1512.341,
+        "median_absolute_deviation": 13.394
+      }
+    },
+    "save_ms": {
+      "stable": {
+        "median": 74.93,
+        "minimum": 45.674,
+        "maximum": 87.252,
+        "median_absolute_deviation": 8.785
+      },
+      "candidate": {
+        "median": 23.109,
+        "minimum": 13.552,
+        "maximum": 23.807,
+        "median_absolute_deviation": 0.649
+      }
+    }
+  }
+}
