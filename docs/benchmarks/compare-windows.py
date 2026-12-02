@@ -100,10 +100,14 @@ def size_window(hwnd):
     win32gui.SetWindowPos(
         hwnd, 0, 0, 0, desired_w + right - left - client_w, desired_h + bottom - top - client_h,
         win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+    return viewport_dpi(hwnd)
+
+
+def viewport_dpi(hwnd):
+    dpi = user32.GetDpiForWindow(hwnd)
     _, _, width, height = win32gui.GetClientRect(hwnd)
-    if (width, height) != (desired_w, desired_h):
-        raise RuntimeError(f'Test window did not adopt the requested client size: {(width, height)}.')
-    return dpi
+    if (width, height) == tuple(round(d * dpi / 96) for d in VIEWPORT):
+        return dpi
 
 
 class Reader:
@@ -233,6 +237,7 @@ def sample(role, exe, workload, folder, reader, trial):
     args = [str(exe), *([] if role == 'stable' else ['--no-session']), str(workload)]
     samples = []
     hwnd = None
+    dpi = None
     ready = None
     background_cpu_percent = psutil.cpu_percent(interval=.25)
     begin = time.perf_counter()
@@ -250,10 +255,14 @@ def sample(role, exe, workload, folder, reader, trial):
                 first_window_ms = round((time.perf_counter() - begin) * 1000)
                 dpi = size_window(hwnd)
             if hwnd and ready is None:
-                image = browser.capture() if browser else ImageGrab.grab(window=hwnd)
-                captured_ms = round((time.perf_counter() - begin) * 1000)
-                if image and reader.recognizes_sample(image):
-                    ready = captured_ms
+                # The application can restore its saved placement during startup.
+                if dpi is None or viewport_dpi(hwnd) != dpi:
+                    dpi = size_window(hwnd)
+                if dpi is not None:
+                    image = browser.capture() if browser else ImageGrab.grab(window=hwnd)
+                    captured_ms = round((time.perf_counter() - begin) * 1000)
+                    if image and viewport_dpi(hwnd) == dpi and reader.recognizes_sample(image):
+                        ready = captured_ms
             if ready and len(samples) == len(MEMORY_POINTS):
                 break
             time.sleep(INTERVAL)

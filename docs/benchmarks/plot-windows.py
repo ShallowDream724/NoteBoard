@@ -51,7 +51,7 @@ def main():
                 values = [row[key] for row in samples if row['edition'] == role and row['file'] == suffix]
                 value = median(values)
                 axis.barh(center, value, height=.23, color=colors[role], zorder=3)
-                axis.text(max(value + maximum * .025, maximum * .032), center, f'{value:,.0f}',
+                axis.text(max(value + maximum * .025, maximum * .032), center, f'{int(value + .5):,}',
                           va='center', ha='left', fontsize=10, color=colors[role], weight='bold')
         axis.set(xlim=(0, maximum * 1.22), ylim=(2.5, -.5))
         axis.set_title(heading + f'（{unit}）', loc='left', weight='bold', pad=13, fontsize=11.5)
