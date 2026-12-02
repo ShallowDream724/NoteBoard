@@ -48,45 +48,45 @@ fn key_from_arc(
 }
 
 pub(super) fn request(ui: &mut Ui<'_>, key: &Key) -> Preview {
-    request_with_consent(ui, key, consent_id(key))
-}
-
-fn consent_id(key: &Key) -> Option<u64> {
     let Key::PlantUml(source, _) = key else {
-        return None;
+        return assets::request(ui, key.clone(), true);
     };
     let mut hash = DefaultHasher::new();
     source.hash(&mut hash);
-    Some(hash.finish())
-}
-
-fn request_with_consent(ui: &mut Ui<'_>, key: &Key, consent: Option<u64>) -> Preview {
-    let Some(consent) = consent else {
-        return assets::request(ui, key.clone(), true);
-    };
-    let choice = ("plantuml-online", consent);
-    let allowed = ui.local(choice, || false);
-    let preview = assets::request(ui, key.clone(), allowed);
-    consent_controls(ui, choice, allowed, matches!(preview, Preview::Disabled));
+    let choice = ("plantuml-online", hash.finish());
+    let initial = ui.local(choice, || false);
+    let mut allowed = initial;
+    let preview = plantuml_preview(ui, &mut allowed, |ui, allowed| {
+        assets::request(ui, key.clone(), allowed)
+    });
+    if allowed != initial {
+        ui.local_mut(choice, || false, |enabled| *enabled = allowed);
+    }
     preview
 }
 
-fn consent_controls(ui: &mut Ui<'_>, choice: (&'static str, u64), allowed: bool, disabled: bool) {
-    if disabled {
-        if ui
+fn plantuml_preview(
+    ui: &mut Ui<'_>,
+    allowed: &mut bool,
+    render: impl FnOnce(&Ui<'_>, bool) -> Preview,
+) -> Preview {
+    if *allowed && ui.button("关闭在线预览").ghost().small().clicked() {
+        *allowed = false;
+        ui.request_repaint();
+    }
+    let preview = render(ui, *allowed);
+    if matches!(preview, Preview::Disabled)
+        && ui
             .button("启用在线预览")
             .outline()
             .small()
             .tooltip("将此图源码发送至 plantuml.com 渲染")
             .clicked()
-        {
-            ui.local_mut(choice, || false, |enabled| *enabled = true);
-            ui.request_repaint();
-        }
-    } else if allowed && ui.button("关闭在线预览").ghost().small().clicked() {
-        ui.local_mut(choice, || false, |enabled| *enabled = false);
+    {
+        *allowed = true;
         ui.request_repaint();
     }
+    preview
 }
 
 #[derive(Default)]
@@ -94,7 +94,7 @@ struct Standalone {
     source: Option<Arc<str>>,
     kind: String,
     style: Option<(u16, u8)>,
-    request: Option<(Key, &'static str, Option<u64>)>,
+    request: Option<(Key, &'static str)>,
     ready: Option<Arc<Rendition>>,
     viewer: Option<Viewer>,
     actions: Actions,
@@ -107,6 +107,7 @@ pub(crate) fn standalone_diagram(
     palette: Palette,
     height: f32,
     document: Option<&Path>,
+    online_plantuml: &mut bool,
 ) {
     let state = ui.local("standalone-diagram-view", || {
         Rc::new(RefCell::new(Standalone::default()))
@@ -128,11 +129,7 @@ pub(crate) fn standalone_diagram(
         state.source = Some(source.clone());
         state.request = (!source.trim().is_empty())
             .then(|| key_from_arc(kind, source.clone(), palette, dpi))
-            .flatten()
-            .map(|(key, title)| {
-                let consent = consent_id(&key);
-                (key, title, consent)
-            });
+            .flatten();
         state.ready = None;
     }
     let Standalone {
@@ -142,26 +139,28 @@ pub(crate) fn standalone_diagram(
         actions,
         ..
     } = &mut *state;
-    let Some((key, title, consent)) = request.as_ref() else {
+    let Some((key, title)) = request.as_ref() else {
         placeholder(ui, "图表预览", "输入图表源码后显示预览。", palette);
         return;
     };
-    let preview = if let Some(image) = ready {
-        if let Some(consent) = consent {
-            let choice = ("plantuml-online", *consent);
-            let allowed = ui.local(choice, || false);
-            consent_controls(ui, choice, allowed, false);
-        }
-        Preview::Ready(image.clone())
-    } else {
-        let preview = request_with_consent(ui, key, *consent);
-        if let Preview::Ready(image) = &preview
-            && (consent.is_none() || assets::ready(key))
-        {
-            *ready = Some(image.clone());
-        }
-        preview
+    let plantuml = matches!(key, Key::PlantUml(..));
+    let render = |ui: &Ui<'_>, allowed| {
+        ready.as_ref().map_or_else(
+            || assets::request(ui, key.clone(), allowed),
+            |image| Preview::Ready(image.clone()),
+        )
     };
+    let preview = if plantuml {
+        plantuml_preview(ui, online_plantuml, render)
+    } else {
+        render(ui, true)
+    };
+    if ready.is_none()
+        && let Preview::Ready(image) = &preview
+        && (!plantuml || assets::ready(key))
+    {
+        *ready = Some(image.clone());
+    }
     match preview {
         Preview::Ready(image) => {
             let stem = document
@@ -182,5 +181,96 @@ pub(crate) fn standalone_diagram(
             }
         }
         Preview::Disabled => placeholder(ui, title, "启用在线预览后显示图表。", palette),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, Bitmap, Context, Offscreen, Theme};
+
+    #[test]
+    fn plantuml_permission_survives_edits_and_is_revoked_only_for_that_tab() {
+        struct Pane {
+            tab: usize,
+            revision: u8,
+            online: [bool; 2],
+            requested: Vec<(usize, u8)>,
+            cached: Arc<Rendition>,
+            preview: Preview,
+        }
+
+        impl App for Pane {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let current = (self.tab, self.revision);
+                let cached = &self.cached;
+                let requested = &mut self.requested;
+                self.preview = plantuml_preview(ui, &mut self.online[self.tab], |_, allowed| {
+                    if allowed {
+                        requested.push(current);
+                        Preview::Pending
+                    } else if current == (0, 1) {
+                        Preview::Ready(cached.clone())
+                    } else {
+                        Preview::Disabled
+                    }
+                });
+            }
+        }
+
+        fn click(cx: &mut Context, region: &mut Offscreen, pane: &mut Pane, label: &str) {
+            let b = cx
+                .accessibility()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .expect("visible online preview control");
+            cx.input.pointer = Some(((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.));
+            cx.input.pressed = true;
+            cx.input.down = true;
+            cx.frame(region, pane);
+            cx.input.down = false;
+            cx.input.released = true;
+            cx.frame(region, pane);
+        }
+
+        let mut pane = Pane {
+            tab: 0,
+            revision: 0,
+            online: [false; 2],
+            requested: Vec::new(),
+            cached: Arc::new(Rendition::natural(
+                Bitmap::from_rgba(1, 1, vec![0, 0, 0, 255]).unwrap(),
+            )),
+            preview: Preview::Disabled,
+        };
+        let mut cx = Context::new(Theme::light());
+        let mut target = Offscreen::new(360., 180., 1.).unwrap();
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.requested.is_empty());
+        click(&mut cx, &mut target, &mut pane, "启用在线预览");
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.requested.contains(&(0, 0)));
+        pane.revision = 1;
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.requested.contains(&(0, 1)));
+
+        pane.tab = 1;
+        cx.frame(&mut target, &mut pane);
+        assert!(matches!(pane.preview, Preview::Disabled));
+        assert!(!pane.requested.iter().any(|(tab, _)| *tab == 1));
+        pane.tab = 0;
+        cx.frame(&mut target, &mut pane);
+        click(&mut cx, &mut target, &mut pane, "关闭在线预览");
+        assert!(matches!(pane.preview, Preview::Ready(_)));
+        let last = pane.requested.len();
+        pane.revision = 2;
+        cx.frame(&mut target, &mut pane);
+        assert!(matches!(pane.preview, Preview::Disabled));
+        assert_eq!(pane.requested.len(), last);
     }
 }
