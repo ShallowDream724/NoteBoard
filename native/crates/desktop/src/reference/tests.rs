@@ -26,6 +26,7 @@ impl Pane {
                 path: path.to_owned(),
                 view: View::Source,
                 caret: 0,
+                encoding: None,
                 restored_draft: None,
                 legacy_utf16: None,
             },

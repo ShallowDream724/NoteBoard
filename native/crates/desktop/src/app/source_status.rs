@@ -154,6 +154,7 @@ impl Desktop {
         );
         tab.caret = source.caret();
         let label = file.encoding_label();
+        tab.preferred_encoding = Some(file.encoding());
         tab.finish_open(file, text);
         if let Some(loaded) = tab.ready_mut() {
             loaded.source.set_language(&language);

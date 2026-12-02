@@ -69,6 +69,11 @@ impl Preferences {
         &self.values
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_large_file_threshold_for_test(&mut self, limit_mb: u32) {
+        self.values.file.large_file_confirm_mb = limit_mb;
+    }
+
     pub(crate) fn fonts(&self) -> FontSet {
         let config = &self.values.typography;
         let mut fonts = FontSet::default();
@@ -327,6 +332,11 @@ fn file_ui(ui: &mut Ui<'_>, settings: &mut Settings) {
     ui.checkbox(&mut file.auto_save_markdown, "自动保存笔记");
     ui.checkbox(&mut file.auto_save_other, "自动保存其他文本");
     ui.checkbox(&mut file.force_manual_save, "只在手动保存时写入文件");
+    ui.row().items_center().gap(12.).children(|ui| {
+        ui.text("大文件确认阈值");
+        ui.slider(&mut file.large_file_confirm_mb, 1..=100).w(175.);
+        ui.text(format_args!("{} MB", file.large_file_confirm_mb));
+    });
 }
 
 fn choice(
