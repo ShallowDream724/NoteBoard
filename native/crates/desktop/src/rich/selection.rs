@@ -1399,6 +1399,38 @@ mod tests {
     use noteboard_document::Format;
 
     #[test]
+    fn table_tools_follow_a_caret_inside_the_current_table_without_hover() {
+        let source = "Before\n\n| First | Second |\n| --- | --- |\n| Value | Other |\n";
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(640.0, 420.0, 2.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        let tools_present = |context: &Context| {
+            context
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("表格操作"))
+        };
+        assert!(!tools_present(&context));
+        let caret = pane
+            .document
+            .semantic_anchor_at(source.find("Value").unwrap() + 1)
+            .unwrap();
+        pane.view.restore_selection(0, (caret.clone(), caret));
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        assert!(tools_present(&context));
+    }
+
+    #[test]
     fn rich_ime_preedit_keeps_cross_paragraph_selection_until_one_commit() {
         let source = "左甲\n\n乙右";
         let mut pane = Pane {

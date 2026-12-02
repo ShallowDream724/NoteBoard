@@ -68,6 +68,11 @@ impl Draw<'_, '_> {
             widths.iter().sum::<f32>() + column_gap * (widths.len().saturating_sub(1)) as f32;
         let alignment = attr(node, "tableAlign");
         let (hovered, menu_open) = ui.local("table-tools-visible", || (false, false));
+        let contains_caret = self.editor.selection().is_some_and(|(_, caret)| {
+            caret.block_index == self.index
+                && caret.path.starts_with(&self.path)
+                && caret.path.len() > self.path.len()
+        });
         let mut open = false;
         let mut toggle = false;
         let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
@@ -352,7 +357,7 @@ impl Draw<'_, '_> {
                     },
                 );
             });
-            if !self.content.read_only && (hovered || menu_open || editing) {
+            if !self.content.read_only && (hovered || contains_caret || menu_open || editing) {
                 ui.row().justify_self_end().self_start().children(|ui| {
                     let menu = ui
                         .button("表格操作")
