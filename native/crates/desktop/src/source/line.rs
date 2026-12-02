@@ -6,6 +6,7 @@ use cpui::{Color, Font, Painter};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::buffer::Buffer;
+use super::reading::Break;
 use super::syntax::{self, RowMode, Tone};
 use crate::palette::Palette;
 
@@ -43,6 +44,10 @@ impl Lines {
 
     pub fn keep(&mut self, range: Range<usize>) {
         self.rows.retain(|&line, _| range.contains(&line));
+    }
+
+    pub fn part_start(&self, line: usize, part: usize) -> Option<usize> {
+        Some(self.rows.get(&line)?.part_bytes(part).start)
     }
 
     pub fn get(&mut self, buffer: &Buffer, number: usize, p: &Painter<'_>) -> &mut Line {
@@ -110,7 +115,14 @@ pub(super) struct Line {
 #[derive(Default)]
 struct Wrap {
     width: f32,
-    starts: Vec<usize>,
+    epoch: u64,
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Part {
+    start: usize,
+    indent: f32,
 }
 
 impl Line {
@@ -132,7 +144,8 @@ impl Line {
             highlights: None,
             wrap: Wrap {
                 width: f32::INFINITY,
-                starts: vec![0],
+                parts: vec![Part::default()],
+                ..Default::default()
             },
         }
     }
@@ -226,67 +239,96 @@ impl Line {
         }
     }
 
-    pub fn wrap(&mut self, width: f32) -> usize {
-        if width == self.wrap.width {
-            return self.wrap.starts.len();
+    pub fn wrap(&mut self, width: f32, layout: Option<(u64, bool, &[Break])>) -> usize {
+        let (epoch, hanging, breaks) = layout.unwrap_or((0, false, &[]));
+        if width == self.wrap.width && epoch == self.wrap.epoch {
+            return self.wrap.parts.len();
         }
         self.wrap.width = width;
-        self.wrap.starts.clear();
-        self.wrap.starts.push(0);
-        if self.width() <= width {
+        self.wrap.epoch = epoch;
+        self.wrap.parts.clear();
+        self.wrap.parts.push(Part::default());
+        if breaks.is_empty() && self.width() <= width {
             return 1;
         }
         let mut start = 0;
+        let mut indent = 0.;
         let count = self.count();
-        while start < count {
-            let target_x = self.stop(start).x + width;
-            let cap = self.index_at_x(target_x).max(start + 1);
-            if cap >= count {
-                break;
+        for next in breaks
+            .iter()
+            .map(|next| Some(*next))
+            .chain(std::iter::once(None))
+        {
+            let end = next.map_or(count, |next| self.index_at_byte(next.byte));
+            while start < end {
+                let target_x = self.stop(start).x + (width - indent).max(self.cell);
+                let cap = self.index_at_x(target_x).max(start + 1);
+                if cap >= end {
+                    break;
+                }
+                let earliest = cap.saturating_sub(12).max(start + 1);
+                let bytes = self.stop(earliest - 1).byte..self.stop(cap).byte;
+                let preferred = if bytes.len() == cap - earliest + 1 {
+                    self.text.as_bytes()[bytes]
+                        .iter()
+                        .rposition(|&byte| char::from(byte).is_whitespace())
+                        .map(|i| earliest + i)
+                } else {
+                    (earliest..=cap).rev().find(|&at| {
+                        self.text[self.stop(at - 1).byte..self.stop(at).byte]
+                            .starts_with(char::is_whitespace)
+                    })
+                };
+                start = preferred.unwrap_or(cap);
+                if hanging {
+                    indent = (2. * self.cell).min((width - self.cell).max(0.));
+                }
+                self.wrap.parts.push(Part {
+                    start: self.stop(start).byte,
+                    indent,
+                });
             }
-            let earliest = cap.saturating_sub(12).max(start + 1);
-            let bytes = self.stop(earliest - 1).byte..self.stop(cap).byte;
-            let preferred = if bytes.len() == cap - earliest + 1 {
-                self.text.as_bytes()[bytes]
-                    .iter()
-                    .rposition(|&byte| char::from(byte).is_whitespace())
-                    .map(|i| earliest + i)
-            } else {
-                (earliest..=cap).rev().find(|&at| {
-                    self.text[self.stop(at - 1).byte..self.stop(at).byte]
-                        .starts_with(char::is_whitespace)
-                })
-            };
-            start = preferred.unwrap_or(cap);
-            self.wrap.starts.push(self.stop(start).byte);
+            if let Some(next) = next
+                && end > start
+                && end < count
+            {
+                start = end;
+                indent = (f32::from(next.columns) * self.cell).min((width - self.cell).max(0.));
+                self.wrap.parts.push(Part {
+                    start: self.stop(start).byte,
+                    indent,
+                });
+            }
         }
-        self.wrap.starts.len()
+        self.wrap.parts.len()
     }
 
     pub fn part_at(&self, byte: usize) -> usize {
         self.wrap
-            .starts
-            .partition_point(|&i| i <= byte)
+            .parts
+            .partition_point(|part| part.start <= byte)
             .saturating_sub(1)
     }
 
     pub fn part_bytes(&self, part: usize) -> Range<usize> {
         self.wrap
-            .starts
+            .parts
             .get(part)
-            .copied()
-            .unwrap_or(self.text.len())
+            .map_or(self.text.len(), |part| part.start)
             ..self
                 .wrap
-                .starts
+                .parts
                 .get(part + 1)
-                .copied()
-                .unwrap_or(self.text.len())
+                .map_or(self.text.len(), |part| part.start)
+    }
+
+    pub fn part_indent(&self, part: usize) -> f32 {
+        self.wrap.parts.get(part).map_or(0., |part| part.indent)
     }
 
     pub fn byte_in_part(&self, part: usize, x: f32) -> usize {
         let range = self.part_bytes(part);
-        let byte = self.byte(self.x(range.start) + x);
+        let byte = self.byte(self.x(range.start) + x - self.part_indent(part));
         if byte >= range.end && range.end < self.text.len() {
             self.stop(self.index_at_byte(range.end).saturating_sub(1))
                 .byte
@@ -424,16 +466,20 @@ fn printable_prefix(text: &str) -> usize {
             let word = u64::from_ne_bytes(*bytes);
             // ASCII addition cannot carry between bytes. Set high bits before
             // subtracting spaces so that bytes below space cannot borrow either.
-            if word & HIGH != 0 || ((word | HIGH) - SPACE) & HIGH != HIGH || (word + ONE) & HIGH != 0 {
+            if word & HIGH != 0
+                || ((word | HIGH) - SPACE) & HIGH != HIGH
+                || (word + ONE) & HIGH != 0
+            {
                 break;
             }
             prefix += 8;
         }
     }
-    prefix + text.as_bytes()[prefix..]
-        .iter()
-        .take_while(|&&b| matches!(b, b' '..=b'~'))
-        .count()
+    prefix
+        + text.as_bytes()[prefix..]
+            .iter()
+            .take_while(|&&b| matches!(b, b' '..=b'~'))
+            .count()
 }
 
 fn shaped_metrics(
@@ -536,7 +582,7 @@ mod tests {
         let mut line = Line::new("中e\u{301}中文".into(), 10.0, 2, |s| {
             if s == "e\u{301}" { 10.0 } else { 20.0 }
         });
-        assert_eq!(line.wrap(25.0), 4);
+        assert_eq!(line.wrap(25.0, None), 4);
         assert_eq!(line.part_bytes(0), 0..3);
         assert_eq!(line.part_bytes(1), 3..6);
         assert_eq!(line.part_bytes(2), 6..9);
@@ -559,7 +605,7 @@ mod tests {
         assert_eq!(line.index_at_byte(at + 1), at);
         assert_eq!(line.byte(line.x(at + 3)), at + 3);
         assert_eq!(line.byte(line.x(at + 7)), at + 7);
-        let total = line.wrap(800.0);
+        let total = line.wrap(800.0, None);
         assert!(total >= 33_000);
         let end = line.part_bytes(total - 1);
         assert_eq!(end.end, line.text.len());

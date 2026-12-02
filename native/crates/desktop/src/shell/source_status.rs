@@ -80,6 +80,7 @@ pub(super) enum SourceAction {
     ConvertIndent(bool),
     DetectIndent,
     LineEnding(LineEnding),
+    Reading,
     Encoding(EncodingAction),
 }
 
@@ -203,6 +204,27 @@ pub(super) fn status(
     } else {
         (false, None)
     };
+    if source_mode
+        && tab.format.kind.note().is_none()
+        && let Some(active) = loaded.source.reading_status()
+        && ui
+            .button(if active {
+                "结束阅读"
+            } else {
+                "长行阅读"
+            })
+            .small()
+            .ghost()
+            .disabled(busy)
+            .tooltip(if active {
+                "恢复当前文件的编辑布局"
+            } else {
+                "展开当前文件的长行，仅改变显示"
+            })
+            .clicked()
+    {
+        picked = Some(SourceAction::Reading);
+    }
     let ending = loaded.source.line_ending();
     let trigger = ui
         .button(ending.label())
@@ -286,6 +308,10 @@ impl Desktop {
         let source = &mut loaded.source;
         let mut indentation = source.indentation();
         let message = match action {
+            SourceAction::Reading => {
+                source.toggle_reading(ui.waker());
+                None
+            }
             SourceAction::Language(language) => {
                 source.set_language(language);
                 None
@@ -421,7 +447,34 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::{format::FileFormat, palette::ThemeName};
-    use cpui::{Context, Offscreen, accesskit::Role};
+    use cpui::{Context, Offscreen, Shortcut, accesskit::Role};
+
+    fn click(ctx: &mut Context, target: &mut Offscreen, desktop: &mut Desktop, label: &str) {
+        let tree = ctx.accessibility();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(label)
+                    && matches!(
+                        node.role(),
+                        Role::Button | Role::MenuItem | Role::MenuItemCheckBox
+                    )
+            })
+            .unwrap_or_else(|| panic!("could not find {label}"));
+        let rect = node.bounds().unwrap();
+        ctx.input.pointer = Some((
+            ((rect.x0 + rect.x1) * 0.5) as f32,
+            ((rect.y0 + rect.y1) * 0.5) as f32,
+        ));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, desktop);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, desktop);
+        ctx.frame(target, desktop);
+    }
 
     #[test]
     fn footer_controls_apply_source_settings_by_click() {
@@ -433,33 +486,6 @@ mod tests {
         let mut context = Context::new(ThemeName::ChenGuang.theme());
         let mut target = Offscreen::new(1000.0, 720.0, 1.0).unwrap();
         context.frame(&mut target, &mut desktop);
-        let click =
-            |ctx: &mut Context, target: &mut Offscreen, desktop: &mut Desktop, label: &str| {
-                let tree = ctx.accessibility();
-                let (_, node) = tree
-                    .nodes
-                    .iter()
-                    .find(|(_, node)| {
-                        node.label() == Some(label)
-                            && matches!(
-                                node.role(),
-                                Role::Button | Role::MenuItem | Role::MenuItemCheckBox
-                            )
-                    })
-                    .unwrap_or_else(|| panic!("could not find {label}"));
-                let rect = node.bounds().unwrap();
-                ctx.input.pointer = Some((
-                    ((rect.x0 + rect.x1) * 0.5) as f32,
-                    ((rect.y0 + rect.y1) * 0.5) as f32,
-                ));
-                ctx.input.pressed = true;
-                ctx.input.down = true;
-                ctx.frame(target, desktop);
-                ctx.input.down = false;
-                ctx.input.released = true;
-                ctx.frame(target, desktop);
-                ctx.frame(target, desktop);
-            };
 
         click(&mut context, &mut target, &mut desktop, "空格 2");
         click(&mut context, &mut target, &mut desktop, "使用制表符缩进");
@@ -484,5 +510,73 @@ mod tests {
         click(&mut context, &mut target, &mut desktop, "通过编码保存…");
         click(&mut context, &mut target, &mut desktop, "UTF-16 LE");
         assert_eq!(desktop.save_dialog, Some(1));
+    }
+
+    #[test]
+    fn long_line_reading_footer_preserves_copy_save_and_cancel_bytes() {
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.js");
+        let original = "console.log('长行 ; { }');".repeat(30);
+        std::fs::write(&path, &original).unwrap();
+        let mut desktop = Desktop::new(vec![path.clone()], false);
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(1000., 720., 1.).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            context.frame(&mut target, &mut desktop);
+            if context
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("长行阅读"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let id = desktop.active.unwrap();
+        let source = &mut desktop.tab_mut(id).unwrap().ready_mut().unwrap().source;
+        let revised = format!("{original} ");
+        source.replace(original.len()..original.len(), " ");
+        source.select_range(0..revised.len());
+        let revision = source.revision();
+        context.frame(&mut target, &mut desktop);
+        click(&mut context, &mut target, &mut desktop, "长行阅读");
+        assert_eq!(
+            desktop
+                .tab(id)
+                .unwrap()
+                .ready()
+                .unwrap()
+                .source
+                .reading_status(),
+            Some(true)
+        );
+        context.input.keys.push(cpui::Key::Copy);
+        assert_eq!(
+            context
+                .frame(&mut target, &mut desktop)
+                .clipboard
+                .as_deref(),
+            Some(revised.as_str())
+        );
+        context.input.shortcuts.push(Shortcut::command('s'));
+        context.frame(&mut target, &mut desktop);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while desktop.tab(id).unwrap().dirty() {
+            assert!(Instant::now() < deadline, "{:?}", desktop.status);
+            context.frame(&mut target, &mut desktop);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), revised.as_bytes());
+        click(&mut context, &mut target, &mut desktop, "结束阅读");
+        let source = &desktop.tab(id).unwrap().ready().unwrap().source;
+        assert_eq!(source.reading_status(), Some(false));
+        assert_eq!(source.text(), revised);
+        assert_eq!(source.revision(), revision);
+        assert_eq!(source.selection(), 0..revised.len());
     }
 }

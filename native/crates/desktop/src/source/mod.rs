@@ -11,6 +11,8 @@ mod indentation;
 mod line;
 mod markdown_style;
 mod presentation;
+mod quick_navigation;
+mod reading;
 mod structure;
 mod syntax;
 
@@ -54,6 +56,7 @@ struct View {
     drag: Option<Drag>,
     last_auto_scroll: Option<Instant>,
     reveal: bool,
+    reading_anchor: Option<usize>,
     composing: bool,
     escape_tab: bool,
     refocus_after_tab: bool,
@@ -101,6 +104,7 @@ impl From<&cpui::Input> for Input {
 }
 
 pub(crate) struct SourceEditor {
+    quick_navigation: quick_navigation::CodeNavigation,
     comparison: Option<(Vec<Range<usize>>, cpui::Color)>,
     comparison_focused: bool,
     buffer: Buffer,
@@ -116,6 +120,7 @@ pub(crate) struct SourceEditor {
     display: Display,
     view: View,
     soft_wrap: bool,
+    reading: reading::Reading,
     match_for: Option<(u64, usize, usize)>,
     pair: Option<structure::Pair>,
     completion_for: Option<(u64, usize, usize)>,
@@ -138,6 +143,7 @@ impl SourceEditor {
 
     fn with_buffer(buffer: Buffer) -> Self {
         Self {
+            quick_navigation: quick_navigation::CodeNavigation::default(),
             comparison: None,
             comparison_focused: false,
             display: Display::new(buffer.line_count()),
@@ -153,6 +159,7 @@ impl SourceEditor {
             language: "markdown".into(),
             view: View::default(),
             soft_wrap: true,
+            reading: reading::Reading::default(),
             match_for: None,
             pair: None,
             completion_for: None,
@@ -245,6 +252,11 @@ impl SourceEditor {
         }
         self.language = label.to_owned();
         self.syntax.set_language(label);
+        if self.reading.active() {
+            let anchor = self.reading_top_byte();
+            self.reading.stop();
+            self.reset_reading_rows(anchor);
+        }
         self.match_for = None;
         self.completion_for = None;
     }
@@ -325,6 +337,49 @@ impl SourceEditor {
 
     pub(crate) fn soft_wrap(&self) -> bool {
         self.soft_wrap
+    }
+
+    pub(crate) fn reading_status(&self) -> Option<bool> {
+        self.reading.available().then(|| self.reading.active())
+    }
+
+    pub(crate) fn toggle_reading(&mut self, waker: cpui::Waker) {
+        if self.view.composing {
+            return;
+        }
+        let anchor = if self.reading.active() {
+            let anchor = self.reading_top_byte();
+            self.reading.stop();
+            anchor
+        } else {
+            let caret = self.caret();
+            let caret_line = self.buffer.line(caret);
+            let Some(target) = self.reading.start(self.buffer.rope(), &self.language, caret_line, waker) else {
+                return;
+            };
+            if caret_line == target { caret } else { self.buffer.line_start(target) }
+        };
+        self.reset_reading_rows(anchor);
+    }
+
+    fn reading_top_byte(&self) -> usize {
+        let top = ((self.view.top - f64::from(TOP_PAD)).max(0.) / f64::from(self.presentation.row_height)) as usize;
+        let visual = self.display.at(top);
+        let line = visual.line.min(self.buffer.line_count() - 1);
+        (self.buffer.line_start(line) + self.lines.part_start(line, visual.part).unwrap_or_default())
+            .min(self.buffer.line_end(line))
+    }
+
+    fn reset_reading_rows(&mut self, anchor: usize) {
+        self.display.reset_rows();
+        self.view.reading_anchor = Some(anchor);
+        self.view.reveal = false;
+        self.view.preferred_x = None;
+        self.view.left = 0.;
+    }
+
+    fn wraps(&self) -> bool {
+        self.soft_wrap || self.reading.active()
     }
 
     pub(crate) fn set_soft_wrap(&mut self, enabled: bool) {
@@ -570,7 +625,25 @@ impl SourceEditor {
                     self.view.composing = false;
                 }
                 self.invalidate_lines();
+                if self.reading.complete() {
+                    let anchor = self.view.reading_anchor.unwrap_or_else(|| self.reading_top_byte());
+                    self.reset_reading_rows(anchor);
+                }
                 area = self.configure_area(p, size);
+                if let Some(anchor) = self.view.reading_anchor.take() {
+                    let line = self.buffer.line(anchor);
+                    self.display.reveal(line);
+                    self.ensure_line(p, line);
+                    let offset = anchor - self.buffer.line_start(line);
+                    let first = self.display.first(line);
+                    let unwrapped = !self.wraps();
+                    let layout = self.lines.get(&self.buffer, line, p);
+                    self.view.top = (first + layout.part_at(offset)) as f64 * f64::from(area.row_height);
+                    if unwrapped {
+                        self.view.left = layout.x(offset);
+                    }
+                    area.rows = self.display.len();
+                }
                 self.view.top = self.view.top.clamp(0.0, area.max_top());
                 if std::mem::take(&mut self.view.reveal) {
                     self.reveal_caret(p, &mut area);
@@ -612,6 +685,9 @@ impl SourceEditor {
         }
         let revision = self.diagnostic_revision();
         repaint |= self.diagnostics.update(revision, self.buffer.rope(), ui.waker());
+        if !self.read_only && !matches!(self.language.as_str(), "markdown" | "md" | "noteboard" | "nb") {
+            repaint |= self.reading.scan(self.buffer.rope());
+        }
         if repaint {
             ui.request_repaint();
         }
@@ -627,6 +703,11 @@ impl SourceEditor {
             self.lines.invalidate_from(first);
             self.syntax.invalidate_from(first);
             self.display.invalidate(first);
+            if self.reading.invalidate(first, self.buffer.rope()) {
+                self.display.reset_rows();
+                self.view.reading_anchor = None;
+                self.reveal();
+            }
             self.display
                 .configure(self.buffer.line_count(), self.display.width());
         }
@@ -709,8 +790,13 @@ impl SourceEditor {
             self.display.len(),
             self.presentation,
         );
-        let wrap_width = if self.soft_wrap {
-            area.text_width()
+        let wrap_width = if self.wraps() {
+            let width = area.text_width();
+            if self.reading.active() && !self.reading.structured() {
+                width.min(100. * self.lines.cell)
+            } else {
+                width
+            }
         } else {
             f32::INFINITY
         };
@@ -727,10 +813,13 @@ impl SourceEditor {
     }
 
     fn ensure_line(&mut self, p: &Painter<'_>, line: usize) -> usize {
+        let layout = self.reading.active().then(|| (
+            self.reading.epoch(), !self.reading.structured(), self.reading.breaks(line),
+        ));
         let rows = self
             .lines
             .get(&self.buffer, line, p)
-            .wrap(self.display.width());
+            .wrap(self.display.width(), layout);
         self.display.set_rows(line, rows);
         rows
     }
@@ -772,7 +861,7 @@ impl SourceEditor {
             self.view.top = (row_top - f64::from(TOP_PAD)).max(0.0);
         } else if row_top + f64::from(row_height + TOP_PAD) > self.view.top + f64::from(area.height)
         {
-            if self.soft_wrap {
+            if self.wraps() {
                 // Unmeasured wrapping above a distant target would otherwise move it again.
                 let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
                 self.ensure_preceding_rows(p, first, before);
@@ -782,7 +871,7 @@ impl SourceEditor {
             self.view.top = (row_top + f64::from(row_height + TOP_PAD - area.height))
                 .clamp(0.0, area.max_top());
         }
-        if self.soft_wrap {
+        if self.wraps() {
             self.view.left = 0.0;
             return;
         }
@@ -961,7 +1050,7 @@ impl SourceEditor {
                     let part = source_line.part_at(offset);
                     let active = self.display.first(line) + part;
                     let x = self.view.preferred_x.unwrap_or_else(|| {
-                        source_line.x(offset) - source_line.x(source_line.part_bytes(part).start)
+                        source_line.x(offset) - source_line.x(source_line.part_bytes(part).start) + source_line.part_indent(part)
                     });
                     let target = if matches!(key, Key::Up | Key::PageUp) {
                         active.saturating_sub(step)
@@ -1062,13 +1151,13 @@ impl SourceEditor {
             } else {
                 input.scroll_x
             };
-            let vertical = if !self.soft_wrap && input.shift && input.scroll_x == 0.0 {
+            let vertical = if !self.wraps() && input.shift && input.scroll_x == 0.0 {
                 0.0
             } else {
                 input.scroll
             };
             self.view.top = (self.view.top + f64::from(vertical)).clamp(0.0, area.max_top());
-            if !self.soft_wrap && horizontal != 0.0 {
+            if !self.wraps() && horizontal != 0.0 {
                 let max_width = area
                     .visible_rows(self.view.top)
                     .map(|row| {
@@ -1241,7 +1330,7 @@ impl SourceEditor {
             let line = self.lines.get(&self.buffer, number, p);
             line.prepare(self.syntax.prepare_row(number, self.buffer.rope()));
             let bytes = line.part_bytes(part);
-            let origin = area.text_left - self.view.left - line.x(bytes.start);
+            let origin = area.text_left + line.part_indent(part) - self.view.left - line.x(bytes.start);
             let active = number == caret_line && line.part_at(caret - start) == part;
             let composing =
                 number == composition_line && line.part_at(selection.start - start) == part;
@@ -1632,6 +1721,36 @@ mod tests {
         context.frame(&mut target, &mut pane);
         assert!(matches!(pane.editor.syntax.row(1), RowMode::Lex(Mode::JavaScript)));
         assert_eq!(pane.editor.text(), "```\nconst result = 42;\n```\n");
+    }
+
+    #[test]
+    fn long_line_reading_installs_syntax_rows_and_exits_on_edit() {
+        use std::time::{Duration, Instant};
+
+        let before = format!("const first = {};const second = 2;", "1000000000+".repeat(38) + "1");
+        let mut pane = Pane { editor: SourceEditor::new(&before), focus: true };
+        pane.editor.set_language("javascript");
+        pane.editor.set_soft_wrap(false);
+        let mut context = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        context.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.display.len(), 1);
+        pane.editor.toggle_reading(cpui::Waker::new(|| {}));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pane.editor.reading.structured() {
+            assert!(Instant::now() < deadline);
+            context.frame(&mut target, &mut pane);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(pane.editor.display.len() > 2);
+        assert_eq!(pane.editor.reading.breaks(0)[0].byte, before.find("const second").unwrap());
+        assert_eq!(pane.editor.text(), before);
+        context.input.text.push('x');
+        context.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.reading_status(), Some(false));
+        assert_eq!(pane.editor.display.len(), 1);
+        assert_eq!(pane.editor.text(), format!("x{before}"));
     }
 
     #[test]
