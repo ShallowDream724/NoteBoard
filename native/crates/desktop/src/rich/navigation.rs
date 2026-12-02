@@ -1,11 +1,12 @@
-use super::{children, kind, text_of};
+use super::{RichView, children, kind, text_of};
 use crate::Palette;
+use crate::navigation::{Destination, DestinationKind, JUMP_HISTORY_LIMIT, preview};
 use cpui::{IconName, Ui};
 use noteboard_document::{Document, SemanticAnchor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
@@ -44,6 +45,9 @@ pub(super) struct Navigation {
     focus_bookmark: bool,
     marker_revision: Option<u64>,
     markers: BTreeMap<usize, Vec<BookmarkMarker>>,
+    quick_for: Option<u64>,
+    quick_destinations: Vec<Destination>,
+    quick_history: VecDeque<(u64, usize, usize)>,
     error: Option<String>,
 }
 
@@ -80,7 +84,81 @@ struct Bookmark {
     explicit_range: bool,
 }
 
+impl RichView {
+    pub(crate) fn quick_destinations(&mut self, document: &Document, version: u64) -> &[Destination] {
+        let navigation = &mut self.navigation;
+        if navigation.quick_for != Some(version) {
+            navigation.update_outline(document, version);
+            let source = document.source();
+            navigation.quick_destinations = navigation.outline.iter().map(|entry| Destination {
+                kind: DestinationKind::Heading(entry.depth + 1),
+                label: entry.label.clone(),
+                range: entry.range.clone(),
+                line: None,
+                preview: source.get(entry.range.start..)
+                    .and_then(|text| text.lines().next())
+                    .map_or_else(String::new, preview),
+            }).chain(navigation.bookmarks.entries.iter().filter_map(|entry| {
+                let range = entry.resolve(source)?;
+                Some(Destination {
+                    kind: DestinationKind::Bookmark,
+                    label: entry.label.clone(),
+                    preview: source.get(range.clone()).map_or_else(String::new, preview),
+                    range,
+                    line: None,
+                })
+            })).collect();
+            navigation.quick_for = Some(version);
+        }
+        &navigation.quick_destinations
+    }
+
+    pub(crate) fn quick_return_available(&self, version: u64) -> bool {
+        self.navigation.quick_history.back().is_some_and(|origin| origin.0 == version)
+    }
+
+    pub(crate) fn quick_jump(
+        &mut self,
+        document: &Document,
+        version: u64,
+        fallback: usize,
+        range: Range<usize>,
+    ) {
+        let (anchor, head) = self.editor.selection().and_then(|(anchor, head)| {
+            document.source_byte_at(anchor).zip(document.source_byte_at(head))
+        }).unwrap_or((fallback, fallback));
+        let history = &mut self.navigation.quick_history;
+        if history.back().is_some_and(|origin| origin.0 != version) {
+            history.clear();
+        }
+        if anchor != range.start || head != range.end {
+            if history.len() == JUMP_HISTORY_LIMIT {
+                history.pop_front();
+            }
+            history.push_back((version, anchor, head));
+        }
+        self.scroll_to_source(range.start);
+        self.target_end = Some(range.end);
+    }
+
+    pub(crate) fn quick_return(&mut self, version: u64) {
+        if self.quick_return_available(version)
+            && let Some((_, anchor, head)) = self.navigation.quick_history.pop_back()
+        {
+            self.scroll_to_source(anchor);
+            self.target_end = Some(head);
+        }
+    }
+}
+
 impl Navigation {
+    fn update_outline(&mut self, document: &Document, version: u64) {
+        if self.outline_for != Some(version) {
+            self.outline = outlines(document);
+            self.outline_for = Some(version);
+        }
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.panel.is_some()
     }
@@ -104,6 +182,7 @@ impl Navigation {
             NavigationAction::Bookmark => {
                 self.panel = Some(Panel::Bookmarks);
                 self.marker_revision = None;
+                self.quick_for = None;
                 if let Some(range) = selection
                     && let Err(error) = self.bookmarks.add(document, range)
                 {
@@ -121,6 +200,7 @@ impl Navigation {
     pub(super) fn attach(&mut self, path: Option<&Path>) {
         if self.bookmarks.identity.as_deref() != path {
             self.marker_revision = None;
+            self.quick_for = None;
         }
         if let Err(error) = self.bookmarks.attach(path) {
             self.error = Some(error.to_string());
@@ -281,10 +361,7 @@ impl Navigation {
                     .children(|ui| {
                         ui.column().w_fill().p(8).gap(3).children(|ui| match panel {
                             Panel::Outline => {
-                                if self.outline_for != Some(version) {
-                                    self.outline = outlines(document);
-                                    self.outline_for = Some(version);
-                                }
+                                self.update_outline(document, version);
                                 if self.outline.is_empty() {
                                     ui.text("当前正文没有标题")
                                         .text_sm()
@@ -355,6 +432,7 @@ impl Navigation {
                                 if let Some(index) = remove {
                                     self.bookmarks.entries.remove(index);
                                     self.marker_revision = None;
+                                    self.quick_for = None;
                                     self.selected_bookmark = None;
                                     self.error =
                                         self.bookmarks.save().err().map(|error| error.to_string());
@@ -509,6 +587,9 @@ fn bookmark_path(path: &Path) -> io::Result<PathBuf> {
 fn outlines(document: &Document) -> Vec<Entry> {
     let mut entries = Vec::new();
     for (index, block) in document.block_slice().iter().enumerate() {
+        if entries.len() >= 2_000 {
+            break;
+        }
         let Some(node) = &block.node else { continue };
         headings(
             document,

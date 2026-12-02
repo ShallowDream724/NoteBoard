@@ -1,4 +1,6 @@
 use super::{Command, Desktop, display_path};
+mod document;
+use document::{DocumentCommand, DocumentScope};
 use crate::{
     format::{FileFormat, FileKind},
     navigation::{IndexKey, Mode, RESULT_LIMIT, score, search_terms, unique_paths},
@@ -19,6 +21,7 @@ enum Target {
     File(PathBuf),
     Command(Command),
     DataFormat(TabId, DataAction),
+    Document(DocumentScope, DocumentCommand),
 }
 
 struct Choice {
@@ -93,19 +96,33 @@ impl Desktop {
             show_hidden: hidden,
         });
         self.navigation.request_index(scope.clone(), ui.waker());
+        let document_scope = self.document_navigation_scope();
+        let document_context = document_scope.map(|scope| (scope.tab, scope.view));
+        if mode == Mode::Document && self.navigation.document_context != document_context {
+            self.navigation.selection = 0;
+        }
+        self.navigation.document_context = document_context;
+        let mut document_status = None;
         let choices = match mode {
             Mode::Files => self.quick_files(),
             Mode::Commands => self.quick_commands(),
+            Mode::Document => {
+                let (choices, status) = self.quick_document(document_scope, ui.waker());
+                document_status = status;
+                choices
+            }
         };
         let title = match mode {
             Mode::Files => "快速打开文件",
             Mode::Commands => "命令面板",
+            Mode::Document => "文档导航",
         };
         let placeholder = match mode {
             Mode::Files => "输入文件名或路径",
             Mode::Commands => "输入命令名称",
+            Mode::Document => "输入标题、书签或代码符号",
         };
-        let status = match (mode, self.navigation.index()) {
+        let status = document_status.or(match (mode, self.navigation.index()) {
             (Mode::Files, _) if self.navigation.loading_index() => Some("正在查找文件…"),
             (Mode::Files, Some(Ok(index))) if index.limited => {
                 Some("已达到工作区查找上限。可以在路径菜单中浏览其他文件。")
@@ -116,17 +133,23 @@ impl Desktop {
                 Some("搜索工作区文件，或先打开工作文件夹。")
             }
             _ => None,
-        };
+        });
         let mut activated = None;
         let mut switch = None;
+        let mut query_after_switch = None;
         let width = (ui.window_size().0 - 150.0).clamp(320.0, 570.0);
         ui.dialog(QUICK_ACCESS).title(title).children(|ui| {
             switch = self.quick_access_shortcut(ui).filter(|new| *new != mode);
             ui.container(Style::column().w(width).gap(8))
                 .children(|ui| {
                     ui.container(Style::row().gap(5)).children(|ui| {
-                        for (label, target) in [("文件", Mode::Files), ("命令", Mode::Commands)]
-                        {
+                        for (label, target) in [
+                            ("文件", Mode::Files),
+                            ("命令", Mode::Commands),
+                            ("导航", Mode::Document),
+                        ].into_iter().filter(|(_, target)| {
+                            *target != Mode::Document || document_scope.is_some() || mode == Mode::Document
+                        }) {
                             let button = ui.button(label).small();
                             let selected = target == mode;
                             if (if selected {
@@ -145,7 +168,7 @@ impl Desktop {
                         .text_input(&mut self.navigation.query)
                         .icon(IconName::Search)
                         .placeholder(placeholder)
-                    .aria_label(placeholder)
+                        .aria_label(placeholder)
                         .w_fill()
                         .response();
                     if std::mem::take(&mut self.navigation.focus) {
@@ -153,7 +176,15 @@ impl Desktop {
                     }
                     if last != self.navigation.query {
                         self.navigation.selection = 0;
-                        self.navigation.request_index(scope.clone(), ui.waker());
+                        if mode == Mode::Files
+                            && let Some(stripped) = self.navigation.query.strip_prefix('@')
+                            && document_scope.is_some()
+                        {
+                            switch = Some(Mode::Document);
+                            query_after_switch = Some(stripped.trim_start().to_owned());
+                        } else {
+                            self.navigation.request_index(scope.clone(), ui.waker());
+                        }
                         ui.request_repaint();
                         return;
                     }
@@ -228,10 +259,22 @@ impl Desktop {
                     if let Some(status) = status {
                         ui.text(status).text_sm().muted().w_fill();
                     }
+                    if let Some(preview) = choices.get(self.navigation.selection)
+                        .and_then(|item| match &item.target {
+                            Target::Document(_, DocumentCommand::Jump(destination)) => Some(destination.preview.as_str()),
+                            _ => None,
+                        })
+                        .filter(|preview| !preview.is_empty())
+                    {
+                        ui.text(preview).text_sm().muted().w_fill().truncate();
+                    }
                 });
         });
         if let Some(mode) = switch {
             self.navigation.show(mode);
+            if let Some(query) = query_after_switch {
+                self.navigation.query = query;
+            }
             ui.request_repaint();
         } else if let Some(item) = activated.and_then(|index| choices.into_iter().nth(index)) {
             self.navigation.close();
@@ -243,6 +286,7 @@ impl Desktop {
                 Target::DataFormat(id, action) => {
                     self.request_source_data_format(id, action, DataScope::Selection, ui)
                 }
+                Target::Document(scope, command) => self.apply_document_navigation(scope, command, ui),
             }
         }
         true
@@ -685,6 +729,7 @@ fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool, width: f32) -> boo
         Target::File(path) => FileFormat::for_path(path).kind.icon(),
         Target::OpenTab(_) => IconName::File,
         Target::Command(_) | Target::DataFormat(..) => IconName::Code,
+        Target::Document(_, command) => command.icon(),
     };
     let colors = ui.theme();
     let style = Style::row()

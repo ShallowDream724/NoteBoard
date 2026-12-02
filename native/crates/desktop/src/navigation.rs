@@ -12,13 +12,63 @@ use std::{
     },
 };
 
+pub(crate) mod symbols;
+
 const MAX_RECENT: usize = 32;
 pub(crate) const RESULT_LIMIT: usize = 50;
+pub(crate) const JUMP_HISTORY_LIMIT: usize = 20;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Mode {
     Files,
     Commands,
+    Document,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DestinationKind {
+    Heading(usize),
+    Bookmark,
+    Function,
+    Class,
+    Type,
+    Section,
+    Key,
+    Element,
+}
+
+impl DestinationKind {
+    pub fn detail(self, line: Option<usize>) -> String {
+        let label = match self {
+            Self::Heading(level) => return format!("标题 {level}"),
+            Self::Bookmark => "书签",
+            Self::Function => "函数",
+            Self::Class => "类",
+            Self::Type => "类型",
+            Self::Section => "节",
+            Self::Key => "键",
+            Self::Element => "元素 ID",
+        };
+        line.map_or_else(|| label.to_owned(), |line| format!("{label} · 第 {line} 行"))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Destination {
+    pub kind: DestinationKind,
+    pub label: String,
+    pub range: std::ops::Range<usize>,
+    pub line: Option<usize>,
+    pub preview: String,
+}
+
+pub(crate) fn preview(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut result: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result.trim().to_owned()
 }
 
 pub(crate) struct Navigator {
@@ -26,6 +76,7 @@ pub(crate) struct Navigator {
     pub query: String,
     pub selection: usize,
     pub focus: bool,
+    pub document_context: Option<(crate::tab::TabId, crate::session::View)>,
     pub browser: Option<Browser>,
     pub recent: VecDeque<PathBuf>,
     persist: bool,
@@ -112,6 +163,7 @@ impl Navigator {
             query: String::new(),
             selection: 0,
             focus: false,
+            document_context: None,
             browser: None,
             recent: if persist {
                 read_recent()
@@ -139,6 +191,7 @@ impl Navigator {
 
     pub fn close(&mut self) {
         self.mode = None;
+        self.document_context = None;
         self.cancel_index();
     }
 

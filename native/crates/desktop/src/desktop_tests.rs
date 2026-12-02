@@ -9,6 +9,8 @@ use std::{
 mod home_tests;
 #[path = "shell/file_drop_tests.rs"]
 mod file_drop_tests;
+#[path = "shell/navigation/document_tests.rs"]
+mod document_navigation_tests;
 
 struct Harness {
     app: Desktop,
