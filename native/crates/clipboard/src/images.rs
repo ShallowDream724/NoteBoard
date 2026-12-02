@@ -46,10 +46,7 @@ pub(crate) fn stage_bitmap(image: ClipboardImage) -> io::Result<String> {
 
 #[cfg(windows)]
 fn stage_bitmap_at(image: ClipboardImage, root: &std::path::Path) -> io::Result<String> {
-    use image::{
-        ImageDecoder, ImageEncoder, ImageReader, Limits,
-        codecs::{bmp::BmpDecoder, png::PngEncoder},
-    };
+    use image::{ImageDecoder, ImageEncoder, ImageReader, Limits, codecs::png::PngEncoder};
     use std::io::Cursor;
 
     let mut limits = Limits::default();
@@ -64,22 +61,7 @@ fn stage_bitmap_at(image: ClipboardImage, root: &std::path::Path) -> io::Result<
             bytes
         }
         ClipboardImage::Dib(dib) => {
-            let mut decoder = if let Some(offset) =
-                dib_v4_pixel_offset(&dib).filter(|offset| *offset as usize <= dib.len())
-            {
-                // V4/V5 carry their bit masks in the header itself. The
-                // decoder's headerless mode skips three additional masks.
-                let mut bmp = Vec::with_capacity(dib.len() + 14);
-                bmp.extend_from_slice(b"BM");
-                bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
-                bmp.extend_from_slice(&[0; 4]);
-                bmp.extend_from_slice(&(offset + 14).to_le_bytes());
-                bmp.extend_from_slice(&dib);
-                BmpDecoder::new(Cursor::new(bmp))
-            } else {
-                BmpDecoder::new_without_file_header(Cursor::new(dib))
-            }
-            .map_err(io::Error::other)?;
+            let mut decoder = noteboard_preview::dib::decoder(dib)?;
             decoder.set_limits(limits).map_err(io::Error::other)?;
             let (width, height) = decoder.dimensions();
             if u64::from(width) * u64::from(height) > 32 * 1024 * 1024 {
@@ -101,25 +83,6 @@ fn stage_bitmap_at(image: ClipboardImage, root: &std::path::Path) -> io::Result<
         }
     };
     stage_bytes(root, "png", &bytes).map_err(io::Error::other)
-}
-
-#[cfg(windows)]
-fn dib_v4_pixel_offset(dib: &[u8]) -> Option<u32> {
-    let field = |at| {
-        dib.get(at..at + 4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u32::from_le_bytes)
-    };
-    let header = field(0)?;
-    if !matches!(header, 108 | 124) || field(16)? != 3 {
-        return None;
-    }
-    let offset = header.checked_add(field(32)?.checked_mul(4)?)?;
-    if header == 124 && field(112)? == offset {
-        offset.checked_add(field(116)?)
-    } else {
-        Some(offset)
-    }
 }
 
 #[cfg(test)]

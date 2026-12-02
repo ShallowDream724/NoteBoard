@@ -15,6 +15,7 @@ url = "2"
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+noteboard-preview = { path = "../preview" }
 
 [dev-dependencies]
 tempfile = "3"
