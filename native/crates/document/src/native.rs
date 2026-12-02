@@ -98,6 +98,12 @@ pub(super) fn equivalent(a: &Value, b: &Value) -> bool {
 
 fn canonical(n: &Value) -> Value {
     let mut v = n.clone();
+    if let Some(marks) = v["marks"].as_array_mut() {
+        marks.sort_by(|a, b| ty(a).cmp(ty(b)));
+        if marks.is_empty() {
+            v.as_object_mut().unwrap().remove("marks");
+        }
+    }
     if let Some(attrs) = v["attrs"].as_object_mut() {
         attrs.retain(|k, val| {
             !((val.is_null()
@@ -131,9 +137,9 @@ fn canonical(n: &Value) -> Value {
                 && previous["marks"] == child["marks"]
                 && previous.as_object().map(|o| o.len()) == child.as_object().map(|o| o.len())
             {
-                let mut s = previous["text"].take().as_str().unwrap_or("").to_owned();
-                s.push_str(child["text"].as_str().unwrap_or(""));
-                previous["text"] = s.into();
+                if let Value::String(s) = &mut previous["text"] {
+                    s.push_str(child["text"].as_str().unwrap_or(""));
+                }
             } else {
                 result.push(child);
             }
@@ -463,6 +469,12 @@ impl NativeFile {
                 None
             });
             end_line(&mut output, self.eol);
+            let reuse = reuse.filter(|&i| {
+                !block.node.as_ref().is_some_and(|n| {
+                    has_annotation(n)
+                        && !equivalent(n, &decode_group(&self.disk[self.origins[i].disk.clone()]))
+                })
+            });
             if let Some(i) = reuse {
                 output.push_str(&self.disk[self.origins[i].disk.clone()]);
             } else {
@@ -477,6 +489,17 @@ impl NativeFile {
         }
         Ok(output)
     }
+}
+
+fn has_annotation(n: &Value) -> bool {
+    ty(n) == "annotationStore"
+        || n["attrs"]["annotationId"].is_string()
+        || n["marks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| ty(m) == "annotationReference")
+        || children(n).iter().any(has_annotation)
 }
 
 fn invalid_block(b: &Block) -> EditError {

@@ -1,6 +1,10 @@
 //! Shared source buffer and v1 persistence for native editor surfaces.
 //! Source and block positions are UTF-8 byte offsets.
+mod annotations;
 mod directives;
+mod inline;
+mod positions;
+pub use positions::SemanticAnchor;
 mod markdown;
 mod native;
 
@@ -37,6 +41,7 @@ pub struct Block {
     pub text: String,
     /// Public NB-style tree, including marks, children and resource attributes.
     pub node: Option<Value>,
+    pub(crate) spans: Vec<positions::Span>,
 }
 
 /// Position within a displayed block in the same revision. Includes authored
@@ -327,5 +332,6 @@ fn display(range: Range<usize>, n: Value) -> Block {
         range,
         text,
         node: Some(n),
+        spans: Vec::new(),
     }
 }

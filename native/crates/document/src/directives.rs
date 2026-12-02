@@ -8,6 +8,8 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
     let (name, args) = label.split_once(char::is_whitespace).unwrap_or((label, ""));
     let keys: &[&str] = match name {
         "fold" => &["title", "open"],
+        "annotation" => &["id"],
+        "explain" => &["ref"],
         "note" | "tip" | "important" | "warning" | "caution" => &["title", "icon", "bg", "border"],
         "table" => &["size", "align", "widths"],
         "pic" => &["grid", "align", "width"],
@@ -17,6 +19,30 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
     let params = parameters(args, name, keys)?;
     let mut c = body()?;
     match name {
+        "annotation" | "explain" => {
+            let key = if name == "annotation" { "id" } else { "ref" };
+            let id = params.get(key);
+            if (name == "annotation" && id.is_none())
+                || id.is_some_and(|s| !crate::annotations::valid_id(s))
+            {
+                return None;
+            }
+            if c.is_empty() {
+                c.push(node("paragraph", vec![]));
+            }
+            let mut n = node(
+                if name == "annotation" {
+                    "_authorDefinition"
+                } else {
+                    "_authorExplain"
+                },
+                c,
+            );
+            if let Some(id) = id {
+                n["attrs"][key] = id.clone().into();
+            }
+            Some(n)
+        }
         "fold" => {
             let title = params.get("title")?;
             if title.trim().is_empty() {
@@ -167,7 +193,46 @@ fn alignment(s: &str) -> Option<&'static str> {
     }
 }
 
-fn color(s: &str) -> Option<String> {
+pub(crate) fn color(s: &str) -> Option<String> {
+    let normalized = s.trim().to_ascii_lowercase();
+    let s = normalized.as_str();
+    if let Some(rgb) = match s {
+        "black" => Some("#000000"),
+        "white" => Some("#ffffff"),
+        "gray" | "grey" => Some("#808080"),
+        "red" => Some("#ff0000"),
+        "green" => Some("#008000"),
+        "blue" => Some("#0000ff"),
+        "yellow" => Some("#ffff00"),
+        "orange" => Some("#ffa500"),
+        "purple" => Some("#800080"),
+        "teal" => Some("#008080"),
+        _ => None,
+    } {
+        return Some(rgb.into());
+    }
+    if let Some(rgb) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<_> = rgb.split(',').map(str::trim).collect();
+        if parts.len() != if s.starts_with("rgba(") { 4 } else { 3 } {
+            return None;
+        }
+        let mut out = String::from("#");
+        for v in &parts[..3] {
+            out.push_str(&format!("{:02x}", v.parse::<u8>().ok()?));
+        }
+        if let Some(v) = parts.get(3) {
+            let a = v.parse::<f64>().ok()?;
+            if !(0.0..=1.0).contains(&a) {
+                return None;
+            }
+            out.push_str(&format!("{:02x}", (a * 255.0).round() as u8));
+        }
+        return Some(out);
+    }
     let hex = s.strip_prefix('#')?;
     if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -198,6 +263,8 @@ fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, S
             }
             let (k, v) = if let Some(pair) = token.split_once('=') {
                 pair
+            } else if name == "annotation" {
+                ("id", token.as_str())
             } else if token.starts_with('"') {
                 ("title", token.as_str())
             } else if alignment(&token).is_some() {
@@ -269,7 +336,11 @@ fn captioned(mut c: Vec<Value>, kind: &str) -> Option<Value> {
         let mut plain = String::new();
         crate::visible(&caption, &mut plain);
         n["attrs"]["caption"] = plain.into();
-        n["attrs"]["captionContent"] = c.into();
+        let mut caption_nodes = c.to_vec();
+        for node in &mut caption_nodes {
+            crate::positions::untrack(node);
+        }
+        n["attrs"]["captionContent"] = caption_nodes.into();
     }
     Some(n)
 }

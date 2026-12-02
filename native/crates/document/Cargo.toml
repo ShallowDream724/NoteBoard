@@ -6,5 +6,6 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde_json = "1"

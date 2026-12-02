@@ -8,9 +8,10 @@ import { startVitest } from 'vitest/node';
 const repo = fileURLToPath(new URL('../../../../', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'noteboard-codec-'));
 process.env.NOTEBOARD_CODEC_PROBE_OUTPUT = join(temp, 'edited.nb');
+process.env.NOTEBOARD_ANNOTATION_PROBE_OUTPUT = join(temp, 'annotated.nb');
 try {
   const result = spawnSync('cargo', ['test', '--manifest-path', 'native/Cargo.toml', '-p', 'noteboard-document',
-    '--test', 'roundtrip', 'canonical_fixture_edits_reopen_in_native_and_optional_web_codec_probe', '--', '--exact'],
+    '--tests'],
   { cwd: repo, env: process.env, stdio: 'inherit' });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error('Rust fixture generation failed.');

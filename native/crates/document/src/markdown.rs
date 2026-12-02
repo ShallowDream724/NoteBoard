@@ -32,7 +32,12 @@ fn trim_line_end(source: &str, range: Range<usize>) -> Range<usize> {
 }
 
 pub(crate) fn parse(source: &str) -> Vec<Block> {
-    parse_at(source, 0)
+    let mut blocks = parse_at(source, 0);
+    crate::annotations::resolve(source, &mut blocks);
+    for b in &mut blocks {
+        crate::positions::collect(source, b);
+    }
+    blocks
 }
 
 fn parse_at(source: &str, depth: usize) -> Vec<Block> {
@@ -135,11 +140,12 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
                 .unwrap_or(&source[body..end])
                 .trim_end_matches('\r')
         });
-        let block = if let Some(end) = math_end {
+        let mut block = if let Some(end) = math_end {
             match contents {
-                Some(s) => {
-                    json!({"type":"mathBlock","attrs":{"latex":s,"delimiter":if end=="$$" {"$$"} else {"\\["}}})
-                }
+                Some(s) => crate::positions::tracked(
+                    json!({"type":"mathBlock","attrs":{"latex":s,"delimiter":if end=="$$" {"$$"} else {"\\["}}}),
+                    body..body + s.len(),
+                ),
                 None => raw(&source[range.clone()]),
             }
         } else if label.split_whitespace().next() == Some("native") {
@@ -148,7 +154,10 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .filter(super::native::has_shape);
             match parsed {
-                Some(n) => n,
+                Some(mut n) => {
+                    crate::positions::track_json(contents.unwrap(), body, &mut n);
+                    n
+                }
                 None => {
                     // No backing disk frame. Saving an incomplete reserved block
                     // would turn its text into unrelated paragraphs.
@@ -157,6 +166,7 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
                         text: "原生保留块需要有效的 v1 节点 JSON 和结束围栏。".into(),
                         range,
                         node: None,
+                        spans: vec![],
                     });
                     normal_start = cursor;
                     continue;
@@ -167,11 +177,22 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
                 .filter(|_| depth < 32)
                 .and_then(|s| {
                     super::directives::parse(label, || {
-                        parse_at(s, depth + 1).into_iter().map(|b| b.node).collect()
+                        parse_at(s, depth + 1)
+                            .into_iter()
+                            .map(|b| {
+                                b.node.map(|mut n| {
+                                    crate::positions::offset(&mut n, body);
+                                    n
+                                })
+                            })
+                            .collect()
                     })
                 })
                 .unwrap_or_else(|| raw(&source[range.clone()]))
         };
+        if matches!(ty(&block), "_authorDefinition" | "_authorExplain") {
+            block["attrs"]["raw"] = source[range.clone()].into();
+        }
         result.push(display(range, block));
         normal_start = cursor;
     }
@@ -204,7 +225,10 @@ fn push_text(nodes: &mut Vec<Value>, value: Value) {
 }
 
 fn is_inline(n: &Value) -> bool {
-    matches!(ty(n), "text" | "hardBreak" | "mathInline" | "image")
+    matches!(
+        ty(n),
+        "text" | "hardBreak" | "mathInline" | "image" | "_authorNote"
+    )
 }
 
 fn wrap_items(contents: Vec<Value>) -> Vec<Value> {
@@ -241,13 +265,37 @@ fn marked(mut children: Vec<Value>, mark: Value) -> Vec<Value> {
 }
 
 fn commonmark(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>) {
+    common_at(source, bounds, blocks, 0)
+}
+
+pub(crate) fn parse_inline(source: &str, bounds: Range<usize>, depth: usize) -> Option<Vec<Value>> {
+    if bounds.is_empty() {
+        return Some(vec![]);
+    }
+    let mut blocks = vec![];
+    common_at(source, bounds.clone(), &mut blocks, depth);
+    if blocks.len() == 1
+        && let Some(n) = blocks.pop()?.node
+        && ty(&n) == "paragraph"
+    {
+        return Some(children(&n).to_vec());
+    }
+    Some(vec![crate::positions::tracked(
+        text(&source[bounds.clone()]),
+        bounds,
+    )])
+}
+
+fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth: usize) {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_GFM
         | Options::ENABLE_MATH
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
     let mut stack: Vec<Frame> = vec![];
-    for (event, local) in Parser::new_ext(&source[bounds.clone()], options).into_offset_iter() {
+    let original = &source[bounds.clone()];
+    let (masked, commands) = crate::inline::prepare(original, options);
+    for (event, local) in Parser::new_ext(&masked, options).into_offset_iter() {
         let range = bounds.start + local.start..bounds.start + local.end;
         let values = match event {
             Event::Start(tag) => {
@@ -262,7 +310,20 @@ fn commonmark(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>) {
             Event::End(_) => {
                 let f = stack.pop().expect("balanced CommonMark event stream");
                 let r = trim_line_end(source, f.range.clone());
-                let values = finish(f, &source[r.clone()]);
+                let mut values = finish(f, &source[r.clone()]);
+                for n in &mut values {
+                    if matches!(ty(n), "mermaidBlock" | "plantumlBlock" | "infographicBlock") {
+                        if let Some(at) = source[r.clone()].find('\n') {
+                            let start = r.start + at + 1;
+                            *n = crate::positions::tracked(n.take(), start..r.end);
+                        }
+                    } else if ty(n) == "codeBlock"
+                        && let Some(text) = n["content"].as_array_mut().and_then(|v| v.first_mut())
+                    {
+                        let start = r.start + source[r.clone()].find('\n').map_or(0, |i| i + 1);
+                        *text = crate::positions::tracked(text.take(), start..r.end);
+                    }
+                }
                 if stack.is_empty() {
                     for n in values {
                         blocks.push(display(r.clone(), n));
@@ -271,11 +332,31 @@ fn commonmark(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>) {
                 }
                 values
             }
-            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => vec![text(&s)],
-            Event::Code(s) => marked(vec![text(&s)], json!({"type":"code"})),
-            Event::InlineMath(s) => vec![json!({"type":"mathInline","attrs":{"latex":&*s}})],
+            Event::Text(s) => crate::inline::expand_text(
+                source,
+                original,
+                bounds.start,
+                local,
+                &s,
+                &commands,
+                depth,
+            ),
+            Event::Html(s) | Event::InlineHtml(s) => {
+                vec![crate::positions::tracked(text(&s), range.clone())]
+            }
+            Event::Code(s) => marked(
+                vec![crate::positions::tracked(text(&s), range.clone())],
+                json!({"type":"code"}),
+            ),
+            Event::InlineMath(s) => vec![crate::positions::tracked(
+                json!({"type":"mathInline","attrs":{"latex":&*s}}),
+                range.clone(),
+            )],
             Event::DisplayMath(s) => {
-                vec![json!({"type":"mathBlock","attrs":{"latex":s.trim_matches('\n')}})]
+                vec![crate::positions::tracked(
+                    json!({"type":"mathBlock","attrs":{"latex":s.trim_matches('\n')}}),
+                    range.clone(),
+                )]
             }
             Event::SoftBreak => vec![text("\n")],
             Event::HardBreak => vec![node("hardBreak", vec![])],
@@ -466,6 +547,19 @@ pub(crate) fn project(n: &Value) -> String {
                     part.push(ch);
                 }
                 for mark in child["marks"].as_array().into_iter().flatten().rev() {
+                    if let Some((cmd, arg)) = match ty(mark) {
+                        "underline" => Some(("u", String::new())),
+                        "conceal" => Some(("blur", String::new())),
+                        "highlight" => Some(("bg", format!("[{}]", attr(mark, "color")))),
+                        "textColor" => Some(("color", format!("[{}]", attr(mark, "color")))),
+                        "annotationReference" => {
+                            Some(("note", format!("[ref={}]", attr(mark, "id"))))
+                        }
+                        _ => None,
+                    } {
+                        part = format!("\\{cmd}{arg}{{{part}}}");
+                        continue;
+                    }
                     let delimiter = match ty(mark) {
                         "bold" => "**",
                         "italic" => "*",
@@ -484,6 +578,62 @@ pub(crate) fn project(n: &Value) -> String {
             s
         }
         "horizontalRule" => "---".into(),
+        "annotationStore" => {
+            if children(n).is_empty() {
+                return reserve(n);
+            }
+            let mut defs = vec![];
+            for body in children(n) {
+                if ty(body) != "annotationBody" || !crate::annotations::valid_id(attr(body, "id")) {
+                    return reserve(n);
+                }
+                let inner = children(body)
+                    .iter()
+                    .map(project)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                defs.push(format!("::: annotation {}\n{inner}\n:::", attr(body, "id")));
+            }
+            defs.join("\n\n")
+        }
+        "disclosure" | "githubAlert" => {
+            let content = children(n)
+                .iter()
+                .map(project)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut header = if ty(n) == "disclosure" {
+                format!(
+                    "fold {}{}",
+                    json!(attr(n, "title")),
+                    if n["attrs"]["open"] == true {
+                        " open"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                let k = attr(n, "kind");
+                if k.is_empty() {
+                    "note".into()
+                } else {
+                    k.into()
+                }
+            };
+            if ty(n) == "githubAlert" {
+                for (field, key) in [
+                    ("title", "title"),
+                    ("icon", "icon"),
+                    ("backgroundColor", "bg"),
+                    ("borderColor", "border"),
+                ] {
+                    if let Some(v) = n["attrs"][field].as_str() {
+                        header.push_str(&format!(" {key}={}", json!(v)));
+                    }
+                }
+            }
+            format!("::: {header}\n{content}\n:::")
+        }
         "image" => {
             let alt = attr(n, "alt").replace('\\', "\\\\").replace(']', "\\]");
             let destination = attr(n, "src")
@@ -586,9 +736,21 @@ pub(crate) fn project(n: &Value) -> String {
         }
         _ => return reserve(n),
     };
-    let blocks = parse(&candidate);
-    if blocks.len() == 1
-        && blocks[0]
+    let mut ids = std::collections::BTreeSet::new();
+    crate::annotations::references(n, &mut ids);
+    let blocks = if ids.is_empty() {
+        parse(&candidate)
+    } else {
+        let defs = ids
+            .iter()
+            .map(|id| format!("::: annotation {id}\n正文\n:::\n\n"))
+            .collect::<String>();
+        parse(&(defs + &candidate))
+    };
+    if blocks.len() == if ids.is_empty() { 1 } else { 2 }
+        && blocks
+            .last()
+            .unwrap()
             .node
             .as_ref()
             .is_some_and(|other| super::native::equivalent(n, other))
