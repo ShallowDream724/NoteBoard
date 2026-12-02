@@ -6,5 +6,8 @@ mod document;
 mod specialty;
 mod surface;
 
-pub use specialty::{ExportResult, PrintKind, PrintSnapshot, SpecialtySurface, companion_executable};
+pub use specialty::{
+    ExportResult, PrintKind, PrintSnapshot, SpecialtySurface, UpdateCloseAction, UpdateCloseReply,
+    companion_executable,
+};
 pub use surface::{PreviewAction, PreviewBounds, ScriptNotice, WebSurface};

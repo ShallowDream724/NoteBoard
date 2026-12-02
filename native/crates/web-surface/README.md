@@ -16,6 +16,10 @@ Generated NoteBoard HTML also gets the existing export enhancement from one URL 
 
 The file invocation passes one absolute document path. The print invocation pipes a JSON snapshot with `title`, `path`, `kind` and `source`. Print receives the current editor contents and uses the original path to resolve resources. Markdown and NoteBoard file opens use the native editor.
 
+An update reviews open specialty views one at a time. An authenticated host window property carries the review token and action. The companion acknowledges readiness after installing its close handler. The host sends the prepare, abort and commit actions through the existing window-close notification. Replies include the same review token so delayed replies cannot approve a later review.
+
+During preparation a dirty editor can save, defer discarding, or cancel the update. A cancellation resumes every prepared editor with its in-memory state. Saved embedded images enter the parent document's normal edit transaction before the parent is reviewed for saving. Image suspension writes the recoverable draft, and print or export views wait for active operations with a cancel-update control. After approval of all windows, commit releases the prepared companions.
+
 ## Verification
 
 ```powershell

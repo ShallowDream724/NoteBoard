@@ -4,11 +4,14 @@ use crate::{
 };
 use cpui::{Key, Rect, Ui, Waker};
 use noteboard_web_surface::{
-    ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface,
+    ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface, UpdateCloseAction,
+    UpdateCloseReply,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -20,6 +23,8 @@ pub(crate) struct SpecialtyViews {
     pub document_images: HashMap<TabId, crate::app::image_edit::Pending>,
     pub closing_window: bool,
     pub waiting_for: Option<TabId>,
+    update_close: Option<UpdateRound>,
+    prepared_images: Vec<TabId>,
     presentation: Option<Presentation>,
 }
 
@@ -36,12 +41,146 @@ struct Child {
     visible: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateClose {
+    Pending,
+    Approved,
+    Cancelled,
+}
+
+struct UpdateRound {
+    token: u32,
+    pending: VecDeque<TabId>,
+    approved: Vec<TabId>,
+    sent: bool,
+    started: Instant,
+}
+
+static NEXT_UPDATE_CLOSE: AtomicU32 = AtomicU32::new(0);
+
 struct Presentation {
     tab: TabId,
     was_fullscreen: bool,
 }
 
 impl SpecialtyViews {
+    pub fn begin_update_close(&mut self) -> Result<(), String> {
+        if self.closing_window || self.waiting_for.is_some() || self.update_close.is_some() {
+            return Err("请先完成当前窗口的关闭操作。".into());
+        }
+        let mut pending: Vec<_> = self.surfaces.keys().copied().collect();
+        pending.sort_unstable();
+        // Keep three low bits free for the Win32 message phase on 32-bit builds.
+        let token = NEXT_UPDATE_CLOSE.fetch_add(1, Ordering::Relaxed) % (u32::MAX >> 3) + 1;
+        self.update_close = Some(UpdateRound {
+            token,
+            pending: pending.into(),
+            approved: Vec::new(),
+            sent: false,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn update_close_tab(&self) -> Option<TabId> {
+        self.update_close.as_ref()?.pending.front().copied()
+    }
+
+    pub fn poll_update_close(&mut self) -> UpdateClose {
+        let Some(round) = self.update_close.as_mut() else {
+            return UpdateClose::Cancelled;
+        };
+        let Some(&id) = round.pending.front() else {
+            return UpdateClose::Approved;
+        };
+        let Some(child) = self
+            .surfaces
+            .get(&id)
+            .filter(|child| !child.surface.has_exited())
+        else {
+            return UpdateClose::Cancelled;
+        };
+        if !round.sent {
+            if !child.visible || !child.surface.update_close_ready() {
+                return if round.started.elapsed() < Duration::from_secs(30) {
+                    UpdateClose::Pending
+                } else {
+                    UpdateClose::Cancelled
+                };
+            }
+            child.surface.cancel_board_presentation();
+            if child
+                .surface
+                .send_update_close(round.token, UpdateCloseAction::Prepare)
+                .is_err()
+            {
+                return UpdateClose::Cancelled;
+            }
+            round.sent = true;
+        }
+        match child.surface.update_close_reply(round.token) {
+            Some(UpdateCloseReply::Approved { image }) => {
+                round.pending.pop_front();
+                round.approved.push(id);
+                if image && self.document_images.contains_key(&id) {
+                    self.prepared_images.push(id);
+                }
+                round.sent = false;
+                round.started = Instant::now();
+                if round.pending.is_empty() {
+                    UpdateClose::Approved
+                } else {
+                    UpdateClose::Pending
+                }
+            }
+            Some(UpdateCloseReply::Cancelled) => UpdateClose::Cancelled,
+            None => UpdateClose::Pending,
+        }
+    }
+
+    pub fn take_prepared_images(&mut self) -> Vec<TabId> {
+        std::mem::take(&mut self.prepared_images)
+    }
+
+    pub fn abort_update_close(&mut self) {
+        let Some(round) = self.update_close.take() else {
+            return;
+        };
+        for id in round
+            .approved
+            .into_iter()
+            .chain(round.pending.front().copied().filter(|_| round.sent))
+        {
+            if let Some(child) = self.surfaces.get(&id) {
+                let _ = child
+                    .surface
+                    .send_update_close(round.token, UpdateCloseAction::Abort);
+            }
+        }
+    }
+
+    pub fn commit_update_close(&mut self) -> Result<(), String> {
+        let round = self
+            .update_close
+            .as_ref()
+            .ok_or("专用编辑器尚未完成升级确认。")?;
+        if !round.pending.is_empty() {
+            return Err("请先确认所有专用编辑器。".into());
+        }
+        if self.surfaces.keys().any(|id| !round.approved.contains(id)) {
+            return Err("升级确认期间打开了新的专用编辑器。".into());
+        }
+        for &id in &round.approved {
+            if let Some(child) = self.surfaces.get(&id) {
+                child
+                    .surface
+                    .send_update_close(round.token, UpdateCloseAction::Commit)?;
+            }
+        }
+        self.update_close = None;
+        Ok(())
+    }
+
     pub fn present(&mut self, active: Option<TabId>, visible: bool) -> bool {
         let mut cancelled = false;
         for (&id, entry) in &mut self.surfaces {
@@ -66,7 +205,8 @@ impl SpecialtyViews {
             .and_then(|id| self.surfaces.get(&id).map(|entry| (id, entry)))
             .filter(|(_, entry)| entry.visible && entry.surface.board_presentation_requested())
             .and_then(|(id, entry)| {
-                if self.closing_window || self.waiting_for.is_some() || ui.key_pressed(Key::Escape) {
+                if self.closing_window || self.waiting_for.is_some() || ui.key_pressed(Key::Escape)
+                {
                     entry.surface.cancel_board_presentation();
                     None
                 } else {
@@ -90,7 +230,10 @@ impl SpecialtyViews {
             if !was_fullscreen {
                 ui.set_fullscreen(true);
             }
-            self.presentation = Some(Presentation { tab, was_fullscreen });
+            self.presentation = Some(Presentation {
+                tab,
+                was_fullscreen,
+            });
         }
         requested
     }
@@ -98,8 +241,10 @@ impl SpecialtyViews {
     pub fn take_presentation_tab_switch(&self, active: Option<TabId>) -> Option<bool> {
         let surface = &self.surfaces.get(&active?)?.surface;
         let reverse = surface.take_board_tab_switch()?;
-        (!self.closing_window && self.waiting_for.is_none() && surface.board_presentation_requested())
-            .then_some(reverse)
+        (!self.closing_window
+            && self.waiting_for.is_none()
+            && surface.board_presentation_requested())
+        .then_some(reverse)
     }
 
     pub fn show(

@@ -15,15 +15,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId, IsChild,
-                PostMessageW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-                SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WS_CHILD, WS_CLIPCHILDREN,
-                WS_CLIPSIBLINGS,
+                CreateWindowExW, DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId,
+                IsChild, PostMessageW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos, ShowWindow, WM_CLOSE,
+                WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
             },
         },
     },
@@ -36,6 +36,21 @@ const EXPORT_RESULT_NAME: &str = "result.json";
 const MAX_EXPORT_RESULT_BYTES: u64 = 8 * 1024 * 1024;
 const BOARD_PRESENTATION: PCWSTR = w!("NoteBoard.Specialty.BoardPresentation");
 const BOARD_SWITCH_TAB: PCWSTR = w!("NoteBoard.Specialty.BoardSwitchTab");
+const UPDATE_CLOSE_READY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReady");
+const UPDATE_CLOSE_REQUEST: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseRequest");
+const UPDATE_CLOSE_REPLY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReply");
+
+#[derive(Clone, Copy)]
+pub enum UpdateCloseAction {
+    Prepare = 1,
+    Abort = 2,
+    Commit = 3,
+}
+
+pub enum UpdateCloseReply {
+    Approved { image: bool },
+    Cancelled,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -290,6 +305,13 @@ impl SpecialtySurface {
 
     pub fn request_close(&self) -> Result<(), String> {
         if !self.has_exited() {
+            let request = self.update_close_value(UPDATE_CLOSE_REQUEST);
+            if request != 0 {
+                if !self.update_close_aborted(request) {
+                    return Err("请先完成当前升级确认。".into());
+                }
+                let _ = unsafe { RemovePropW(self.host, UPDATE_CLOSE_REQUEST) };
+            }
             self.shared.close_requested.store(true, Ordering::Release);
             if let Some(child) = self.child_window() {
                 close_if_requested(child, &self.shared).map_err(|error| error.to_string())?;
@@ -306,6 +328,53 @@ impl SpecialtySurface {
         // Shared with the stable Tauri companion's authenticated host window.
         !self.has_exited()
             && unsafe { RemovePropW(self.host, w!("NoteBoard.Specialty.CloseCancelled")) }.is_ok()
+    }
+
+    pub fn update_close_ready(&self) -> bool {
+        let request = self.update_close_value(UPDATE_CLOSE_REQUEST);
+        !self.has_exited()
+            && self.update_close_value(UPDATE_CLOSE_READY) != 0
+            && (request == 0 || self.update_close_aborted(request))
+    }
+
+    pub fn send_update_close(&self, token: u32, action: UpdateCloseAction) -> Result<(), String> {
+        let child = self.child_window().ok_or("专用编辑器窗口已关闭")?;
+        let request = ((token as usize) << 3) | action as usize;
+        unsafe {
+            SetPropW(
+                self.host,
+                UPDATE_CLOSE_REQUEST,
+                Some(HANDLE(request as *mut _)),
+            )
+            .map_err(|error| error.to_string())?;
+            if let Err(error) = PostMessageW(Some(child), WM_CLOSE, WPARAM(0), LPARAM(0)) {
+                let _ = RemovePropW(self.host, UPDATE_CLOSE_REQUEST);
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_close_reply(&self, token: u32) -> Option<UpdateCloseReply> {
+        let reply = self.update_close_value(UPDATE_CLOSE_REPLY);
+        if reply >> 3 != token as usize {
+            return None;
+        }
+        match reply & 7 {
+            1 => Some(UpdateCloseReply::Approved { image: false }),
+            2 => Some(UpdateCloseReply::Cancelled),
+            4 => Some(UpdateCloseReply::Approved { image: true }),
+            _ => None,
+        }
+    }
+
+    fn update_close_value(&self, property: PCWSTR) -> usize {
+        unsafe { GetPropW(self.host, property) }.0 as usize
+    }
+
+    fn update_close_aborted(&self, request: usize) -> bool {
+        request & 7 == UpdateCloseAction::Abort as usize
+            && self.update_close_value(UPDATE_CLOSE_REPLY) == ((request & !7) | 3)
     }
 
     pub fn board_presentation_requested(&self) -> bool {

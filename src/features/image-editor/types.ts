@@ -14,4 +14,8 @@ export interface ImageEditorOptions {
   onCloseCancelled?(): void;
 }
 export type ImageEditorClose = 'discard' | 'suspend' | 'saved';
-export interface ImageEditorController { suspend(): void; requestClose(): void }
+export interface ImageEditorController {
+  suspend(): void;
+  requestClose(token?: number): boolean;
+  resumeClose(): void;
+}

@@ -24,14 +24,16 @@ type Props = {
   capture?: ExportCapture;
   onExported?: (path: string, warnings?: string) => Promise<void>;
   onPrint?: (id: string, revision: number) => Promise<void>;
+  onActivity?: (busy: boolean) => void;
 };
 
-export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: Props) {
+export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onActivity }: Props) {
   const dialog = useRef<HTMLDivElement>(null);
   const [document, setDocument] = useState<ExportDocument | null>(null);
   const [captureStartedAt, setCaptureStartedAt] = useState(() => performance.now());
   const [format, setFormat] = useState('pdf');
   const [error, setError] = useState(''); const [saving, setSaving] = useState(false);
+  const [printing, setPrinting] = useState(false);
   const { options, updatePage, updateItem } = usePdfOptions(error => setError(`无法记住页面设置：${String(error)}`));
   const [acceptedReceipt, setAcceptedReceipt] = useState<string>();
   const [item, setItem] = useState('');
@@ -42,6 +44,9 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: P
   const [itemSearch, setItemSearch] = useState('');
   const path = useSettingsStore(s => s.settings.export?.pandocPath ?? '');
   const pdf = usePdfJob(document, options, format === 'pdf', captureStartedAt);
+  useEffect(() => {
+    onActivity?.((!document && !error) || saving || printing || pdf.busy);
+  }, [onActivity, document, error, saving, printing, pdf.busy]);
   useEffect(() => { setAcceptedReceipt(undefined); }, [document, pdf.receipt?.id]);
   useEffect(() => {
     let disposed = false;
@@ -99,6 +104,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: P
     if (!document || !current || savingRef.current) return;
     const { signal } = current.controller;
     savingRef.current = true;
+    onActivity?.(true);
     setSaving(true); setError('');
     try {
       const extension = format === 'noteboard' ? DEFAULT_NATIVE_EXTENSION : format === 'html5' ? 'html' : format === 'latex' ? 'tex' : format;
@@ -138,6 +144,14 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: P
       savingRef.current = false;
       if (!signal.aborted) setSaving(false);
     }
+  };
+  const print = async () => {
+    if (!pdf.receipt || !onPrint || printing) return;
+    onActivity?.(true);
+    setPrinting(true);
+    try { await onPrint(pdf.receipt.id, pdf.receipt.revision); }
+    catch (reason) { setError(String(reason)); }
+    finally { setPrinting(false); }
   };
   const number = (key: 'marginMm' | 'horizontalMarginMm' | 'fontPt' | 'lineHeight' | 'paragraphSpacingEm', label: string, min: number, max: number, step: number) =>
     <DraftNumberField label={label} value={options[key]} min={min} max={max} step={step}
@@ -188,8 +202,8 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint }: P
     </> : <div className="export-empty"><FileOutput size={36}/><p>{format === 'md' ? 'Markdown 文档' : format === 'noteboard' ? 'NoteBoard 文档' : format === 'docx' ? '可编辑的 Word 文档' : format === 'latex' ? 'LaTeX 源文件' : '独立 HTML 文件'}</p></div>}</main></div>
     <footer><ExportDiagnostics message={footerMessage} details={diagnostics}>{pdfSummary}</ExportDiagnostics>
       {!!footerMessage && pdfSummary}
-      {onPrint && format === 'pdf' && <button className="export-primary" disabled={pdf.busy || !pdf.receipt || !!pdf.error || (blocked && !accepted)}
-        onClick={() => { if (pdf.receipt) void onPrint(pdf.receipt.id, pdf.receipt.revision).catch(reason => setError(String(reason))); }}><Printer size={16}/>打印</button>}
+      {onPrint && format === 'pdf' && <button className="export-primary" disabled={pdf.busy || printing || !pdf.receipt || !!pdf.error || (blocked && !accepted)}
+        onClick={() => void print()}><Printer size={16}/>打印</button>}
       <button className="export-primary" onClick={() => void download()} disabled={!document || saving || (format === 'pdf' && (pdf.busy || !pdf.receipt || !!pdf.error || (blocked && !accepted)))}><Download size={16}/>{saving ? '导出中…' : '导出'}</button></footer>
   </div></div>;
 }

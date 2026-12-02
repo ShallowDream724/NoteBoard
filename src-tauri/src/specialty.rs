@@ -238,6 +238,9 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         .invoke_handler(tauri::generate_handler![
             native_specialty_payload,
             native_specialty_cancel_close,
+            native_specialty_update_close_ready,
+            native_specialty_update_close_command,
+            native_specialty_update_close_reply,
             native_specialty_board_presentation,
             native_specialty_board_switch_tab,
             native_specialty_print_preview,
@@ -307,6 +310,40 @@ fn native_specialty_cancel_close(
 ) -> Result<(), String> {
     require_editor(&window)?;
     session.host.cancel_close()
+}
+
+#[tauri::command]
+fn native_specialty_update_close_ready(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<(), String> {
+    require_editor(&window)?;
+    session.host.update_close_ready()
+}
+
+#[tauri::command]
+fn native_specialty_update_close_command(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<Option<window_host::UpdateCloseCommand>, String> {
+    require_editor(&window)?;
+    session.host.update_close_command()
+}
+
+#[tauri::command]
+fn native_specialty_update_close_reply(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    token: u32,
+    approved: bool,
+    image: bool,
+) -> Result<(), String> {
+    require_editor(&window)?;
+    session.host.update_close_reply(
+        token,
+        approved,
+        image && matches!(session.input, Input::Image(_)),
+    )
 }
 
 fn board_host(window: &WebviewWindow, session: &Session) -> Result<Host, String> {

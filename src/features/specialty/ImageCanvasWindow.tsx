@@ -8,6 +8,7 @@ import { ImageEditDialog } from '../image-editor/ImageEditDialog';
 import { archiveImageDraft, restoreImageDraft } from '../image-editor/draftArchive';
 import { getImageEditorDraft, updateImageEditorDraft } from '../image-editor/sessions';
 import type { ImageEditorClose, ImageEditorController, ImageEditorOptions, ImageEditorSaveMetadata } from '../image-editor/types';
+import { updateCloseReply, useSpecialtyClose } from './updateClose';
 
 export interface ImageCanvasSource {
   path: string;
@@ -22,9 +23,20 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
   const controller = useRef<ImageEditorController | null>(null);
   const finishing = useRef(false);
   const documentSaved = useRef(false);
+  const review = useRef<{ token: number; reason?: ImageEditorClose; approved: boolean } | null>(null);
+  const [waiting, setWaiting] = useState(false);
+  const [held, setHeld] = useState(false);
   const register = useCallback((value: ImageEditorController) => { controller.current = value; }, []);
   const cancelClose = useCallback(() => {
-    void invoke('native_specialty_cancel_close')
+    const current = review.current;
+    const cancel = current ? updateCloseReply(current.token, false) : invoke('native_specialty_cancel_close');
+    if (current) {
+      review.current = null;
+      controller.current?.resumeClose();
+      setWaiting(false);
+      setHeld(false);
+    }
+    void cancel
       .catch((reason: unknown) => showToast('无法取消关闭：' + String(reason), 'error'));
   }, []);
 
@@ -45,27 +57,34 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
     return () => { live = false; };
   }, [image]);
 
-  useEffect(() => {
-    const window = getCurrentWindow();
-    let live = true;
-    let unlisten: (() => void) | undefined;
-    void window.onCloseRequested(event => {
-      event.preventDefault();
-      if (finishing.current) return;
-      if (controller.current) controller.current.requestClose();
-      else void window.destroy();
-    }).then(remove => { if (live) unlisten = remove; else remove(); })
-      .catch((reason: unknown) => showToast('无法监听窗口关闭：' + String(reason), 'error'));
-    return () => { live = false; unlisten?.(); };
-  }, []);
+  const store = useCallback(async (reason: ImageEditorClose) => {
+    const history = reason === 'suspend' ? getImageEditorDraft(image.path) : undefined;
+    const draft = history ? archiveImageDraft(history) : null;
+    await invoke<void>('native_specialty_store_image_draft', { draft, commitDocument: reason === 'saved' && documentSaved.current });
+  }, [image.path]);
 
-  const close = useCallback((reason: ImageEditorClose) => {
+  const close = useCallback((reason: ImageEditorClose, token: number | null) => {
+    if (token !== null) {
+      const current = review.current;
+      if (current?.token !== token || current.approved) return;
+      current.reason = reason;
+      setHeld(true);
+      const approve = async () => {
+        if (reason === 'suspend') await store(reason);
+        if (review.current !== current) return;
+        current.approved = true;
+        await updateCloseReply(token, true, reason === 'saved' && documentSaved.current);
+      };
+      void approve().catch((failure: unknown) => {
+        cancelClose();
+        showToast('无法确认关闭：' + String(failure), 'error');
+      });
+      return;
+    }
     if (finishing.current) return;
     finishing.current = true;
     const finish = async () => {
-      const history = reason === 'suspend' ? getImageEditorDraft(image.path) : undefined;
-      const draft = history ? archiveImageDraft(history) : null;
-      await invoke<void>('native_specialty_store_image_draft', { draft, commitDocument: reason === 'saved' && documentSaved.current });
+      await store(reason);
       await getCurrentWindow().destroy();
     };
     void finish().catch((failure: unknown) => {
@@ -73,7 +92,52 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
       cancelClose();
       showToast('关闭失败：' + String(failure), 'error');
     });
-  }, [image.path, cancelClose]);
+  }, [cancelClose, store]);
+
+  const prepare = useCallback(() => {
+    const current = review.current;
+    if (!current || current.approved || current.reason) return;
+    if (controller.current?.requestClose(current.token)) {
+      setWaiting(false);
+    } else if (error) {
+      current.approved = true;
+      setHeld(true);
+      setWaiting(false);
+      void updateCloseReply(current.token, true);
+    } else {
+      setWaiting(true);
+    }
+  }, [error]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(prepare, 150);
+    return () => window.clearInterval(timer);
+  }, [prepare, waiting]);
+
+  useSpecialtyClose(async command => {
+    if (!command) {
+      if (finishing.current) return;
+      if (controller.current) controller.current.requestClose();
+      else await getCurrentWindow().destroy();
+    } else if (command.phase === 'prepare') {
+      if (review.current?.token === command.token) return;
+      review.current = { token: command.token, approved: false };
+      prepare();
+    } else if (command.phase === 'abort') {
+      if (review.current?.token === command.token) {
+        review.current = null;
+        controller.current?.resumeClose();
+        setWaiting(false);
+        setHeld(false);
+      }
+      await updateCloseReply(command.token, false);
+    } else if (review.current?.token === command.token && review.current.approved) {
+      const reason = review.current.reason;
+      if (reason && reason !== 'suspend') await store(reason);
+      await getCurrentWindow().destroy();
+    }
+  });
 
   const options = useMemo<ImageEditorOptions | undefined>(() => {
     if (!source) return undefined;
@@ -113,7 +177,8 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
 
   if (!options) return <div className="specialty-status" role={error ? 'alert' : 'status'}>
     {error || '正在打开图片…'}
-    {error && <button type="button" onClick={() => void getCurrentWindow().destroy()}>关闭</button>}
+    {waiting && <button type="button" onClick={cancelClose}>取消更新</button>}
+    {error && <button type="button" disabled={held} onClick={() => void getCurrentWindow().destroy()}>关闭</button>}
   </div>;
-  return <ImageEditDialog options={options} register={register} close={close} />;
+  return <ImageEditDialog options={options} register={register} close={close} held={held} cancelWaiting={waiting ? cancelClose : undefined} />;
 }

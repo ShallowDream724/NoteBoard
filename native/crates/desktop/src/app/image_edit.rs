@@ -29,6 +29,7 @@ pub(crate) struct Pending {
     key: String,
     preparation: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     source: Option<PathBuf>,
+    applied: Option<PathBuf>,
 }
 
 impl Pending {
@@ -80,6 +81,7 @@ impl Pending {
             key,
             preparation: Some(receive),
             source: None,
+            applied: None,
         })
     }
 
@@ -124,6 +126,39 @@ impl Pending {
 }
 
 impl Desktop {
+    pub(super) fn apply_update_images(&mut self, ui: &mut Ui<'_>) -> Result<(), String> {
+        for id in self.specialties.take_prepared_images() {
+            let mut pending = self
+                .specialties
+                .document_images
+                .remove(&id)
+                .ok_or("暂存的文档图片编辑已关闭。")?;
+            let result = self.apply_prepared_image(&mut pending);
+            self.specialties.document_images.insert(id, pending);
+            if result? {
+                self.report("图片已更新到文档。", false);
+                ui.request_repaint();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_prepared_image(&mut self, pending: &mut Pending) -> Result<bool, String> {
+        let path = pending.result()?.ok_or("找不到已保存的文档图片。")?;
+        if pending.applied.as_ref() == Some(&path) {
+            return Ok(false);
+        }
+        let reference = path.to_string_lossy().replace('\\', "/");
+        self.apply_document_image(pending, &reference)?;
+        pending.applied = Some(path);
+        pending.target.source = reference.into();
+        pending.revision = self
+            .tab(pending.parent)
+            .and_then(Revision::of)
+            .ok_or("无法定位已更新图片的正文。")?;
+        Ok(true)
+    }
+
     pub(crate) fn edit_document_image(&mut self, id: TabId, target: Target, ui: &Ui<'_>) {
         if self.files.busy || self.saving.contains(&id) {
             return;
@@ -163,6 +198,7 @@ impl Desktop {
 
     pub(super) fn finish_document_image(&mut self, pending: Pending, ui: &Ui<'_>) -> bool {
         let path = match pending.result() {
+            Ok(Some(path)) if pending.applied.as_ref() == Some(&path) => return false,
             Ok(Some(path)) => path,
             Ok(None) => return false,
             Err(error) => {

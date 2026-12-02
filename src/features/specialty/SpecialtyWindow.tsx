@@ -21,6 +21,7 @@ import {
 } from '../session/documentSession';
 import { hasUnsavedWork } from '../staging/stagingPolicy';
 import type { ImageCanvasSource } from './ImageCanvasWindow';
+import { updateCloseReply, useSpecialtyClose } from './updateClose';
 import './specialty.css';
 
 const editors = {
@@ -88,8 +89,9 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
   const presenting = useLayoutStore(state => doc.kind === 'board' && state.boardPresentationMode);
   const dirty = useWindowStore(state => state.getTab(doc.key)?.isDirty ?? false);
   const [saving, setSaving] = useState(false);
-  const [closeState, setCloseState] = useState<'idle' | 'checking' | 'confirm'>('idle');
-  const closePending = useRef(false);
+  const [closeState, setCloseState] = useState<'idle' | 'checking' | 'confirm' | 'approved'>('idle');
+  const closePending = useRef<'normal' | number | null>(null);
+  const approved = useRef<number | null>(null);
   const saveInFlight = useRef<Promise<boolean> | null>(null);
 
   const save = useCallback(() => {
@@ -122,42 +124,71 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
       await getCurrentWindow().destroy();
     } catch (error) {
       endClosing(doc.key);
-      closePending.current = false;
+      closePending.current = null;
       setCloseState('idle');
       showToast('关闭失败：' + String(error), 'error');
     }
   }, [doc.key]);
 
-  const requestClose = useCallback(async () => {
-    if (closePending.current) return;
-    closePending.current = true;
+  const approve = useCallback(async () => {
+    const token = closePending.current;
+    if (token === 'normal') await destroy();
+    else if (typeof token === 'number') {
+      beginClosing(doc.key);
+      approved.current = token;
+      setCloseState('approved');
+      try {
+        await drainDocumentWrites(doc.key);
+        if (approved.current !== token) return;
+        await updateCloseReply(token, true);
+      } catch (error) {
+        if (approved.current !== token) return;
+        endClosing(doc.key);
+        approved.current = null;
+        setCloseState('confirm');
+        showToast('无法确认关闭：' + String(error), 'error');
+      }
+    }
+  }, [destroy, doc.key]);
+
+  const requestClose = useCallback(async (intent: 'normal' | number) => {
+    if (closePending.current !== null) {
+      if (typeof intent === 'number' && closePending.current !== intent) await updateCloseReply(intent, false);
+      return;
+    }
+    closePending.current = intent;
     setCloseState('checking');
     try {
       await saveInFlight.current;
       await drainDocumentWrites(doc.key);
+      if (closePending.current !== intent) return;
       // Capturing an untouched scene can normalize its JSON. Use the editor's
       // live dirty and draft state for the close decision.
       if (hasUnsavedWork(doc.key)) {
         setCloseState('confirm');
         return;
       }
-      await destroy();
+      await approve();
     } catch (error) {
+      if (closePending.current !== intent) return;
       setCloseState('confirm');
       showToast('无法检查最新文档：' + String(error), 'error');
     }
-  }, [destroy, doc.key]);
+  }, [approve, doc.key]);
 
-  useEffect(() => {
-    let mounted = true;
-    let unlisten: (() => void) | undefined;
-    void getCurrentWindow().onCloseRequested(event => {
-      event.preventDefault();
-      void requestClose();
-    }).then(remove => { if (mounted) unlisten = remove; else remove(); })
-      .catch((error: unknown) => showToast('无法监听窗口关闭：' + String(error), 'error'));
-    return () => { mounted = false; unlisten?.(); };
-  }, [requestClose]);
+  useSpecialtyClose(async command => {
+    if (!command) await requestClose('normal');
+    else if (command.phase === 'prepare') await requestClose(command.token);
+    else if (command.phase === 'abort') {
+      if (closePending.current === command.token) {
+        if (approved.current === command.token) endClosing(doc.key);
+        closePending.current = null;
+        approved.current = null;
+        setCloseState('idle');
+      }
+      await updateCloseReply(command.token, false);
+    } else if (approved.current === command.token) await destroy();
+  });
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -171,13 +202,17 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
   }, [closeState, save]);
 
   const resume = () => {
-    void invoke('native_specialty_cancel_close').then(() => {
-      closePending.current = false;
+    const intent = closePending.current;
+    const cancel = typeof intent === 'number' ? updateCloseReply(intent, false) : invoke('native_specialty_cancel_close');
+    void cancel.then(() => {
+      if (closePending.current !== intent) return;
+      closePending.current = null;
       setCloseState('idle');
     }).catch((error: unknown) => showToast('无法取消关闭：' + String(error), 'error'));
   };
   const saveAndClose = async () => {
-    if (await save() && !hasUnsavedWork(doc.key)) await destroy();
+    const intent = closePending.current;
+    if (await save() && closePending.current === intent && !hasUnsavedWork(doc.key)) await approve();
   };
   return <div className="specialty-shell">
     {!presenting && <header className="specialty-toolbar">
@@ -197,7 +232,7 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
         <h2 id="specialty-close-title">保留对 {doc.displayName} 的修改？</h2>
         <div className="specialty-close-actions">
           <button type="button" autoFocus onClick={resume} disabled={saving}>继续编辑</button>
-          <button type="button" onClick={() => void destroy()} disabled={saving}>放弃修改</button>
+          <button type="button" onClick={() => void approve()} disabled={saving}>放弃修改</button>
           <button type="button" onClick={() => void saveAndClose()} disabled={saving || doc.readonly}>保存并关闭</button>
         </div>
       </section>
@@ -206,7 +241,41 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
 }
 
 function PrintPreview({ snapshot }: { snapshot: PrintSource }) {
-  const close = useCallback(() => { void getCurrentWindow().destroy(); }, []);
+  const [phase, setPhase] = useState<'idle' | 'waiting' | 'approved'>('idle');
+  const review = useRef<{ token: number; decided: boolean; approved: boolean } | null>(null);
+  const busy = useRef(true);
+  const close = useCallback(() => {
+    if (!review.current) void getCurrentWindow().destroy();
+  }, []);
+  const approveWhenIdle = useCallback(async () => {
+    const current = review.current;
+    if (!current || busy.current || current.decided) return;
+    current.decided = true;
+    current.approved = true;
+    setPhase('approved');
+    await updateCloseReply(current.token, true);
+  }, []);
+  const onActivity = useCallback((active: boolean) => {
+    busy.current = active;
+    if (!active) void approveWhenIdle().catch(error => showToast('无法确认关闭：' + String(error), 'error'));
+  }, [approveWhenIdle]);
+  useSpecialtyClose(async command => {
+    if (!command) { close(); return; }
+    if (command.phase === 'prepare') {
+      if (review.current?.token === command.token) return;
+      review.current = { token: command.token, decided: false, approved: false };
+      setPhase('waiting');
+      await approveWhenIdle();
+    } else if (command.phase === 'abort') {
+      if (review.current?.token === command.token) {
+        review.current = null;
+        setPhase('idle');
+      }
+      await updateCloseReply(command.token, false);
+    } else if (review.current?.token === command.token && review.current.approved) {
+      await getCurrentWindow().destroy();
+    }
+  });
   const capture = useCallback(async (signal: AbortSignal) => {
     const { prepareDocument } = await import('../export/documentConversion');
     const directory = snapshot.path ? parentDirectory(snapshot.path) : '';
@@ -224,6 +293,20 @@ function PrintPreview({ snapshot }: { snapshot: PrintSource }) {
   const print = useCallback((id: string, revision: number) =>
     invoke<void>('native_specialty_print_preview', { id, revision }), []);
   return <Suspense fallback={<div className="specialty-status" role="status">正在准备导出…</div>}>
-    <ExportModal docKey="native-specialty-print" onClose={close} capture={capture} onExported={exported} onPrint={print} />
+    <div inert={phase !== 'idle'}>
+      <ExportModal docKey="native-specialty-print" onClose={close} capture={capture} onExported={exported} onPrint={print} onActivity={onActivity} />
+    </div>
+    {phase === 'waiting' && <div className="specialty-close-backdrop">
+      <section className="specialty-close-dialog" role="status">
+        <p>正在等待打印或导出结束。</p>
+        <button autoFocus onClick={() => {
+          const pending = review.current;
+          if (pending && !pending.decided) {
+            pending.decided = true;
+            void updateCloseReply(pending.token, false);
+          }
+        }}>取消更新</button>
+      </section>
+    </div>}
   </Suspense>;
 }
