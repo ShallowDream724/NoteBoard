@@ -1,7 +1,7 @@
 use std::{io, slice};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
@@ -9,6 +9,15 @@ use windows::Win32::System::Memory::{
 };
 
 pub struct Clipboard;
+
+const UNICODE_TEXT: u32 = 13;
+const MAX_RICH_FORMAT: usize = 16 * 1024 * 1024;
+
+pub struct RichTextSnapshot {
+    pub text: Option<String>,
+    pub html: Option<Vec<u8>>,
+    pub document_slice: Option<Vec<u8>>,
+}
 
 impl Clipboard {
     pub fn open(owner: usize) -> Result<Self, String> {
@@ -26,18 +35,92 @@ impl Clipboard {
 }
 
 pub fn read_html_bytes() -> io::Result<Option<Vec<u8>>> {
-    const MAX_SIZE: usize = 16 * 1024 * 1024;
-    let format = unsafe { RegisterClipboardFormatW(windows::core::w!("HTML Format")) };
+    let format = html_format();
     if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
         return Ok(None);
     }
     let _clipboard = Clipboard::open_inner(0).map_err(io::Error::other)?;
+    read_utf8_bytes(format)
+}
+
+fn html_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(windows::core::w!("HTML Format")) }
+}
+
+fn document_slice_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(windows::core::w!("application/x-noteboard-document-slice")) }
+}
+
+pub fn read_rich_text() -> io::Result<RichTextSnapshot> {
+    let _clipboard = Clipboard::open_inner(0).map_err(io::Error::other)?;
+    let text = read_bytes(UNICODE_TEXT, MAX_RICH_FORMAT * 2)?.map(|bytes| {
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+    });
+    Ok(RichTextSnapshot {
+        text,
+        html: read_utf8_bytes(html_format())?,
+        document_slice: read_utf8_bytes(document_slice_format())?,
+    })
+}
+
+pub fn write_rich_text(
+    owner: usize,
+    text: &str,
+    html: &[u8],
+    document_slice: &[u8],
+) -> Result<(), String> {
+    let html_format = html_format();
+    let document_slice_format = document_slice_format();
+    if html_format == 0 || document_slice_format == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let windows_text = text
+        .replace('\0', "\u{fffd}")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n");
+    let text: Vec<u8> = windows_text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut text = OwnedGlobal::from_bytes(&text)?;
+    let mut html = OwnedGlobal::from_bytes(html)?;
+    let mut document = OwnedGlobal::from_bytes(document_slice)?;
+    let _clipboard = Clipboard::open(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|error| error.to_string())?;
+    text.give_to_clipboard(UNICODE_TEXT)?;
+    html.give_to_clipboard(html_format)?;
+    document.give_to_clipboard(document_slice_format)
+}
+
+fn read_utf8_bytes(format: u32) -> io::Result<Option<Vec<u8>>> {
+    let mut payload = read_bytes(format, MAX_RICH_FORMAT)?;
+    if let Some(bytes) = &mut payload
+        && let Some(end) = bytes.iter().position(|&byte| byte == 0)
+    {
+        bytes.truncate(end);
+    }
+    Ok(payload)
+}
+
+fn read_bytes(format: u32, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return Ok(None);
+    }
     let handle = match unsafe { GetClipboardData(format) } {
         Ok(handle) => HGLOBAL(handle.0),
         Err(_) => return Ok(None),
     };
     let size = unsafe { GlobalSize(handle) };
-    if size == 0 || size > MAX_SIZE {
+    if size == 0 || size > limit {
         return Ok(None);
     }
     let data = unsafe { GlobalLock(handle) }.cast::<u8>();
