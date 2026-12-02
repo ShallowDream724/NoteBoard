@@ -1,6 +1,7 @@
 use super::{CloseTarget, Desktop};
 use crate::tab::{Tab, TabId};
 use cpui::Ui;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct DirtyDocument {
@@ -20,8 +21,16 @@ pub(super) struct ClosingSave {
     id: TabId,
 }
 
+pub(super) struct StagingClose {
+    review: CloseReview,
+    pending: HashMap<TabId, u64>,
+}
+
 impl Desktop {
     pub fn review_close_request(&mut self, target: CloseTarget) -> bool {
+        if self.staging_close.is_some() {
+            return false;
+        }
         #[cfg(windows)]
         if matches!(target, CloseTarget::Window) && self.specialties.closing_window {
             return false;
@@ -151,6 +160,68 @@ impl Desktop {
         }
     }
 
+    pub fn stage_and_close(&mut self, review: CloseReview, ui: &mut Ui<'_>) {
+        if !self.validate_close(review.target, &review.documents, ui) {
+            return;
+        }
+        let mut pending = HashMap::new();
+        for document in &review.documents {
+            let Some(tab) = self.tabs.iter().find(|tab| tab.id == document.id && tab.dirty()) else {
+                continue;
+            };
+            match self.recovery.checkpoint(tab, ui) {
+                Ok(ticket) => { pending.insert(tab.id, ticket); }
+                Err(error) => {
+                    self.report(format!("无法暂存后关闭：{error}"), true);
+                    self.pending_close = Some(review);
+                    self.preferences.cancel_update_close();
+                    return;
+                }
+            }
+        }
+        if pending.is_empty() {
+            self.close_approved(review, ui);
+        } else {
+            self.staging_close = Some(StagingClose { review, pending });
+            self.report("正在暂存未保存的修改…", false);
+        }
+    }
+
+    pub(super) fn finish_recovery_write(&mut self, work: crate::recovery::Completion, ui: &mut Ui<'_>) {
+        if self.staging_close.as_ref().and_then(|step| step.pending.get(&work.id)) != Some(&work.ticket) {
+            if let Err(error) = work.result
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                self.report(format!("无法暂存未保存的修改：{error}"), true);
+            }
+            return;
+        }
+        let mut staging = self.staging_close.take().expect("matching close staging");
+        if let Err(error) = work.result {
+            self.report(format!("无法暂存后关闭：{error}"), true);
+            self.pending_close = Some(staging.review);
+            self.preferences.cancel_update_close();
+            return;
+        }
+        staging.pending.remove(&work.id);
+        if !staging.pending.is_empty() {
+            self.staging_close = Some(staging);
+            return;
+        }
+        let review = staging.review;
+        if self.validate_close(review.target, &review.documents, ui) {
+            for doc in &review.documents {
+                if self.tab(doc.id).is_some_and(Tab::dirty) {
+                    self.recovery.retain(doc.id);
+                }
+            }
+            self.report("未保存的修改已暂存。", false);
+            self.close_approved(review, ui);
+        } else {
+            self.preferences.cancel_update_close();
+        }
+    }
+
     pub(super) fn resume_close_save(&mut self, id: TabId, ui: &mut Ui<'_>) -> bool {
         if self
             .closing_after_save
@@ -178,6 +249,7 @@ impl Desktop {
             return true;
         }
         self.quitting = false;
+        self.recovery.reset_retention();
         self.window_review.clear();
         self.preferences.cancel_update_close();
         #[cfg(windows)]

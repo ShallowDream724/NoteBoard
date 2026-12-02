@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
+    sync::Arc,
 };
 
 const HEADER: &str = "#!noteboard 1";
@@ -161,7 +162,7 @@ struct Origin {
 
 #[derive(Debug)]
 pub(super) struct NativeFile {
-    disk: String,
+    pub(super) disk: Arc<str>,
     original: String,
     origins: Vec<Origin>,
     prefix_end: usize,
@@ -358,7 +359,7 @@ impl NativeFile {
 
     pub(super) fn serialize(&self, source: &str) -> Result<String, EditError> {
         if source == self.original {
-            return Ok(self.disk.clone());
+            return Ok(self.disk.to_string());
         }
         if !self.valid_header {
             return Err(EditError(
