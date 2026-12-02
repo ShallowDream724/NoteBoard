@@ -371,6 +371,10 @@ impl OpenedTab {
         &self.file
     }
 
+    pub(crate) fn source_snapshot(&self) -> &Rope {
+        &self.source
+    }
+
     pub fn read_recovery(
         reopen: &crate::recovery::Reopen,
         kind: FileKind,

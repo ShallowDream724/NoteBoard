@@ -6,6 +6,7 @@ use super::{
 use cpui::{Ui, Waker};
 use noteboard_workspace::{Encoding, TextFile};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use ropey::Rope;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io,
@@ -42,12 +43,23 @@ struct Probe {
 struct Completion {
     probe: Probe,
     result: Result<(OpenedTab, io::Result<Option<LinkedUpdate>>), Issue>,
+    native_source: Option<Rope>,
 }
 
 enum Issue {
-    Modified(TextFile),
+    Modified(DiskSnapshot),
     Deleted,
     Unreadable(String),
+}
+
+struct DiskSnapshot {
+    version: TextFile,
+    source: Rope,
+}
+
+struct Reviewed {
+    version: TextFile,
+    revision: u64,
 }
 
 pub(crate) struct External {
@@ -58,6 +70,7 @@ pub(crate) struct External {
     changed: HashSet<TabId>,
     pending: Option<(TabId, bool)>,
     issues: HashMap<TabId, Issue>,
+    reviewed: HashMap<TabId, Reviewed>,
     staged_overwrite: Option<(TabId, TextFile)>,
 }
 
@@ -76,6 +89,7 @@ impl External {
             changed: HashSet::new(),
             pending: None,
             issues: HashMap::new(),
+            reviewed: HashMap::new(),
             staged_overwrite: None,
         }
     }
@@ -87,6 +101,7 @@ impl External {
 
     pub fn saved(&mut self, id: TabId) {
         self.issues.remove(&id);
+        self.reviewed.remove(&id);
         if self
             .staged_overwrite
             .as_ref()
@@ -139,6 +154,38 @@ impl External {
 }
 
 impl Desktop {
+    fn external_review_stale(&self, id: TabId, current: &TextFile) -> bool {
+        self.external.reviewed.get(&id).is_some_and(|reviewed| {
+            !reviewed.version.same_saved_version(current)
+                || self
+                    .tab(id)
+                    .and_then(Tab::ready)
+                    .is_none_or(|loaded| loaded.source.revision() != reviewed.revision)
+        })
+    }
+
+    fn prepare_external_comparison(&mut self, id: TabId) -> Result<(String, Rope, Rope), String> {
+        let Some(Issue::Modified(disk)) = self.external.issues.get(&id) else {
+            return Err("磁盘版本已改变，请查看当前文件状态。".into());
+        };
+        let disk_source = disk.source.clone();
+        let version = disk.version.clone();
+        let tab = self.tab_mut(id).ok_or("原标签已关闭。")?;
+        let title = tab.title.clone();
+        let native = tab.format.kind == FileKind::NoteBoard;
+        let loaded = tab.ready_mut().ok_or("原标签尚未打开。")?;
+        let current = if native {
+            Rope::from_str(&loaded.save_text()?)
+        } else {
+            loaded.source.text_rope().clone()
+        };
+        let revision = loaded.source.revision();
+        self.external
+            .reviewed
+            .insert(id, Reviewed { version, revision });
+        Ok((title, disk_source, current))
+    }
+
     pub(super) fn poll_external(&mut self, ui: &mut Ui<'_>) {
         let desired: BTreeSet<_> = self
             .tabs
@@ -257,7 +304,7 @@ impl Desktop {
             if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
                 loaded.source.set_disk_missing(false);
             }
-            self.external.issues.remove(&id);
+            self.external.saved(id);
             return;
         }
         let matches_version = probe
@@ -267,9 +314,13 @@ impl Desktop {
         let stable_editor =
             loaded.source.revision() == probe.revision && !editor_input_pending(tab, ui);
         if !matches_version || !stable_editor || (probe.reload.is_none() && tab.dirty()) {
+            let version = opened.file_version().clone();
+            let source = completed
+                .native_source
+                .unwrap_or_else(|| opened.source_snapshot().clone());
             self.external
                 .issues
-                .insert(id, Issue::Modified(opened.file_version().clone()));
+                .insert(id, Issue::Modified(DiskSnapshot { version, source }));
             if probe.reload.is_some() {
                 self.report(
                     "重新读取期间文件或编辑内容发生了变化，已保留当前编辑。",
@@ -289,7 +340,7 @@ impl Desktop {
         }
         self.clear_link_issue(id);
         self.observed_link_update.remove(&id);
-        self.external.issues.remove(&id);
+        self.external.saved(id);
         if let Err(error) = self.recovery.close(id, false) {
             self.report(format!("已重新加载，无法清理恢复副本：{error}"), true);
         } else {
@@ -305,8 +356,16 @@ impl Desktop {
         let Some(issue) = self.external.issues.get(&id) else {
             return 0.;
         };
-        let waiting = self.external.pending.is_some() || self.saving.contains(&id);
+        let waiting = self.external.pending.is_some()
+            || self.saving.contains(&id)
+            || self.external.changed.contains(&id)
+            || self.files.busy;
+        let stale = match issue {
+            Issue::Modified(disk) => self.external_review_stale(id, &disk.version),
+            _ => false,
+        };
         let message = match issue {
+            Issue::Modified(_) if stale => "对照后内容已变化，请查看新差异。",
             Issue::Modified(_) => "磁盘文件已被外部修改。",
             Issue::Deleted => "原文件已删除，请另存当前内容。",
             Issue::Unreadable(message) => message,
@@ -314,6 +373,7 @@ impl Desktop {
         let mut overwrite = false;
         let mut reload = false;
         let mut save_as = false;
+        let mut compare = false;
         ui.row()
             .w_fill()
             .h(38.)
@@ -324,11 +384,21 @@ impl Desktop {
                 ui.text(message).w_fill().truncate();
                 match issue {
                     Issue::Modified(_) => {
+                        compare = ui
+                            .button(if stale {
+                                "查看新差异"
+                            } else {
+                                "查看差异"
+                            })
+                            .ghost()
+                            .small()
+                            .disabled(waiting)
+                            .clicked();
                         overwrite = ui
                             .button("覆盖磁盘文件")
                             .outline()
                             .small()
-                            .disabled(waiting)
+                            .disabled(waiting || stale)
                             .clicked();
                         reload = ui
                             .button(if waiting {
@@ -338,7 +408,7 @@ impl Desktop {
                             })
                             .ghost()
                             .small()
-                            .disabled(waiting)
+                            .disabled(waiting || stale)
                             .clicked();
                     }
                     _ => {
@@ -351,7 +421,7 @@ impl Desktop {
                     }
                 }
             });
-        if (overwrite || reload)
+        if (overwrite || reload || compare)
             && self
                 .tab(id)
                 .is_some_and(|tab| editor_input_pending(tab, ui))
@@ -359,14 +429,21 @@ impl Desktop {
             self.report("请先完成当前编辑，再处理磁盘变化。", true);
             return 38.;
         }
-        if let Issue::Modified(expected) = issue {
-            let expected = expected.clone();
-            if overwrite {
+        if compare {
+            match self.prepare_external_comparison(id) {
+                Ok((title, disk, current)) => {
+                    self.open_external_text_comparison(&title, disk, current, ui)
+                }
+                Err(error) => self.report(error, true),
+            }
+        } else if let Issue::Modified(disk) = issue {
+            let expected = disk.version.clone();
+            if overwrite && !stale {
                 self.external.staged_overwrite = Some((id, expected));
                 if !self.save(id, None, ui) {
                     self.external.staged_overwrite = None;
                 }
-            } else if reload {
+            } else if reload && !stale {
                 self.try_external_probe(id, Some(expected), ui);
             }
         } else if save_as {
@@ -394,14 +471,17 @@ fn watchable(tab: &Tab) -> bool {
 }
 
 fn editor_input_pending(tab: &Tab, ui: &Ui<'_>) -> bool {
-    tab.ready().is_some_and(|loaded| {
-        loaded.source.is_composing()
-            || loaded.block.is_some()
-            || loaded
-                .note
-                .as_ref()
-                .is_some_and(|note| note.view.dialog_open(ui))
-    })
+    let input = ui.input();
+    !input.preedit.is_empty()
+        || !input.text.is_empty()
+        || tab.ready().is_some_and(|loaded| {
+            loaded.source.transfer_blocked()
+                || loaded.block.is_some()
+                || loaded
+                    .note
+                    .as_ref()
+                    .is_some_and(|note| note.view.dialog_open(ui))
+        })
 }
 
 fn work(receive: Receiver<Request>, output: Sender<Completion>, inbox: Arc<Mutex<Notifications>>) {
@@ -459,6 +539,7 @@ fn work(receive: Receiver<Request>, output: Sender<Completion>, inbox: Arc<Mutex
             }
             Request::Read(probe, waker) => {
                 let mut linked = Ok(None);
+                let mut native_source = None;
                 let result = coordinator()
                     .ensure_recovered_before_read()
                     .map_err(FileReadError::Io)
@@ -470,6 +551,11 @@ fn work(receive: Receiver<Request>, output: Sender<Completion>, inbox: Arc<Mutex
                             probe.threshold,
                             Some(probe.limit),
                             |file, source| {
+                                if probe.reload.is_some()
+                                    || !probe.opened_at.same_saved_version(file)
+                                {
+                                    native_source = Some(Rope::from_str(source));
+                                }
                                 if probe.check_link
                                     && !probe.opened_at.same_saved_version(file)
                                     && probe
@@ -495,7 +581,14 @@ fn work(receive: Receiver<Request>, output: Sender<Completion>, inbox: Arc<Mutex
                             Issue::Unreadable(format!("无法重新读取磁盘文件：{error}"))
                         }
                     });
-                if output.send(Completion { probe, result }).is_ok() {
+                if output
+                    .send(Completion {
+                        probe,
+                        result,
+                        native_source,
+                    })
+                    .is_ok()
+                {
                     waker.wake();
                 }
             }
@@ -531,12 +624,16 @@ mod tests {
     struct FinishProbe {
         desktop: Desktop,
         completion: Option<Completion>,
+        banner: Option<TabId>,
     }
 
     impl App for FinishProbe {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             if let Some(result) = self.completion.take() {
                 self.desktop.finish_external_probe(result, ui);
+            }
+            if let Some(id) = self.banner {
+                self.desktop.external_banner(ui, id);
             }
         }
     }
@@ -583,6 +680,7 @@ mod tests {
         let mut frame = FinishProbe {
             desktop: app,
             completion: None,
+            banner: None,
         };
         for (new_edit, new_disk) in [(true, false), (false, true)] {
             let app = &mut frame.desktop;
@@ -615,6 +713,7 @@ mod tests {
             let completion = Completion {
                 probe,
                 result: Ok((opened, Ok(None))),
+                native_source: None,
             };
             frame.completion = Some(completion);
             context.frame(&mut target, &mut frame);
@@ -623,9 +722,131 @@ mod tests {
             assert!(tab.dirty());
             assert_eq!(tab.ready().unwrap().source.text(), "new local");
             assert!(
-                matches!(app.external.issues.get(&id), Some(Issue::Modified(file)) if file.same_saved_version(&version))
+                matches!(app.external.issues.get(&id), Some(Issue::Modified(disk))
+                    if disk.version.same_saved_version(&version))
             );
         }
         assert_eq!(fs::read_to_string(path).unwrap(), "newer disk");
+    }
+
+    #[test]
+    fn external_comparison_freezes_the_observed_disk_and_invalidates_an_older_review() {
+        use crate::{
+            palette::ThemeName,
+            session::{SavedTab, View},
+        };
+        use noteboard_workspace::open_text;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("conflict.txt");
+        let id = 91;
+        fs::write(&path, "opened").unwrap();
+        let (original, source) = open_text(&path).unwrap();
+        let mut tab = Tab::named(
+            id,
+            SavedTab {
+                path: path.clone(),
+                view: View::Source,
+                caret: 0,
+                encoding: None,
+                restored_draft: None,
+                legacy_utf16: None,
+            },
+        );
+        tab.finish_open(original.clone(), source);
+        let loaded = tab.ready_mut().unwrap();
+        loaded.source.replace(0..6, "当前草稿\r\n");
+        let mut app = Desktop::new(Vec::new(), false);
+        app.tabs.push(tab);
+        app.active = Some(id);
+        let mut harness = FinishProbe {
+            desktop: app,
+            completion: None,
+            banner: Some(id),
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(640., 420., 1.).unwrap();
+
+        for text in ["observed\r\ndisk", "newer disk"] {
+            fs::write(&path, text).unwrap();
+            let revision = harness
+                .desktop
+                .tab(id)
+                .unwrap()
+                .ready()
+                .unwrap()
+                .source
+                .revision();
+            let probe = Probe {
+                tab: id,
+                opened_at: original.clone(),
+                revision,
+                kind: FileKind::Source,
+                encoding: None,
+                threshold: 4096,
+                limit: 4096,
+                check_link: false,
+                reload: None,
+            };
+            let opened =
+                OpenedTab::read(&path, probe.kind, None, 4096, Some(4096), |_, _| {}).unwrap();
+            let disk_version = opened.file_version().clone();
+            harness.completion = Some(Completion {
+                probe,
+                result: Ok((opened, Ok(None))),
+                native_source: None,
+            });
+            context.frame(&mut target, &mut harness);
+            if text.starts_with("observed") {
+                fs::write(&path, "changed before opening comparison").unwrap();
+            } else {
+                assert!(harness.desktop.external_review_stale(id, &disk_version));
+            }
+            let (_, disk, draft) = harness.desktop.prepare_external_comparison(id).unwrap();
+            assert_eq!(disk.to_string(), text);
+            assert_eq!(draft.to_string(), "当前草稿\r\n");
+            assert!(!harness.desktop.external_review_stale(id, &disk_version));
+            let loaded = harness.desktop.tab(id).unwrap().ready().unwrap();
+            assert!(!loaded.source.is_saved());
+            assert_eq!(loaded.source.revision(), revision);
+            if text.starts_with("observed") {
+                let accessible = context.accessibility();
+                let bounds = accessible
+                    .nodes
+                    .iter()
+                    .find_map(|(_, node)| {
+                        (node.label() == Some("查看差异")
+                            && node.role() == cpui::accesskit::Role::Button)
+                            .then(|| node.bounds())
+                            .flatten()
+                    })
+                    .unwrap();
+                context.input.pointer = Some((
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ));
+                context.input.pressed = true;
+                context.input.down = true;
+                context.frame(&mut target, &mut harness);
+                context.input.released = true;
+                context.input.down = false;
+                context.frame(&mut target, &mut harness);
+                assert!(matches!(
+                    harness.desktop.active_tab().unwrap().content,
+                    crate::tab::TabContent::Comparison(_)
+                ));
+                assert_eq!(
+                    harness
+                        .desktop
+                        .tab(id)
+                        .unwrap()
+                        .ready()
+                        .unwrap()
+                        .source
+                        .text(),
+                    "当前草稿\r\n"
+                );
+            }
+        }
     }
 }
