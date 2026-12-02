@@ -1,8 +1,13 @@
 //! File services shared by the native and web desktop implementations.
 mod directory;
 mod file;
+#[cfg(windows)]
+pub mod file_clipboard;
+pub mod fsops;
 pub mod read;
 pub mod text_codec;
+#[cfg(windows)]
+pub mod win_clipboard;
 
 pub use directory::{DirectoryEntry, list_directory, list_directory_with_hidden, natural_compare};
 pub use file::{

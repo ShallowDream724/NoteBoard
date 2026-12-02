@@ -153,9 +153,10 @@ impl TextFile {
             // The path mutex spans both validation and rename, including in another NoteBoard process.
             #[cfg(windows)]
             drop(current);
-            tmp.persist(&self.path).map_err(|e| {
-                io::Error::new(e.error.kind(), format!("无法原子替换文件：{}", e.error))
-            })?;
+            crate::fsops::guarded_rename::persist_document(tmp.into_temp_path(), &self.path)
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("无法原子替换文件：{error}"))
+                })?;
         }
         self.expected = next;
         self.encoding = encoding;
