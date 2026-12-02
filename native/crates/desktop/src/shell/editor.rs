@@ -193,6 +193,7 @@ impl Desktop {
                             .children(|ui| match view {
                                 View::Source => {
                                     loaded.source.set_shortcuts(&bindings, kind == Some(FileKind::Source));
+                                    loaded.source.set_markdown_shortcuts(kind.is_some_and(|kind| kind.note().is_some()));
                                     #[cfg(windows)]
                                     loaded.source.allow_image_paste(!saving && kind.is_some_and(|kind| kind.note().is_some()));
                                     loaded.source.show(

@@ -8,6 +8,7 @@ mod format;
 mod image_paste;
 mod indentation;
 mod line;
+mod markdown_style;
 mod presentation;
 mod structure;
 mod syntax;
@@ -105,6 +106,7 @@ pub(crate) struct SourceEditor {
     read_only: bool,
     bindings: crate::preferences::Bindings,
     code_shortcuts: bool,
+    markdown_shortcuts: bool,
     presentation: Presentation,
     custom_indentation: bool,
     lines: Lines,
@@ -141,6 +143,7 @@ impl SourceEditor {
             read_only: false,
             bindings: crate::preferences::Bindings::default(),
             code_shortcuts: true,
+            markdown_shortcuts: false,
             presentation: Presentation::default(),
             custom_indentation: false,
             lines: Lines::default(),
@@ -433,6 +436,10 @@ impl SourceEditor {
         self.code_shortcuts = code_context;
     }
 
+    pub(crate) fn set_markdown_shortcuts(&mut self, active: bool) {
+        self.markdown_shortcuts = active;
+    }
+
     pub(crate) fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
         if self.read_only || self.is_composing() || query.is_empty() {
             return 0;
@@ -480,7 +487,11 @@ impl SourceEditor {
         self.dismiss_stale_completion();
         let raw = ui.input();
         let mut input = Input::from(raw);
-        input.authoring = authoring::shortcut(&self.bindings, raw, self.code_shortcuts);
+        input.authoring = if self.markdown_shortcuts {
+            markdown_style::shortcut(&self.bindings, raw).map(authoring::Action::Markdown)
+        } else {
+            None
+        }.or_else(|| authoring::shortcut(&self.bindings, raw, self.code_shortcuts));
         let mut clipboard = None;
         let mut repaint = false;
         let mut text_cursor = false;

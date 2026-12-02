@@ -6,6 +6,7 @@ use super::{SourceEditor, structure};
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
+    Markdown(super::markdown_style::Command),
     Fold,
     Unfold,
     BlankLine,
@@ -144,6 +145,7 @@ impl SourceEditor {
                 self.buffer.move_to(at, select);
             }
             _ if self.read_only => return,
+            Action::Markdown(command) => self.apply_markdown_style(command),
             Action::BlankLine => {
                 let start = self.buffer.line_start(line);
                 let position = self.buffer.line_end(line);

@@ -183,6 +183,27 @@ impl Document {
         head: &SemanticAnchor,
         format: RichFormat,
     ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
+        self.format_selection(anchor, head, format, false)
+    }
+
+    /// Source authoring applies inline styles to prose around code spans.
+    pub fn format_source_selection(
+        &mut self,
+        anchor: &SemanticAnchor,
+        head: &SemanticAnchor,
+        format: RichFormat,
+    ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
+        let skip_code = !matches!(format, RichFormat::ClearText);
+        self.format_selection(anchor, head, format, skip_code)
+    }
+
+    fn format_selection(
+        &mut self,
+        anchor: &SemanticAnchor,
+        head: &SemanticAnchor,
+        format: RichFormat,
+        skip_code: bool,
+    ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
         if matches!(format, RichFormat::BulletList | RichFormat::TaskList) {
             return self.rich_list(anchor, head, format == RichFormat::TaskList);
         }
@@ -221,10 +242,9 @@ impl Document {
         let selected = start.block_index..=end.block_index;
         let remove = if let RichFormat::Mark(mark) = format {
             selected.clone().all(|index| {
-                blocks[index]
-                    .node
-                    .as_ref()
-                    .is_none_or(|node| marked(node, &scope(index), &mut Vec::new(), mark))
+                blocks[index].node.as_ref().is_none_or(|node| {
+                    marked(node, &scope(index), &mut Vec::new(), mark, skip_code)
+                })
             })
         } else {
             false
@@ -235,7 +255,14 @@ impl Document {
             let Some(mut node) = block.node.clone() else {
                 continue;
             };
-            if update(&mut node, &scope(index), &mut Vec::new(), &format, remove) {
+            if update(
+                &mut node,
+                &scope(index),
+                &mut Vec::new(),
+                &format,
+                remove,
+                skip_code,
+            ) {
                 changes.push((index, block.range.start..block.edit_range().end, [node]));
             }
         }
@@ -550,7 +577,19 @@ impl Scope<'_> {
     }
 }
 
-fn marked(node: &Value, scope: &Scope<'_>, path: &mut Vec<usize>, mark: TextMark) -> bool {
+fn contains_mark(node: &Value, name: &str) -> bool {
+    node["marks"]
+        .as_array()
+        .is_some_and(|marks| marks.iter().any(|mark| ty(mark) == name))
+}
+
+fn marked(
+    node: &Value,
+    scope: &Scope<'_>,
+    path: &mut Vec<usize>,
+    mark: TextMark,
+    skip_code: bool,
+) -> bool {
     if !scope.intersects(path) {
         return true;
     }
@@ -559,14 +598,13 @@ fn marked(node: &Value, scope: &Scope<'_>, path: &mut Vec<usize>, mark: TextMark
             .iter()
             .all(|child| {
                 ty(child) != "text"
-                    || child["marks"]
-                        .as_array()
-                        .is_some_and(|marks| marks.iter().any(|value| ty(value) == mark.name()))
+                    || (skip_code && contains_mark(child, "code"))
+                    || contains_mark(child, mark.name())
             });
     }
     children(node).iter().enumerate().all(|(index, child)| {
         path.push(index);
-        let result = marked(child, scope, path, mark);
+        let result = marked(child, scope, path, mark, skip_code);
         path.pop();
         result
     })
@@ -578,6 +616,7 @@ fn update(
     path: &mut Vec<usize>,
     format: &RichFormat,
     remove: bool,
+    skip_code: bool,
 ) -> bool {
     if !scope.intersects(path) || ty(node) == "annotationStore" {
         return false;
@@ -609,7 +648,7 @@ fn update(
                 let mut content = slice(node, 0..selection.start);
                 let mut middle = slice(node, selection.clone());
                 for leaf in &mut middle {
-                    if ty(leaf) == "text" {
+                    if ty(leaf) == "text" && !(skip_code && contains_mark(leaf, "code")) {
                         let mut marks = leaf["marks"].as_array().cloned().unwrap_or_default();
                         format.apply_text_marks(&mut marks, remove);
                         if marks.is_empty() {
@@ -644,7 +683,7 @@ fn update(
         .enumerate()
     {
         path.push(index);
-        changed |= update(child, scope, path, format, remove);
+        changed |= update(child, scope, path, format, remove, skip_code);
         path.pop();
     }
     changed

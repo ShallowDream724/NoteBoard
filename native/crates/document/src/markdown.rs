@@ -521,6 +521,24 @@ fn finish(f: Frame<'_>, source: &str) -> Vec<Value> {
     vec![value]
 }
 
+fn command_payload(text: &str) -> std::borrow::Cow<'_, str> {
+    let start = text.len() - text.trim_start_matches([' ', '\t']).len();
+    let end = text.trim_end_matches([' ', '\t']).len().max(start);
+    if start == 0 && end == text.len() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut value = String::with_capacity(text.len());
+    let append = |value: &mut String, edge: &str| {
+        for byte in edge.bytes() {
+            value.push_str(if byte == b' ' { "&#32;" } else { "&#9;" });
+        }
+    };
+    append(&mut value, &text[..start]);
+    value.push_str(&text[start..end]);
+    append(&mut value, &text[end..]);
+    std::borrow::Cow::Owned(value)
+}
+
 pub(crate) fn project(n: &Value) -> String {
     let candidate = match ty(n) {
         "paragraph" | "heading" => {
@@ -562,7 +580,8 @@ pub(crate) fn project(n: &Value) -> String {
                         }
                         _ => None,
                     } {
-                        part = format!("\\{cmd}{arg}{{{part}}}");
+                        // CommonMark trims literal whitespace at the edges of a command payload.
+                        part = format!("\\{cmd}{arg}{{{}}}", command_payload(&part));
                         continue;
                     }
                     let delimiter = match ty(mark) {

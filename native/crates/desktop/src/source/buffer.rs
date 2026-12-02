@@ -689,7 +689,7 @@ impl Buffer {
         }
     }
 
-    fn clamp_boundary(&self, byte: usize) -> usize {
+    pub(super) fn clamp_boundary(&self, byte: usize) -> usize {
         let byte = byte.min(self.len());
         let rope = self.rope();
         let boundary = rope.char_to_byte(rope.byte_to_char(byte));
