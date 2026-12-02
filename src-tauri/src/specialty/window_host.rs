@@ -37,10 +37,10 @@ impl Host {
         let child_program =
             dunce::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if !host_program
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("noteboard-cpui.exe"))
+        let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let pair = (name(&host_program), name(&child_program));
+        if !matches!((pair.0.as_str(), pair.1.as_str()),
+             ("noteboard-cpui.exe", "noteboard.exe") | ("noteboard.exe", "noteboard-web.exe"))
             || host_program.parent() != child_program.parent()
         {
             return Err("专用窗口只能由同一安装目录中的 NoteBoard 原生窗口启动".into());
