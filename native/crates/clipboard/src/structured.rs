@@ -3,6 +3,7 @@ use std::{io, path::Path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
+use noteboard_document::{document_directory, has_relative_references, rebase_references};
 
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NODES: usize = 250_000;
@@ -62,7 +63,7 @@ pub(super) fn encode(nodes: &[Value], source_directory: Option<&Url>) -> io::Res
         open_end: open(last),
         source_directory: source_directory
             .map(Url::as_str)
-            .filter(|_| nodes.iter().any(has_relative_images)),
+            .filter(|_| nodes.iter().any(has_relative_references)),
     };
     let mut encoded = serde_json::to_vec(&envelope)?;
     if encoded.len() >= MAX_BYTES {
@@ -91,7 +92,7 @@ pub(super) fn decode(bytes: &[u8], destination: Option<&Path>) -> io::Result<Vec
         && directory_url(destination).as_ref() != Some(&base)
     {
         for node in &mut received.content {
-            rebase_images(node, &base);
+            rebase_references(node, &base);
         }
     }
     Ok(received.content)
@@ -127,29 +128,5 @@ fn validate(nodes: &[Value]) -> io::Result<()> {
 }
 
 pub(super) fn directory_url(document: Option<&Path>) -> Option<Url> {
-    Url::from_directory_path(document?.parent()?).ok()
-}
-
-fn relative(url: &str) -> bool {
-    !url.is_empty() && !url.starts_with(['/', '\\', '#']) && Url::parse(url).is_err()
-}
-
-fn has_relative_images(node: &Value) -> bool {
-    (kind(node) == "image" && relative(attr(node, "src")))
-        || children(node).iter().any(has_relative_images)
-}
-
-fn rebase_images(node: &mut Value, directory: &Url) {
-    if kind(node) == "image"
-        && relative(attr(node, "src"))
-        && let Ok(url) = directory.join(attr(node, "src"))
-        && url.scheme() == "file"
-    {
-        node["attrs"]["src"] = url.as_str().into();
-    }
-    if let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) {
-        for child in content {
-            rebase_images(child, directory);
-        }
-    }
+    document_directory(document?)
 }

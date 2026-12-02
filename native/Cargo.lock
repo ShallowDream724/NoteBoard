@@ -2370,6 +2370,7 @@ dependencies = [
  "base64 0.22.1",
  "pulldown-cmark",
  "serde_json",
+ "url",
 ]
 
 [[package]]

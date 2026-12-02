@@ -3,15 +3,19 @@
 mod annotations;
 mod directives;
 mod inline;
-mod positions;
-pub use positions::SemanticAnchor;
+mod linked_merge;
 mod markdown;
 mod native;
 mod numbering;
 mod portable;
+mod positions;
+mod references;
 mod rich_edit;
 mod table;
+pub use linked_merge::{LinkedMerge, LinkedMergeConflict, LinkedMergeReason, LinkedTextPatch};
 pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
+pub use positions::SemanticAnchor;
+pub use references::{document_directory, has_relative_references, rebase_references};
 pub use rich_edit::{RichFormat, TextMark};
 pub use table::TableEdit;
 

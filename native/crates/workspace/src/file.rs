@@ -115,6 +115,18 @@ impl TextFile {
         self.encoding
     }
 
+    /// Read the exact version captured at open or by a successful write.
+    pub fn read_saved_text(&self) -> io::Result<String> {
+        let (snapshot, text) = open(&self.path, Some(self.encoding))?;
+        if snapshot.expected != self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "原生文档已在磁盘上发生变化，请重新读取后再保存。",
+            ));
+        }
+        Ok(text)
+    }
+
     pub(crate) fn matches_raw_version(&self, size: u64, hash: &str) -> bool {
         self.expected.size == size
             && self.expected.sha256.iter().copied().enumerate().all(|(i, byte)| {

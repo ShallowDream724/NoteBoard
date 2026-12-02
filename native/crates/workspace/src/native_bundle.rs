@@ -294,6 +294,7 @@ pub fn read_native_headers(paths: Vec<String>) -> Result<Vec<NativeHeaderResult>
 pub struct LinkedMarkdown {
     pub path: PathBuf,
     pub baseline_hash: String,
+    pub projection_version: u64,
 }
 
 /// Resolve the link recorded in a v1 metadata namespace relative to its NB file.
@@ -325,6 +326,7 @@ pub fn resolve_markdown_link(owner: &Path, native: &str) -> Result<Option<Linked
     Ok(Some(LinkedMarkdown {
         path: target,
         baseline_hash: baseline_hash.into(),
+        projection_version: link["projectionVersion"].as_u64().unwrap_or(0),
     }))
 }
 
@@ -350,6 +352,21 @@ pub fn update_markdown_baseline(
             Value::String(path.to_string_lossy().replace('\\', "/")),
         );
     }
+    Ok(replace_metadata(native, range, metadata))
+}
+
+/// Prepare an NB-only save while retaining unrelated namespaces and frame bytes.
+pub fn unlink_markdown(source: &str) -> Result<String, String> {
+    let Some((range, mut metadata)) = metadata_record(source)? else {
+        return Ok(source.to_owned());
+    };
+    if metadata.as_object_mut().unwrap().remove("markdown").is_none() {
+        return Ok(source.to_owned());
+    }
+    Ok(replace_metadata(source, range, metadata))
+}
+
+fn replace_metadata(source: &str, range: std::ops::Range<usize>, mut metadata: Value) -> String {
     let authoring = metadata.as_object_mut().unwrap().remove("authoring");
     let mut record = metadata.to_string();
     if let Some(authoring) = authoring {
@@ -361,12 +378,12 @@ pub fn update_markdown_baseline(
         record.push_str(&authoring.to_string());
         record.push('}');
     }
-    let mut output = String::with_capacity(native.len());
-    output.push_str(&native[..range.start]);
+    let mut output = String::with_capacity(source.len());
+    output.push_str(&source[..range.start]);
     output.push_str("@meta ");
     output.push_str(&record);
-    output.push_str(&native[range.end..]);
-    Ok(output)
+    output.push_str(&source[range.end..]);
+    output
 }
 
 fn metadata_record(source: &str) -> Result<Option<(std::ops::Range<usize>, Value)>, String> {
