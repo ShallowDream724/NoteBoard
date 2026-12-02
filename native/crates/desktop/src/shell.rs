@@ -1,0 +1,1500 @@
+use crate::{
+    Palette,
+    app::{CLOSE_DIALOG, CloseTarget, Desktop, RenameInput, display_path},
+    format::{FileFormat, FileKind},
+    session::View,
+    tab::TabId,
+    tree::TreeRow,
+};
+use cpui::{
+    App, CursorIcon, Font, IconName, Key, Rect, Response, Shortcut, Sizing, Style, Ui, Window,
+};
+
+mod editor;
+mod source_status;
+
+#[cfg(test)]
+#[path = "desktop_tests.rs"]
+mod tests;
+#[cfg(test)]
+use crate::palette::ThemeName;
+use std::path::{Path, PathBuf};
+
+const HEADER: f32 = 38.0;
+const FOOTER: f32 = 28.0;
+const TREE_ROW: f32 = 28.0;
+const LINE_DIALOG: &str = "line-number";
+const RENAME_DIALOG: &str = "rename-workspace-file";
+
+enum Command {
+    OpenFiles,
+    OpenFolder,
+    New(FileKind),
+    Save,
+    SaveAs,
+    Close,
+    Quit,
+    Find,
+    History(bool),
+    FileHistory(bool),
+    #[cfg(windows)]
+    Print,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbeddedKind {
+    Html,
+    #[cfg(windows)]
+    Specialty,
+}
+
+struct EmbeddedPane {
+    id: TabId,
+    kind: EmbeddedKind,
+    rect: Rect,
+}
+
+enum TreeAction {
+    Open(PathBuf),
+    Expand(PathBuf),
+    Browse,
+    Refresh,
+    Select(PathBuf),
+    Rename(PathBuf),
+    Move(PathBuf),
+    Clipboard(PathBuf, bool),
+    Paste(PathBuf),
+    History(bool),
+}
+
+impl App for Desktop {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.begin_frame(ui);
+        self.theme = self.preferences.sync_theme(ui, self.theme);
+
+        #[cfg(windows)]
+        if let Some(action) = self.html.take_action() {
+            use noteboard_web_surface::PreviewAction;
+            match action {
+                PreviewAction::ShowSource => self.set_view(View::Source),
+                PreviewAction::CloseTab => {
+                    if let Some(id) = self.active {
+                        self.request_close(CloseTarget::Tab(id), ui);
+                    }
+                }
+                PreviewAction::PreviousTab => self.activate_next(true, ui),
+                PreviewAction::NextTab => self.activate_next(false, ui),
+            }
+        }
+
+        let palette = self.theme.palette();
+        let (width, height) = ui.window_size();
+        let body_height = (height - HEADER - FOOTER).max(1.0);
+        let mut embedded = None;
+        let mut menu_open = false;
+        ui.container(
+            Style::column()
+                .size(width, height)
+                .bg(palette.paper)
+                .overflow_hidden(),
+        )
+        .children(|ui| {
+            menu_open = self.header(ui, width, palette);
+            self.files.focused = false;
+            if self.sidebar_hidden {
+                embedded = self.workspace_editor(ui, width, body_height, palette, &mut menu_open);
+            } else {
+                let mut split = self.sidebar_width;
+                let mut tree_action = None;
+                let max_sidebar = (width - 420.0).clamp(168.0, 420.0);
+                let side_width = split.clamp(168.0, max_sidebar);
+                let main_width = (width - side_width - 5.0).max(1.0);
+                ui.container(
+                    Style::column()
+                        .size(width, body_height)
+                        .min_h(body_height)
+                        .overflow_hidden(),
+                )
+                .children(|ui| {
+                    ui.resizable(&mut split)
+                        .min(168)
+                        .max(max_sidebar)
+                        .first(|ui| {
+                            let (action, focused, covered) =
+                                self.sidebar(ui, side_width, body_height, palette);
+                            tree_action = action;
+                            self.files.focused = focused;
+                            menu_open |= covered;
+                        })
+                        .second(|ui| {
+                            embedded = self.workspace_editor(
+                                ui,
+                                main_width,
+                                body_height,
+                                palette,
+                                &mut menu_open,
+                            );
+                        });
+                });
+                if split != self.sidebar_width {
+                    ui.request_repaint();
+                }
+                self.sidebar_width = split;
+                if let Some(action) = tree_action {
+                    match action {
+                        TreeAction::Open(path) => {
+                            self.select_file(path.clone());
+                            self.open_file(&path, ui);
+                            self.focus_editor = false;
+                        }
+                        TreeAction::Expand(path) => {
+                            self.select_file(path.clone());
+                            self.toggle_folder(path, ui);
+                        }
+                        TreeAction::Browse => self.prompt_folder(ui),
+                        TreeAction::Refresh => self.refresh_tree(ui),
+                        TreeAction::Select(path) => self.select_file(path),
+                        TreeAction::Rename(path) => self.start_rename(path),
+                        TreeAction::Move(path) => self.prompt_move(path, ui),
+                        TreeAction::Clipboard(path, cut) => self.file_clipboard(path, cut),
+                        TreeAction::Paste(path) => self.paste_files(Some(&path), ui),
+                        TreeAction::History(redo) => self.file_history(redo, ui),
+                    }
+                }
+            }
+            menu_open |= self.footer(ui, width, palette);
+        });
+
+        self.observe_editor_history(ui);
+        self.preferences.ui(ui);
+        if !self.files.busy
+            && self.saving.is_empty()
+            && self.save_dialog.is_none()
+            && self.pending_close.is_none()
+            && self.preferences.take_update_close_request()
+        {
+            self.request_close(CloseTarget::Window, ui);
+        }
+        let closing = self.close_dialog(ui)
+            || self.line_dialog(ui)
+            || self.rename_dialog(ui)
+            || self.source_status_dialogs(ui)
+            || self.preferences.is_open(ui);
+        if !closing && !menu_open {
+            self.shortcuts(ui);
+        }
+        if !closing {
+            self.autosave(ui);
+        }
+
+        #[cfg(windows)]
+        {
+            let embedded = embedded.filter(|pane| Some(pane.id) == self.active);
+            let visible = !closing
+                && !menu_open
+                && self.save_dialog.is_none()
+                && !self.move_dialog_open()
+                && !self.quitting;
+            self.present_html(
+                ui,
+                embedded
+                    .as_ref()
+                    .filter(|pane| pane.kind == EmbeddedKind::Html)
+                    .map(|pane| pane.rect),
+                visible,
+            );
+            self.present_specialty(
+                ui,
+                embedded.filter(|pane| pane.kind == EmbeddedKind::Specialty),
+                visible,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
+
+        if self.quitting {
+            self.write_session();
+            self.preferences.finish_exit();
+            ui.quit();
+        }
+    }
+
+    fn close_requested(&mut self, _: Window) -> bool {
+        if self.files.busy {
+            self.report("正在处理文件操作。", false);
+            return false;
+        }
+        if !self.saving.is_empty() || self.save_dialog.is_some() {
+            self.report("正在保存文件。", false);
+            return false;
+        }
+        if self.first_dirty(CloseTarget::Window).is_some() {
+            self.pending_close = Some(CloseTarget::Window);
+            return false;
+        }
+        #[cfg(windows)]
+        if self.specialties.any() {
+            self.specialties.closing_window = true;
+            return false;
+        }
+        self.write_session();
+        self.preferences.finish_exit();
+        true
+    }
+}
+
+impl Desktop {
+    fn command(&mut self, command: Command, ui: &mut Ui<'_>) {
+        match command {
+            Command::OpenFiles => self.prompt_files(ui),
+            Command::OpenFolder => self.prompt_folder(ui),
+            Command::New(kind) => self.new_tab(kind, ui),
+            Command::Quit => self.request_close(CloseTarget::Window, ui),
+            Command::Find => self.open_search(false),
+            Command::History(redo) => self.history(redo, ui),
+            Command::FileHistory(redo) => self.file_history(redo, ui),
+            #[cfg(windows)]
+            Command::Print => self.print(ui),
+            Command::Save | Command::SaveAs | Command::Close => {
+                if let Some(id) = self.active {
+                    match command {
+                        Command::Save => {
+                            self.save(id, None, ui);
+                        }
+                        Command::SaveAs => {
+                            self.prompt_save_as(id, ui);
+                        }
+                        Command::Close => self.request_close(CloseTarget::Tab(id), ui),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+        let mut command = None;
+        let mut menu_open = false;
+        ui.container(
+            Style::row()
+                .items_center()
+                .size(width, HEADER)
+                .px(6)
+                .gap(3)
+                .bg(palette.bar),
+        )
+        .children(|ui| {
+            if ui
+                .button("切换文件树")
+                .icon(if self.sidebar_hidden {
+                    IconName::SidebarCollapsed
+                } else {
+                    IconName::Sidebar
+                })
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .tooltip("切换文件树  Ctrl+B")
+                .clicked()
+            {
+                self.sidebar_hidden = !self.sidebar_hidden;
+            }
+            if ui
+                .button("回到主界面")
+                .icon(IconName::Home)
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .tooltip("回到主界面")
+                .clicked()
+            {
+                self.show_home();
+            }
+            let can_save = self.active_tab().is_some_and(|tab| {
+                !tab.parked && tab.ready().is_some() && !self.saving.contains(&tab.id)
+            }) && !self.files.busy;
+            if ui
+                .button("保存")
+                .icon(IconName::Save)
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .disabled(!can_save)
+                .tooltip("保存")
+                .clicked()
+            {
+                command = Some(Command::Save);
+            }
+            let mut extra_width = 0.0;
+            #[cfg(windows)]
+            if self.specialties.closing_window {
+                extra_width = 66.0;
+            }
+            menu_open |= self.tab_strip(ui, (width - 184.0 - extra_width).max(120.0), palette);
+            ui.spacer();
+            #[cfg(windows)]
+            if self.specialties.closing_window
+                && ui.button("取消退出").ghost().small().w(62.0).clicked()
+            {
+                self.specialties.closing_window = false;
+                self.specialties.waiting_for = None;
+                self.preferences.cancel_update_close();
+            }
+            let more = ui
+                .button("更多操作")
+                .icon(IconName::More)
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .tooltip("更多操作")
+                .response();
+            menu_open |= ui
+                .dropdown_menu(&more)
+                .align(cpui::Align::End)
+                .children(|ui| {
+                    for (label, item, enabled) in [
+                        ("打开文件…", Command::OpenFiles, !self.files.busy),
+                        ("打开文件夹…", Command::OpenFolder, !self.files.busy),
+                        ("另存为…", Command::SaveAs, can_save),
+                        ("查找…    Ctrl+F", Command::Find, can_save),
+                        ("关闭标签    Ctrl+W", Command::Close, self.active.is_some()),
+                    ] {
+                        if ui.menu_item(label).disabled(!enabled).clicked() {
+                            command = Some(item);
+                        }
+                    }
+                    #[cfg(windows)]
+                    if self.active_tab().is_some_and(|tab| {
+                        tab.format.kind.note().is_some() && tab.ready().is_some()
+                    }) && ui.menu_item("打印预览…    Ctrl+P").clicked()
+                    {
+                        command = Some(Command::Print);
+                    }
+                    ui.menu_separator();
+                    for (label, redo) in [("撤销    Ctrl+Z", false), ("重做    Ctrl+Y", true)] {
+                        if ui.menu_item(label).disabled(self.files.busy).clicked() {
+                            command = Some(Command::History(redo));
+                        }
+                    }
+                    for (label, redo) in [("撤销文件操作", false), ("重做文件操作", true)]
+                    {
+                        if ui
+                            .menu_item(label)
+                            .disabled(self.files.busy || !self.has_file_history(redo))
+                            .clicked()
+                        {
+                            command = Some(Command::FileHistory(redo));
+                        }
+                    }
+                    ui.menu_separator();
+                    if ui.menu_item("退出    Ctrl+Q").clicked() {
+                        command = Some(Command::Quit);
+                    }
+                })
+                .is_some();
+            if ui
+                .button("设置")
+                .icon(IconName::Settings)
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .tooltip("设置")
+                .clicked()
+            {
+                self.preferences.open(ui);
+            }
+        });
+        if let Some(command) = command {
+            self.command(command, ui);
+        }
+        menu_open
+    }
+
+    fn sidebar(
+        &self,
+        ui: &mut Ui<'_>,
+        width: f32,
+        height: f32,
+        palette: Palette,
+    ) -> (Option<TreeAction>, bool, bool) {
+        let mut action = None;
+        let mut focused = false;
+        let mut menu_open = false;
+        ui.container(
+            Style::column()
+                .size(width, height)
+                .bg(palette.sidebar)
+                .overflow_hidden(),
+        )
+        .children(|ui| {
+            ui.container(Style::row().items_center().size(width, 39).px(11).gap(2))
+                .children(|ui| {
+                    ui.text("资源管理器").font_semibold().text_size(13);
+                    ui.spacer();
+                    if self.tree.root.is_some()
+                        && ui
+                            .button("刷新")
+                            .icon(IconName::Refresh)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .tooltip("刷新文件列表")
+                            .clicked()
+                    {
+                        action = Some(TreeAction::Refresh);
+                    }
+                    if ui
+                        .button("打开工作文件夹")
+                        .icon(IconName::FolderOpen)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("打开工作文件夹")
+                        .clicked()
+                    {
+                        action = Some(TreeAction::Browse);
+                    }
+                });
+            if let Some(root) = &self.tree.root {
+                let name = root.file_name().map_or_else(
+                    || display_path(root),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let response = ui
+                    .container(
+                        Style::row()
+                            .items_center()
+                            .size(width, 34)
+                            .px(6)
+                            .bg(palette.bar),
+                    )
+                    .children(|ui| {
+                        ui.button(name)
+                            .icon(IconName::Folder)
+                            .ghost()
+                            .small()
+                            .w_fill()
+                            .tooltip(display_path(root))
+                            .response()
+                    });
+                if response.clicked() || response.secondary_clicked() {
+                    action = Some(TreeAction::Select(root.clone()));
+                }
+                focused |= response.focused();
+                menu_open |= self.tree_menu(ui, &response, root, true, &mut action);
+                let active = self.active_tab().and_then(|tab| tab.path.as_deref());
+                let selected = self.files.selected.as_deref().or(active);
+                ui.key(("directory", self.tree.generation), |ui| {
+                    ui.list(self.tree.rows.len())
+                        .row_height(TREE_ROW)
+                        .w(width)
+                        .h((height - 73.0).max(1.0))
+                        .show(|ui, index| {
+                            let row = &self.tree.rows[index];
+                            let response = tree_item(ui, row, selected == Some(&row.path), palette);
+                            focused |= response.focused();
+                            if response.clicked()
+                                || ui.key_pressed_on(&response, Key::Enter)
+                                || ui.key_pressed_on(&response, Key::Space)
+                            {
+                                action = Some(if row.is_dir {
+                                    TreeAction::Expand(row.path.clone())
+                                } else {
+                                    TreeAction::Open(row.path.clone())
+                                });
+                            } else if response.secondary_clicked()
+                                || response.focused() && selected != Some(&row.path)
+                            {
+                                action = Some(TreeAction::Select(row.path.clone()));
+                            }
+                            menu_open |=
+                                self.tree_menu(ui, &response, &row.path, false, &mut action);
+                        });
+                });
+            } else {
+                ui.container(Style::column().w_fill().px(14).py(16).gap(8))
+                    .children(|ui| {
+                        if ui
+                            .button("打开工作文件夹")
+                            .icon(IconName::FolderOpen)
+                            .outline()
+                            .clicked()
+                        {
+                            action = Some(TreeAction::Browse);
+                        }
+                    });
+            }
+        });
+        (action, focused, menu_open)
+    }
+
+    fn tree_menu(
+        &self,
+        ui: &mut Ui<'_>,
+        response: &Response,
+        path: &Path,
+        is_root: bool,
+        action: &mut Option<TreeAction>,
+    ) -> bool {
+        ui.context_menu(response)
+            .children(|ui| {
+                if !is_root {
+                    if ui
+                        .menu_item("重命名…    F2")
+                        .disabled(self.files.busy)
+                        .clicked()
+                    {
+                        *action = Some(TreeAction::Rename(path.to_path_buf()));
+                    }
+                    if ui.menu_item("移动到…").disabled(self.files.busy).clicked() {
+                        *action = Some(TreeAction::Move(path.to_path_buf()));
+                    }
+                    ui.menu_separator();
+                    for (label, cut) in [("剪切    Ctrl+X", true), ("复制    Ctrl+C", false)] {
+                        if ui.menu_item(label).disabled(self.files.busy).clicked() {
+                            *action = Some(TreeAction::Clipboard(path.to_path_buf(), cut));
+                        }
+                    }
+                }
+                if ui
+                    .menu_item("粘贴    Ctrl+V")
+                    .disabled(self.files.busy)
+                    .clicked()
+                {
+                    *action = Some(TreeAction::Paste(path.to_path_buf()));
+                }
+                ui.menu_separator();
+                for (label, redo) in [("撤销文件操作", false), ("重做文件操作", true)] {
+                    if ui
+                        .menu_item(label)
+                        .disabled(self.files.busy || !self.has_file_history(redo))
+                        .clicked()
+                    {
+                        *action = Some(TreeAction::History(redo));
+                    }
+                }
+            })
+            .is_some()
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+        let mut activated = None;
+        let mut reference = None;
+        let mut closed = None;
+        let mut new_draft = None;
+        let mut menu_open = false;
+        let count = (((width - 66.0) / 140.0).floor() as usize).max(1);
+        let active_index = self
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id) == self.active)
+            .unwrap_or(0);
+        let start = active_index.saturating_add(1).saturating_sub(count);
+        let tab_width =
+            ((width - 66.0) / self.tabs.len().clamp(1, count) as f32).clamp(102.0, 205.0);
+        ui.container(
+            Style::row()
+                .items_center()
+                .size(width, HEADER)
+                .pl(7)
+                .pr(4)
+                .gap(2)
+                .bg(palette.bar),
+        )
+        .children(|ui| {
+            for tab in self.tabs.iter().skip(start).take(count) {
+                let active = Some(tab.id) == self.active;
+                ui.key(("tab", tab.id), |ui| {
+                    let style = Style::row()
+                        .items_center()
+                        .size(tab_width, 31)
+                        .px(6)
+                        .gap(5)
+                        .rounded(5)
+                        .bg(if active { palette.paper } else { palette.bar });
+                    let (_, tap) = ui
+                        .container(style)
+                        .hover(|s| s.bg(if active { palette.paper } else { palette.hover }))
+                        .children_with_response(|ui| {
+                            let ink = if active {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            };
+                            ui.icon(tab.format.kind.icon()).size(15).text_color(ink);
+                            ui.text(&tab.title)
+                                .text_size(13)
+                                .truncate()
+                                .w(tab_width - 62.0)
+                                .tooltip(
+                                    tab.path
+                                        .as_deref()
+                                        .map_or_else(|| tab.title.clone(), display_path),
+                                );
+                            if tab.dirty() {
+                                ui.text("●").text_size(9).text_color(palette.accent);
+                            }
+                            let close = ui
+                                .button("关闭标签")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .w(21)
+                                .tooltip("关闭标签")
+                                .response();
+                            if close.clicked() {
+                                closed = Some(tab.id);
+                            }
+                        });
+                    if tap.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if tap.clicked() {
+                        activated = Some(tab.id);
+                    }
+                    menu_open |= ui
+                        .context_menu(&tap)
+                        .children(|ui| {
+                            if ui
+                                .menu_item("在右侧打开")
+                                .disabled(!crate::reference::ReferencePane::supports(tab))
+                                .clicked()
+                            {
+                                reference = Some(tab.id);
+                            }
+                        })
+                        .is_some();
+                });
+            }
+            if self.tabs.len() > count {
+                let anchor = ui
+                    .button("所有标签")
+                    .icon(IconName::ChevronDown)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("所有标签")
+                    .response();
+                menu_open |= ui
+                    .dropdown_menu(&anchor)
+                    .children(|ui| {
+                        for tab in &self.tabs {
+                            if ui.menu_item(&tab.title).clicked() {
+                                activated = Some(tab.id);
+                            }
+                        }
+                    })
+                    .is_some();
+            }
+            let trigger = ui
+                .button("新建文档")
+                .icon(IconName::Plus)
+                .icon_only()
+                .ghost()
+                .small()
+                .tooltip("新建文档")
+                .response();
+            menu_open |= ui
+                .dropdown_menu(&trigger)
+                .children(|ui| {
+                    for (label, kind) in [
+                        ("Markdown    Ctrl+N", FileKind::Markdown),
+                        ("NoteBoard    Ctrl+Shift+N", FileKind::NoteBoard),
+                        ("纯文本", FileKind::Source),
+                    ] {
+                        if ui.menu_item(label).clicked() {
+                            new_draft = Some(kind);
+                        }
+                    }
+                })
+                .is_some();
+        });
+        if let Some(id) = activated {
+            self.activate(id, ui);
+        }
+        if let Some(id) = reference {
+            self.open_reference(id, ui);
+        }
+        if let Some(id) = closed {
+            self.request_close(CloseTarget::Tab(id), ui);
+        }
+        if let Some(kind) = new_draft {
+            self.new_tab(kind, ui);
+        }
+        menu_open
+    }
+
+    fn workspace_editor(
+        &mut self,
+        ui: &mut Ui<'_>,
+        width: f32,
+        height: f32,
+        palette: Palette,
+        menu_open: &mut bool,
+    ) -> Option<EmbeddedPane> {
+        let Some(id) = self.reference.active() else {
+            return self.editor_area(ui, width, height, palette, menu_open);
+        };
+        if let Some(loaded) = self.tab_mut(id).and_then(crate::tab::Tab::ready_mut) {
+            let _ = loaded.sync_note();
+        }
+        let divider = 5.0;
+        let available = (width - divider).max(2.0);
+        let minimum = (available / 3.0).min(205.0);
+        let maximum = available - minimum;
+        let mut split = (available - self.reference.width()).clamp(minimum, maximum);
+        let initial = split;
+        let mut embed = None;
+        let mut closed = false;
+        ui.container(Style::column().size(width, height).overflow_hidden())
+            .children(|ui| {
+                ui.resizable(&mut split)
+                    .min(minimum)
+                    .max(maximum)
+                    .first(|ui| {
+                        embed = self.editor_area(ui, initial, height, palette, menu_open);
+                    })
+                    .second(|ui| {
+                        closed = self.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {
+                            self.reference
+                                .ui(ui, tab, available - initial, height, palette)
+                        });
+                    });
+            });
+        if split != initial {
+            self.reference.set_width(available - split);
+            ui.request_repaint();
+        }
+        if let Some(id) = self.reference.take_retry() {
+            self.load_tab(id, None, ui);
+        }
+        if closed {
+            self.reference.close();
+            ui.request_repaint();
+        }
+        embed
+    }
+
+    fn footer(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+        let mut zoom = None;
+        let mut open_line = false;
+        let mut toggle_view = false;
+        let mut reveal_tree = None;
+        let mut reveal_system = None;
+        let mut source_action = None;
+        let mut menu_open = false;
+        ui.container(
+            Style::row()
+                .items_center()
+                .size(width, FOOTER)
+                .min_h(FOOTER)
+                .px(7)
+                .gap(5)
+                .bg(palette.bar),
+        )
+        .children(|ui| {
+            let path = match self.active_tab() {
+                Some(tab) => tab.path.as_deref(),
+                None => self.tree.root.as_deref(),
+            };
+            let trail = self
+                .active_tab()
+                .map(|tab| {
+                    if let Some(path) = &tab.path {
+                        if let Some(root) = self.tree.root.as_deref()
+                            && let Ok(part) = path.strip_prefix(root)
+                        {
+                            let mut parts = Vec::new();
+                            if let Some(name) = root.file_name() {
+                                parts.push(name.to_string_lossy().into_owned());
+                            }
+                            parts.extend(part.components().map(|component| {
+                                component.as_os_str().to_string_lossy().into_owned()
+                            }));
+                            return parts.join("  ›  ");
+                        }
+                        return display_path(path);
+                    }
+                    tab.title.clone()
+                })
+                .unwrap_or_else(|| {
+                    self.tree
+                        .root
+                        .as_deref()
+                        .map(display_path)
+                        .unwrap_or_else(|| "NoteBoard".to_owned())
+                });
+            let path_width = (width * 0.24).clamp(122.0, 340.0);
+            if let Some(path) = path {
+                let units: usize = trail
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum();
+                let short = if units as f32 * 7.0 > path_width - 22.0 {
+                    path.file_name()
+                        .map_or_else(|| trail.clone(), |name| name.to_string_lossy().into_owned())
+                } else {
+                    trail
+                };
+                let anchor = ui
+                    .container(Style::row().items_center().w(path_width).overflow_hidden())
+                    .children(|ui| {
+                        ui.button(&short)
+                            .small()
+                            .ghost()
+                            .tooltip(display_path(path))
+                            .response()
+                    });
+                menu_open |= ui
+                    .dropdown_menu(&anchor)
+                    .side(cpui::Side::Top)
+                    .children(|ui| {
+                        if self
+                            .tree
+                            .root
+                            .as_deref()
+                            .is_some_and(|root| path.starts_with(root))
+                            && ui.menu_item("在文件树中定位").clicked()
+                        {
+                            reveal_tree = Some(path.to_path_buf());
+                        }
+                        if ui.menu_item("在文件管理器中定位").clicked() {
+                            reveal_system = Some(path.to_path_buf());
+                        }
+                        if ui.menu_item("复制完整路径").clicked() {
+                            ui.copy_text(display_path(path));
+                        }
+                    })
+                    .is_some();
+            } else {
+                ui.text(&trail)
+                    .muted()
+                    .text_size(12)
+                    .truncate()
+                    .w(path_width);
+            }
+            if let Some((status, error)) = &self.status {
+                let color = if *error {
+                    ui.theme().danger
+                } else {
+                    palette.muted
+                };
+                ui.text(status)
+                    .text_size(12)
+                    .w((width - path_width - 480.0).clamp(60.0, 255.0))
+                    .truncate()
+                    .text_color(color)
+                    .tooltip(status);
+            }
+            ui.spacer();
+            if let Some(tab) = self.active_tab().filter(|tab| !tab.parked) {
+                if let Some(preview) = &tab.preview {
+                    let svg_source = preview.svg_source_mode();
+                    if let Some(source) = svg_source {
+                        toggle_view = ui
+                            .button(if source {
+                                "SVG · 源码"
+                            } else {
+                                "SVG · 预览"
+                            })
+                            .icon(if source {
+                                IconName::Code
+                            } else {
+                                IconName::Eye
+                            })
+                            .small()
+                            .ghost()
+                            .tooltip("切换视图  Ctrl+/")
+                            .clicked();
+                    }
+                    if svg_source == Some(true) {
+                        return;
+                    }
+                    if ui
+                        .button("缩小")
+                        .icon(IconName::Minus)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("缩小")
+                        .clicked()
+                    {
+                        zoom = Some(0.8);
+                    }
+                    ui.text(preview.status_text()).text_size(12).muted();
+                    if ui
+                        .button("放大")
+                        .icon(IconName::Plus)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("放大")
+                        .clicked()
+                    {
+                        zoom = Some(1.25);
+                    }
+                    if ui
+                        .button("重置缩放")
+                        .icon(IconName::RotateCcw)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("重置缩放")
+                        .clicked()
+                    {
+                        zoom = Some(0.0);
+                    }
+                } else if let Some(loaded) = tab.ready() {
+                    let view_label = match (tab.format.kind, tab.view) {
+                        (FileKind::Markdown, View::Note) => Some("Markdown · 正文"),
+                        (FileKind::Markdown, _) => Some("Markdown · 源码"),
+                        (FileKind::NoteBoard, View::Note) => Some("NoteBoard · 正文"),
+                        (FileKind::NoteBoard, _) => Some("NoteBoard · 源码"),
+                        (FileKind::Html, View::Html) => Some("HTML · 预览"),
+                        (FileKind::Html, _) if cfg!(windows) => Some("HTML · 源码"),
+                        (FileKind::Delimited, View::Delimited) => Some("表格"),
+                        (FileKind::Delimited, _) => Some("表格 · 源码"),
+                        _ => None,
+                    };
+                    if let Some(label) = view_label {
+                        toggle_view = ui
+                            .button(label)
+                            .icon(if tab.view == View::Source {
+                                IconName::Code
+                            } else {
+                                IconName::Eye
+                            })
+                            .small()
+                            .ghost()
+                            .disabled(self.saving.contains(&tab.id) || self.files.busy)
+                            .tooltip("切换视图  Ctrl+/")
+                            .clicked();
+                    }
+                    let status = if self.saving.contains(&tab.id) {
+                        "保存中…"
+                    } else if tab.dirty() {
+                        "尚未保存"
+                    } else {
+                        ""
+                    };
+                    if !status.is_empty() {
+                        ui.text(status).text_size(12).text_color(palette.accent);
+                    }
+                    if tab.view == View::Source {
+                        let (row, column) = loaded.source.position();
+                        open_line = ui
+                            .button(format!("{row} 行，{column} 列"))
+                            .small()
+                            .ghost()
+                            .tooltip("转到行  Ctrl+Alt+G")
+                            .clicked();
+                        let busy = self.files.busy
+                            || self.saving.contains(&tab.id)
+                            || self.save_dialog.is_some();
+                        let (open, action) = source_status::status(ui, tab, busy);
+                        menu_open |= open;
+                        source_action = action.map(|action| (tab.id, action));
+                    } else {
+                        ui.text(
+                            loaded
+                                .file
+                                .as_ref()
+                                .map_or("UTF-8", |file| file.encoding_label()),
+                        )
+                        .text_size(12)
+                        .muted();
+                    }
+                }
+            }
+        });
+        if toggle_view {
+            self.toggle_view();
+            ui.request_repaint();
+        }
+        if let Some(path) = reveal_tree {
+            self.tree.reveal(&path);
+            self.files.selected = Some(path);
+            self.sidebar_hidden = false;
+            self.refresh_tree(ui);
+        }
+        if let Some(path) = reveal_system
+            && let Err(error) = crate::platform::reveal_external(&path)
+        {
+            self.report(error, true);
+        }
+        if open_line {
+            self.open_line_input();
+        }
+        if let Some((id, action)) = source_action {
+            self.source_status_action(id, action, ui);
+        }
+        if let Some(factor) = zoom
+            && let Some(id) = self.active
+            && let Some(preview) = self.tab_mut(id).and_then(|tab| tab.preview.as_mut())
+        {
+            if factor == 0.0 {
+                preview.reset_zoom();
+            } else {
+                preview.zoom_by(factor);
+            }
+            ui.request_repaint();
+        }
+        menu_open
+    }
+
+    fn autosave(&mut self, ui: &mut Ui<'_>) {
+        if self.files.busy || self.quitting || self.save_dialog.is_some() {
+            return;
+        }
+        let settings = &self.preferences.values().file;
+        if settings.force_manual_save {
+            return;
+        }
+        let candidates: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                if tab.path.is_none() || tab.parked || !tab.dirty() || self.saving.contains(&tab.id)
+                {
+                    return None;
+                }
+                let enabled = if tab.format.kind == FileKind::Markdown {
+                    settings.auto_save_markdown
+                } else {
+                    settings.auto_save_other
+                };
+                let loaded = tab.ready()?;
+                (enabled && loaded.block.is_none() && !loaded.source.is_composing())
+                    .then_some((tab.id, loaded.source.revision()))
+            })
+            .collect();
+        if let Some(id) = self.preferences.autosave_due(ui, &candidates) {
+            self.save(id, None, ui);
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui<'_>, width: f32, height: f32, palette: Palette) {
+        let mut command = None;
+        let mut sample = false;
+        ui.container(Style::column().size(width, height).center().bg(palette.bg))
+            .children(|ui| {
+                let width = (width - 54.0).clamp(260.0, 446.0);
+                ui.container(
+                    Style::column()
+                        .w(width)
+                        .p(27)
+                        .gap(16)
+                        .rounded(10)
+                        .border(1, palette.border)
+                        .bg(palette.paper),
+                )
+                .children(|ui| {
+                    ui.icon(IconName::FileText)
+                        .size(29)
+                        .text_color(palette.accent);
+                    ui.heading("打开或新建笔记").text_size(23).font_semibold();
+                    ui.text("可以将文件拖到此处。").text_size(13).muted();
+                    ui.container(Style::row().items_center().w_fill().gap(8))
+                        .children(|ui| {
+                            if ui
+                                .button("打开文件")
+                                .icon(IconName::FolderOpen)
+                                .primary()
+                                .clicked()
+                            {
+                                command = Some(Command::OpenFiles);
+                            }
+                            if ui
+                                .button("新建笔记")
+                                .icon(IconName::Plus)
+                                .outline()
+                                .clicked()
+                            {
+                                command = Some(Command::New(FileKind::NoteBoard));
+                            }
+                        });
+                    sample = ui
+                        .button("浏览功能示例")
+                        .icon(IconName::FileText)
+                        .ghost()
+                        .clicked();
+                });
+            });
+        if let Some(command) = command {
+            self.command(command, ui);
+        }
+        if sample {
+            self.open_showcase(ui);
+        }
+    }
+
+    fn close_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
+        let Some(target) = self.pending_close else {
+            return false;
+        };
+        if !ui.is_dialog_open(CLOSE_DIALOG) {
+            ui.open_dialog(CLOSE_DIALOG);
+        }
+        let title = match target {
+            CloseTarget::Window => "保存未保存的文档？",
+            CloseTarget::Tab(_) => "保存此文档的修改？",
+        };
+        let mut action = None;
+        ui.dialog(CLOSE_DIALOG).title(title).children(|ui| {
+            if let Some(id) = self.first_dirty(target)
+                && let Some(tab) = self.tab(id)
+            {
+                ui.text(&tab.title).muted();
+            }
+            ui.container(Style::row().items_center().w_fill().gap(7))
+                .children(|ui| {
+                    if ui.button("取消").ghost().clicked() {
+                        action = Some(0);
+                    }
+                    ui.spacer();
+                    if ui.button("放弃修改").outline().clicked() {
+                        action = Some(1);
+                    }
+                    if ui.button("保存并关闭").primary().clicked() {
+                        action = Some(2);
+                    }
+                });
+        });
+        if let Some(action) = action {
+            self.pending_close = None;
+            ui.close_dialog(CLOSE_DIALOG);
+            match action {
+                1 => self.close(target, ui),
+                2 => self.save_and_close(target, ui),
+                _ => {
+                    self.preferences.cancel_update_close();
+                    self.focus_editor = true;
+                }
+            }
+        } else if !ui.is_dialog_open(CLOSE_DIALOG) {
+            self.pending_close = None;
+            self.preferences.cancel_update_close();
+            self.focus_editor = true;
+        }
+        true
+    }
+
+    fn line_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
+        let Some(value) = &mut self.line_input else {
+            return false;
+        };
+        if !ui.is_dialog_open(LINE_DIALOG) {
+            ui.open_dialog(LINE_DIALOG);
+        }
+        let mut selected = None;
+        ui.dialog(LINE_DIALOG).title("转到行").children(|ui| {
+            let input = ui.text_input(value).placeholder("行号").w_fill().response();
+            if std::mem::take(&mut self.focus_line_input) {
+                ui.focus(&input);
+            }
+            let line = value.trim().parse::<usize>().ok().filter(|line| *line > 0);
+            if ui
+                .button("转到")
+                .primary()
+                .disabled(line.is_none())
+                .clicked()
+                || input.submitted()
+            {
+                selected = line;
+            }
+        });
+        if let Some(line) = selected {
+            ui.close_dialog(LINE_DIALOG);
+            self.line_input = None;
+            self.go_to_line(line);
+        } else if !ui.is_dialog_open(LINE_DIALOG) {
+            self.line_input = None;
+            self.focus_editor = true;
+        }
+        true
+    }
+
+    fn rename_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
+        let Some(RenameInput {
+            from,
+            name,
+            focus,
+            error,
+        }) = &mut self.files.rename
+        else {
+            return false;
+        };
+        if !ui.is_dialog_open(RENAME_DIALOG) {
+            ui.open_dialog(RENAME_DIALOG);
+        }
+        let mut submit = false;
+        let mut cancel = false;
+        ui.dialog(RENAME_DIALOG).title("重命名").children(|ui| {
+            let input = ui
+                .text_input(name)
+                .w_fill()
+                .placeholder("文件名")
+                .response();
+            if std::mem::take(focus) {
+                ui.focus(&input);
+            }
+            if let Some(error) = error {
+                let danger = ui.theme().danger;
+                ui.text(error).text_color(danger);
+            }
+            ui.container(Style::row().items_center().w_fill().gap(8))
+                .children(|ui| {
+                    cancel = ui.button("取消").ghost().clicked();
+                    ui.spacer();
+                    submit = ui
+                        .button("重命名")
+                        .primary()
+                        .disabled(name.is_empty())
+                        .clicked()
+                        || input.submitted() && !name.is_empty();
+                });
+        });
+        if submit {
+            let from = from.clone();
+            let name = name.clone();
+            match self.rename_file(from, &name, ui) {
+                Ok(()) => {
+                    ui.close_dialog(RENAME_DIALOG);
+                    self.files.rename = None;
+                }
+                Err(error) => {
+                    if let Some(input) = &mut self.files.rename {
+                        input.error = Some(error);
+                    }
+                }
+            }
+        } else if cancel || !ui.is_dialog_open(RENAME_DIALOG) {
+            ui.close_dialog(RENAME_DIALOG);
+            self.files.rename = None;
+        }
+        true
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        let command = |key| ui.shortcut_pressed(Shortcut::command(key));
+        let shift = |key| ui.shortcut_pressed(Shortcut::command(key).shift());
+        #[cfg(windows)]
+        if command('p') {
+            self.print(ui);
+            return;
+        }
+        let action = if shift('o') {
+            Some(Command::OpenFolder)
+        } else if self
+            .preferences
+            .shortcut(ui, "file.open", Shortcut::command('o'))
+        {
+            Some(Command::OpenFiles)
+        } else if shift('n') {
+            Some(Command::New(FileKind::NoteBoard))
+        } else if command('n') {
+            Some(Command::New(FileKind::Markdown))
+        } else if shift('s') {
+            Some(Command::SaveAs)
+        } else if self
+            .preferences
+            .shortcut(ui, "file.save", Shortcut::command('s'))
+        {
+            Some(Command::Save)
+        } else if command('w') {
+            Some(Command::Close)
+        } else if command('q') {
+            Some(Command::Quit)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            self.command(action, ui);
+        } else if command('/') {
+            self.toggle_view();
+            ui.request_repaint();
+        } else if command('b') {
+            self.sidebar_hidden = !self.sidebar_hidden;
+        } else if command('f') || command('h') {
+            self.open_search(command('h'));
+        } else if ui.shortcut_pressed(Shortcut::command('g').alt()) {
+            self.open_line_input();
+            ui.request_repaint();
+        } else if ui.key_pressed(Key::F2) {
+            let selected = if self.files.focused {
+                self.files.selected.clone()
+            } else {
+                self.active_tab().and_then(|tab| tab.path.clone())
+            };
+            if let Some(path) = selected {
+                self.start_rename(path);
+            }
+        } else if self.files.focused
+            && let Some(path) = self.files.selected.clone()
+            && (command('x') || command('c') || command('v'))
+        {
+            if command('v') {
+                self.paste_files(Some(&path), ui);
+            } else {
+                self.file_clipboard(path, command('x'));
+            }
+        } else if (!self.search.open || !self.search.focused) && (shift('z') || command('y')) {
+            self.history(true, ui);
+            ui.request_repaint();
+        } else if (!self.search.open || !self.search.focused) && command('z') {
+            self.history(false, ui);
+            ui.request_repaint();
+        } else if ui.shortcut_pressed(Shortcut::command(Key::PageDown)) {
+            self.activate_next(false, ui);
+        } else if ui.shortcut_pressed(Shortcut::command(Key::PageUp)) {
+            self.activate_next(true, ui);
+        } else if self.search.open && ui.key_pressed(Key::Escape) {
+            self.search.open = false;
+            self.focus_editor = true;
+        }
+    }
+
+    #[cfg(windows)]
+    fn present_html(&mut self, ui: &mut Ui<'_>, rect: Option<Rect>, visible: bool) {
+        let Some(rect) = rect else {
+            self.html.shutdown();
+            return;
+        };
+        let Some(tab) = self.active_tab().filter(|tab| tab.view == View::Html) else {
+            self.html.shutdown();
+            return;
+        };
+        let Some(loaded) = tab.ready() else { return };
+        let revision = loaded.source.revision();
+        let project_root = self.tree.root.as_ref().filter(|root| {
+            tab.path
+                .as_deref()
+                .is_some_and(|path| path.starts_with(root))
+        });
+        let content = self
+            .html
+            .needs_content(
+                tab.id,
+                revision,
+                tab.path.as_deref(),
+                project_root.map(PathBuf::as_path),
+            )
+            .then(|| crate::platform::HtmlContent {
+                tab: tab.id,
+                revision,
+                path: tab.path.clone(),
+                project_root: project_root.cloned(),
+                source: loaded.source.text(),
+            });
+        let result = self.html.show(
+            rect,
+            visible && self.save_dialog.is_none(),
+            ui.waker(),
+            content,
+        );
+        if let Err(error) = result.or_else(|error| Err(self.html.take_error().unwrap_or(error))) {
+            self.report(format!("无法显示 HTML：{error}"), true);
+            self.set_view(View::Source);
+            self.html.shutdown();
+            ui.request_repaint();
+        } else if let Some(error) = self.html.take_error() {
+            self.report(format!("无法显示 HTML：{error}"), true);
+            self.set_view(View::Source);
+            self.html.shutdown();
+            ui.request_repaint();
+        }
+    }
+
+    #[cfg(windows)]
+    fn present_specialty(&mut self, ui: &mut Ui<'_>, pane: Option<EmbeddedPane>, visible: bool) {
+        let id = pane.as_ref().map(|pane| pane.id);
+        self.specialties.present(id, visible && !self.quitting);
+        if let Some(pane) = pane {
+            let path = self.tab(pane.id).and_then(|tab| tab.path.clone());
+            if let Err(error) =
+                self.specialties
+                    .show(pane.id, path.as_deref(), pane.rect, visible, ui.waker())
+            {
+                self.specialties.errors.insert(pane.id, error);
+                ui.request_repaint();
+            }
+        }
+    }
+}
+
+fn tree_item(ui: &mut Ui<'_>, row: &TreeRow, selected: bool, palette: Palette) -> Response {
+    ui.key(&row.path, |ui| {
+        let response = ui
+            .canvas(Sizing::FILL, TREE_ROW)
+            .keys(&[Key::Enter, Key::Space])
+            .aria_role(cpui::accesskit::Role::TreeItem)
+            .aria_label(&row.name)
+            .paint(|painter| {
+                let (width, height) = painter.size();
+                let response = painter.response();
+                if selected || response.hovered() {
+                    let color = if selected {
+                        palette.selected
+                    } else {
+                        palette.hover
+                    };
+                    painter.rounded(
+                        Rect::new(4.0, 0.0, (width - 8.0).max(0.0), height),
+                        4.0,
+                        color,
+                    );
+                }
+                let x = 10.0 + f32::from(row.depth.min(14)) * 12.0;
+                if row.is_dir {
+                    let icon = if row.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    painter.icon(icon, Rect::new(x, 8.0, 12.0, 12.0), palette.muted);
+                }
+                let kind = FileFormat::for_path(&row.path).kind;
+                let icon = if row.is_dir && row.expanded {
+                    IconName::FolderOpen
+                } else if row.is_dir {
+                    IconName::Folder
+                } else {
+                    kind.icon()
+                };
+                painter.icon(
+                    icon,
+                    Rect::new(x + 15.0, 6.0, 16.0, 16.0),
+                    if row.is_dir || selected {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                );
+                let font = Font::ui(13.0);
+                let limit = (width - x - 44.0).max(0.0);
+                let mut name = row.name.as_str();
+                if painter.measure(font, name) > limit {
+                    while let Some((boundary, _)) = name.char_indices().next_back() {
+                        name = &name[..boundary];
+                        if painter.measure(font, name) + 12.0 <= limit {
+                            break;
+                        }
+                    }
+                    painter.text(font, (x + 37.0, 6.0), format!("{name}…"), palette.ink);
+                } else {
+                    painter.text(font, (x + 37.0, 6.0), name, palette.ink);
+                }
+            });
+        if response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+            ui.tooltip(&response, &row.name);
+        }
+        response
+    })
+}

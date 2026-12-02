@@ -1,0 +1,151 @@
+use crate::{
+    platform::{preview_bounds, window_handle},
+    tab::TabId,
+};
+use cpui::{Rect, Waker};
+use noteboard_web_surface::{PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+pub(crate) struct SpecialtyViews {
+    surfaces: HashMap<TabId, Child>,
+    pub errors: HashMap<TabId, String>,
+    pub prints: HashMap<TabId, PrintRequest>,
+    pub images: HashMap<TabId, PathBuf>,
+    pub closing_window: bool,
+    pub waiting_for: Option<TabId>,
+}
+
+pub(crate) struct PrintRequest {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub kind: PrintKind,
+    pub source: String,
+}
+
+struct Child {
+    surface: SpecialtySurface,
+    bounds: (i32, i32, i32, i32),
+    visible: bool,
+}
+
+impl SpecialtyViews {
+    pub fn present(&mut self, active: Option<TabId>, visible: bool) {
+        for (&id, entry) in &mut self.surfaces {
+            let display = visible && Some(id) == active;
+            if entry.visible != display {
+                match entry.surface.set_visible(display) {
+                    Ok(()) => entry.visible = display,
+                    Err(error) => {
+                        self.errors.insert(id, error);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        id: TabId,
+        file_path: Option<&Path>,
+        rect: Rect,
+        visible: bool,
+        waker: Waker,
+    ) -> Result<(), String> {
+        if self.errors.contains_key(&id) && !self.surfaces.contains_key(&id) {
+            return Ok(());
+        }
+        let Some(hwnd) = window_handle().filter(|_| rect.w > 1.0 && rect.h > 1.0) else {
+            waker.wake();
+            return Ok(());
+        };
+        let bounds = preview_bounds(hwnd, rect);
+        let key = rect_key(&bounds);
+        if let Some(entry) = self.surfaces.get_mut(&id) {
+            if entry.bounds != key {
+                entry.surface.set_bounds(bounds)?;
+                entry.bounds = key;
+            }
+            return Ok(());
+        }
+        // A covered pane cannot initialize an embedded child window.
+        if !visible {
+            return Ok(());
+        }
+        let companion = std::env::var_os("NOTEBOARD_CPUI_COMPANION").map(PathBuf::from);
+        let wake = move || waker.wake();
+        let surface = if let Some(print) = self.prints.get(&id) {
+            let snapshot = PrintSnapshot {
+                title: &print.title,
+                path: print.path.as_deref(),
+                kind: print.kind,
+                source: &print.source,
+            };
+            SpecialtySurface::open_print(hwnd, bounds, companion.as_deref(), snapshot, wake)?
+        } else if let Some(path) = self.images.get(&id).map(PathBuf::as_path).or(file_path) {
+            SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
+        } else {
+            return Err("无法定位独立编辑器的文件。".into());
+        };
+        surface.set_visible(true)?;
+        self.surfaces.insert(
+            id,
+            Child {
+                surface,
+                bounds: key,
+                visible: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Vec<TabId> {
+        let mut ended = Vec::new();
+        self.surfaces.retain(|&id, entry| {
+            if entry.surface.take_close_cancelled() && self.waiting_for == Some(id) {
+                self.waiting_for = None;
+                self.closing_window = false;
+            }
+            if let Some(error) = entry.surface.take_error() {
+                self.errors.insert(id, error);
+            }
+            if entry.surface.has_exited() {
+                ended.push(id);
+                return false;
+            }
+            true
+        });
+        ended
+    }
+
+    pub fn any(&self) -> bool {
+        !self.surfaces.is_empty()
+    }
+
+    pub fn first(&self, active: Option<TabId>) -> Option<TabId> {
+        active
+            .filter(|id| self.surfaces.contains_key(id))
+            .or_else(|| self.surfaces.keys().copied().min())
+    }
+
+    pub fn request_close(&mut self, id: TabId) -> Result<bool, String> {
+        let Some(entry) = self.surfaces.get_mut(&id) else {
+            return Ok(false);
+        };
+        entry.surface.request_close()?;
+        Ok(true)
+    }
+
+    pub fn forget(&mut self, id: TabId) {
+        self.errors.remove(&id);
+        self.prints.remove(&id);
+        self.images.remove(&id);
+    }
+}
+
+fn rect_key(bounds: &PreviewBounds) -> (i32, i32, i32, i32) {
+    (bounds.x, bounds.y, bounds.width, bounds.height)
+}

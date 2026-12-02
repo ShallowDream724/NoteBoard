@@ -1,0 +1,29 @@
+fn main() {
+    #[cfg(windows)]
+    windows_resources();
+}
+
+#[cfg(windows)]
+fn windows_resources() {
+    use tauri_winres::{VersionInfo, WindowsResource};
+    const MANIFEST: &str = "../../../package.json";
+    const ICON: &str = "../../../src-tauri/icons/icon.ico";
+    println!("cargo:rerun-if-changed={MANIFEST}");
+    println!("cargo:rerun-if-changed={ICON}");
+    let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../package.json")).unwrap();
+    let version = manifest["version"].as_str().expect("NoteBoard package version");
+    let core = version.split(['-', '+']).next().unwrap();
+    let numbers = core.split('.').map(|v| v.parse::<u16>().expect("numeric application version")).collect::<Vec<_>>();
+    assert_eq!(numbers.len(), 3, "expected major.minor.patch");
+    let quad = ((numbers[0] as u64) << 48) | ((numbers[1] as u64) << 32) | ((numbers[2] as u64) << 16);
+    WindowsResource::new()
+        .set_icon(ICON)
+        .set("ProductName", "NoteBoard")
+        .set("FileDescription", "NoteBoard")
+        .set("OriginalFilename", "noteboard.exe")
+        .set("ProductVersion", version)
+        .set("FileVersion", version)
+        .set_version_info(VersionInfo::PRODUCTVERSION, quad)
+        .set_version_info(VersionInfo::FILEVERSION, quad)
+        .compile().expect("compile NoteBoard Windows application resources");
+}

@@ -1,0 +1,698 @@
+use super::{EmbeddedKind, EmbeddedPane};
+use crate::{
+    Palette,
+    app::Desktop,
+    file_preview::handoff_ui,
+    format::FileKind,
+    session::View,
+    tab::{Tab, TabContent, TabId},
+};
+use cpui::{IconName, Rect, Style, Ui};
+use noteboard_workspace::Encoding;
+
+const TOOLS: f32 = 40.0;
+
+impl Desktop {
+    pub(super) fn editor_area(
+        &mut self,
+        ui: &mut Ui<'_>,
+        width: f32,
+        height: f32,
+        palette: Palette,
+        menu_open: &mut bool,
+    ) -> Option<EmbeddedPane> {
+        ui.container(
+            Style::column()
+                .size(width, height)
+                .bg(palette.paper)
+                .overflow_hidden(),
+        )
+        .children(|ui| {
+            let Some(id) = self.active else {
+                self.welcome(ui, width, height, palette);
+                return None;
+            };
+            let kind = self.tab(id).map(|tab| tab.format.kind);
+            if self.tab(id).is_some_and(|tab| tab.parked) {
+                self.search.focused = false;
+                let can_redo = self.tab(id).and_then(|tab| tab.path.as_deref())
+                    .is_some_and(|path| self.can_restore_import(path));
+                ui.container(
+                    Style::column()
+                        .size(width, height)
+                        .center()
+                        .gap(8),
+                )
+                .children(|ui| {
+                    ui.heading("已撤销粘贴");
+                    if can_redo {
+                        ui.text("重做粘贴可恢复此文件。").muted();
+                    }
+                });
+                return None;
+            }
+            let ready = self.tab(id).is_some_and(|tab| tab.ready().is_some());
+            let saving = self.files.busy || self.saving.contains(&id);
+            let tool_height = if ready && self.tab(id).is_some_and(|tab| tab.view == View::Note) {
+                TOOLS
+            } else {
+                0.0
+            };
+            if tool_height > 0.0 {
+                self.editor_toolbar(ui, id, width, palette, saving);
+            }
+
+            let search_height = if self.search.open
+                && ready
+                && self.tab(id).is_some_and(|tab| tab.view == View::Source)
+            {
+                let search_height = if self.search.replace { 77.0 } else { 41.0 };
+                self.search_bar(ui, width, search_height, palette, saving);
+                search_height
+            } else {
+                0.0
+            };
+            let height = (height - tool_height - search_height).max(1.0);
+            let focus = std::mem::take(&mut self.focus_editor);
+            let mut embedded = None;
+            let mut issue = None;
+            let mut encoding = None;
+            let mut retry = false;
+            let mut external = None;
+            #[cfg(windows)]
+            let mut edit_image = false;
+            #[cfg(windows)]
+            if kind == Some(FileKind::Specialty) {
+                if let Some(error) = self.specialties.errors.get(&id) {
+                    let retry = ui
+                        .container(Style::column().size(width, height).center().gap(10))
+                        .children(|ui| {
+                            ui.heading("无法打开编辑器");
+                            ui.text(error).muted().w((width - 60.0).min(500.0));
+                            ui.button("重试").outline().clicked()
+                        });
+                    if retry {
+                        self.specialties.errors.remove(&id);
+                    }
+                    return None;
+                }
+                let canvas = ui
+                    .canvas(width, height)
+                    .aria_label("独立编辑器")
+                    .paint(|painter| {
+                        painter.rect(Rect::new(0.0, 0.0, width, height), palette.paper)
+                    });
+                return Some(EmbeddedPane {
+                    id,
+                    kind: EmbeddedKind::Specialty,
+                    rect: canvas.rect(),
+                });
+            }
+            ui.key(("document", id), |ui| {
+                let Some(tab) = self.tab_mut(id) else { return };
+                if let Some(preview) = &mut tab.preview {
+                    #[cfg(windows)]
+                    let preview_tools = if preview.can_edit_image() {
+                        edit_image = ui.row().w_fill().h(36.0).px(12).items_center().children(|ui| {
+                            ui.button("编辑图片").outline().small().disabled(saving).clicked()
+                        });
+                        36.0
+                    } else {
+                        0.0
+                    };
+                    #[cfg(not(windows))]
+                    let preview_tools = 0.0;
+                    preview.ui_in(ui, width, (height - preview_tools).max(1.0));
+                    #[cfg(windows)]
+                    if preview_tools == 0.0 && preview.can_edit_image() {
+                        ui.request_repaint();
+                    }
+                    return;
+                }
+                if kind == Some(FileKind::External) {
+                    if let Some(path) = &tab.path
+                        && let Some(action) = handoff_ui(ui, path, &tab.title, width, height)
+                    {
+                        external = Some((action, path.clone()));
+                    }
+                    return;
+                }
+                let view = tab.view;
+                let path = tab.path.clone();
+                let title = tab.title.clone();
+                let delimited = tab.delimited.as_mut();
+                match &mut tab.content {
+                    TabContent::Dormant | TabContent::Loading => {
+                        ui.container(Style::row().size(width, height).center().gap(10))
+                            .children(|ui| {
+                                ui.spinner().size(17);
+                                ui.text("正在打开文件…").muted();
+                            });
+                    }
+                    TabContent::Failed(error) => {
+                        ui.container(Style::column().size(width, height).center().gap(11))
+                            .children(|ui| {
+                                ui.heading(format!("无法打开 {title}"));
+                                ui.text(error).muted().w((width - 60.0).min(510.0));
+                                let anchor = ui.button("选择编码").outline().response();
+                                *menu_open |= ui
+                                    .dropdown_menu(&anchor)
+                                    .children(|ui| {
+                                        for item in [
+                                            Encoding::Utf8,
+                                            Encoding::Utf8Bom,
+                                            Encoding::Utf16Le,
+                                            Encoding::Utf16Be,
+                                            Encoding::Gbk,
+                                        ] {
+                                            if ui.menu_item(item.label()).clicked() {
+                                                encoding = Some(item);
+                                            }
+                                        }
+                                    })
+                                    .is_some();
+                                retry = ui.button("重试").ghost().clicked();
+                            });
+                    }
+                    TabContent::Ready(loaded) => {
+                        ui.container(Style::column().size(width, height).overflow_hidden())
+                            .disabled(saving)
+                            .children(|ui| match view {
+                                View::Source => {
+                                    loaded.source.show(
+                                        ui,
+                                        palette,
+                                        width,
+                                        height,
+                                        focus && !saving,
+                                    );
+                                }
+                                View::Html => {
+                                    let canvas = ui
+                                        .canvas(width, height)
+                                        .aria_label("HTML 预览")
+                                        .paint(|painter| {
+                                            painter.rect(
+                                                Rect::new(0.0, 0.0, width, height),
+                                                palette.paper,
+                                            );
+                                        });
+                                    embedded = Some(EmbeddedPane {
+                                        id,
+                                        kind: EmbeddedKind::Html,
+                                        rect: canvas.rect(),
+                                    });
+                                }
+                                View::Delimited => {
+                                    if let Some(preview) = delimited {
+                                        preview.ui(ui, height, loaded.source.revision(), || {
+                                            loaded.source.text()
+                                        });
+                                    }
+                                }
+                                View::Note => {
+                                    let panel = if loaded.block.is_some() {
+                                        block_panel(ui, loaded, width, height, palette)
+                                    } else {
+                                        0.0
+                                    };
+                                    if let Err(error) = loaded.sync_note() {
+                                        issue = Some(error);
+                                        return;
+                                    }
+                                    let selection = loaded.source.selection();
+                                    let caret = loaded.source.caret();
+                                    let anchor = if caret == selection.start {
+                                        selection.end
+                                    } else {
+                                        selection.start
+                                    };
+                                    if focus
+                                        && loaded.block.is_none()
+                                        && let Some(note) = &mut loaded.note
+                                    {
+                                        note.view.focus_at_source(&note.document, caret);
+                                    }
+                                    if let Some(note) = &mut loaded.note
+                                        && let Some(action) = note.view.show(
+                                            ui,
+                                            &note.document,
+                                            loaded.source.revision(),
+                                            caret,
+                                            anchor,
+                                            palette,
+                                            (height - panel).max(1.0),
+                                            path.as_deref(),
+                                        )
+                                    {
+                                        if let Err(error) = handle_rich_action(loaded, action) {
+                                            issue = Some(error);
+                                        }
+                                        ui.request_repaint();
+                                    }
+                                    if let Some(note) = &loaded.note {
+                                        *menu_open |= note.view.dialog_open(ui);
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+            if let Some(error) = issue {
+                self.report(format!("无法更新正文：{error}"), true);
+            }
+            if let Some((action, path)) = external
+                && let Err(error) = action.perform(&path)
+            {
+                self.report(error, true);
+            }
+            if retry || encoding.is_some() {
+                self.load_tab(id, encoding, ui);
+            }
+            #[cfg(windows)]
+            if edit_image {
+                self.edit_image(id, ui);
+            }
+            embedded
+        })
+    }
+
+    fn editor_toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        id: TabId,
+        width: f32,
+        palette: Palette,
+        saving: bool,
+    ) {
+        let Some(loaded) = self.tab(id).and_then(Tab::ready) else { return };
+        let Some(note) = &loaded.note else { return };
+        let action = ui.container(
+            Style::row()
+                .items_center()
+                .size(width, TOOLS)
+                .px(10)
+                .gap(2)
+                .overflow_hidden()
+                .bg(palette.bar),
+        )
+        .disabled(saving)
+        .children(|ui| ui.key(("rich-format", id), |ui| {
+            note.view.formatting_toolbar(ui, &note.document, loaded.source.caret(), palette)
+        }));
+        if let Some(action) = action
+            && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut)
+            && let Err(error) = loaded
+                .sync_note()
+                .and_then(|()| handle_rich_action(loaded, action))
+        {
+            self.report(format!("无法编辑正文：{error}"), true);
+        }
+    }
+
+    fn search_bar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        width: f32,
+        height: f32,
+        palette: Palette,
+        saving: bool,
+    ) {
+        let mut backwards = false;
+        let mut forwards = false;
+        let mut closed = false;
+        let mut replace = false;
+        let mut toggle_replace = false;
+        let mut focused = false;
+        ui.container(
+            Style::column()
+                .size(width, height)
+                .px(11)
+                .py(4)
+                .gap(4)
+                .bg(palette.bar),
+        )
+        .disabled(saving)
+        .children(|ui| {
+            ui.container(Style::row().items_center().w_fill().h(33).gap(4))
+                .children(|ui| {
+                    let input = ui
+                        .text_input(&mut self.search.query)
+                        .placeholder("查找文本")
+                        .icon(IconName::Search)
+                        .w((width - 190.0).clamp(110.0, 330.0))
+                        .small()
+                        .response();
+                    if std::mem::take(&mut self.search.focus) {
+                        ui.focus(&input);
+                    }
+                    focused |= input.focused();
+                    forwards = input.submitted();
+                    backwards = ui
+                        .button("上一个")
+                        .icon(IconName::ChevronUp)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("上一个匹配项")
+                        .clicked();
+                    forwards |= ui
+                        .button("下一个")
+                        .icon(IconName::ChevronDown)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("下一个匹配项")
+                        .clicked();
+                    toggle_replace = mode_button(ui, "替换", self.search.replace);
+                    ui.spacer();
+                    closed = ui
+                        .button("关闭查找")
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("关闭查找")
+                        .clicked();
+                });
+            if self.search.replace {
+                ui.container(Style::row().items_center().w_fill().h(31).gap(6))
+                    .children(|ui| {
+                        let input = ui
+                            .text_input(&mut self.search.replacement)
+                            .placeholder("替换为")
+                            .w((width - 190.0).clamp(110.0, 330.0))
+                            .small()
+                            .response();
+                        replace = input.submitted()
+                            || ui.button("替换当前匹配项").small().outline().clicked();
+                        focused |= input.focused();
+                    });
+            }
+        });
+        self.search.focused = focused;
+        if backwards || forwards {
+            self.find(backwards);
+        }
+        if replace {
+            self.replace_one();
+        }
+        if closed {
+            self.search.open = false;
+            self.focus_editor = true;
+        }
+        if toggle_replace {
+            self.search.replace = !self.search.replace;
+        }
+    }
+}
+
+fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {
+    let button = ui.button(text).small();
+    if active {
+        button.outline().clicked()
+    } else {
+        button.ghost().clicked()
+    }
+}
+
+fn handle_rich_action(
+    loaded: &mut crate::tab::LoadedTab,
+    action: crate::rich::RichAction,
+) -> Result<(), String> {
+    use crate::rich::RichAction;
+    let (mut range, replacement) = match action {
+        RichAction::Edit(range) => (range, None),
+        RichAction::Replace { range, replacement } => (range, Some(replacement)),
+        RichAction::MoveSelection(range) => {
+            loaded.source.select_range(range);
+            return Ok(());
+        }
+        RichAction::Rejected(error) => return Err(error),
+        RichAction::Navigate(command) => {
+            let selection = loaded.source.selection();
+            if let Some(note) = &mut loaded.note {
+                note.view.navigate(command, selection, &note.document);
+            }
+            return Ok(());
+        }
+        RichAction::BeginInsert { from, to, kind } => {
+            if let Some(note) = &mut loaded.note {
+                note.view.queue_insert(from, to, kind);
+            }
+            return Ok(());
+        }
+        RichAction::OpenAnnotation(target) => {
+            if let Some(note) = &mut loaded.note {
+                note.view.open_annotation(&note.document, target);
+            }
+            return Ok(());
+        }
+        action => return apply_semantic_edit(loaded, action),
+    };
+    if replacement.is_none()
+        && let Some(draft) = &mut loaded.block
+        && draft.range == range
+    {
+        draft.focus = true;
+        return Ok(());
+    }
+    if let Some((edited, new_len)) = loaded.apply_block() {
+        if edited.end <= range.start {
+            range = (range.start - edited.len() + new_len)..(range.end - edited.len() + new_len);
+        } else if edited.start < range.end {
+            return loaded.sync_note();
+        }
+        loaded.sync_note()?;
+    }
+    if let Some(replacement) = replacement {
+        loaded.source.replace(range, &replacement);
+    } else if let Some(text) = loaded
+        .note
+        .as_ref()
+        .and_then(|note| note.document.source().get(range.clone()))
+        .map(str::to_owned)
+    {
+        loaded.open_block(range, &text, "markdown");
+    }
+    Ok(())
+}
+
+fn apply_semantic_edit(
+    loaded: &mut crate::tab::LoadedTab,
+    action: crate::rich::RichAction,
+) -> Result<(), String> {
+    use crate::rich::{AnnotationTarget, RichAction};
+    if loaded.apply_block().is_some() {
+        loaded.sync_note()?;
+        return Err("块源码修改已应用。请重新选择正文编辑位置。".into());
+    }
+    let Some(note) = &mut loaded.note else {
+        return Ok(());
+    };
+    let revision = note.document.revision();
+    use noteboard_document::{RichFormat, SemanticAnchor};
+    let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
+    let selected = match &action {
+        RichAction::ReplaceSelection { from, to, .. }
+        | RichAction::PasteSelection { from, to, .. }
+        | RichAction::Numbering { from, to, .. }
+        | RichAction::FormatSelection { from, to, .. }
+        | RichAction::SaveAnnotation { target: AnnotationTarget::Selection(from, to), .. } => note
+            .document
+            .source_byte_at(from)
+            .zip(note.document.source_byte_at(to)),
+        _ => None,
+    };
+    let caret = match action {
+        RichAction::InsertBelow(anchor) => note.document.insert_rich_paragraph_after(&anchor).map(collapse),
+        RichAction::ReplaceSelection { from, to, text } => note
+            .document
+            .replace_rich_selection(&from, &to, &text)
+            .map(collapse),
+        RichAction::PasteSelection {
+            from,
+            to,
+            nodes,
+            fallback,
+        } => note
+            .document
+            .replace_rich_selection_with_nodes(&from, &to, &nodes)
+            .or_else(|error| {
+                if fallback.is_empty() {
+                    Err(error)
+                } else {
+                    note.document.replace_rich_selection(&from, &to, &fallback)
+                }
+            })
+            .map(collapse),
+        RichAction::Table {
+            index,
+            path,
+            operation,
+        } => note
+            .document
+            .edit_table(index, &path, operation)
+            .map(|()| None),
+        RichAction::Numbering {
+            from,
+            to,
+            operation,
+        } => note
+            .document
+            .edit_numbering(&from, &to, operation)
+            .map(collapse),
+        RichAction::FormatSelection { from, to, format: RichFormat::Mark(mark) } if from == to => {
+            note.view.toggle_pending_mark(&note.document, &to, mark);
+            Ok(None)
+        }
+        RichAction::FormatSelection { from, to, format } => note
+            .document
+            .format_rich_selection(&from, &to, format)
+            .map(Some),
+        RichAction::SaveAnnotation { target: AnnotationTarget::Selection(from, to), text } => note
+            .document.create_rich_annotation(&from, &to, &text)
+            .map(collapse),
+        RichAction::SaveAnnotation { target: AnnotationTarget::Existing(id), text } => note
+            .document.update_rich_annotation(&id, &text)
+            .map(|()| None),
+        _ => unreachable!("only semantic operations are routed here"),
+    }
+    .map_err(|error| error.to_string())?;
+    if let Some((range, text)) = note.document.take_latest_edit(revision) {
+        if let Some((from, to)) = selected {
+            loaded.source.select_range(from..to);
+        }
+        loaded.source.replace(range, &text);
+    }
+    if let Some((anchor, head)) = caret {
+        if let Some((anchor, head)) = note.document.source_byte_at(&anchor)
+            .zip(note.document.source_byte_at(&head))
+        {
+            loaded.source.select_range(anchor..head);
+        }
+        note.view.restore_selection(loaded.source.revision(), (anchor, head));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod rich_history_tests {
+    use super::*;
+    use crate::{format::FileFormat, rich::RichAction};
+
+    #[test]
+    fn semantic_paste_is_one_shared_source_history_entry() {
+        let mut tab = Tab::draft(1, FileFormat::draft(FileKind::Markdown));
+        let loaded = tab.ready_mut().unwrap();
+        let source = "甲乙\n\n丙丁";
+        loaded.source.replace(0..0, source);
+        loaded.sync_note().unwrap();
+        loaded.mark_saved();
+        let document = &loaded.note.as_ref().unwrap().document;
+        let from = document.semantic_anchor_at("甲".len()).unwrap();
+        let to = document.semantic_anchor_at("甲乙\n\n丙".len()).unwrap();
+        let revision = loaded.source.revision();
+        handle_rich_action(
+            loaded,
+            RichAction::ReplaceSelection {
+                from,
+                to,
+                text: "一\n二".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded.source.revision(), revision + 1);
+        let edited = loaded.source.text();
+        assert!(edited.contains("甲一"));
+        assert!(edited.contains("二丁"));
+        assert!(loaded.source.undo());
+        loaded.sync_note().unwrap();
+        assert_eq!(loaded.source.text(), source);
+        assert_eq!(loaded.note.as_ref().unwrap().document.source(), source);
+        assert!(loaded.source.is_saved());
+        assert!(loaded.source.redo());
+        loaded.sync_note().unwrap();
+        assert_eq!(loaded.source.text(), edited);
+        assert_eq!(loaded.note.as_ref().unwrap().document.source(), edited);
+    }
+
+    #[test]
+    fn table_merge_and_split_write_distinct_undoable_edits() {
+        use noteboard_document::TableEdit;
+        let mut tab = Tab::draft(1, FileFormat::draft(FileKind::Markdown));
+        let loaded = tab.ready_mut().unwrap();
+        let source = "| 项目 | 结果 |\n| --- | --- |\n| 甲 | 乙 |\n| 丙 | 丁 |\n";
+        loaded.source.replace(0..0, source);
+        loaded.sync_note().unwrap();
+        loaded.mark_saved();
+        handle_rich_action(
+            loaded,
+            RichAction::Table {
+                index: 0,
+                path: Vec::new(),
+                operation: TableEdit::Merge {
+                    rows: 1..3,
+                    columns: 0..2,
+                },
+            },
+        )
+        .unwrap();
+        let merged = loaded.source.text();
+        assert_ne!(merged, source);
+        let table = loaded.note.as_ref().unwrap().document.block_slice()[0]
+            .node
+            .as_ref()
+            .unwrap();
+        assert_eq!(table["content"][1]["content"][0]["attrs"]["rowspan"], 2);
+        assert_eq!(table["content"][1]["content"][0]["attrs"]["colspan"], 2);
+        handle_rich_action(
+            loaded,
+            RichAction::Table {
+                index: 0,
+                path: Vec::new(),
+                operation: TableEdit::Split { row: 1, column: 0 },
+            },
+        )
+        .unwrap();
+        assert_ne!(loaded.source.text(), merged);
+        assert!(loaded.source.undo());
+        assert_eq!(loaded.source.text(), merged);
+        assert!(loaded.source.undo());
+        assert_eq!(loaded.source.text(), source);
+        assert!(loaded.source.is_saved());
+    }
+}
+
+fn block_panel(
+    ui: &mut Ui<'_>,
+    loaded: &mut crate::tab::LoadedTab,
+    width: f32,
+    height: f32,
+    palette: Palette,
+) -> f32 {
+    let mut apply = false;
+    let mut cancel = false;
+    let panel = height.mul_add(0.42, 0.0).clamp(110.0, 252.0);
+    ui.container(Style::column().size(width, panel).bg(palette.sidebar))
+        .children(|ui| {
+            ui.container(Style::row().items_center().size(width, 34).px(10).gap(7))
+                .children(|ui| {
+                    ui.text("编辑正文段落").text_size(13).font_semibold();
+                    ui.spacer();
+                    cancel = ui.button("取消").ghost().small().clicked();
+                    apply = ui.button("应用修改").primary().small().clicked();
+                });
+            if let Some(block) = &mut loaded.block {
+                let focus = std::mem::take(&mut block.focus);
+                block.source.show(ui, palette, width, panel - 34.0, focus);
+            }
+        });
+    if apply {
+        loaded.apply_block();
+    }
+    if cancel {
+        loaded.block = None;
+    }
+    panel
+}

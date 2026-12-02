@@ -1,0 +1,65 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod file_actions;
+mod file_preview;
+mod format;
+mod history;
+mod linked_save;
+mod office;
+mod palette;
+mod platform;
+mod preferences;
+mod reference;
+mod rich;
+mod session;
+mod session_legacy;
+mod shell;
+mod source;
+#[cfg(windows)]
+mod specialty;
+mod tab;
+mod tree;
+
+use cpui::{Bitmap, Locale, Options};
+use palette::Palette;
+
+const TITLE: &str = "NoteBoard";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (paths, restore) = command_line();
+    let desktop = app::Desktop::new(paths, restore);
+    let exit_signal = desktop.preferences.exit_signal();
+    let mut options = Options::new(TITLE)
+        .size(1200, 790)
+        .min_size(740, 520)
+        .locale(Locale::zh_cn())
+        .fonts(desktop.preferences.fonts())
+        .appearance(desktop.theme.appearance())
+        .theme(desktop.theme.theme());
+    if let Ok(icon) = Bitmap::from_png(include_bytes!("../../../../src-tauri/icons/32x32.png")) {
+        options = options.icon(icon);
+    }
+    cpui::run(options, desktop)?;
+    let requested_exit = exit_signal.load(std::sync::atomic::Ordering::Acquire);
+    if requested_exit != 0 {
+        std::process::exit(requested_exit);
+    }
+    Ok(())
+}
+
+fn command_line() -> (Vec<std::path::PathBuf>, bool) {
+    let mut paths = Vec::new();
+    let mut restore = true;
+    let mut positional = false;
+    for arg in std::env::args_os().skip(1) {
+        if !positional && arg == "--" {
+            positional = true;
+        } else if !positional && arg == "--no-session" {
+            restore = false;
+        } else {
+            paths.push(arg.into());
+        }
+    }
+    (paths, restore)
+}

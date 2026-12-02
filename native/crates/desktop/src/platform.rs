@@ -1,0 +1,257 @@
+use std::path::Path;
+
+#[cfg(windows)]
+use {
+    crate::TITLE,
+    cpui::{Rect, Waker},
+    noteboard_web_surface::{PreviewAction, PreviewBounds, WebSurface},
+    std::{os::windows::ffi::OsStrExt, path::PathBuf},
+};
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct HtmlPreview {
+    surface: Option<WebSurface>,
+    token: Option<(u64, u64, Option<PathBuf>, Option<PathBuf>)>,
+    bounds: Option<PreviewBounds>,
+    visible: bool,
+}
+
+#[cfg(windows)]
+pub(crate) struct HtmlContent {
+    pub tab: u64,
+    pub revision: u64,
+    pub path: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub source: String,
+}
+
+#[cfg(windows)]
+impl HtmlPreview {
+    pub fn needs_content(
+        &self,
+        tab: u64,
+        revision: u64,
+        path: Option<&Path>,
+        root: Option<&Path>,
+    ) -> bool {
+        !self
+            .token
+            .as_ref()
+            .is_some_and(|(shown_tab, shown_revision, shown_path, shown_root)| {
+                (
+                    *shown_tab,
+                    *shown_revision,
+                    shown_path.as_deref(),
+                    shown_root.as_deref(),
+                ) == (tab, revision, path, root)
+            })
+    }
+
+    pub fn show(
+        &mut self,
+        rect: Rect,
+        visible: bool,
+        waker: Waker,
+        content: Option<HtmlContent>,
+    ) -> Result<(), String> {
+        let Some(hwnd) = window_handle().filter(|_| rect.w > 1.0 && rect.h > 1.0) else {
+            waker.wake();
+            return Ok(());
+        };
+        if self.surface.is_none() {
+            self.surface = Some(WebSurface::new(hwnd, move || waker.wake())?);
+        }
+        let surface = self.surface.as_ref().expect("initialized HTML host");
+        let bounds = preview_bounds(hwnd, rect);
+        if self.bounds.as_ref().is_none_or(|old| {
+            (old.x, old.y, old.width, old.height)
+                != (bounds.x, bounds.y, bounds.width, bounds.height)
+        }) {
+            self.bounds = Some(PreviewBounds { ..bounds });
+            surface.set_bounds(bounds)?;
+        }
+        if let Some(content) = content {
+            surface.show_html_in_project(
+                content.path.as_deref(),
+                content.project_root.as_deref(),
+                &content.source,
+            )?;
+            self.token = Some((
+                content.tab,
+                content.revision,
+                content.path,
+                content.project_root,
+            ));
+        }
+        if self.visible != visible {
+            surface.set_visible(visible)?;
+            self.visible = visible;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.surface.take().is_some()
+            && let Some(hwnd) = window_handle()
+        {
+            unsafe { SetFocus(hwnd) };
+        }
+        *self = Self::default();
+    }
+
+    pub fn take_action(&self) -> Option<PreviewAction> {
+        self.surface.as_ref().and_then(WebSurface::take_action)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.surface.as_ref()?.take_error()
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumThreadWindows(
+        thread: u32,
+        callback: unsafe extern "system" fn(isize, isize) -> i32,
+        data: isize,
+    ) -> i32;
+    fn GetWindowTextW(hwnd: isize, value: *mut u16, capacity: i32) -> i32;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn SetFocus(hwnd: isize) -> isize;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        parent: isize,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
+#[cfg(windows)]
+pub(crate) fn window_handle() -> Option<isize> {
+    unsafe extern "system" fn exact_title(hwnd: isize, data: isize) -> i32 {
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if len > 0
+            && title[..len as usize]
+                .iter()
+                .copied()
+                .eq(TITLE.encode_utf16())
+        {
+            // EnumThreadWindows invokes its callback synchronously on the owner thread.
+            unsafe { (data as *mut isize).write(hwnd) };
+            return 0;
+        }
+        1
+    }
+
+    let mut hwnd = 0isize;
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            exact_title,
+            &mut hwnd as *mut isize as isize,
+        );
+    }
+    (hwnd != 0).then_some(hwnd)
+}
+
+#[cfg(windows)]
+pub(crate) fn preview_bounds(hwnd: isize, rect: Rect) -> PreviewBounds {
+    let scale = f32::from(window_dpi(hwnd)) / 96.0;
+    let px = |value: f32| (value * scale).round() as i32;
+    PreviewBounds {
+        x: px(rect.x),
+        y: px(rect.y),
+        width: px(rect.right()) - px(rect.x),
+        height: px(rect.bottom()) - px(rect.y),
+    }
+}
+
+#[cfg(windows)]
+fn window_dpi(hwnd: isize) -> u16 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    u16::try_from(dpi).ok().filter(|&dpi| dpi > 0).unwrap_or(96)
+}
+
+pub(crate) fn device_dpi() -> u16 {
+    #[cfg(windows)]
+    if let Some(hwnd) = window_handle() {
+        return window_dpi(hwnd).clamp(96, 384);
+    }
+    96
+}
+
+pub(crate) fn open_external(path: &Path) -> Result<(), String> {
+    let target = noteboard_workspace::file_key(path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        let path: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        let response = unsafe {
+            ShellExecuteW(
+                window_handle().unwrap_or_default(),
+                verb.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if response <= 32 {
+            return Err(format!("无法使用系统应用打开文件（{response}）。"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(program)
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+pub(crate) fn reveal_external(path: &Path) -> Result<(), String> {
+    let target = noteboard_workspace::file_key(path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let result = {
+        let mut argument = std::ffi::OsString::from("/select,");
+        argument.push(target);
+        std::process::Command::new("explorer.exe")
+            .arg(argument)
+            .spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(target)
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(target.parent().unwrap_or(&target))
+        .spawn();
+    result
+        .map(|_| ())
+        .map_err(|error| format!("无法在文件管理器中定位：{error}"))
+}
