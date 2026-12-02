@@ -24,6 +24,10 @@ use std::{
 
 mod closing;
 pub(crate) mod document_images;
+#[cfg(windows)]
+pub(crate) mod image_edit;
+#[cfg(windows)]
+pub(crate) mod export;
 mod files;
 pub(crate) mod file_drop;
 pub(crate) mod home;
@@ -413,8 +417,9 @@ impl Desktop {
         #[cfg(windows)]
         {
             let was_closing = self.specialties.closing_window;
-            for id in self.specialties.poll() {
+            for (id, export) in self.specialties.poll() {
                 let image = self.specialties.images.get(&id).cloned();
+                let document_image = self.specialties.document_images.remove(&id);
                 let expected = self.specialties.waiting_for == Some(id);
                 let keep = expected
                     && self.specialties.closing_window
@@ -426,6 +431,18 @@ impl Desktop {
                 }
                 if expected {
                     self.specialties.waiting_for = None;
+                }
+                if let Some(export) = export
+                    && !was_closing
+                {
+                    self.finish_export(export, ui);
+                }
+                if let Some(document_image) = document_image
+                    && self.finish_document_image(document_image, ui)
+                    && self.specialties.closing_window
+                {
+                    self.specialties.closing_window = false;
+                    self.request_close(CloseTarget::Window, ui);
                 }
                 if let Some(path) = image
                     && !self.specialties.closing_window
@@ -706,7 +723,7 @@ impl Desktop {
             id,
             SavedTab {
                 path,
-                view: default_view(kind),
+                view: self.open_view(kind),
                 caret: 0,
                 encoding: None,
                 restored_draft: None,
@@ -933,54 +950,23 @@ impl Desktop {
         }
     }
 
+    fn open_view(&self, kind: FileKind) -> View {
+        if kind.note().is_some() && self.preferences.values().editor.default_view_mode == "source" {
+            View::Source
+        } else {
+            default_view(kind)
+        }
+    }
+
     pub fn new_tab(&mut self, kind: FileKind, ui: &Ui<'_>) {
         let id = self.next_tab_id();
         let mut tab = Tab::draft(id, FileFormat::draft(kind));
+        tab.view = self.open_view(kind);
         if let Some(loaded) = tab.ready_mut() {
             loaded.source.set_soft_wrap(self.soft_wrap);
         }
         self.tabs.push(tab);
         self.activate(id, ui);
-    }
-
-    #[cfg(windows)]
-    pub fn print(&mut self, ui: &Ui<'_>) {
-        use noteboard_web_surface::PrintKind;
-        let Some(id) = self.active else { return };
-        if self.saving.contains(&id) {
-            return;
-        }
-        let Some(tab) = self.tab_mut(id) else { return };
-        let kind = match tab.format.kind {
-            FileKind::Markdown => PrintKind::Markdown,
-            FileKind::NoteBoard => PrintKind::Noteboard,
-            _ => return,
-        };
-        let title = tab.title.clone();
-        let path = tab.path.clone();
-        let Some(loaded) = tab.ready_mut() else {
-            return;
-        };
-        let source = match loaded.save_text() {
-            Ok(text) => text,
-            Err(error) => {
-                self.report(format!("无法准备打印：{error}"), true);
-                return;
-            }
-        };
-        let print_id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab::print_preview(print_id, &title));
-        self.specialties.prints.insert(
-            print_id,
-            crate::specialty::PrintRequest {
-                title,
-                path,
-                kind,
-                source,
-            },
-        );
-        self.activate(print_id, ui);
     }
 
     #[cfg(windows)]
@@ -1071,6 +1057,10 @@ impl Desktop {
     }
 
     pub fn save(&mut self, id: TabId, target: Option<PathBuf>, ui: &mut Ui<'_>) -> bool {
+        if self.tab(id).is_some_and(Tab::pending_annotation) {
+            self.report("请先保存或取消说明草稿。", false);
+            return false;
+        }
         self.save_text_with_encoding(id, target, None, ui)
     }
 
@@ -1183,8 +1173,8 @@ impl Desktop {
         let title = tab.title.clone();
         let recreate = protect_original && target.as_ref() == tab.path.as_ref();
         let owner = tab
-            .path
-            .clone()
+            .resource_path()
+            .map(Path::to_owned)
             .filter(|_| tab.format.kind == FileKind::NoteBoard);
         let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else {
             return false;

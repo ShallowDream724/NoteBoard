@@ -552,8 +552,12 @@ mod tests {
         assert!(rewritten.contains("@meta {\"custom\":true}\r\n"));
         assert_eq!(source.lines().nth(2), rewritten.lines().nth(2));
         assert_eq!(source.lines().last(), rewritten.lines().last());
-        assert!(rewritten.contains("\"src\":\"./img/test.png\""));
-        assert!(rewritten.contains("\"marks\":[{\"type\":\"bold\"}],\"text\":\"图注\""));
+        let frame = rewritten.lines().nth(3).unwrap().strip_prefix("@block ").unwrap();
+        let node: serde_json::Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(node["attrs"]["src"], "./img/test.png");
+        assert_eq!(node["attrs"]["captionContent"], serde_json::json!([
+            { "type": "text", "text": "图注", "marks": [{ "type": "bold" }] }
+        ]));
     }
 }
 impl crate::Document {

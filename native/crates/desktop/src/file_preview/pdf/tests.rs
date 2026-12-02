@@ -42,7 +42,7 @@ fn selects_pdf_text_copies_and_preserves_the_zoom_anchor() {
     let point = |bounds: TextBounds, part: f32| {
         (
             rect.x + (bounds.left + part * (bounds.right - bounds.left)) * rect.w,
-            TOOLBAR_HEIGHT + rect.y + (bounds.top + bounds.bottom) * 0.5 * rect.h,
+            rect.y + (bounds.top + bounds.bottom) * 0.5 * rect.h,
         )
     };
     let layer = pane.pdf.text_at(0).unwrap();
@@ -71,7 +71,7 @@ fn selects_pdf_text_copies_and_preserves_the_zoom_anchor() {
 
     let at = (368.0, 273.0);
     let before = pane.pdf.view.rect(pane.pdf.layout.as_ref().unwrap(), 0);
-    ctx.input.pointer = Some((at.0, at.1 + TOOLBAR_HEIGHT));
+    ctx.input.pointer = Some(at);
     ctx.input.command = true;
     ctx.input.scroll = -120.0;
     ctx.frame(&mut screen, &mut pane);

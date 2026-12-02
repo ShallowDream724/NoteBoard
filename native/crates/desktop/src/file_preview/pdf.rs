@@ -2,7 +2,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
-use cpui::{Bitmap, CursorIcon, Font, Key, Rect, Response, Style, Ui};
+use cpui::{Bitmap, CursorIcon, Font, IconName, Key, Rect, Response, Style, Ui};
 use noteboard_preview::{
     pages::{PageEvent, PageReader, PageRequest, TextPosition},
     pdf_text::PageText,
@@ -11,7 +11,6 @@ use std::{collections::VecDeque, ops::Range, path::Path};
 
 use layout::{Anchor, Layout, MAX_PAGES, PAGE_GAP, TRACK, Viewport};
 
-const TOOLBAR_HEIGHT: f32 = 34.0;
 const TEXT_BUDGET: usize = 32 * 1024 * 1024;
 const IMMEDIATE_TEXT_PAGES: usize = 4;
 const PIXEL_BUDGET: usize = 64 * 1024 * 1024;
@@ -93,7 +92,7 @@ impl PdfView {
     }
 
     pub fn ui(&mut self, ui: &mut Ui<'_>, path: &Path, width: f32, height: f32) {
-        let body = (height - TOOLBAR_HEIGHT).max(1.0);
+        let body = height.max(1.0);
         let previous = self.view;
         let anchor = self
             .layout
@@ -131,7 +130,6 @@ impl PdfView {
             self.view.clamp(layout);
         }
 
-        self.toolbar(ui, width);
         let response = ui
             .container(Style::stack().size(width, body).overflow_hidden())
             .children(|ui| {
@@ -150,6 +148,13 @@ impl PdfView {
                     .paint(|p| self.paint_overlay(p))
             });
         let affected = self.input(ui, response);
+        if self.selection_allowed && self.selection.is_some_and(|(a, b)| a != b) {
+            ui.context_menu(&response).children(|ui| {
+                if ui.menu_item("复制所选文字").clicked() {
+                    self.copy_selection();
+                }
+            });
+        }
         self.request_pages();
         if affected {
             ui.request_repaint();
@@ -204,6 +209,7 @@ impl PdfView {
                         }
                     }
                     self.selection_allowed = selection_allowed;
+                    self.entry = (self.page + 1).to_string();
                 }
                 PageEvent::Failed(message) => self.error = Some(message),
                 PageEvent::Page {
@@ -241,81 +247,81 @@ impl PdfView {
         changed
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>, width: f32) {
+    pub(super) fn status_controls(&mut self, ui: &mut Ui<'_>) {
         let Some(layout) = self.layout.as_ref() else {
+            ui.text("PDF").text_size(12).muted();
             return;
         };
         let count = layout.count;
-        let selected = self.selection.is_some_and(|(a, b)| a != b);
-        let compact = width < 340.0;
-        let (target, copy) = ui
-            .row()
-            .size(width, TOOLBAR_HEIGHT)
-            .items_center()
-            .px(8)
-            .gap(6)
-            .children(|ui| {
-                let previous = ui
-                    .button(if compact { "‹" } else { "上一页" })
-                    .aria_label("上一页")
-                    .ghost()
-                    .disabled(self.page == 0)
-                    .clicked();
-                let input = ui
-                    .text_input(&mut self.entry)
-                    .w(if compact { 48.0 } else { 62.0 })
-                    .placeholder("页码")
-                    .aria_label("转到 PDF 页码")
-                    .response();
-                let entered = input
-                    .submitted()
-                    .then(|| self.entry.trim().parse::<u32>().ok())
-                    .flatten();
-                if !input.focused() {
-                    self.entry = (self.page + 1).to_string();
-                }
-                ui.text(format_args!("/ {count}")).muted();
-                let next = ui
-                    .button(if compact { "›" } else { "下一页" })
-                    .aria_label("下一页")
-                    .ghost()
-                    .disabled(self.page + 1 == count)
-                    .clicked();
-                let copy = self.selection_allowed
-                    && ui
-                        .button(if compact {
-                            "复制"
-                        } else {
-                            "复制所选文字"
-                        })
-                        .aria_label("复制所选文字")
-                        .ghost()
-                        .disabled(!selected)
-                        .clicked();
-                if let Some(message) = &self.notice {
-                    ui.text(message).muted().truncate();
-                }
-                let target = if previous {
-                    Some(self.page)
-                } else if next {
-                    Some(self.page + 2)
-                } else {
-                    entered
-                };
-                (target, copy)
-            });
-        if let Some(target) = target {
-            if (1..=count).contains(&target) {
+        let input = ui
+            .text_input(&mut self.entry)
+            .w((count.to_string().len().max(2) * 8 + 14) as f32)
+            .aria_label("转到 PDF 页码")
+            .tooltip("输入页码后按 Enter 跳转")
+            .response();
+        if input.submitted() {
+            if let Some(target) = self
+                .entry
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|p| (1..=count).contains(p))
+            {
                 self.page = target - 1;
                 self.view.jump(layout, self.page);
-                self.entry = target.to_string();
                 self.notice = None;
+                ui.request_repaint();
             } else {
                 self.notice = Some(format!("请输入 1 至 {count} 的页码"));
             }
         }
-        if copy {
-            self.copy_selection();
+        if !input.focused() || input.submitted() {
+            self.entry = (self.page + 1).to_string();
+        }
+        ui.text(format_args!("/ {count}")).text_size(12).muted();
+        let zoom = self.zoom();
+        if ui
+            .button("缩小")
+            .icon(IconName::Minus)
+            .icon_only()
+            .small()
+            .ghost()
+            .tooltip("缩小")
+            .disabled(zoom <= 0.125)
+            .clicked()
+        {
+            self.zoom_by(1.0 / 1.2);
+            ui.request_repaint();
+        }
+        if ui
+            .button(format!("{:.0}%", zoom * 100.))
+            .small()
+            .ghost()
+            .tooltip("适合宽度")
+            .clicked()
+        {
+            self.reset_zoom();
+            ui.request_repaint();
+        }
+        if ui
+            .button("放大")
+            .icon(IconName::Plus)
+            .icon_only()
+            .small()
+            .ghost()
+            .tooltip("放大")
+            .disabled(zoom >= 8.0)
+            .clicked()
+        {
+            self.zoom_by(1.2);
+            ui.request_repaint();
+        }
+        if let Some(message) = &self.notice {
+            ui.text(message)
+                .text_size(12)
+                .muted()
+                .truncate()
+                .tooltip(message);
         }
     }
 

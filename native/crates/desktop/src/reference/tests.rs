@@ -211,6 +211,14 @@ fn desktop_can_save_a_note_while_a_pdf_is_pinned() {
         );
         std::thread::sleep(Duration::from_millis(4));
     }
+    // Loading the source-first tab may finish before or after the view switch.
+    // Place the caret after the heading marker through the editor in either case.
+    ctx.input.keys.push(cpui::Key::Home);
+    ctx.frame(&mut screen, &mut app);
+    for _ in 0..2 {
+        ctx.input.keys.push(cpui::Key::Right);
+        ctx.frame(&mut screen, &mut app);
+    }
     ctx.input.text.push_str("课堂 ");
     ctx.frame(&mut screen, &mut app);
     assert!(app.desktop.active_tab().unwrap().dirty());

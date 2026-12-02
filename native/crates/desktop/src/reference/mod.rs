@@ -14,7 +14,6 @@ mod tests;
 
 const HISTORY: usize = 24;
 const HEADER: f32 = 36.;
-const IMAGE_TOOLS: f32 = 33.;
 
 pub(crate) struct ReferencePane {
     target: Option<TabId>,
@@ -166,7 +165,9 @@ impl ReferencePane {
                             .as_ref()
                             .map_or(tab.title.as_str().into(), |path| path.to_string_lossy()),
                     );
-                ui.text("只读").text_sm().muted();
+                if tab.format.kind != FileKind::External {
+                    ui.text("只读").text_sm().muted();
+                }
                 ui.button("")
                     .icon(IconName::Close)
                     .ghost()
@@ -189,60 +190,15 @@ impl ReferencePane {
         let Some(preview) = &mut self.media else {
             return;
         };
-        let image = preview.is_image();
-        let body = if image {
-            (height - IMAGE_TOOLS).max(1.)
-        } else {
-            height
-        };
-        preview.ui_in(ui, width, body);
-        if image {
-            ui.row()
-                .h(IMAGE_TOOLS)
-                .w_fill()
-                .px(6.)
-                .items_center()
-                .gap(4.)
-                .children(|ui| {
-                    if ui
-                        .button("")
-                        .icon(IconName::Minus)
-                        .ghost()
-                        .small()
-                        .aria_label("缩小")
-                        .clicked()
-                    {
-                        preview.zoom_by(1. / 1.25);
-                        ui.request_repaint();
-                    }
-                    if ui
-                        .button("")
-                        .icon(IconName::Plus)
-                        .ghost()
-                        .small()
-                        .aria_label("放大")
-                        .clicked()
-                    {
-                        preview.zoom_by(1.25);
-                        ui.request_repaint();
-                    }
-                    if ui
-                        .button("适应")
-                        .ghost()
-                        .small()
-                        .aria_label("适应窗口")
-                        .clicked()
-                    {
-                        preview.reset_zoom();
-                        ui.request_repaint();
-                    }
-                    ui.text(preview.status_text())
-                        .text_sm()
-                        .muted()
-                        .w(Sizing::FILL)
-                        .truncate();
-                });
-        }
+        preview.ui_in(ui, width, height);
+    }
+
+    pub(crate) fn status_controls(&mut self, ui: &mut Ui<'_>) {
+        let Some(media) = self.media.as_mut() else { return };
+        ui.key("reference-file-controls", |ui| {
+            ui.icon(IconName::PanelRight).size(13).tooltip("右侧参考文件");
+            media.status_controls(ui);
+        });
     }
 
     fn show_text(&mut self, ui: &mut Ui<'_>, tab: &Tab, height: f32, palette: Palette) {
@@ -253,6 +209,9 @@ impl ReferencePane {
             TabContent::Dormant | TabContent::Loading => {
                 self.note = None;
                 ui.text("正在加载预览…").muted();
+            }
+            TabContent::LargeFile { .. } => {
+                ui.text("切换到此标签后可确认打开大文件。").muted();
             }
             TabContent::Failed(error) => {
                 ui.text(error);

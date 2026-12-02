@@ -19,6 +19,7 @@ mod source_format;
 mod source_status;
 #[cfg(test)]
 mod shortcut_tests;
+pub(crate) mod text_stats;
 #[cfg(windows)]
 mod window_chrome;
 
@@ -58,7 +59,7 @@ enum Command {
     History(bool),
     FileHistory(bool),
     #[cfg(windows)]
-    Print,
+    Export(crate::app::export::ExportIntent),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,7 +212,7 @@ impl App for Desktop {
         });
 
         self.observe_editor_history(ui);
-        self.preferences.ui(ui);
+        self.preferences.ui(ui, self.theme);
         if !self.files.busy
             && self.saving.is_empty()
             && self.save_dialog.is_none()
@@ -225,7 +226,8 @@ impl App for Desktop {
                 self.report("请先关闭其他 NoteBoard 窗口，再安装更新。", false);
             }
         }
-        let closing = self.close_dialog(ui)
+        let closing = self.linked_dialog(ui)
+            || self.close_dialog(ui)
             || self.line_dialog(ui)
             || self.rename_dialog(ui)
             || self.home_dialog(ui)
@@ -245,8 +247,17 @@ impl App for Desktop {
         drop_layout.blocked = closing || menu_open || rich_dialog || self.quitting
             || self.save_dialog.is_some() || self.move_dialog_open() || self.home.busy();
         self.route_file_drops(ui, drop_layout);
-        if !closing && !menu_open && !rich_dialog {
+        if !closing && rich_dialog
+            && self.active_tab().is_some_and(Tab::pending_annotation)
+            && self.preferences.shortcut(ui, "tab.close")
+            && let Some(id) = self.active
+        {
+            self.request_close(CloseTarget::Tab(id), ui);
+        } else if !closing && !menu_open && !rich_dialog {
             self.shortcuts(ui);
+        }
+        if let Err(error) = self.recovery.observe(&self.tabs, ui) {
+            self.report(format!("无法暂存未保存的修改：{error}"), true);
         }
         if !closing {
             self.autosave(ui);
@@ -282,6 +293,7 @@ impl App for Desktop {
                 ui.close_window();
             } else {
                 self.quitting = false;
+                self.recovery.reset_retention();
                 ui.request_repaint();
             }
         }
@@ -335,7 +347,7 @@ impl Desktop {
             Command::History(redo) => self.history(redo, ui),
             Command::FileHistory(redo) => self.file_history(redo, ui),
             #[cfg(windows)]
-            Command::Print => self.print(ui),
+            Command::Export(intent) => self.export_document(intent, ui),
             Command::Save | Command::SaveAs | Command::Close => {
                 if let Some(id) = self.active {
                     match command {
@@ -536,11 +548,15 @@ impl Desktop {
                         command = Some(Command::OpenReference(tab.id));
                     }
                     #[cfg(windows)]
-                    if self.active_tab().is_some_and(|tab| {
-                        tab.format.kind.note().is_some() && tab.ready().is_some()
-                    }) && ui.menu_item("打印预览…    Ctrl+P").clicked()
-                    {
-                        command = Some(Command::Print);
+                    for (label, id, intent) in [
+                        ("导出文档…", "file.export", crate::app::export::ExportIntent::Document),
+                        ("打印预览…", "file.print", crate::app::export::ExportIntent::Print),
+                    ] {
+                        let label = self.preferences.bindings().first(id)
+                            .map_or_else(|| label.to_owned(), |binding| format!("{label}    {binding}"));
+                        if ui.menu_item(&label).disabled(!self.can_export_document()).clicked() {
+                            command = Some(Command::Export(intent));
+                        }
                     }
                     ui.menu_separator();
                     for (label, redo) in [("撤销    Ctrl+Z", false), ("重做    Ctrl+Y", true)] {
@@ -1014,11 +1030,14 @@ impl Desktop {
     }
 
     fn footer(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
-        let mut zoom = None;
         let mut open_line = false;
         let mut toggle_view = false;
         let mut source_action = None;
         let mut menu_open = false;
+        let statistics = self.active.and_then(|id| self.tab_mut(id))
+            .filter(|tab| !tab.parked && tab.preview.is_none())
+            .map(|tab| text_stats::update(ui, tab));
+        let compact = statistics.is_some() && width < 920.;
         ui.container(
             Style::row()
                 .items_center()
@@ -1029,10 +1048,12 @@ impl Desktop {
                 .bg(palette.statusbar),
         )
         .children(|ui| {
-            let path_width = (width * 0.24).clamp(122.0, 340.0);
+            let path_width = if compact { 100.0 } else { (width * 0.24).clamp(122.0, 340.0) };
             menu_open |= self.footer_path(ui, path_width);
             let drop_hint = self.drops.hover_path_hint();
-            if let Some((status, error)) = drop_hint.as_ref().or(self.status.as_ref()) {
+            if let Some((status, error)) = drop_hint.as_ref().or(self.status.as_ref())
+                && (status != "已保存" || self.active_tab().is_none_or(|tab| tab.ready().is_none()))
+            {
                 let color = if *error {
                     ui.theme().danger
                 } else {
@@ -1046,8 +1067,8 @@ impl Desktop {
                     .tooltip(status);
             }
             ui.spacer();
-            if let Some(tab) = self.active_tab().filter(|tab| !tab.parked) {
-                if let Some(preview) = &tab.preview {
+            if let Some(preview) = self.active.and_then(|id| self.tab_mut(id))
+                .filter(|tab| !tab.parked).and_then(|tab| tab.preview.as_mut()) {
                     let svg_source = preview.svg_source_mode();
                     if let Some(source) = svg_source {
                         toggle_view = ui
@@ -1066,44 +1087,9 @@ impl Desktop {
                             .tooltip("切换视图  Ctrl+/")
                             .clicked();
                     }
-                    if svg_source == Some(true) {
-                        return;
-                    }
-                    if ui
-                        .button("缩小")
-                        .icon(IconName::Minus)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .tooltip("缩小")
-                        .clicked()
-                    {
-                        zoom = Some(0.8);
-                    }
-                    ui.text(preview.status_text()).text_size(12).muted();
-                    if ui
-                        .button("放大")
-                        .icon(IconName::Plus)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .tooltip("放大")
-                        .clicked()
-                    {
-                        zoom = Some(1.25);
-                    }
-                    if ui
-                        .button("重置缩放")
-                        .icon(IconName::RotateCcw)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .tooltip("重置缩放")
-                        .clicked()
-                    {
-                        zoom = Some(0.0);
-                    }
-                } else if let Some(loaded) = tab.ready() {
+                    ui.key("primary-file-controls", |ui| preview.status_controls(ui));
+            } else if let Some(tab) = self.active_tab().filter(|tab| !tab.parked) {
+                if let Some(loaded) = tab.ready() {
                     let view_label = match (tab.format.kind, tab.view) {
                         (FileKind::Markdown, View::Note) => Some("Markdown · 正文"),
                         (FileKind::Markdown, _) => Some("Markdown · 源码"),
@@ -1129,15 +1115,8 @@ impl Desktop {
                             .tooltip("切换视图  Ctrl+/")
                             .clicked();
                     }
-                    let status = if self.saving.contains(&tab.id) {
-                        "保存中…"
-                    } else if tab.dirty() {
-                        "尚未保存"
-                    } else {
-                        ""
-                    };
-                    if !status.is_empty() {
-                        ui.text(status).text_size(12).text_color(palette.accent);
+                    if let Some(statistics) = statistics {
+                        text_stats::show(ui, statistics, compact);
                     }
                     if tab.view == View::Source {
                         let (row, column) = loaded.source.position();
@@ -1147,22 +1126,34 @@ impl Desktop {
                             .ghost()
                             .tooltip("转到行  Ctrl+Alt+G")
                             .clicked();
-                        let busy = self.files.busy
-                            || self.saving.contains(&tab.id)
-                            || self.save_dialog.is_some();
-                        let (open, action) = source_status::status(ui, tab, busy);
-                        menu_open |= open;
-                        source_action = action.map(|action| (tab.id, action));
-                    } else {
-                        ui.text(
-                            loaded
-                                .file
-                                .as_ref()
-                                .map_or("UTF-8", |file| file.encoding_label()),
-                        )
-                        .text_size(12)
-                        .muted();
                     }
+                    let busy = self.files.busy
+                        || self.saving.contains(&tab.id)
+                        || self.save_dialog.is_some();
+                    let (open, action) = source_status::status(ui, tab, busy, tab.view == View::Source);
+                    menu_open |= open;
+                    source_action = action.map(|action| (tab.id, action));
+                }
+            }
+            self.reference.status_controls(ui);
+            if let Some(tab) = self.active_tab().filter(|tab| !tab.parked && tab.preview.is_none())
+                && let Some(loaded) = tab.ready()
+            {
+                let save = if self.saving.contains(&tab.id) {
+                    Some(("正在保存", palette.accent, "正在写入文件"))
+                } else if let Some(error) = loaded.save_error.as_deref() {
+                    Some(("保存失败", ui.theme().danger, error))
+                } else if tab.path.is_none() {
+                    Some(("未保存", palette.accent, "选择文件位置以保存文档"))
+                } else if tab.dirty() {
+                    Some(("未保存", palette.accent, "按 Ctrl+S 保存修改"))
+                } else if !text_stats::is_code(tab) {
+                    Some(("已保存", palette.muted, "文件已保存"))
+                } else {
+                    None
+                };
+                if let Some((status, color, description)) = save {
+                    ui.text(status).text_size(12).text_color(color).tooltip(description);
                 }
             }
         });
@@ -1175,17 +1166,6 @@ impl Desktop {
         }
         if let Some((id, action)) = source_action {
             self.source_status_action(id, action, ui);
-        }
-        if let Some(factor) = zoom
-            && let Some(id) = self.active
-            && let Some(preview) = self.tab_mut(id).and_then(|tab| tab.preview.as_mut())
-        {
-            if factor == 0.0 {
-                preview.reset_zoom();
-            } else {
-                preview.zoom_by(factor);
-            }
-            ui.request_repaint();
         }
         menu_open
     }
@@ -1202,11 +1182,11 @@ impl Desktop {
             .tabs
             .iter()
             .filter_map(|tab| {
-                if tab.path.is_none() || tab.parked || !tab.dirty() || self.saving.contains(&tab.id)
+                if tab.path.is_none() || tab.parked || !tab.dirty() || tab.pending_annotation() || self.saving.contains(&tab.id)
                 {
                     return None;
                 }
-                let enabled = if tab.format.kind == FileKind::Markdown {
+                let enabled = if tab.format.kind.note().is_some() {
                     settings.auto_save_markdown
                 } else {
                     settings.auto_save_other
@@ -1234,6 +1214,7 @@ impl Desktop {
         };
         let window = matches!(review.target, CloseTarget::Window);
         let list_height = (review.documents.len().min(9) as f32 * 25.0).max(25.0);
+        let has_annotation = review.annotation_tab().is_some();
         let mut action = None;
         ui.dialog(CLOSE_DIALOG).title(title).children(|ui| {
             ui.key((review.target, &review.documents), |ui| {
@@ -1242,6 +1223,9 @@ impl Desktop {
                 }
                 if window {
                     ui.text(format!("以下 {} 个文档尚未保存。", review.documents.len()));
+                }
+                if has_annotation {
+                    ui.text("保存正文前请先处理未保存的说明。暂存会保留说明草稿。").muted();
                 }
                 ui.list(review.documents.len())
                     .w(Sizing::FILL)
@@ -1277,6 +1261,9 @@ impl Desktop {
                         {
                             action = Some(1);
                         }
+                        if self.recovery.available() && ui.button("暂存并关闭").outline().clicked() {
+                            action = Some(3);
+                        }
                         if ui
                             .button(if window {
                                 "全部保存并关闭"
@@ -1284,6 +1271,7 @@ impl Desktop {
                                 "保存并关闭"
                             })
                             .primary()
+                            .disabled(has_annotation)
                             .clicked()
                         {
                             action = Some(2);
@@ -1298,6 +1286,7 @@ impl Desktop {
             match action {
                 1 => self.close_approved(review, ui),
                 2 => self.save_and_close(review, ui),
+                3 => self.stage_and_close(review, ui),
                 _ => {
                     self.preferences.cancel_update_close();
                     self.focus_editor = true;
@@ -1421,9 +1410,14 @@ impl Desktop {
         let bindings = self.preferences.bindings().clone();
         let pressed = |id| bindings.pressed(ui, id);
         #[cfg(windows)]
-        if pressed("file.export") || pressed("file.print") {
-            self.print(ui);
-            return;
+        for (id, intent) in [
+            ("file.export", crate::app::export::ExportIntent::Document),
+            ("file.print", crate::app::export::ExportIntent::Print),
+        ] {
+            if self.can_export_document() && pressed(id) {
+                self.export_document(intent, ui);
+                return;
+            }
         }
         let action = if pressed("file.openFolder") {
             Some(Command::OpenFolder)

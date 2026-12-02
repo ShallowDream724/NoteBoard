@@ -69,6 +69,7 @@ pub(crate) struct OpenedTab {
     original_ending: LineEnding,
     document: Option<Document>,
     deferred_markdown: bool,
+    annotation: Option<crate::recovery::RecoveredAnnotation>,
 }
 
 pub(crate) struct Note {
@@ -96,11 +97,6 @@ impl Tab {
         self.caret = saved.caret;
         self.preferred_encoding = saved.encoding;
         self.legacy_utf16 = saved.legacy_utf16;
-    }
-
-    #[cfg(windows)]
-    pub fn print_preview(id: TabId, title: &str) -> Self {
-        Self::specialty_tab(id, format!("打印预览 · {title}"))
     }
 
     #[cfg(windows)]
@@ -216,6 +212,7 @@ impl Tab {
             original_ending,
             document,
             deferred_markdown,
+            annotation,
         } = opened;
         if deferred_markdown {
             self.view = View::Source;
@@ -235,18 +232,23 @@ impl Tab {
         source.set_language(self.format.source_language());
         source.select_range(caret..caret);
         self.caret = caret;
-        let note = document.map(|document| Note {
+        let mut note = document.map(|document| Note {
             document,
             view: RichView::new(),
             revision: source.revision(),
         });
+        let mut restore_error = None;
+        if let (Some(annotation), Some(note)) = (annotation, &mut note) {
+            self.view = View::Note;
+            restore_error = note.view.restore_annotation(annotation).err();
+        }
         self.content = TabContent::Ready(Box::new(LoadedTab {
             file: self.restored_draft.is_none().then_some(file),
             source,
             note,
             block: None,
             statistics: Default::default(),
-            save_error: None,
+            save_error: restore_error,
             deferred_markdown,
             requested_markdown: None,
         }));
@@ -324,12 +326,14 @@ impl Tab {
     pub fn dirty(&self) -> bool {
         self.ready().is_some_and(|loaded| {
             self.restored_draft.is_some()
-                || !loaded.source.is_saved()
-                || loaded
-                    .block
-                    .as_ref()
-                    .is_some_and(|block| !block.source.is_saved())
+                || loaded.edited()
+                || self.pending_annotation()
         })
+    }
+
+    pub(crate) fn pending_annotation(&self) -> bool {
+        self.ready().and_then(|loaded| loaded.note.as_ref())
+            .and_then(|note| note.view.annotation_revision()).is_some()
     }
 
     pub fn session_path(&self) -> Option<PathBuf> {
@@ -381,10 +385,15 @@ impl OpenedTab {
         threshold: u64,
         maximum: u64,
     ) -> Result<Self, FileReadError> {
+        let annotation = reopen.annotation.as_ref().map(|draft| {
+            let (_, source) = open_text_bounded(&draft.body, Some(Encoding::Utf8Bom), Some(maximum))?;
+            Ok(crate::recovery::RecoveredAnnotation { target: draft.target.clone(), source, caret: draft.caret })
+        }).transpose()?;
         let Some(seed) = &reopen.native else {
-            return Self::read(
-                &reopen.body, kind, Some(Encoding::Utf8Bom), threshold, Some(maximum), |_, _| {},
-            );
+            let threshold = if annotation.is_some() { u64::MAX } else { threshold };
+            let mut opened = Self::read(&reopen.body, kind, Some(Encoding::Utf8Bom), threshold, Some(maximum), |_, _| {})?;
+            opened.annotation = annotation;
+            return Ok(opened);
         };
         let (file, text) = open_text_bounded(&reopen.body, Some(Encoding::Utf8Bom), Some(maximum))?;
         let (_, disk) = open_text_bounded(seed, Some(Encoding::Utf8Bom), Some(maximum))?;
@@ -397,6 +406,7 @@ impl OpenedTab {
             original_ending,
             document: Some(document),
             deferred_markdown: false,
+            annotation,
         })
     }
 
@@ -443,6 +453,7 @@ impl OpenedTab {
             original_ending,
             document: None,
             deferred_markdown: deferred,
+            annotation: None,
         })
     }
 
@@ -461,11 +472,17 @@ impl OpenedTab {
             original_ending,
             document,
             deferred_markdown,
+            annotation: None,
         }
     }
 }
 
 impl LoadedTab {
+    pub(crate) fn edited(&self) -> bool {
+        !self.source.is_saved()
+            || self.block.as_ref().is_some_and(|block| !block.source.is_saved())
+    }
+
     pub fn awaiting_markdown(&self) -> bool {
         self.deferred_markdown && self.note.is_none()
     }

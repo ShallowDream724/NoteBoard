@@ -400,9 +400,10 @@ impl Desktop {
             }),
         );
         #[cfg(windows)]
-        if active.is_some_and(|tab| tab.format.kind.note().is_some() && tab.ready().is_some()) {
-            add("file.export", "", Command::Print, true);
-            add("file.print", "", Command::Print, true);
+        if self.can_export_document() {
+            use crate::app::export::ExportIntent;
+            add("file.export", "", Command::Export(ExportIntent::Document), true);
+            add("file.print", "", Command::Export(ExportIntent::Print), true);
         }
         add(
             "",

@@ -16,6 +16,8 @@ pub(crate) enum RichAction {
     InsertBelow(SemanticAnchor),
     Navigate(super::navigation::NavigationAction),
     FollowLink(String),
+    #[cfg(windows)]
+    EditImage(crate::app::image_edit::Target),
     OpenAnnotation(super::annotations::Target),
     SaveAnnotation {
         target: super::annotations::Target,

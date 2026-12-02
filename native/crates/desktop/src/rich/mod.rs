@@ -1,4 +1,6 @@
 mod annotations;
+#[cfg(windows)]
+pub(crate) mod image_canvas;
 mod assets;
 mod commands;
 mod editing;
@@ -65,6 +67,8 @@ struct ImageViewer {
 
 #[derive(Clone, Copy)]
 struct Content<'a> {
+    #[cfg(windows)]
+    edit_images: bool,
     presentation: Presentation,
     read_only: bool,
     dpi: u16,
@@ -380,8 +384,12 @@ impl RichView {
             return None;
         }
         let mut action = None;
+        let mut presentation = self.presentation;
+        presentation.font_revision = ui.font_revision();
         let content = Content {
-            presentation: self.presentation,
+            #[cfg(windows)]
+            edit_images: !self.read_only && !self.annotation_body,
+            presentation,
             read_only: self.read_only,
             dpi: self.device_dpi(),
             palette,
@@ -1205,6 +1213,14 @@ impl Draw<'_, '_> {
             match preview {
                 Ok(key) => {
                     let result = assets::request(ui, key.clone(), true);
+                    #[cfg(windows)]
+                    if self.content.edit_images && matches!(&result, assets::Preview::Ready(_))
+                        && ui.button("编辑图片").small().ghost().clicked()
+                    {
+                        *self.action = Some(RichAction::EditImage(crate::app::image_edit::Target {
+                            index: self.index, path: self.path.clone(), source: src.into(),
+                        }));
+                    }
                     self.preview(
                         ui,
                         result,
