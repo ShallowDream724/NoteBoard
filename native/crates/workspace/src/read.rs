@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-const TEXT_PREFIX_BYTES: usize = 8192;
+pub(crate) const TEXT_PREFIX_BYTES: usize = 8192;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileReadError {
@@ -69,6 +69,15 @@ pub(crate) fn read_with_inspection<T>(
 ) -> Result<(FileReadResult, T), FileReadError> {
     let mut file =
         fs::File::open(path).map_err(|e| FileReadError::Io(format!("无法打开文件: {e}")))?;
+    read_open_file(&mut file, max_read_bytes, encoding, inspect)
+}
+
+pub(crate) fn read_open_file<T>(
+    file: &mut fs::File,
+    max_read_bytes: Option<u64>,
+    encoding: Option<Encoding>,
+    inspect: impl FnOnce(&[u8]) -> T,
+) -> Result<(FileReadResult, T), FileReadError> {
     let metadata = file
         .metadata()
         .map_err(|e| FileReadError::Io(format!("无法读取文件信息: {e}")))?;
@@ -81,7 +90,7 @@ pub(crate) fn read_with_inspection<T>(
     let mtime = metadata_mtime(&metadata);
     let readonly = metadata.permissions().readonly();
 
-    let bytes = read_bytes_limited(&mut file, read_limit)?;
+    let bytes = read_bytes_limited(file, read_limit, encoding)?;
     if bytes.len() as u64 > read_limit {
         return Err(match max_read_bytes {
             Some(_) => FileReadError::SizeLimitExceeded {
@@ -94,12 +103,6 @@ pub(crate) fn read_with_inspection<T>(
             None => FileReadError::ChangedDuringRead,
         });
     }
-    match classify_text_prefix(&bytes, encoding) {
-        TextPrefix::Text => {}
-        TextPrefix::BomlessUtf16 => return Err(FileReadError::EncodingRequired(None)),
-        TextPrefix::Binary => return Err(FileReadError::UnsupportedText),
-    }
-
     // UTF-8 can retain the read allocation rather than copying the whole body.
     let size = bytes.len() as u64;
     let inspection = inspect(&bytes);
@@ -135,14 +138,21 @@ pub fn metadata_mtime(metadata: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn read_bytes_limited(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, FileReadError> {
-    // Keep initial allocation small even for a large or sparse file. Read one
-    // extra byte so growing files cannot silently produce truncated content.
+fn read_bytes_limited(reader: &mut impl Read, limit: u64, encoding: Option<Encoding>) -> Result<Vec<u8>, FileReadError> {
+    // Reject binary files before loading their payload. A growing file is still
+    // checked by reading one byte beyond its original length.
     let mut bytes = Vec::new();
-    reader
-        .take(limit.saturating_add(1))
+    let mut bounded = reader.take(limit.saturating_add(1));
+    let read_error = |e| FileReadError::Io(format!("读取文件失败: {e}"));
+    bounded.by_ref().take(TEXT_PREFIX_BYTES as u64)
         .read_to_end(&mut bytes)
-        .map_err(|e| FileReadError::Io(format!("读取文件失败: {e}")))?;
+        .map_err(read_error)?;
+    match classify_text_prefix(&bytes, encoding) {
+        TextPrefix::BomlessUtf16 => return Err(FileReadError::EncodingRequired(None)),
+        TextPrefix::Binary => return Err(FileReadError::UnsupportedText),
+        TextPrefix::Text => {}
+    }
+    bounded.read_to_end(&mut bytes).map_err(read_error)?;
     Ok(bytes)
 }
 
@@ -233,18 +243,18 @@ pub fn is_text_file(path: &Path, encoding: Option<Encoding>) -> Result<bool, Str
     Ok(classify_text_prefix(&bytes, encoding) != TextPrefix::Binary)
 }
 
-fn is_nontext_control(character: char) -> bool {
+pub(crate) fn is_nontext_control(character: char) -> bool {
     character.is_control() && !matches!(character, '\t' | '\n' | '\r' | '\u{000c}')
 }
 
 #[derive(PartialEq, Eq, Debug)]
-enum TextPrefix {
+pub(crate) enum TextPrefix {
     Text,
     BomlessUtf16,
     Binary,
 }
 
-fn classify_text_prefix(bytes: &[u8], encoding: Option<Encoding>) -> TextPrefix {
+pub(crate) fn classify_text_prefix(bytes: &[u8], encoding: Option<Encoding>) -> TextPrefix {
     if has_binary_signature(bytes) {
         return TextPrefix::Binary;
     }
@@ -516,9 +526,17 @@ mod tests {
             }
         }
         let mut reader = GrowingReader { consumed: 0 };
-        let bytes = read_bytes_limited(&mut reader, 1024).unwrap();
+        let bytes = read_bytes_limited(&mut reader, 1024, None).unwrap();
         assert_eq!(bytes.len(), 1025);
         assert_eq!(reader.consumed, 1025);
+    }
+
+    #[test]
+    fn mislabeled_binary_stops_at_the_sniffed_prefix() {
+        let bytes = vec![0; TEXT_PREFIX_BYTES * 3];
+        let mut source = std::io::Cursor::new(bytes);
+        assert_eq!(read_bytes_limited(&mut source, 5_000_000_000, None), Err(FileReadError::UnsupportedText));
+        assert_eq!(source.position(), TEXT_PREFIX_BYTES as u64);
     }
 
     #[test]

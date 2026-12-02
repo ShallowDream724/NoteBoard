@@ -5,6 +5,9 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod rope;
+pub use rope::open_text_rope;
+
 /// Holds the version actually opened. Text and undo history belong to the editor.
 #[derive(Debug)]
 pub struct TextFile {
@@ -69,9 +72,26 @@ pub fn open_text_with_encoding(path: &Path, encoding: Encoding) -> io::Result<(T
 
 fn open(path: &Path, encoding: Option<Encoding>) -> io::Result<(TextFile, String)> {
     let path = file_key(path)?;
+    open_canonical_text(path, encoding, None)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub fn open_text_bounded(
+    path: &Path,
+    encoding: Option<Encoding>,
+    limit: Option<u64>,
+) -> Result<(TextFile, String), read::FileReadError> {
+    let path = file_key(path).map_err(|error| read::FileReadError::Io(error.to_string()))?;
+    open_canonical_text(path, encoding, limit)
+}
+
+fn open_canonical_text(
+    path: PathBuf,
+    encoding: Option<Encoding>,
+    limit: Option<u64>,
+) -> Result<(TextFile, String), read::FileReadError> {
     let (file, expected) =
-        read::read_with_inspection(&path, None, encoding, |raw| DiskVersion::of(&[], raw))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        read::read_with_inspection(&path, limit, encoding, |raw| DiskVersion::of(&[], raw))?;
     Ok((
         TextFile {
             path,
@@ -83,6 +103,10 @@ fn open(path: &Path, encoding: Option<Encoding>) -> io::Result<(TextFile, String
 }
 
 impl TextFile {
+    pub fn raw_len(&self) -> u64 {
+        self.expected.size
+    }
+
     pub fn encoding_label(&self) -> &'static str {
         self.encoding.label()
     }

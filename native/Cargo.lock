@@ -2454,6 +2454,7 @@ dependencies = [
  "chardetng",
  "dunce",
  "encoding_rs",
+ "ropey",
  "same-file",
  "serde",
  "serde_json",
