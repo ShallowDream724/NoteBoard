@@ -4,7 +4,7 @@ use std::path::Path;
 use {
     crate::TITLE,
     cpui::{Rect, Waker},
-    noteboard_web_surface::{PreviewAction, PreviewBounds, WebSurface},
+    noteboard_web_surface::{PreviewAction, PreviewBounds, ScriptNotice, WebSurface},
     std::{os::windows::ffi::OsStrExt, path::PathBuf},
 };
 
@@ -106,6 +106,17 @@ impl HtmlPreview {
 
     pub fn take_error(&self) -> Option<String> {
         self.surface.as_ref()?.take_error()
+    }
+
+    pub fn script_notice(&self, tab: u64, revision: u64) -> Option<&'static str> {
+        let (shown_tab, shown_revision, _, _) = self.token.as_ref()?;
+        if (*shown_tab, *shown_revision) != (tab, revision) {
+            return None;
+        }
+        Some(match self.surface.as_ref()?.script_notice()? {
+            ScriptNotice::Canvas => "应用内预览不会运行此页面的 JavaScript，画布内容可能为空。",
+            ScriptNotice::EmptyBody => "应用内预览不会运行此页面的 JavaScript，脚本生成的内容和交互可能不可用。",
+        })
     }
 }
 

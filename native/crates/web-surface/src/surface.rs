@@ -8,7 +8,8 @@ use std::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, ContextMenuRequestedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    LaunchingExternalUriSchemeEventHandler,
     Microsoft::Web::WebView2::Win32::*, MoveFocusRequestedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
@@ -33,7 +34,7 @@ use windows::{
     core::{Error, HSTRING, Interface, PCWSTR, PWSTR, Result as WindowsResult, w},
 };
 
-use crate::document::{PreviewDocument, ResourceKind};
+use crate::document::{PreviewDocument, ResourceKind, SCRIPT_NOTICE_PROBE};
 
 const RESPONSE_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-DNS-Prefetch-Control: off\r\nReferrer-Policy: no-referrer\r\n";
 
@@ -70,6 +71,12 @@ pub enum PreviewAction {
     CommandPalette,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptNotice {
+    Canvas,
+    EmptyBody,
+}
+
 /// A WebView2 controller parented to the native editor's HWND. All methods
 /// must be called on the HWND's UI thread, which must keep pumping messages.
 pub struct WebSurface {
@@ -97,6 +104,7 @@ impl WebSurface {
             document: RefCell::new(None),
             pending_navigation: Cell::new(false),
             navigation_id: Cell::new(None),
+            script_notice: Cell::new(None),
             action: Cell::new(None),
             error: RefCell::new(None),
         });
@@ -122,6 +130,7 @@ impl WebSurface {
             return Err("HTML 源码超出预览引擎可加载的大小".into());
         }
         let document = Rc::new(PreviewDocument::new(saved_path, project_root, source));
+        self.state.script_notice.set(None);
         self.state.document.replace(Some(document.clone()));
         if let Some(active) = self.state.active() {
             self.state
@@ -168,6 +177,10 @@ impl WebSurface {
     pub fn take_error(&self) -> Option<String> {
         self.state.error.borrow_mut().take()
     }
+
+    pub fn script_notice(&self) -> Option<ScriptNotice> {
+        self.state.script_notice.get()
+    }
 }
 
 impl Drop for WebSurface {
@@ -190,6 +203,7 @@ struct SurfaceState {
     document: RefCell<Option<Rc<PreviewDocument>>>,
     pending_navigation: Cell<bool>,
     navigation_id: Cell<Option<u64>>,
+    script_notice: Cell<Option<ScriptNotice>>,
     action: Cell<Option<PreviewAction>>,
     error: RefCell<Option<String>>,
 }
@@ -405,7 +419,7 @@ fn restrict_browser(state: &Rc<SurfaceState>, webview: &ICoreWebView2) -> Window
         Ok(())
     }));
     let owner = Rc::downgrade(state);
-    let navigation_completed = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+    let navigation_completed = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
         if let (Some(state), Some(args)) = (owner.upgrade(), args) {
             let mut id = 0;
             unsafe { args.NavigationId(&mut id)? };
@@ -413,7 +427,13 @@ fn restrict_browser(state: &Rc<SurfaceState>, webview: &ICoreWebView2) -> Window
                 state.navigation_id.set(None);
                 let mut succeeded = Default::default();
                 unsafe { args.IsSuccess(&mut succeeded)? };
-                if !succeeded.as_bool() {
+                if succeeded.as_bool() {
+                    if let (Some(webview), Some(document)) = (webview, state.document())
+                        && !document.has_enhancement()
+                    {
+                        check_script_notice(&state, &document, &webview);
+                    }
+                } else {
                     let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                     unsafe { args.WebErrorStatus(&mut status)? };
                     state.report_error(Error::new(
@@ -492,6 +512,36 @@ fn restrict_browser(state: &Rc<SurfaceState>, webview: &ICoreWebView2) -> Window
         webview.add_ProcessFailed(&process_failed, &mut 0)?;
     }
     Ok(())
+}
+
+fn check_script_notice(
+    state: &Rc<SurfaceState>,
+    document: &Rc<PreviewDocument>,
+    webview: &ICoreWebView2,
+) {
+    let owner = Rc::downgrade(state);
+    let document = Rc::downgrade(document);
+    let on_result = ExecuteScriptCompletedHandler::create(Box::new(move |result, value| {
+        let (Some(state), Some(document)) = (owner.upgrade(), document.upgrade()) else {
+            return Ok(());
+        };
+        if result.is_ok()
+            && state.document().is_some_and(|current| Rc::ptr_eq(&current, &document))
+        {
+            let notice = match value.as_str() {
+                r#""canvas""# => Some(ScriptNotice::Canvas),
+                r#""empty-body""# => Some(ScriptNotice::EmptyBody),
+                _ => None,
+            };
+            if state.script_notice.replace(notice) != notice {
+                (state.wake)();
+            }
+        }
+        Ok(())
+    }));
+    // Host-initiated ExecuteScript can inspect the DOM even when page
+    // scripting is disabled. It runs this fixed probe with CSP unchanged.
+    let _ = unsafe { webview.ExecuteScript(&HSTRING::from(SCRIPT_NOTICE_PROBE), &on_result) };
 }
 
 fn serve_preview_requests(

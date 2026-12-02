@@ -29,6 +29,58 @@ const EXPORT_RUNTIME_PATH: &str = "/__noteboard/export-enhancement.js";
 const EXPORT_RUNTIME: &str =
     include_str!("../../../../src/features/export/standaloneEnhancement.runtime.js");
 
+// Inspect the browser's parsed static DOM without evaluating any authored code.
+// The conditions match the stable preview's htmlPreviewAssets.ts.
+pub(crate) const SCRIPT_NOTICE_PROBE: &str = r#"(() => {
+    const html = 'http://www.w3.org/1999/xhtml';
+    const svg = 'http://www.w3.org/2000/svg';
+    const javascriptTypes = new Set([
+        'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
+        'application/x-javascript', 'text/ecmascript', 'text/javascript',
+        'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2',
+        'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5',
+        'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
+    ]);
+    const scripts = Array.from(document.querySelectorAll('script'));
+    const hasScript = scripts.some(script => {
+        if (script.namespaceURI === svg) return true;
+        const language = script.getAttribute('language')?.toLowerCase();
+        const type = script.getAttribute('type')?.toLowerCase() ?? (language ? 'text/' + language : '');
+        return type === '' || type === 'module' || javascriptTypes.has(type.trim());
+    });
+    if (!hasScript) return null;
+    for (const canvas of document.querySelectorAll('canvas:not([hidden])')) {
+        if (canvas.namespaceURI === html) return 'canvas';
+    }
+    const body = document.body;
+    if (!body || body.hasAttribute('hidden')) return 'empty-body';
+    const nonContent = new Set(['script', 'style', 'template', 'noscript']);
+    const media = new Set(['img', 'audio', 'video', 'source', 'iframe', 'embed', 'object']);
+    const sourceAttributes = ['src', 'srcset', 'poster', 'srcdoc', 'data'];
+    // A DOM traversal callback (such as a TreeWalker filter) cannot run
+    // inside a page with scripting disabled. Walk the DOM directly.
+    let node = body;
+    for (;;) {
+        let skipChildren = false;
+        if (node.nodeType === Node.TEXT_NODE && /\S/.test(node.nodeValue)) return null;
+        if (node.nodeType === Node.ELEMENT_NODE) {
+            const tag = node.localName;
+            skipChildren = nonContent.has(tag) || node.hasAttribute('hidden');
+            if (!skipChildren) {
+                if (media.has(tag) && sourceAttributes.some(name => node.getAttribute(name)?.trim())) return null;
+                if (tag === 'svg' && Array.from(node.children).some(child => child.localName !== 'defs')) return null;
+            }
+        }
+        if (!skipChildren && node.firstChild) {
+            node = node.firstChild;
+            continue;
+        }
+        while (node !== body && !node.nextSibling) node = node.parentNode;
+        if (node === body) return 'empty-body';
+        node = node.nextSibling;
+    }
+})()"#;
+
 #[derive(Clone, Copy)]
 pub(crate) enum ResourceKind {
     Image,

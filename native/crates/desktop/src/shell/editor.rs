@@ -113,6 +113,14 @@ impl Desktop {
                     rect: canvas.rect(),
                 });
             }
+            #[cfg(windows)]
+            let html_notice = self
+                .tab(id)
+                .filter(|tab| tab.view == View::Html)
+                .and_then(Tab::ready)
+                .and_then(|loaded| self.html.script_notice(id, loaded.source.revision()));
+            #[cfg(windows)]
+            let mut open_saved_html = None;
             ui.key(("document", id), |ui| {
                 let Some(tab) = self.tab_mut(id) else { return };
                 if let Some(preview) = &mut tab.preview {
@@ -199,6 +207,32 @@ impl Desktop {
                                     }
                                 }
                                 View::Html => {
+                                    #[cfg(windows)]
+                                    let height = if let Some(message) = html_notice {
+                                        const NOTICE_HEIGHT: f32 = 38.0;
+                                        ui.row()
+                                            .w_fill()
+                                            .h(NOTICE_HEIGHT)
+                                            .px(12.)
+                                            .gap(8.)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text(message).w_fill().truncate();
+                                                if let Some(saved) = &tab.path
+                                                    && ui.button("在浏览器中打开")
+                                                        .outline()
+                                                        .small()
+                                                        .aria_label("在浏览器中打开已保存的 HTML")
+                                                        .tooltip("用系统默认应用打开已保存的 HTML")
+                                                        .clicked()
+                                                {
+                                                    open_saved_html = Some(saved.clone());
+                                                }
+                                            });
+                                        (height - NOTICE_HEIGHT).max(1.0)
+                                    } else {
+                                        height
+                                    };
                                     let canvas = ui
                                         .canvas(width, height)
                                         .aria_label("HTML 预览")
@@ -280,6 +314,12 @@ impl Desktop {
                     }
                 }
             });
+            #[cfg(windows)]
+            if let Some(path) = open_saved_html
+                && let Err(error) = crate::platform::open_external(&path)
+            {
+                self.report(format!("打开 HTML 失败：{error}"), true);
+            }
             if let Some(error) = issue {
                 self.report(format!("无法更新正文：{error}"), true);
             }
