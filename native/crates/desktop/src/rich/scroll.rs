@@ -1,0 +1,401 @@
+use cpui::Rect;
+use noteboard_document::{Block, BlockKind};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+pub(super) const TOP: f32 = 38.0;
+pub(super) const BOTTOM: f32 = 72.0;
+pub(super) const GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Layout {
+    pub width: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub font_revision: u64,
+    pub flags: (bool, bool, bool),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Stamp {
+    start: usize,
+    end: usize,
+    text_bytes: usize,
+    class: u8,
+}
+
+impl Stamp {
+    fn new(block: &Block) -> Self {
+        let class = match block.kind {
+            BlockKind::Paragraph => 0,
+            BlockKind::Heading(level) => level.clamp(1, 6),
+            BlockKind::Quote => 7,
+            BlockKind::List => 8,
+            BlockKind::Table => 9,
+            BlockKind::Code(_) => 10,
+            BlockKind::Math => 11,
+            BlockKind::Diagram(_) => 12,
+            BlockKind::Image => 13,
+            BlockKind::Rule => 14,
+            BlockKind::Native(_) => 15,
+            BlockKind::Error => 16,
+        };
+        Self {
+            start: block.range.start,
+            end: block.range.end,
+            text_bytes: block.text.len(),
+            class,
+        }
+    }
+
+    fn suffix(self, other: Self, old_len: usize, new_len: usize) -> bool {
+        self.class == other.class
+            && self.text_bytes == other.text_bytes
+            && self.end - self.start == other.end - other.start
+            && old_len.saturating_sub(self.end) == new_len.saturating_sub(other.end)
+    }
+}
+
+#[derive(Default)]
+struct Heights {
+    rows: Vec<f64>,
+    sums: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Disclosure {
+    pub expanded: Option<bool>,
+    pub revealed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Disclosures(HashMap<usize, HashMap<Vec<usize>, Disclosure>>);
+
+impl Disclosures {
+    pub(super) fn get(&self, slot: usize, path: &[usize]) -> Disclosure {
+        self.0
+            .get(&slot)
+            .and_then(|block| block.get(path))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn edit(&mut self, slot: usize, path: &[usize]) -> &mut Disclosure {
+        self.0
+            .entry(slot)
+            .or_default()
+            .entry(path.to_vec())
+            .or_default()
+    }
+
+    fn rebase(&mut self, prefix: usize, old_tail: usize, new_tail: usize) {
+        self.0 = std::mem::take(&mut self.0)
+            .into_iter()
+            .filter_map(|(slot, state)| {
+                let slot = if slot < prefix {
+                    slot
+                } else if slot >= old_tail {
+                    new_tail + slot - old_tail
+                } else {
+                    return None;
+                };
+                Some((slot, state))
+            })
+            .collect();
+    }
+}
+
+impl Heights {
+    fn new(rows: Vec<f64>) -> Self {
+        let mut sums = Vec::with_capacity(rows.len() + 1);
+        sums.push(0.0);
+        sums.extend_from_slice(&rows);
+        for index in 1..sums.len() {
+            let parent = index + (index & index.wrapping_neg());
+            if parent < sums.len() {
+                sums[parent] += sums[index];
+            }
+        }
+        Self { rows, sums }
+    }
+
+    fn set(&mut self, slot: usize, height: f64) -> f64 {
+        let old = self.rows[slot];
+        let change = height - old;
+        if change.abs() <= 0.25 {
+            return 0.0;
+        }
+        self.rows[slot] = height;
+        let mut index = slot + 1;
+        while index < self.sums.len() {
+            self.sums[index] += change;
+            index += index & index.wrapping_neg();
+        }
+        change
+    }
+
+    fn before(&self, mut slot: usize) -> f64 {
+        let mut offset = 0.0;
+        while slot > 0 {
+            offset += self.sums[slot];
+            slot &= slot - 1;
+        }
+        offset
+    }
+
+    fn slot(&self, mut offset: f64) -> usize {
+        let mut slot = 0;
+        let mut step = self.rows.len().next_power_of_two();
+        while step > 0 {
+            let next = slot + step;
+            if next < self.sums.len() && self.sums[next] <= offset {
+                offset -= self.sums[next];
+                slot = next;
+            }
+            step /= 2;
+        }
+        slot.min(self.rows.len().saturating_sub(1))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scroll {
+    layout: Option<Layout>,
+    revision: Option<u64>,
+    stamps: Vec<Stamp>,
+    source_len: usize,
+    heights: Heights,
+    correction: f64,
+    pub offset: f32,
+    pub viewport: Rect,
+    pub disclosures: Disclosures,
+    drag_at: Option<Instant>,
+}
+
+pub(super) struct Window {
+    pub rows: Range<usize>,
+    anchor: usize,
+}
+
+impl Scroll {
+    pub(super) fn update(
+        &mut self,
+        offset: f32,
+        layout: Layout,
+        revision: u64,
+        shown: &[usize],
+        blocks: &[Block],
+        source_len: usize,
+    ) -> (f32, bool) {
+        let offset = (f64::from(offset) + std::mem::take(&mut self.correction)).max(0.0);
+        if self.layout == Some(layout) && self.revision == Some(revision) {
+            return (offset as f32, false);
+        }
+        let previous = self.heights.slot(offset - f64::from(TOP));
+        let shift = offset - (f64::from(TOP) + self.heights.before(previous));
+        let stamps: Vec<_> = shown
+            .iter()
+            .map(|&index| Stamp::new(&blocks[index]))
+            .collect();
+        let prefix = self
+            .stamps
+            .iter()
+            .zip(&stamps)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = self.stamps[prefix..]
+            .iter()
+            .rev()
+            .zip(stamps[prefix..].iter().rev())
+            .take_while(|(a, b)| a.suffix(**b, self.source_len, source_len))
+            .count();
+        let old_tail = self.stamps.len() - suffix;
+        let new_tail = stamps.len() - suffix;
+        if self.revision != Some(revision) {
+            self.disclosures.rebase(prefix, old_tail, new_tail);
+        }
+        let rows = shown
+            .iter()
+            .enumerate()
+            .map(|(slot, &index)| {
+                let reusable = if slot < prefix {
+                    Some(slot)
+                } else if slot >= new_tail {
+                    Some(old_tail + slot - new_tail)
+                } else {
+                    None
+                };
+                if self.layout == Some(layout)
+                    && let Some(old) = reusable
+                {
+                    self.heights.rows[old]
+                } else {
+                    f64::from(estimate(&blocks[index], layout))
+                }
+            })
+            .collect();
+        self.heights = Heights::new(rows);
+        self.layout = Some(layout);
+        self.revision = Some(revision);
+        self.stamps = stamps;
+        self.source_len = source_len;
+        if self.heights.rows.is_empty() {
+            return (0.0, true);
+        }
+        let slot = if previous >= old_tail && suffix > 0 {
+            new_tail + previous - old_tail
+        } else {
+            previous.min(new_tail.min(self.heights.rows.len() - 1))
+        };
+        let within = shift.clamp(-f64::from(TOP), self.heights.rows[slot] - 1.0);
+        (
+            (self.heights.before(slot) + f64::from(TOP) + within).max(0.0) as f32,
+            true,
+        )
+    }
+
+    pub(super) fn centered(&self, slot: usize, within: Option<f32>, viewport: f32) -> f32 {
+        let y = within.map_or(self.heights.rows[slot] * 0.5, f64::from);
+        (self.heights.before(slot) + f64::from(TOP - viewport * 0.5) + y) as f32
+    }
+
+    pub(super) fn reveal(&self, offset: f32, viewport: f32, slot: usize) -> f32 {
+        let top = self.heights.before(slot) as f32 + TOP;
+        let height = self.heights.rows[slot] as f32;
+        if top > offset + viewport || top + height < offset {
+            top - viewport * 0.25
+        } else {
+            offset
+        }
+    }
+
+    pub(super) fn clamp(&self, offset: f32, viewport: f32) -> f32 {
+        let content = self.heights.before(self.heights.rows.len()) as f32 + TOP + BOTTOM;
+        offset.clamp(0.0, (content - viewport).max(0.0))
+    }
+
+    pub(super) fn window(&self, scrolling: f32, viewport: f32) -> Window {
+        let len = self.heights.rows.len();
+        if len == 0 {
+            return Window {
+                rows: 0..0,
+                anchor: 0,
+            };
+        }
+        let top = f64::from(scrolling - TOP);
+        let margin = f64::from(viewport * 0.65);
+        let first = self.heights.slot(top - margin);
+        let end = self.heights.slot(top + f64::from(viewport) + margin) + 1;
+        Window {
+            rows: first..end,
+            anchor: self.heights.slot(top),
+        }
+    }
+
+    /// Keep the focused editor and its adjacent blocks active during passive scrolling.
+    pub(super) fn mounted(&self, window: &Window, focused: Option<usize>) -> [Range<usize>; 2] {
+        let visible = window.rows.clone();
+        let Some(focused) = focused else {
+            return [visible, 0..0];
+        };
+        let caret = focused.saturating_sub(2)..(focused + 3).min(self.stamps.len());
+        if caret.end < visible.start {
+            [caret, visible]
+        } else if visible.end < caret.start {
+            [visible, caret]
+        } else {
+            [
+                visible.start.min(caret.start)..visible.end.max(caret.end),
+                0..0,
+            ]
+        }
+    }
+
+    pub(super) fn space(&self, from: usize, to: usize) -> f32 {
+        (self.heights.before(to) - self.heights.before(from)) as f32
+    }
+
+    pub(super) fn measure(&mut self, window: &Window, slot: usize, height: f32) -> bool {
+        if !height.is_finite() || height <= 0.0 {
+            return false;
+        }
+        let delta = self.heights.set(slot, f64::from(height + GAP));
+        if slot < window.anchor {
+            self.correction += delta;
+        }
+        delta != 0.0
+    }
+
+    pub(super) fn drag_scroll(&mut self, distance: f32, now: Instant) -> (f32, Option<Duration>) {
+        if distance == 0.0 {
+            self.drag_at = None;
+            return (0.0, None);
+        }
+        const INTERVAL: Duration = Duration::from_millis(16);
+        if let Some(next) = self.drag_at
+            && now < next
+        {
+            return (0.0, Some(next - now));
+        }
+        self.drag_at = Some(now + INTERVAL);
+        (distance.clamp(-48.0, 48.0) * 0.65, Some(INTERVAL))
+    }
+}
+
+fn estimate(block: &Block, layout: Layout) -> f32 {
+    let line = (layout.line_height * layout.font_size).max(16.0);
+    let columns = ((layout.width - 48.0) / (layout.font_size * 0.55)).max(14.0);
+    let rows = (block.text.len() as f32 / columns).ceil().clamp(1.0, 48.0);
+    GAP + match block.kind {
+        BlockKind::Paragraph => rows * line,
+        BlockKind::Heading(level) => {
+            (1.0 + f32::from(7 - level.clamp(1, 6)) * 0.15) * rows * line + 6.0
+        }
+        BlockKind::Rule => 16.0,
+        BlockKind::Image | BlockKind::Diagram(_) => (layout.width * 0.34).clamp(85.0, 360.0),
+        BlockKind::Math => line * 2.4,
+        BlockKind::Table => {
+            (block
+                .node
+                .as_ref()
+                .map_or(2, |node| super::children(node).len())
+                .clamp(1, 48) as f32)
+                * (line + 13.0)
+        }
+        _ => (rows + 2.0) * line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_measurement_above_the_view_keeps_the_same_reading_position() {
+        let layout = Layout {
+            width: 700.,
+            font_size: 16.,
+            line_height: 1.7,
+            font_revision: 1,
+            flags: (true, true, false),
+        };
+        let mut scroll = Scroll {
+            heights: Heights::new(vec![40.; 200]),
+            layout: Some(layout),
+            revision: Some(0),
+            ..Scroll::default()
+        };
+        let offset = 30. * 40. + TOP + 8.;
+        let window = scroll.window(offset, 500.);
+        assert!(window.rows.contains(&28));
+        assert_eq!(window.anchor, 30);
+        assert!(scroll.measure(&window, 28, 180.));
+        let (corrected, rebuilt) = scroll.update(offset, layout, 0, &[], &[], 0);
+        assert!(!rebuilt);
+        assert_eq!(corrected, offset + 152.);
+        assert_eq!(scroll.window(corrected, 500.).anchor, 30);
+    }
+}

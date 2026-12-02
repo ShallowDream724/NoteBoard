@@ -24,7 +24,9 @@ pub(super) struct Editor {
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
-    dragging: bool,
+    keyboard_block: Option<usize>,
+    band: usize,
+    dragging: Option<(f32, f32)>,
     regions: Vec<Region>,
     input: Option<Input>,
     slash: Option<Slash>,
@@ -69,6 +71,7 @@ struct Input {
 #[derive(Clone)]
 struct Region {
     block: usize,
+    band: usize,
     path: Vec<usize>,
     rect: Rect,
     layout: Arc<Layout>,
@@ -150,7 +153,7 @@ impl Editor {
     }
 
     pub(super) fn selection_rect(&self, body: Rect) -> Option<Rect> {
-        if self.dragging || self.slash.is_some() || self.dismiss_selection_toolbar {
+        if self.dragging.is_some() || self.slash.is_some() || self.dismiss_selection_toolbar {
             return None;
         }
         let (start, end) = self.selection.as_ref()?;
@@ -189,10 +192,11 @@ impl Editor {
                     anchor_at(document, source_anchor).zip(anchor_at(document, source_head));
                 self.focus = self.selection.is_some();
             }
-            self.dragging = false;
+            self.dragging = None;
         }
         self.regions.clear();
         self.input = None;
+        self.keyboard_block = None;
     }
 
     pub(super) fn set_caret(&mut self, caret: SemanticAnchor) {
@@ -264,6 +268,27 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    pub(super) fn keyboard_block(&self) -> Option<usize> {
+        self.keyboard_block
+    }
+
+    pub(super) fn set_band(&mut self, band: usize) {
+        self.band = band;
+    }
+
+    pub(super) fn drag_scroll_distance(&self, ui: &Ui<'_>, viewport: Rect) -> f32 {
+        let input = ui.input();
+        let Some((_, y)) = input.pointer.filter(|point| {
+            self.dragging.is_some_and(|start| start != *point) && input.down && viewport.h > 0.0
+        }) else {
+            return 0.0;
+        };
+        let margin = 30.0_f32.min(viewport.h * 0.25);
+        let inner_top = viewport.y + margin;
+        let inner_bottom = viewport.y + viewport.h - margin;
+        y - y.clamp(inner_top, inner_bottom)
     }
 
     pub(super) fn draw(
@@ -347,6 +372,7 @@ impl Editor {
                 }
                 let region = Region {
                     block,
+                    band: self.band,
                     path: path.to_owned(),
                     rect,
                     layout,
@@ -358,7 +384,7 @@ impl Editor {
                 {
                     let caret = region.hit(x, y);
                     self.move_to(caret, shift);
-                    self.dragging = true;
+                    self.dragging = Some((x, y));
                 }
                 if p.response().double_clicked()
                     && !command
@@ -369,7 +395,7 @@ impl Editor {
                         && kind(&nodes[child]) == "mathInline"
                     {
                         click = Some(InlineClick::EditFormula(child));
-                        self.dragging = false;
+                        self.dragging = None;
                     } else if let Some(child) = caret.path.get(path.len()).copied()
                         && let Some(text) = nodes[child]["text"].as_str()
                         && let Some((start, word)) =
@@ -385,7 +411,7 @@ impl Editor {
                         head.byte_in_value = start + word.len();
                         self.selection = Some((anchor, head));
                         self.selection_changed = true;
-                        self.dragging = false;
+                        self.dragging = None;
                     }
                 }
                 if p.response().focused()
@@ -442,7 +468,7 @@ impl Editor {
                         .is_none_or(|(anchor, head)| anchor == head)
                     {
                         click = Some(InlineClick::EditLink(child));
-                        self.dragging = false;
+                        self.dragging = None;
                     }
                 }
             } else {
@@ -453,6 +479,7 @@ impl Editor {
             }
         }
         if let Some(ime) = ui.ime_on(&response) {
+            self.keyboard_block = Some(block);
             let input = ui.input();
             self.input = Some(Input {
                 text: ime.text().to_owned(),
@@ -473,8 +500,9 @@ impl Editor {
         document: &Document,
         palette: Palette,
         document_path: Option<&Path>,
+        viewport: Rect,
     ) -> Option<RichAction> {
-        if self.dragging {
+        if self.dragging.is_some() {
             let (cancel, down, released, pressed, pointer) = {
                 let input = ui.input();
                 (
@@ -486,12 +514,18 @@ impl Editor {
                 )
             };
             if cancel {
-                self.dragging = false;
+                self.dragging = None;
             } else if (down || released) && !pressed {
                 if let Some((x, y)) = pointer
-                    && let Some(region) = self.regions.iter().min_by(|a, b| {
-                        rect_distance(a.rect, x, y).total_cmp(&rect_distance(b.rect, x, y))
-                    })
+                    && let Some(region) = self
+                        .regions
+                        .iter()
+                        .filter(|region| {
+                            viewport.h <= 0.0 || region.rect.intersect(viewport).h > 0.0
+                        })
+                        .min_by(|a, b| {
+                            rect_distance(a.rect, x, y).total_cmp(&rect_distance(b.rect, x, y))
+                        })
                 {
                     let caret = region.hit(x, y);
                     if self
@@ -503,9 +537,11 @@ impl Editor {
                         ui.request_repaint();
                     }
                 }
-                self.dragging = !released;
+                if released {
+                    self.dragging = None;
+                }
             } else if !down {
-                self.dragging = false;
+                self.dragging = None;
             }
         }
         let action = self
@@ -762,7 +798,7 @@ impl Editor {
             .regions
             .get(i.checked_add_signed(if forward { 1 } else { -1 })?)?;
         // Deletion at a cell or list boundary must not consume another container.
-        if !same_text_scope(region, target) {
+        if region.band != target.band || !same_text_scope(region, target) {
             return None;
         }
         let line = if forward {
@@ -785,6 +821,9 @@ impl Editor {
             return Some(region.nearest(line, x));
         }
         let target = self.regions.get(i.checked_add_signed(direction)?)?;
+        if region.band != target.band {
+            return None;
+        }
         let line = if direction < 0 {
             target.layout.lines.last()?
         } else {
@@ -1398,6 +1437,57 @@ mod tests {
     use crate::{palette::ThemeName, rich::RichView};
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
+
+    #[test]
+    fn keyboard_selection_and_one_edit_cross_the_former_page_boundary() {
+        let source = (0..160)
+            .map(|row| format!("第 {row:03} 段 abcdef"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let byte = source.find("055").unwrap() + 1;
+        pane.view.scroll_to_source(byte);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(680.0, 420.0, 1.0).unwrap();
+        for _ in 0..6 {
+            cx.frame(&mut target, &mut pane);
+        }
+        let (first, _) = pane.view.editor.selection().unwrap();
+        assert_eq!(first.block_index, 55);
+        cx.input.shift = true;
+        cx.input.keys.push(Key::Down);
+        cx.frame(&mut target, &mut pane);
+        let (first, last) = pane.view.editor.selection().unwrap().clone();
+        assert_eq!((first.block_index, last.block_index), (55, 56));
+        for _ in 0..3 {
+            cx.frame(&mut target, &mut pane);
+        }
+        cx.input.shift = false;
+        let before = pane.view.scroll.offset;
+        cx.input.pointer = Some((657.0, 260.0));
+        cx.input.scroll = 2_600.0;
+        for _ in 0..4 {
+            cx.frame(&mut target, &mut pane);
+        }
+        assert!(pane.view.scroll.offset > before + 1_500.0);
+        assert!(pane.view.editor.keyboard_block().is_some());
+        cx.input.text.push_str("合并");
+        cx.frame(&mut target, &mut pane);
+        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+            panic!("selected text across former page must be editable");
+        };
+        assert_eq!((from.clone(), to.clone()), (first, last));
+        pane.document
+            .replace_rich_selection(&from, &to, &text)
+            .unwrap();
+        assert!(pane.document.source().contains("合并"));
+        assert!(pane.document.undo());
+        assert_eq!(pane.document.source(), source);
+    }
 
     #[test]
     fn table_tools_follow_a_caret_inside_the_current_table_without_hover() {

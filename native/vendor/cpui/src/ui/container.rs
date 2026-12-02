@@ -544,6 +544,24 @@ impl<'u, 'a> Container<'u, 'a> {
         self.place(f, true)
     }
 
+    /// Reads the scroll area's current offset before declaring its content. This includes
+    /// scrolling from the current input and can be used to mount a window of a larger document.
+    /// Returns `None` before the scroll area has been laid out.
+    pub fn scroll_offset(&mut self) -> Option<f32> {
+        assert!(matches!(self.mode, Mode::Scroll));
+        let id = self.ui.peek_id(Kind::Scroll);
+        self.ui.ctx.scroll.get(&id)?;
+        Some(self.ui.scroll_state(id).offset)
+    }
+
+    /// Sets the scroll area's offset along its scroll axis. Layout clamps it to the content.
+    pub fn scroll_to_offset(self, offset: f32) -> Self {
+        assert!(matches!(self.mode, Mode::Scroll));
+        let id = self.ui.peek_id(Kind::Scroll);
+        self.ui.ctx.scroll.entry(id).or_default().offset = offset.max(0.0);
+        self
+    }
+
     /// The container takes the pointer if `respond` or it has an interaction look.
     fn place<R>(&mut self, f: impl FnOnce(&mut Ui<'a>) -> R, respond: bool) -> (R, Response) {
         self.placed = true;
