@@ -67,7 +67,27 @@ struct Stop {
 
 enum Stops {
     Ascii,
-    Shaped(Vec<Stop>),
+    Shaped(Vec<MetricPoint>),
+}
+
+// A run of equal grapheme widths and byte lengths needs only its endpoints.
+// In particular, one Unicode edit in a multi-megabyte ASCII line must not
+// turn the rest of the line into millions of individual stops.
+#[derive(Clone, Copy)]
+struct MetricPoint {
+    index: usize,
+    byte: usize,
+    x: f64,
+}
+
+impl MetricPoint {
+    fn run_to(self, next: Self) -> (usize, f64) {
+        let count = next.index - self.index;
+        (
+            (next.byte - self.byte) / count,
+            (next.x - self.x) / count as f64,
+        )
+    }
 }
 
 pub(super) struct Line {
@@ -86,28 +106,12 @@ struct Wrap {
 }
 
 impl Line {
-    fn new(text: String, cell: f32, tab_size: usize, mut measure: impl FnMut(&str) -> f32) -> Self {
-        let stops = if text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+    fn new(text: String, cell: f32, tab_size: usize, measure: impl FnMut(&str) -> f32) -> Self {
+        let ascii = printable_prefix(&text);
+        let stops = if ascii == text.len() {
             Stops::Ascii
         } else {
-            let mut stops = Vec::new();
-            let mut x = 0.0;
-            for (byte, glyph) in text.grapheme_indices(true) {
-                stops.push(Stop { byte, x });
-                x += match glyph {
-                    "\t" => {
-                        let tab = cell * tab_size as f32;
-                        ((x / tab).floor() + 1.0) * tab - x
-                    }
-                    _ if glyph.is_ascii() => cell,
-                    _ => measure(glyph),
-                };
-            }
-            stops.push(Stop {
-                byte: text.len(),
-                x,
-            });
-            Stops::Shaped(stops)
+            Stops::Shaped(shaped_metrics(&text, ascii, cell, tab_size, measure))
         };
         Self {
             leading: text
@@ -128,7 +132,7 @@ impl Line {
     fn count(&self) -> usize {
         match &self.stops {
             Stops::Ascii => self.text.len(),
-            Stops::Shaped(stops) => stops.len() - 1,
+            Stops::Shaped(stops) => stops.last().unwrap().index,
         }
     }
 
@@ -138,23 +142,57 @@ impl Line {
                 byte: index,
                 x: index as f32 * self.cell,
             },
-            Stops::Shaped(stops) => stops[index],
+            Stops::Shaped(stops) => {
+                let i = stops
+                    .partition_point(|stop| stop.index <= index)
+                    .saturating_sub(1);
+                let start = stops[i];
+                let (stride, advance) = stops
+                    .get(i + 1)
+                    .map_or((0, 0.0), |next| start.run_to(*next));
+                let offset = index - start.index;
+                Stop {
+                    byte: start.byte + offset * stride,
+                    x: (start.x + offset as f64 * advance) as f32,
+                }
+            }
         }
     }
 
     fn index_at_byte(&self, byte: usize) -> usize {
         match &self.stops {
             Stops::Ascii => byte.min(self.text.len()),
-            Stops::Shaped(stops) => stops
-                .partition_point(|stop| stop.byte <= byte)
-                .saturating_sub(1),
+            Stops::Shaped(stops) => {
+                let i = stops
+                    .partition_point(|stop| stop.byte <= byte)
+                    .saturating_sub(1);
+                let start = stops[i];
+                stops.get(i + 1).map_or(start.index, |next| {
+                    start.index + (byte - start.byte) / start.run_to(*next).0
+                })
+            }
         }
     }
 
     fn index_at_x(&self, x: f32) -> usize {
         match &self.stops {
             Stops::Ascii => ((x / self.cell).max(0.0) as usize).min(self.count()),
-            Stops::Shaped(stops) => stops.partition_point(|stop| stop.x <= x).saturating_sub(1),
+            Stops::Shaped(stops) => {
+                let i = stops
+                    .partition_point(|stop| (stop.x as f32) <= x)
+                    .saturating_sub(1);
+                let start = stops[i];
+                stops.get(i + 1).map_or(start.index, |next| {
+                    let position =
+                        ((f64::from(x) - start.x) / start.run_to(*next).1).max(0.0) as usize;
+                    let at = (start.index + position).min(next.index - 1);
+                    if at + 1 < next.index && self.stop(at + 1).x <= x {
+                        at + 1
+                    } else {
+                        at
+                    }
+                })
+            }
         }
     }
 
@@ -198,12 +236,19 @@ impl Line {
             if cap >= count {
                 break;
             }
-            let preferred = (cap.saturating_sub(12).max(start + 1)..=cap)
-                .rev()
-                .find(|&at| {
+            let earliest = cap.saturating_sub(12).max(start + 1);
+            let bytes = self.stop(earliest - 1).byte..self.stop(cap).byte;
+            let preferred = if bytes.len() == cap - earliest + 1 {
+                self.text.as_bytes()[bytes]
+                    .iter()
+                    .rposition(|&byte| char::from(byte).is_whitespace())
+                    .map(|i| earliest + i)
+            } else {
+                (earliest..=cap).rev().find(|&at| {
                     self.text[self.stop(at - 1).byte..self.stop(at).byte]
                         .starts_with(char::is_whitespace)
-                });
+                })
+            };
             start = preferred.unwrap_or(cap);
             self.wrap.starts.push(self.stop(start).byte);
         }
@@ -361,6 +406,81 @@ impl Line {
     }
 }
 
+fn printable_prefix(text: &str) -> usize {
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    const SPACE: u64 = u64::from_ne_bytes([b' '; 8]);
+    const ONE: u64 = u64::from_ne_bytes([1; 8]);
+    let mut prefix = 0;
+    if text.len() >= 256 {
+        for bytes in text.as_bytes().as_chunks::<8>().0 {
+            let word = u64::from_ne_bytes(*bytes);
+            // ASCII addition cannot carry between bytes. Set high bits before
+            // subtracting spaces so that bytes below space cannot borrow either.
+            if word & HIGH != 0 || ((word | HIGH) - SPACE) & HIGH != HIGH || (word + ONE) & HIGH != 0 {
+                break;
+            }
+            prefix += 8;
+        }
+    }
+    prefix + text.as_bytes()[prefix..]
+        .iter()
+        .take_while(|&&b| matches!(b, b' '..=b'~'))
+        .count()
+}
+
+fn shaped_metrics(
+    text: &str,
+    mut ascii: usize,
+    cell: f32,
+    tab_size: usize,
+    mut measure: impl FnMut(&str) -> f32,
+) -> Vec<MetricPoint> {
+    let cell = f64::from(cell);
+    let tab = cell * tab_size.max(1) as f64;
+    let mut points = Vec::new();
+    let mut at = MetricPoint {
+        index: 0,
+        byte: 0,
+        x: 0.0,
+    };
+    let mut last = None;
+    while at.byte < text.len() {
+        let rest = &text[at.byte..];
+        // Leave one ASCII character beside Unicode so a following combining
+        // mark can join it before we assign positions.
+        let simple = if ascii == rest.len() {
+            ascii
+        } else {
+            ascii.saturating_sub(1)
+        };
+        let (stride, advance, count) = if simple > 0 {
+            (1, cell, simple)
+        } else {
+            let glyph = rest.graphemes(true).next().expect("nonempty remainder");
+            let advance = match glyph {
+                "\t" => ((at.x / tab).floor() + 1.0) * tab - at.x,
+                _ if glyph.is_ascii() => cell,
+                _ => f64::from(measure(glyph)),
+            };
+            (glyph.len(), advance, 1)
+        };
+        if last != Some((stride, advance)) {
+            points.push(at);
+            last = Some((stride, advance));
+        }
+        at.byte += stride * count;
+        at.index += count;
+        at.x += advance * count as f64;
+        ascii = if simple > 0 {
+            ascii - simple
+        } else {
+            printable_prefix(&text[at.byte..])
+        };
+    }
+    points.push(at);
+    points
+}
+
 pub(super) struct DrawLine {
     pub bytes: Range<usize>,
     pub visible: Range<f32>,
@@ -386,7 +506,7 @@ fn tone_color(tone: Tone, p: Palette) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::Line;
+    use super::{Line, Stops, printable_prefix};
 
     #[test]
     fn hit_testing_uses_tab_stops_and_whole_graphemes() {
@@ -411,5 +531,33 @@ mod tests {
         assert_eq!(line.part_bytes(1), 3..6);
         assert_eq!(line.part_bytes(2), 6..9);
         assert_eq!(line.part_at(9), 3);
+    }
+
+    #[test]
+    fn a_unicode_edit_near_the_end_keeps_large_ascii_runs_sparse() {
+        for tail in ["\t", "\u{7f}", "中"] {
+            let text = format!("{}{tail}z", "x".repeat(259));
+            assert_eq!(printable_prefix(&text), 259);
+        }
+        let at = 3_300_000;
+        let mut value = "x".repeat(at);
+        value.push_str("e\u{301}中\t末");
+        let start = std::time::Instant::now();
+        let mut line = Line::new(value, 8.0, 4, |s| if s == "e\u{301}" { 8.0 } else { 16.0 });
+        let shaped = start.elapsed();
+        assert!(matches!(&line.stops, Stops::Shaped(points) if points.len() == 6));
+        assert_eq!(line.index_at_byte(at + 1), at);
+        assert_eq!(line.byte(line.x(at + 3)), at + 3);
+        assert_eq!(line.byte(line.x(at + 7)), at + 7);
+        let total = line.wrap(800.0);
+        assert!(total >= 33_000);
+        let end = line.part_bytes(total - 1);
+        assert_eq!(end.end, line.text.len());
+        assert!(line.text.is_char_boundary(end.start));
+        eprintln!(
+            "metrics {:?}, wrap and metrics {:?}",
+            shaped,
+            start.elapsed()
+        );
     }
 }
