@@ -232,7 +232,7 @@ fn collect(source: &Rope, language: Language) -> Symbols {
     let mut tokens = Comments::default();
     for (line, text) in prefix.lines().take(line_limit).enumerate() {
         let row: Cow<'_, str> = text.into();
-        let code = tokens.code(language, &row);
+        let code = tokens.code(language, row.trim_end_matches(['\r', '\n']));
         for (kind, pattern) in language.patterns() {
             for capture in pattern.captures_iter(&code) {
                 let Some(name) = capture.name("name").or_else(|| capture.name("array")) else {
