@@ -4,39 +4,100 @@ use cpui::{Color, Font, Painter, Rect, Sizing, Ui};
 use serde_json::Value;
 use std::{
     f32::consts::{FRAC_PI_2, TAU},
+    fmt::Display,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 
+#[path = "infographic/svg.rs"]
+mod vector;
+
 const PAGE: usize = 24;
+const SERIES_PAGE: usize = 8;
+
+#[derive(Clone, Copy)]
+enum Template {
+    Metrics,
+    Sequence(Sequence),
+    Funnel,
+    Comparison,
+    Quadrant,
+    Chart,
+}
+
+struct Infographic {
+    data: Value,
+    template: Template,
+}
+
+impl Infographic {
+    fn parse(source: &str) -> Result<Self, String> {
+        if source.len() > 192 * 1024 {
+            return Err("信息图源码超过预览大小限制".into());
+        }
+        let data: Value = serde_yaml::from_str(source).map_err(|error| error.to_string())?;
+        if !data.is_object() {
+            return Err("信息图需要一个 JSON 对象或 YAML 映射".into());
+        }
+        let raw = string(&data, &["type", "kind"]).to_ascii_lowercase();
+        let matches = |words: &[&str]| words.iter().any(|word| raw.contains(word));
+        let template = if matches(&["chart", "bar", "pie", "tubiao"]) {
+            Template::Chart
+        } else if matches(&["quad", "matrix", "xiangxian"]) {
+            Template::Quadrant
+        } else if raw == "vs" || matches(&["comp", "duibi"]) {
+            Template::Comparison
+        } else if matches(&["funnel", "loudou"]) {
+            Template::Funnel
+        } else if matches(&["time", "lichengbei"]) {
+            Template::Sequence(Sequence::Timeline)
+        } else if matches(&["proc", "step", "liucheng"]) {
+            Template::Sequence(Sequence::Process)
+        } else if matches(&["list", "qingdan"]) {
+            Template::Sequence(Sequence::List)
+        } else {
+            Template::Metrics
+        };
+        Ok(Self { data, template })
+    }
+
+    fn title(&self) -> &str {
+        string(&self.data, &["title"])
+    }
+
+    fn subtitle(&self) -> &str {
+        string(&self.data, &["subtitle"])
+    }
+
+    fn items(&self) -> &[Value] {
+        self.data["data"]
+            .as_array()
+            .or_else(|| self.data["items"].as_array())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn columns(&self) -> usize {
+        self.data["columns"].as_u64().unwrap_or(3).clamp(1, 6) as usize
+    }
+}
+
+pub(super) fn svg(source: &str, dark: bool, font_family: &str) -> Result<Vec<u8>, String> {
+    vector::generate(&Infographic::parse(source)?, dark, font_family)
+}
 
 pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) {
     let mut key = DefaultHasher::new();
     source.hash(&mut key);
     let parsed = ui.local(("infographic", key.finish()), || {
-        Arc::new(if source.len() > 192 * 1024 {
-            Err("信息图源码超过预览大小限制".to_owned())
-        } else {
-            serde_yaml::from_str::<Value>(source).map_err(|error| error.to_string())
-        })
+        Arc::new(Infographic::parse(source))
     });
-    let data = match parsed.as_ref() {
-        Ok(value) if value.is_object() => value,
-        Ok(_) => {
-            super::placeholder(
-                ui,
-                "信息图",
-                "信息图需要一个 JSON 对象或 YAML 映射",
-                palette,
-            );
-            return;
-        }
+    let model = match parsed.as_ref() {
+        Ok(model) => model,
         Err(error) => {
             super::placeholder(ui, "信息图", error, palette);
             return;
         }
     };
-    let flavor = string(data, &["type", "kind"]).to_ascii_lowercase();
     ui.column()
         .w_fill()
         .gap(12)
@@ -45,8 +106,8 @@ pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) {
         .border(1, palette.border)
         .rounded(8)
         .children(|ui| {
-            let title = string(data, &["title"]);
-            let subtitle = string(data, &["subtitle"]);
+            let title = model.title();
+            let subtitle = model.subtitle();
             if !title.is_empty() {
                 ui.text(title)
                     .text_size(20)
@@ -60,47 +121,25 @@ pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) {
                     .text_color(palette.muted)
                     .selectable();
             }
-            let items = data["data"]
-                .as_array()
-                .or_else(|| data["items"].as_array())
-                .map_or(&[][..], Vec::as_slice);
-            if flavor.contains("chart")
-                || flavor.contains("bar")
-                || flavor.contains("pie")
-                || flavor.contains("tubiao")
-            {
-                chart(ui, &data["chart"], palette);
-            } else if flavor.contains("quad")
-                || flavor.contains("matrix")
-                || flavor.contains("xiangxian")
-            {
-                quadrant(ui, data, palette);
-            } else if flavor.contains("comp") || flavor == "vs" || flavor.contains("duibi") {
-                comparison(ui, array(data, "groups"), palette);
-            } else if flavor.contains("funnel") || flavor.contains("loudou") {
-                funnel(ui, items, palette);
-            } else if flavor.contains("time") || flavor.contains("lichengbei") {
-                sequence(ui, items, Sequence::Timeline, palette);
-            } else if flavor.contains("proc")
-                || flavor.contains("step")
-                || flavor.contains("liucheng")
-            {
-                sequence(ui, items, Sequence::Process, palette);
-            } else if flavor.contains("list") || flavor.contains("qingdan") {
-                sequence(ui, items, Sequence::List, palette);
-            } else {
-                metrics(ui, items, data["columns"].as_u64().unwrap_or(3), palette);
+            let items = model.items();
+            match model.template {
+                Template::Chart => chart(ui, &model.data["chart"], palette),
+                Template::Quadrant => quadrant(ui, &model.data, palette),
+                Template::Comparison => comparison(ui, array(&model.data, "groups"), palette),
+                Template::Funnel => funnel(ui, items, palette),
+                Template::Sequence(mode) => sequence(ui, items, mode, palette),
+                Template::Metrics => metrics(ui, items, model.columns(), palette),
             }
         });
 }
 
-fn metrics(ui: &mut Ui<'_>, items: &[Value], columns: u64, palette: Palette) {
+fn metrics(ui: &mut Ui<'_>, items: &[Value], columns: usize, palette: Palette) {
     if items.is_empty() {
         empty(ui, palette);
         return;
     }
     let available = ui.available_width();
-    let columns = (columns.clamp(1, 6) as u32).min((available / 154.0).floor().max(1.0) as u32);
+    let columns = (columns as u32).min((available / 154.0).floor().max(1.0) as u32);
     let page = paginated(ui, "metrics", items.len(), PAGE, "项", palette);
     ui.grid_cols(columns).w_fill().gap(9).children(|ui| {
         for item in window(items, page) {
@@ -135,6 +174,25 @@ enum Sequence {
     Process,
     List,
 }
+
+impl Sequence {
+    fn label(self, item: &Value, index: usize) -> String {
+        match self {
+            Self::Timeline => string(item, &["label", "tag"]).to_owned(),
+            Self::Process => format!("{:02}", index + 1),
+            Self::List => "•".to_owned(),
+        }
+    }
+
+    fn badge_width(self) -> f32 {
+        if matches!(self, Self::Timeline) {
+            94.0
+        } else {
+            30.0
+        }
+    }
+}
+
 fn sequence(ui: &mut Ui<'_>, items: &[Value], mode: Sequence, palette: Palette) {
     if items.is_empty() {
         empty(ui, palette);
@@ -145,23 +203,14 @@ fn sequence(ui: &mut Ui<'_>, items: &[Value], mode: Sequence, palette: Palette) 
         for (index, item) in window(items, page).iter().enumerate() {
             let color = accent(item, palette);
             ui.row().w_fill().gap(9).items_start().children(|ui| {
-                let label = match mode {
-                    Sequence::Timeline => string(item, &["label", "tag"]).to_owned(),
-                    Sequence::Process => format!("{:02}", page * PAGE + index + 1),
-                    Sequence::List => "•".to_owned(),
-                };
                 ui.column()
-                    .w(if matches!(mode, Sequence::Timeline) {
-                        94.0
-                    } else {
-                        30.0
-                    })
+                    .w(mode.badge_width())
                     .p(4)
                     .bg(color.alpha(0.10))
                     .rounded(5)
                     .items_center()
                     .children(|ui| {
-                        ui.text(label)
+                        ui.text(mode.label(item, page * PAGE + index))
                             .text_color(color)
                             .font_semibold()
                             .text_size(13);
@@ -178,14 +227,7 @@ fn sequence(ui: &mut Ui<'_>, items: &[Value], mode: Sequence, palette: Palette) 
                             .font_semibold()
                             .text_color(palette.ink);
                         note(ui, item, palette);
-                        let status = string(item, &["status"]);
-                        let status = match status {
-                            "done" => "已完成",
-                            "active" => "进行中",
-                            "pending" => "待处理",
-                            "blocked" => "受阻",
-                            _ => status,
-                        };
+                        let status = status(item);
                         if !status.is_empty() {
                             ui.text(status).text_size(11).text_color(color);
                         }
@@ -200,16 +242,12 @@ fn funnel(ui: &mut Ui<'_>, items: &[Value], palette: Palette) {
         empty(ui, palette);
         return;
     }
-    let max = items
-        .iter()
-        .map(|item| numeric(&item["value"]).abs())
-        .fold(0.0_f32, f32::max)
-        .max(1.0);
+    let max = funnel_max(items);
     let width = ui.available_width().max(1.0);
     let page = paginated(ui, "funnel", items.len(), PAGE, "项", palette);
     ui.column().w_fill().items_center().gap(5).children(|ui| {
         for item in window(items, page) {
-            let fraction = (numeric(&item["value"]).abs() / max).max(0.32);
+            let fraction = funnel_fraction(item, max);
             let color = accent(item, palette);
             ui.column()
                 .w(width * fraction)
@@ -221,18 +259,52 @@ fn funnel(ui: &mut Ui<'_>, items: &[Value], palette: Palette) {
                 .border(1, color.alpha(0.65))
                 .rounded(5)
                 .children(|ui| {
-                    ui.text(format!(
-                        "{}  {}  {}",
-                        string(item, &["label", "title", "name"]),
-                        value(item, "value"),
-                        string(item, &["change"])
-                    ))
-                    .text_size(13)
-                    .text_color(palette.ink)
-                    .text_align(cpui::Align::Center);
+                    ui.text(funnel_label(item))
+                        .text_size(13)
+                        .text_color(palette.ink)
+                        .text_align(cpui::Align::Center);
                 });
         }
     });
+}
+
+fn funnel_max(items: &[Value]) -> f32 {
+    items
+        .iter()
+        .map(|item| numeric(&item["value"]).abs())
+        .fold(1.0, f32::max)
+}
+
+fn funnel_fraction(item: &Value, max: f32) -> f32 {
+    (numeric(&item["value"]).abs() / max).max(0.32)
+}
+
+fn funnel_label(item: &Value) -> String {
+    format!(
+        "{}  {}  {}",
+        string(item, &["label", "title", "name"]),
+        value(item, "value"),
+        string(item, &["change"])
+    )
+}
+
+fn status(item: &Value) -> &str {
+    match string(item, &["status"]) {
+        "done" => "已完成",
+        "active" => "进行中",
+        "pending" => "待处理",
+        "blocked" => "受阻",
+        value => value,
+    }
+}
+
+fn feature_label(feature: &Value) -> String {
+    let mark = match feature["included"].as_bool() {
+        Some(true) => "✓ ",
+        Some(false) => "– ",
+        None => "",
+    };
+    format!("{mark}{}", string(feature, &["name"]))
 }
 
 fn comparison(ui: &mut Ui<'_>, groups: &[Value], palette: Palette) {
@@ -268,12 +340,7 @@ fn comparison(ui: &mut Ui<'_>, groups: &[Value], palette: Palette) {
                     let feature_page =
                         paginated(ui, "features", features.len(), PAGE, "项", palette);
                     for feature in window(features, feature_page) {
-                        let mark = match feature["included"].as_bool() {
-                            Some(true) => "✓ ",
-                            Some(false) => "– ",
-                            None => "",
-                        };
-                        ui.text(format!("{mark}{}", string(feature, &["name"])))
+                        ui.text(feature_label(feature))
                             .font_semibold()
                             .text_color(palette.ink)
                             .text_size(13);
@@ -290,137 +357,118 @@ fn comparison(ui: &mut Ui<'_>, groups: &[Value], palette: Palette) {
 
 fn quadrant(ui: &mut Ui<'_>, data: &Value, palette: Palette) {
     let points = array(data, "points");
-    let quadrants = &data["quadrants"];
     let page = paginated(ui, "quadrant", points.len(), PAGE, "点", palette);
     let shown = window(points, page);
-    ui.canvas(Sizing::FILL, 260).paint(|p| {
-        let (width, height) = p.size();
-        let (left, top) = (10.0, 8.0);
-        let (w, h) = ((width - 20.0).max(1.0), height - 28.0);
-        let (middle_x, middle_y) = (left + w / 2.0, top + h / 2.0);
-        let font = Font::ui(11.0);
-        for (i, quadrant) in ["q2", "q1", "q3", "q4"].into_iter().enumerate() {
-            let x = left + if i % 2 == 1 { w / 2.0 } else { 0.0 };
-            let y = top + if i >= 2 { h / 2.0 } else { 0.0 };
-            let tint = [0x5086c9, 0x42a68a, 0xe0a54e, 0x8e81c6][i];
-            p.rect(
-                Rect::new(x, y, w / 2.0, h / 2.0),
-                Color::hex(tint).alpha(0.16),
-            );
-            p.text(
-                font,
-                (x + 5.0, y + 4.0),
-                short_label(string(&quadrants[quadrant], &["title"]), 21),
-                palette.muted,
-            );
-        }
-        p.line((left, middle_y), (left + w, middle_y), 1.0, palette.border);
-        p.line((middle_x, top), (middle_x, top + h), 1.0, palette.border);
-        for (i, point) in shown.iter().enumerate() {
-            let (x, y) = if point.get("x").is_some() || point.get("y").is_some() {
-                (
-                    numeric(&point["x"]).clamp(0.0, 100.0),
-                    numeric(&point["y"]).clamp(0.0, 100.0),
-                )
-            } else {
-                match point["quadrant"].as_u64().unwrap_or(1) {
-                    2 => (25.0, 75.0),
-                    3 => (25.0, 25.0),
-                    4 => (75.0, 25.0),
-                    _ => (75.0, 75.0),
-                }
-            };
-            let point_center = (left + x * w / 100.0, top + (100.0 - y) * h / 100.0);
-            let color = accent(point, palette);
-            p.rounded(
-                Rect::new(point_center.0 - 3.5, point_center.1 - 3.5, 7.0, 7.0),
-                3.5,
-                color,
-            );
-            let label = format!("{}", page * PAGE + i + 1);
-            p.text(
-                font,
-                (point_center.0 + 5.0, point_center.1 - 7.0),
-                &label,
-                palette.ink,
-            );
-        }
-        p.text(
-            font,
-            (left, top + h + 4.0),
-            string(data, &["quadrantXLabel"]),
-            palette.muted,
-        );
-    });
+    ui.canvas(Sizing::FILL, 260)
+        .paint(|p| draw_quadrant(p, data, shown, page * PAGE, palette));
     let axis_y = string(data, &["quadrantYLabel"]);
     if !axis_y.is_empty() {
         ui.text(axis_y).text_size(12).text_color(palette.muted);
     }
     for (i, point) in shown.iter().enumerate() {
-        let desc = string(point, &["desc", "description"]);
-        let label = string(point, &["name", "title"]);
-        ui.text(format!("{}. {label}  {desc}", page * PAGE + i + 1))
+        ui.text(quadrant_label(point, page * PAGE + i))
             .text_size(12)
             .text_color(palette.ink);
     }
 }
 
-fn chart(ui: &mut Ui<'_>, chart: &Value, palette: Palette) {
-    let categories = array(chart, "categories");
-    let series = array(chart, "series");
-    let count = categories.len().max(
-        series
-            .iter()
-            .map(|set| array(set, "data").len())
-            .max()
-            .unwrap_or(0),
+const QUADRANTS: [&str; 4] = ["q2", "q1", "q3", "q4"];
+
+fn draw_quadrant(
+    p: &mut impl Plot,
+    data: &Value,
+    points: &[Value],
+    offset: usize,
+    palette: Palette,
+) {
+    let (width, height) = p.size();
+    let (left, top) = (10.0, 8.0);
+    let (w, h) = ((width - 20.0).max(1.0), height - 28.0);
+    let (middle_x, middle_y) = (left + w / 2.0, top + h / 2.0);
+    for (i, quadrant) in QUADRANTS.into_iter().enumerate() {
+        let x = left + if i % 2 == 1 { w / 2.0 } else { 0.0 };
+        let y = top + if i >= 2 { h / 2.0 } else { 0.0 };
+        let tint = [0x5086c9, 0x42a68a, 0xe0a54e, 0x8e81c6][i];
+        p.rect(
+            Rect::new(x, y, w / 2.0, h / 2.0),
+            Color::hex(tint).alpha(0.16),
+        );
+        p.text(
+            11.0,
+            (x + 5.0, y + 4.0),
+            short_label(string(&data["quadrants"][quadrant], &["title"]), 21),
+            palette.muted,
+        );
+    }
+    p.line((left, middle_y), (left + w, middle_y), 1.0, palette.border);
+    p.line((middle_x, top), (middle_x, top + h), 1.0, palette.border);
+    for (i, point) in points.iter().enumerate() {
+        let (x, y) = if point.get("x").is_some() || point.get("y").is_some() {
+            (
+                numeric(&point["x"]).clamp(0.0, 100.0),
+                numeric(&point["y"]).clamp(0.0, 100.0),
+            )
+        } else {
+            match point["quadrant"].as_u64().unwrap_or(1) {
+                2 => (25.0, 75.0),
+                3 => (25.0, 25.0),
+                4 => (75.0, 25.0),
+                _ => (75.0, 75.0),
+            }
+        };
+        let (x, y) = (left + x * w / 100.0, top + (100.0 - y) * h / 100.0);
+        p.rounded(
+            Rect::new(x - 3.5, y - 3.5, 7.0, 7.0),
+            3.5,
+            accent(point, palette),
+        );
+        p.text(
+            11.0,
+            ((x + 5.0).min(width - 24.0), y - 7.0),
+            offset + i + 1,
+            palette.ink,
+        );
+    }
+    p.text(
+        11.0,
+        (left, top + h + 4.0),
+        short_label(string(data, &["quadrantXLabel"]), 78),
+        palette.muted,
     );
-    if count == 0 || series.is_empty() {
+}
+
+fn quadrant_label(point: &Value, index: usize) -> String {
+    let desc = description(point);
+    let label = string(point, &["name", "title"]);
+    format!("{}. {label}  {desc}", index + 1)
+}
+
+fn chart(ui: &mut Ui<'_>, chart: &Value, palette: Palette) {
+    let chart = Chart::new(chart);
+    if chart.empty() {
         empty(ui, palette);
         return;
     }
-    let page = paginated(ui, "chart-categories", count, PAGE, "项", palette);
+    let page = paginated(ui, "chart-categories", chart.count, PAGE, "项", palette);
     let offset = page * PAGE;
-    let count = (count - offset).min(PAGE);
-    let flavor = string(chart, &["chartType"]);
-    let series_page = if matches!(flavor, "pie" | "donut") {
-        0
-    } else {
-        paginated(ui, "chart-series", series.len(), 8, "系列", palette)
-    };
-    let series: Vec<_> = series
-        .iter()
-        .skip(series_page * 8)
-        .take(if matches!(flavor, "pie" | "donut") {
-            1
-        } else {
-            8
-        })
-        .map(|set| {
-            (
-                set,
-                array(set, "data")
-                    .iter()
-                    .skip(offset)
-                    .take(count)
-                    .map(numeric)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    ui.canvas(Sizing::FILL, 255).paint(|p| match flavor {
-        "pie" | "donut" => pie(p, &series[0].1, flavor == "donut", palette),
-        "radar" => radar(p, &series, count, palette),
-        _ => cartesian(p, &series, count, flavor == "line", palette),
-    });
+    let count = (chart.count - offset).min(PAGE);
+    let series_page = paginated(
+        ui,
+        "chart-series",
+        chart.series.len(),
+        chart.series_per_page(),
+        "系列",
+        palette,
+    );
+    let series_start = series_page * chart.series_per_page();
+    let series = chart.selection(offset, count, series_start);
+    ui.canvas(Sizing::FILL, 255)
+        .paint(|p| chart.draw(p, &series, offset, count, palette));
     let legend = ui.row().w_fill().flex_wrap().gap(8);
     legend.children(|ui| {
-        if matches!(flavor, "pie" | "donut") {
+        if chart.circular() {
             for (i, number) in series[0].1.iter().enumerate() {
-                let label = categories
-                    .get(offset + i)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let label = chart.category(offset + i);
                 ui.text(format!("● {label} {number}"))
                     .text_size(12)
                     .text_color(series_color(None, offset + i, palette));
@@ -433,24 +481,9 @@ fn chart(ui: &mut Ui<'_>, chart: &Value, palette: Palette) {
             }
         }
     });
-    if !matches!(flavor, "pie" | "donut") {
+    if !chart.circular() {
         for i in 0..count {
-            let label = categories
-                .get(offset + i)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| (offset + i + 1).to_string());
-            let values = series
-                .iter()
-                .map(|(_, values)| {
-                    values
-                        .get(i)
-                        .map(f32::to_string)
-                        .unwrap_or_else(|| "—".into())
-                })
-                .collect::<Vec<_>>()
-                .join("  ·  ");
-            ui.text(format!("{}. {label}   {values}", offset + i + 1))
+            ui.text(chart.detail_line(&series, offset + i, i))
                 .text_size(12)
                 .text_color(palette.muted);
         }
@@ -459,8 +492,147 @@ fn chart(ui: &mut Ui<'_>, chart: &Value, palette: Palette) {
 
 type Series<'a> = [(&'a Value, Vec<f32>)];
 
+struct Chart<'a> {
+    categories: &'a [Value],
+    series: &'a [Value],
+    flavor: &'a str,
+    count: usize,
+}
+
+impl<'a> Chart<'a> {
+    fn new(node: &'a Value) -> Self {
+        let categories = array(node, "categories");
+        let series = array(node, "series");
+        let flavor = string(node, &["chartType"]);
+        let count = series
+            .iter()
+            .map(|set| array(set, "data").len())
+            .fold(categories.len(), usize::max);
+        Self {
+            categories,
+            series,
+            flavor,
+            count,
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.count == 0 || self.series.is_empty()
+    }
+
+    fn circular(&self) -> bool {
+        matches!(self.flavor, "pie" | "donut")
+    }
+
+    fn series_per_page(&self) -> usize {
+        if self.circular() { 1 } else { SERIES_PAGE }
+    }
+
+    fn selection(&self, offset: usize, count: usize, start: usize) -> Vec<(&'a Value, Vec<f32>)> {
+        self.series
+            .iter()
+            .skip(start)
+            .take(self.series_per_page())
+            .map(|set| {
+                (
+                    set,
+                    array(set, "data")
+                        .iter()
+                        .skip(offset)
+                        .take(count)
+                        .map(numeric)
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn category(&self, index: usize) -> String {
+        self.categories
+            .get(index)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| (index + 1).to_string())
+    }
+
+    fn detail_line(&self, series: &Series<'_>, category: usize, index: usize) -> String {
+        let label = self.category(category);
+        let values = series
+            .iter()
+            .map(|(_, values)| {
+                values
+                    .get(index)
+                    .map(f32::to_string)
+                    .unwrap_or_else(|| "—".into())
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        format!("{}. {label}   {values}", category + 1)
+    }
+
+    fn draw(
+        &self,
+        p: &mut impl Plot,
+        series: &Series<'_>,
+        offset: usize,
+        count: usize,
+        palette: Palette,
+    ) {
+        match self.flavor {
+            "pie" | "donut" => pie(p, &series[0].1, offset, self.flavor == "donut", palette),
+            "radar" => radar(p, series, count, palette),
+            _ => cartesian(p, series, count, self.flavor == "line", palette),
+        }
+    }
+}
+
+// A small drawing interface keeps chart coordinates identical in the native
+// canvas and vector export. The two backends differ only in primitive output.
+trait Plot {
+    fn size(&self) -> (f32, f32);
+    fn rect(&mut self, rect: Rect, color: Color);
+    fn rounded(&mut self, rect: Rect, radius: f32, color: Color);
+    fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color);
+    fn text(&mut self, size: f32, at: (f32, f32), text: impl Display, color: Color);
+    fn sector(&mut self, center: (f32, f32), radii: (f32, f32), angles: (f32, f32), color: Color);
+}
+
+impl Plot for Painter<'_> {
+    fn size(&self) -> (f32, f32) {
+        Painter::size(self)
+    }
+    fn rect(&mut self, rect: Rect, color: Color) {
+        Painter::rect(self, rect, color);
+    }
+    fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
+        Painter::rounded(self, rect, radius, color);
+    }
+    fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+        Painter::line(self, from, to, width, color);
+    }
+    fn text(&mut self, size: f32, at: (f32, f32), text: impl Display, color: Color) {
+        Painter::text(self, Font::ui(size), at, text, color);
+    }
+    fn sector(
+        &mut self,
+        center: (f32, f32),
+        (inner, outer): (f32, f32),
+        (start, end): (f32, f32),
+        color: Color,
+    ) {
+        let length = end - start;
+        let rays = (length / TAU * 360.0).ceil().max(1.0) as usize;
+        for ray in 0..rays {
+            let angle = start + (ray as f32 + 0.5) / rays as f32 * length;
+            let (sin, cos) = angle.sin_cos();
+            let point = |radius: f32| (center.0 + cos * radius, center.1 + sin * radius);
+            Painter::line(self, point(inner), point(outer), 2.5, color);
+        }
+    }
+}
+
 fn cartesian(
-    p: &mut Painter<'_>,
+    p: &mut impl Plot,
     series: &Series<'_>,
     categories: usize,
     line: bool,
@@ -470,13 +642,17 @@ fn cartesian(
     let (left, top) = (48.0, 10.0);
     let (w, h) = ((width - left - 9.0).max(1.0), height - 28.0);
     let (lo, hi) = bounds(series);
-    let y = |value: f32| top + (hi - value) / (hi - lo) * h;
-    let font = Font::ui(10.0);
+    let y = |value: f64| top + ((hi - value) / (hi - lo)) as f32 * h;
     for i in 0..=4 {
-        let value = lo + (hi - lo) * i as f32 / 4.0;
+        let value = lo + (hi - lo) * f64::from(i) / 4.0;
         let y = y(value);
         p.line((left, y), (left + w, y), 1.0, palette.border);
-        p.text(font, (2.0, y - 7.0), format!("{value:.1}"), palette.muted);
+        let label = if value.abs() >= 10_000.0 {
+            format!("{value:.1e}")
+        } else {
+            format!("{value:.1}")
+        };
+        p.text(10.0, (2.0, y - 7.0), label, palette.muted);
     }
     let step = w / categories as f32;
     for (j, (set, values)) in series.iter().enumerate() {
@@ -485,22 +661,22 @@ fn cartesian(
         let mut previous = None;
         for (i, value) in values.iter().enumerate() {
             let center = left + step * (i as f32 + 0.5);
-            let y = y(*value);
+            let point_y = y(f64::from(*value));
             if line {
-                let at = (center, y);
+                let at = (center, point_y);
                 if let Some(previous) = previous {
                     p.line(previous, at, 2.0, c);
                 }
-                p.rounded(Rect::new(center - 3.0, y - 3.0, 6.0, 6.0), 3.0, c);
+                p.rounded(Rect::new(center - 3.0, point_y - 3.0, 6.0, 6.0), 3.0, c);
                 previous = Some(at);
             } else {
-                let zero = top + hi / (hi - lo) * h;
+                let zero = y(0.0);
                 p.rect(
                     Rect::new(
                         center - step * 0.375 + j as f32 * bar,
-                        y.min(zero),
+                        point_y.min(zero),
                         bar.max(1.0),
-                        (y - zero).abs(),
+                        (point_y - zero).abs(),
                     ),
                     c,
                 );
@@ -512,47 +688,40 @@ fn cartesian(
             continue;
         }
         let x = left + (i as f32 + 0.5) * step;
-        p.text(font, (x - 3.0, height - 14.0), i + 1, palette.muted);
+        p.text(10.0, (x - 3.0, height - 14.0), i + 1, palette.muted);
     }
 }
 
-fn pie(p: &mut Painter<'_>, series: &[f32], donut: bool, palette: Palette) {
+fn pie(p: &mut impl Plot, series: &[f32], offset: usize, donut: bool, palette: Palette) {
     let (w, h) = p.size();
     let center = (w / 2.0, h / 2.0);
     let r = w.min(h) * 0.45;
-    let total = series.iter().map(|value| value.max(0.0)).sum::<f32>();
+    let total = series
+        .iter()
+        .map(|value| f64::from(value.max(0.0)))
+        .sum::<f64>();
     if total <= 0.0 {
         return;
     }
     let mut at = 0.0;
     for (i, value) in series.iter().enumerate() {
-        let length = *value / total;
+        let length = f64::from(*value) / total;
         if length <= 0.0 {
             continue;
         }
         let end = at + length;
-        let steps = (length * 360.0).ceil() as usize;
-        let color = series_color(None, i, palette);
-        for ray in 0..steps {
-            let angle = (at + (ray as f32 + 0.5) / steps as f32 * length) * TAU - FRAC_PI_2;
-            let point = |distance: f32| {
-                (
-                    center.0 + angle.cos() * distance,
-                    center.1 + angle.sin() * distance,
-                )
-            };
-            p.line(
-                point(if donut { r * 0.53 } else { 0.0 }),
-                point(r),
-                2.5,
-                color,
-            );
-        }
+        let angle = |fraction: f64| fraction as f32 * TAU - FRAC_PI_2;
+        p.sector(
+            center,
+            (if donut { r * 0.53 } else { 0.0 }, r),
+            (angle(at), angle(end)),
+            series_color(None, offset + i, palette),
+        );
         at = end;
     }
 }
 
-fn radar(p: &mut Painter<'_>, series: &Series<'_>, categories: usize, palette: Palette) {
+fn radar(p: &mut impl Plot, series: &Series<'_>, categories: usize, palette: Palette) {
     let (w, h) = p.size();
     let center = (w / 2.0, h / 2.0);
     let r = w.min(h) * 0.43;
@@ -580,7 +749,12 @@ fn radar(p: &mut Painter<'_>, series: &Series<'_>, categories: usize, palette: P
         let color = series_color(Some(set), j, palette);
         for i in 0..categories {
             let next = (i + 1) % categories;
-            let node = |i| at(i, (values.get(i).copied().unwrap_or(0.0) - lo) / (hi - lo));
+            let node = |i| {
+                at(
+                    i,
+                    ((f64::from(values.get(i).copied().unwrap_or(0.0)) - lo) / (hi - lo)) as f32,
+                )
+            };
             p.line(node(i), node(next), 2.0, color);
             let (x, y) = node(i);
             p.rounded(Rect::new(x - 2.5, y - 2.5, 5.0, 5.0), 2.5, color);
@@ -588,9 +762,11 @@ fn radar(p: &mut Painter<'_>, series: &Series<'_>, categories: usize, palette: P
     }
 }
 
-fn bounds(series: &Series<'_>) -> (f32, f32) {
-    let values = series.iter().flat_map(|(_, set)| set.iter().copied());
-    let (lo, hi) = values.fold((0.0_f32, 0.0_f32), |(lo, hi), value| {
+fn bounds(series: &Series<'_>) -> (f64, f64) {
+    let values = series
+        .iter()
+        .flat_map(|(_, set)| set.iter().copied().map(f64::from));
+    let (lo, hi) = values.fold((0.0_f64, 0.0_f64), |(lo, hi), value| {
         (lo.min(value), hi.max(value))
     });
     (lo, if lo == hi { 1.0 } else { hi })
@@ -637,13 +813,17 @@ fn numeric(input: &Value) -> f32 {
         .unwrap_or_default()
 }
 fn note(ui: &mut Ui<'_>, item: &Value, palette: Palette) {
-    let text = string(item, &["desc", "description", "note"]);
+    let text = description(item);
     if !text.is_empty() {
         ui.text(text)
             .text_size(12)
             .text_color(palette.muted)
             .selectable();
     }
+}
+
+fn description(item: &Value) -> &str {
+    string(item, &["desc", "description", "note"])
 }
 fn short_label(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
