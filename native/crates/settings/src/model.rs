@@ -85,7 +85,7 @@ pub struct ShortcutSettings {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettings { #[serde(default)] pub ignored_version: String }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     #[serde(default = "default_theme_mode")]
@@ -115,7 +115,7 @@ pub enum FontSelectionSource {
     Legacy,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TypographySettings {
     // 正文西文字体（留空跟随系统）
@@ -209,7 +209,7 @@ pub enum NavigationPanelMode { #[default] Floating, Docked }
 #[serde(rename_all = "camelCase")]
 pub enum TableColumnResizeMode { #[default] Grow, Adjacent }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorSettings {
     #[serde(default)]
@@ -271,7 +271,7 @@ impl Default for EditorSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSettings {
     // 自动保存设置：Markdown / 画板 / 其他文本（默认均关闭，即手动保存）

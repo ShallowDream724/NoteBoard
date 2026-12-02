@@ -1,11 +1,15 @@
 use crate::palette::ThemeName;
-use cpui::{Appearance, FontSet, FontSpec, Ui};
-use noteboard_settings::{Settings, TypographySettings};
+use cpui::{Appearance, FontSet, FontSpec, FontStack, Ui};
+use noteboard_settings::Settings;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 mod autosave;
+mod font_pack;
+mod guide;
+mod pages;
 mod shortcuts;
+mod staging;
 mod update;
 
 pub(crate) use shortcuts::Bindings;
@@ -22,10 +26,16 @@ pub(crate) struct Preferences {
     applied_theme: Option<ThemeConfig>,
     update: update::Updates,
     autosave: autosave::Autosave,
+    guide: guide::Guide,
+    pandoc: pages::Pandoc,
+    staging: staging::Editor,
+    font_pack: font_pack::Editor,
 }
 
 struct Draft {
     values: Settings,
+    baseline: Settings,
+    failed_patch: Option<Value>,
     shortcuts_editor: shortcuts::Editor,
     error: Option<String>,
 }
@@ -33,8 +43,12 @@ struct Draft {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Appearance,
+    Typography,
+    Editor,
     Files,
+    Export,
     Shortcuts,
+    Authoring,
     About,
 }
 
@@ -65,6 +79,10 @@ impl Preferences {
             applied_theme: None,
             update: update::Updates::default(),
             autosave: autosave::Autosave::default(),
+            guide: guide::Guide::default(),
+            pandoc: pages::Pandoc::default(),
+            staging: staging::Editor::default(),
+            font_pack: font_pack::Editor::default(),
         }
     }
 
@@ -87,12 +105,23 @@ impl Preferences {
         let mut fonts = FontSet::default();
         fonts.ui = font_names(&config.ui_font_family, &config.ui_font_family_zh);
         fonts.mono = font_names(&config.mono_font_family, &config.mono_font_family_zh);
+        // Custom(0) paints note content, Custom(1) paints explorer rows.
+        fonts.add(FontStack::proportional(font_names(
+            &config.content_font_family,
+            &config.content_font_family_zh,
+        )));
+        fonts.add(FontStack::proportional(font_names(
+            &config.explorer_font_family,
+            &config.explorer_font_family_zh,
+        )));
         fonts
     }
 
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>) {
         self.draft = Some(Draft {
             values: self.values.clone(),
+            baseline: self.values.clone(),
+            failed_patch: None,
             shortcuts_editor: shortcuts::Editor::default(),
             error: None,
         });
@@ -100,7 +129,11 @@ impl Preferences {
     }
 
     pub(crate) fn is_open(&self, ui: &Ui<'_>) -> bool {
-        ui.is_dialog_open(DIALOG)
+        ui.is_dialog_open(DIALOG) || self.guide.is_open(ui)
+    }
+
+    pub(crate) fn open_guide(&mut self, ui: &mut Ui<'_>) {
+        self.guide.open(ui);
     }
 
     pub(crate) fn autosave_due(
@@ -160,7 +193,10 @@ impl Preferences {
     #[cfg(test)]
     pub(crate) fn set_bindings_for_test(&mut self, pairs: &[(&str, &[&str])]) {
         for (id, keys) in pairs {
-            self.values.shortcuts.overrides.insert((*id).into(), keys.iter().map(|key| (*key).into()).collect());
+            self.values
+                .shortcuts
+                .overrides
+                .insert((*id).into(), keys.iter().map(|key| (*key).into()).collect());
         }
         self.bindings = Bindings::new(&self.values.shortcuts);
     }
@@ -182,48 +218,99 @@ impl Preferences {
         self.update.exit_signal()
     }
 
-    pub(crate) fn ui(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn ui(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
         self.update.poll();
+        self.guide.frame(ui, theme);
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        if !ui.is_dialog_open(DIALOG) {
-            self.draft = None;
-            return;
-        }
-        let mut save = false;
-        let mut close = false;
+        let mut close = !ui.is_dialog_open(DIALOG);
         let mut ignore = None;
-        ui.dialog(DIALOG).title("设置").children(|ui| {
-            ui.row().gap(7.).children(|ui| {
-                for (page, label) in [
-                    (Page::Appearance, "外观"),
-                    (Page::Files, "编辑与文件"),
-                    (Page::Shortcuts, "快捷键"),
-                    (Page::About, "关于"),
-                ] {
-                    if ui.button(label).outline().clicked() {
-                        self.page = page;
+        let body_height = (ui.window_size().1 - 140.).clamp(110., 465.);
+        ui.dialog(DIALOG).title("NoteBoard 设置").children(|ui| {
+            ui.row().gap(10.).children(|ui| {
+                ui.scroll().w(105.).h(body_height).children(|ui| {
+                    ui.column().w_fill().gap(4.).children(|ui| {
+                        for (group, entries) in [
+                            (
+                                "外观",
+                                &[
+                                    (Page::Appearance, "外观主题"),
+                                    (Page::Typography, "排版与字体"),
+                                ][..],
+                            ),
+                            (
+                                "工作方式",
+                                &[
+                                    (Page::Editor, "编辑器"),
+                                    (Page::Shortcuts, "快捷键"),
+                                    (Page::Files, "文件与保存"),
+                                    (Page::Export, "导出"),
+                                ][..],
+                            ),
+                            (
+                                "应用",
+                                &[(Page::Authoring, "AI 编写指南"), (Page::About, "关于")][..],
+                            ),
+                        ] {
+                            ui.text(group).text_size(11).muted();
+                            for &(page, label) in entries {
+                                let button = ui.button(label).w_fill().small();
+                                if (if self.page == page {
+                                    button.outline()
+                                } else {
+                                    button.ghost()
+                                })
+                                .clicked()
+                                {
+                                    self.page = page;
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.key(self.page as u8, |ui| {
+                    ui.scroll().w_fill().h(body_height).children(|ui| {
+                        ui.column().w_fill().gap(8.).children(|ui| match self.page {
+                            Page::Appearance => appearance_ui(ui, &mut draft.values),
+                            Page::Typography => pages::typography(ui, &mut draft.values.typography),
+                            Page::Editor => pages::editor(ui, &mut draft.values.editor),
+                            Page::Files => {
+                                pages::files(ui, &mut draft.values.file);
+                                self.staging
+                                    .ui(ui, &mut draft.values.file.staging_directory);
+                            }
+                            Page::Export => {
+                                self.pandoc.ui(ui, &mut draft.values.export.pandoc_path)
+                            }
+                            Page::Shortcuts => {
+                                draft
+                                    .shortcuts_editor
+                                    .ui(ui, &mut self.values, &mut self.bindings)
+                            }
+                            Page::Authoring => self.guide.content(ui, theme),
+                            Page::About => {
+                                ignore = self.update.ui(
+                                    ui,
+                                    version(),
+                                    &self.values.updates.ignored_version,
+                                );
+                                self.font_pack.ui(ui);
+                            }
+                        });
+                    })
+                });
+            });
+            ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                if let Some(error) = &draft.error {
+                    let danger = ui.theme().danger;
+                    ui.text(error).text_color(danger);
+                    if ui.button("重试").small().ghost().clicked() {
+                        draft.failed_patch = None;
                     }
                 }
-            });
-            ui.column().gap(10.).children(|ui| match self.page {
-                Page::Appearance => appearance_ui(ui, &mut draft.values),
-                Page::Files => file_ui(ui, &mut draft.values),
-                Page::Shortcuts => draft.shortcuts_editor.ui(ui, &mut self.values, &mut self.bindings),
-                Page::About => {
-                    ignore = self
-                        .update
-                        .ui(ui, version(), &self.values.updates.ignored_version);
-                }
-            });
-            if let Some(error) = &draft.error {
-                let danger = ui.theme().danger;
-                ui.text(error).text_color(danger);
-            }
-            ui.row().gap(8.).children(|ui| {
-                close = ui.button("取消").ghost().clicked();
-                save = ui.button("应用").primary().clicked();
+                ui.spacer();
+                close |= ui.button("关闭").ghost().clicked();
             });
         });
         if let Some(version) = ignore {
@@ -232,13 +319,27 @@ impl Preferences {
                 Err(error) => draft.error = Some(error),
             }
         }
-        if save {
-            match draft.commit(&self.values) {
-                Ok(values) => {
-                    self.values = values;
-                    close = true;
+        if (close || !ui.input().down && ui.input().text.is_empty()) && draft.changed() {
+            let patch = draft.patch();
+            let already_reported = draft.failed_patch.as_ref() == Some(&patch);
+            if !already_reported {
+                match draft.commit(&patch) {
+                    Ok(values) => {
+                        self.values = values.clone();
+                        draft.baseline = values.clone();
+                        draft.values = values;
+                        draft.error = None;
+                        draft.failed_patch = None;
+                    }
+                    Err(error) => {
+                        draft.error = Some(error);
+                        draft.failed_patch = Some(patch);
+                    }
                 }
-                Err(error) => draft.error = Some(error),
+            }
+            if close && !already_reported && draft.failed_patch.is_some() {
+                ui.open_dialog(DIALOG);
+                close = false;
             }
         }
         if close {
@@ -250,11 +351,21 @@ impl Preferences {
 }
 
 impl Draft {
-    fn commit(&self, previous: &Settings) -> Result<Settings, String> {
+    fn changed(&self) -> bool {
+        let (a, b) = (&self.values, &self.baseline);
+        a.appearance != b.appearance
+            || a.typography != b.typography
+            || a.editor != b.editor
+            || a.file != b.file
+            || a.export.pandoc_path != b.export.pandoc_path
+    }
+
+    fn patch(&self) -> Value {
+        let previous = &self.baseline;
         let mut patch = Value::Object(Default::default());
-        let old = serde_json::to_value(previous).map_err(|error| error.to_string())?;
-        let edited = serde_json::to_value(&self.values).map_err(|error| error.to_string())?;
-        for section in ["appearance", "typography", "editor", "file"] {
+        let old = serde_json::to_value(previous).expect("settings are serializable");
+        let edited = serde_json::to_value(&self.values).expect("settings are serializable");
+        for section in ["appearance", "typography", "editor", "file", "export"] {
             for (key, value) in edited[section].as_object().into_iter().flatten() {
                 if old[section][key] != *value {
                     patch[section][key] = value.clone();
@@ -267,10 +378,14 @@ impl Draft {
         if self.values.typography.mono_font_family_zh != previous.typography.mono_font_family_zh {
             patch["typography"]["monoFontFamilyZhSource"] = json!("user");
         }
-        if patch.as_object().is_some_and(|fields| fields.is_empty()) {
-            return Ok(previous.clone());
+        patch
+    }
+
+    fn commit(&self, patch: &Value) -> Result<Settings, String> {
+        if let Some(path) = patch["file"]["stagingDirectory"].as_str() {
+            staging::prepare_change(path)?;
         }
-        noteboard_settings::patch(patch)
+        noteboard_settings::patch(patch.clone())
     }
 }
 
@@ -297,41 +412,6 @@ fn appearance_ui(ui: &mut Ui<'_>, settings: &mut Settings) {
             &SETTING_THEMES,
         );
     }
-    let typography: &mut TypographySettings = &mut settings.typography;
-    ui.row().items_center().gap(12.).children(|ui| {
-        ui.text("界面字号").w(102.);
-        ui.slider(&mut typography.ui_font_size, 12..=18).w(195.);
-        ui.text(format_args!("{}", typography.ui_font_size));
-    });
-    field(ui, "界面字体", &mut typography.ui_font_family, "系统默认");
-    field(
-        ui,
-        "界面中文字体",
-        &mut typography.ui_font_family_zh,
-        "系统默认",
-    );
-    field(ui, "源码字体", &mut typography.mono_font_family, "系统默认");
-    field(
-        ui,
-        "源码中文字体",
-        &mut typography.mono_font_family_zh,
-        "系统默认",
-    );
-    ui.text("字体在下次启动时生效。").muted();
-}
-
-fn file_ui(ui: &mut Ui<'_>, settings: &mut Settings) {
-    let file = &mut settings.file;
-    ui.checkbox(&mut file.restore_session, "启动时恢复上次会话");
-    ui.checkbox(&mut settings.editor.soft_wrap, "源码自动换行");
-    ui.checkbox(&mut file.auto_save_markdown, "自动保存笔记");
-    ui.checkbox(&mut file.auto_save_other, "自动保存其他文本");
-    ui.checkbox(&mut file.force_manual_save, "只在手动保存时写入文件");
-    ui.row().items_center().gap(12.).children(|ui| {
-        ui.text("大文件确认阈值");
-        ui.slider(&mut file.large_file_confirm_mb, 1..=100).w(175.);
-        ui.text(format_args!("{} MB", file.large_file_confirm_mb));
-    });
 }
 
 fn choice(
@@ -341,12 +421,12 @@ fn choice(
     options: &[(&'static str, &'static str)],
 ) {
     ui.row().items_center().gap(12.).children(|ui| {
-        ui.text(label).w(102.);
+        ui.text(label).w(88.);
         let mut key = options
             .iter()
             .find(|option| option.0 == value)
             .map_or(options[0].0, |option| option.0);
-        if ui.select(&mut key, options).w(195.).changed() {
+        if ui.select(&mut key, options).w(144.).changed() {
             *value = key.into();
         }
     });
@@ -354,12 +434,12 @@ fn choice(
 
 fn field(ui: &mut Ui<'_>, label: &str, value: &mut String, placeholder: &str) {
     ui.row().items_center().gap(12.).children(|ui| {
-        ui.text(label).w(102.);
+        ui.text(label).w(88.);
         ui.text_input(value)
             .aria_label(label)
-            .max_length(128)
+            .max_length(32767)
             .placeholder(placeholder)
-            .w(290.);
+            .w_fill();
     });
 }
 
@@ -377,7 +457,7 @@ fn font_names(primary: &str, fallback: &str) -> Vec<FontSpec> {
         .into_iter()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(|name| FontSpec::Name(name.to_owned()))
+        .flat_map(font_pack::specs)
         .collect()
 }
 
@@ -436,7 +516,10 @@ mod tests {
         };
         let mut context = Context::new(Theme::light());
         let mut target = Offscreen::new(740., 520., 1.).unwrap();
-        context.input.shortcuts.push(shortcuts::parse("Ctrl+S").unwrap());
+        context
+            .input
+            .shortcuts
+            .push(shortcuts::parse("Ctrl+S").unwrap());
         context.frame(&mut target, &mut pane);
         assert!(pane.title_theme == ThemeName::HuPo);
         assert_eq!(pane.size, 17.);

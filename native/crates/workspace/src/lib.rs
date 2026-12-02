@@ -6,6 +6,7 @@ pub mod file_clipboard;
 pub mod fsops;
 pub mod native_bundle;
 pub mod navigation;
+pub mod pandoc;
 pub mod read;
 pub mod text_codec;
 #[cfg(windows)]
@@ -20,3 +21,4 @@ pub use text_codec::{Encoding, Eol};
 #[cfg(windows)]
 pub use file::writer_lock::WriterGuard;
 pub mod image_assets;
+pub mod font_pack;

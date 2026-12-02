@@ -238,9 +238,21 @@ pub(crate) fn device_dpi() -> u16 {
 
 pub(crate) fn open_external(path: &Path) -> Result<(), String> {
     let target = noteboard_workspace::file_key(path).map_err(|error| error.to_string())?;
+    open_target(target.as_os_str())
+}
+
+pub(crate) fn open_link(link: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(link).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "https" | "http" | "mailto") {
+        return Err("无法打开此链接。".into());
+    }
+    open_target(std::ffi::OsStr::new(url.as_str()))
+}
+
+fn open_target(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let path: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let path: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
         let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
         let response = unsafe {
             ShellExecuteW(
