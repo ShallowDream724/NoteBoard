@@ -213,9 +213,14 @@ impl App for Desktop {
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
         if self.quitting {
-            self.write_session();
-            self.preferences.finish_exit();
-            ui.quit();
+            if self.prepare_instance_exit() {
+                self.write_session();
+                self.preferences.finish_exit();
+                ui.quit();
+            } else {
+                self.quitting = false;
+                ui.request_repaint();
+            }
         }
     }
 
@@ -235,6 +240,9 @@ impl App for Desktop {
         #[cfg(windows)]
         if self.specialties.any() {
             self.specialties.closing_window = true;
+            return false;
+        }
+        if !self.prepare_instance_exit() {
             return false;
         }
         self.write_session();

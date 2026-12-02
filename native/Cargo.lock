@@ -2353,12 +2353,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "syntect",
  "tauri-winres",
  "tempfile",
  "tokio",
  "unicode-segmentation",
  "windows-registry",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

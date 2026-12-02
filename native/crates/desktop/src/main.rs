@@ -5,6 +5,7 @@ mod file_actions;
 mod file_preview;
 mod format;
 mod history;
+mod instance;
 mod linked_save;
 mod office;
 mod palette;
@@ -27,8 +28,29 @@ use palette::Palette;
 const TITLE: &str = "NoteBoard";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (paths, restore) = command_line();
+    let (paths, restore) = command_line()?;
+    #[cfg(windows)]
+    let activation = if restore {
+        match instance::start(&paths) {
+            Ok(instance::Startup::Primary(activation)) => Some(activation),
+            Ok(instance::Startup::Forwarded) => return Ok(()),
+            Err(error) => {
+                instance::show_error(&error);
+                return Err(error.into());
+            }
+        }
+    } else {
+        None
+    };
     let desktop = app::Desktop::new(paths, restore);
+    #[cfg(windows)]
+    let desktop = {
+        let mut desktop = desktop;
+        if let Some(activation) = &activation {
+            desktop.attach_instance(activation.inbox());
+        }
+        desktop
+    };
     let exit_signal = desktop.preferences.exit_signal();
     let mut options = Options::new(TITLE)
         .size(1200, 790)
@@ -48,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn command_line() -> (Vec<std::path::PathBuf>, bool) {
+fn command_line() -> std::io::Result<(Vec<std::path::PathBuf>, bool)> {
     let mut paths = Vec::new();
     let mut restore = true;
     let mut positional = false;
@@ -58,8 +80,8 @@ fn command_line() -> (Vec<std::path::PathBuf>, bool) {
         } else if !positional && arg == "--no-session" {
             restore = false;
         } else {
-            paths.push(arg.into());
+            paths.push(std::path::absolute(arg)?);
         }
     }
-    (paths, restore)
+    Ok((paths, restore))
 }

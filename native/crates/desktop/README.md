@@ -1,6 +1,6 @@
 # NoteBoard 原生桌面端
 
-在项目根目录运行 `npm run dev:native -- <文件或文件夹>`。Windows 下运行 `npm run build:native` 可构建桌面程序及同目录的独立编辑器程序。用 `--no-session` 启动可跳过工作区恢复和保存。
+在项目根目录运行 `npm run dev:native -- <文件或文件夹>`。Windows 下运行 `npm run build:native` 可构建桌面程序及同目录的独立编辑器程序。用 `--no-session` 启动独立窗口，跳过工作区恢复、保存和外部打开请求转发。
 
 ## 工作区文件操作
 
@@ -17,5 +17,7 @@ HTML 可切换预览和源码。预览以内含该文件的工作区作为本地
 右键标签中的“在右侧打开”可显示只读参考栏。左右视图保持各自的滚动和预览状态。
 
 首次启动可从现有 Windows 版会话恢复工作区、标题、视图和光标位置。恢复的未命名稿通过另存为指定目标，原暂存文件继续保留。
+
+Windows 文件关联调用同一安装的 NoteBoard 时，将文件交给现有窗口，保留已打开标签和工作中的正文。转发以当前用户、可执行文件位置和状态目录为范围。启动期间收到的路径在主窗口就绪后打开，调用方收到入队确认后退出。独立验收可配合 `--no-session` 或私有 `APPDATA` 与 `LOCALAPPDATA` 运行。
 
 原生桌面端可通过 `cargo test --locked --manifest-path native/Cargo.toml -p noteboard-desktop` 运行测试。

@@ -21,6 +21,9 @@ use std::{
 };
 
 mod files;
+#[cfg(all(windows, test))]
+#[path = "instance_app_tests.rs"]
+mod instance_app_tests;
 mod source_status;
 pub(crate) use files::{MOVE_FOLDER, RenameInput};
 pub(crate) use source_status::EncodingAction;
@@ -34,6 +37,7 @@ const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
 pub(crate) struct Desktop {
     startup_paths: Option<Vec<PathBuf>>,
+    instance: Option<crate::instance::Inbox>,
     next_id: TabId,
     persist_session: bool,
     work: Sender<(Work, Waker)>,
@@ -241,6 +245,7 @@ impl Desktop {
         });
         Self {
             startup_paths: Some(paths),
+            instance: None,
             next_id,
             persist_session: restore,
             work,
@@ -422,6 +427,39 @@ impl Desktop {
         if !dropped.is_empty() {
             self.open_paths(dropped, ui);
         }
+        self.receive_file_launches(ui);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_instance(&mut self, inbox: crate::instance::Inbox) {
+        self.instance = Some(inbox);
+    }
+
+    fn receive_file_launches(&mut self, ui: &mut Ui<'_>) {
+        let Some(inbox) = &self.instance else {
+            return;
+        };
+        #[cfg(windows)]
+        inbox.remember_window();
+        let ready = !self.files.busy
+            && !self.quitting
+            && self.pending_close.is_none()
+            && self.save_dialog.is_none();
+        let requests = inbox.take(ui.waker(), ready);
+        if requests.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        crate::instance::bring_to_front();
+        for paths in requests {
+            self.open_paths(paths, ui);
+        }
+    }
+
+    pub(crate) fn prepare_instance_exit(&self) -> bool {
+        self.instance
+            .as_ref()
+            .is_none_or(crate::instance::Inbox::close_when_idle)
     }
 
     fn queue(&self, work: Work, ui: &Ui<'_>) {
