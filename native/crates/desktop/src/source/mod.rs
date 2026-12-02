@@ -3,6 +3,8 @@ mod completion;
 mod data_format;
 mod display;
 mod format;
+#[cfg(windows)]
+mod image_paste;
 mod indentation;
 mod line;
 mod structure;
@@ -108,6 +110,8 @@ pub(crate) struct SourceEditor {
     completion: Option<Suggestions>,
     suggestion_rect: Option<Rect>,
     data_format: Option<data_format::Pending>,
+    #[cfg(windows)]
+    image_paste: image_paste::Images,
 }
 
 impl SourceEditor {
@@ -135,6 +139,8 @@ impl SourceEditor {
             completion: None,
             suggestion_rect: None,
             data_format: None,
+            #[cfg(windows)]
+            image_paste: image_paste::Images::default(),
         }
     }
 
@@ -148,6 +154,10 @@ impl SourceEditor {
 
     pub(crate) fn revision(&self) -> u64 {
         self.buffer.revision()
+    }
+
+    pub(crate) fn advance_revision_after(&mut self, previous: u64) {
+        self.buffer.advance_revision_after(previous);
     }
 
     pub(crate) fn last_edit_order(&self) -> Option<u64> {
@@ -164,6 +174,10 @@ impl SourceEditor {
 
     pub(crate) fn mark_saved(&mut self) {
         self.buffer.mark_saved();
+    }
+
+    pub(crate) fn invalidate_saved_snapshot(&mut self) {
+        self.buffer.invalidate_saved_snapshot();
     }
 
     pub(crate) fn set_language(&mut self, label: &str) {
@@ -266,6 +280,59 @@ impl SourceEditor {
         changed
     }
 
+    pub(crate) fn link_state(&self) -> Option<&crate::linked_save::LinkState> {
+        self.buffer.link_state()
+    }
+
+    pub(crate) fn apply_linked_update(&mut self, update: crate::linked_save::LinkedUpdate) {
+        let changed = if let Some((range, text)) = update.patch {
+            let selection = self.buffer.selection();
+            let map = |byte| {
+                if byte <= range.start {
+                    byte
+                } else if byte >= range.end {
+                    byte - range.len() + text.len()
+                } else {
+                    range.start + text.len()
+                }
+            };
+            let changed = self.buffer.replace(range.clone(), &text, Edit::Separate);
+            self.buffer.select(map(selection.anchor), map(selection.head));
+            changed
+        } else {
+            false
+        };
+        self.buffer.set_link_state(update.state, changed);
+        self.reveal();
+    }
+
+    pub(crate) fn adopt_rebased_source(&mut self, value: crate::linked_save::RebasedSource) {
+        self.buffer.adopt_rebased_source(value);
+        self.reveal();
+    }
+
+    pub(crate) fn adopt_saved_images(&mut self, references: &crate::app::document_images::References) {
+        let revision = self.buffer.revision();
+        self.buffer.adopt_saved_images(references);
+        if self.buffer.revision() != revision {
+            self.reveal();
+        }
+    }
+
+    pub(crate) fn set_disk_missing(&mut self, missing: bool) {
+        self.buffer.set_disk_missing(missing);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn allow_image_paste(&mut self, allowed: bool) {
+        self.image_paste.allowed = allowed;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_image_paste_error(&mut self) -> Option<String> {
+        self.image_paste.error.take()
+    }
+
     pub(crate) fn undo(&mut self) -> bool {
         let changed = self.buffer.undo();
         if changed {
@@ -333,6 +400,14 @@ impl SourceEditor {
         height: f32,
         focus: bool,
     ) {
+        #[cfg(windows)]
+        let mut chose_image_paste = false;
+        #[cfg(windows)]
+        if self.image_paste.allowed && !self.read_only && !self.view.composing
+            && let Some((selection, text)) = self.image_paste.finish(self.buffer.revision())
+        {
+            self.replace(selection, &text);
+        }
         self.dismiss_stale_completion();
         let raw = ui.input();
         let mut input = Input::from(raw);
@@ -386,6 +461,11 @@ impl SourceEditor {
                     && !matches!(self.view.drag, Some(Drag::Scrollbar { .. }));
                 let ime = p.ime();
                 if let Some(ime) = ime {
+                    #[cfg(windows)]
+                    {
+                        chose_image_paste = self.image_paste.allowed && !self.read_only && input.paste
+                            && ime.text().is_empty() && ime.preedit().is_empty();
+                    }
                     clipboard = self.keyboard(p, &area, &input, ime);
                 } else {
                     self.view.composing = false;
@@ -410,6 +490,12 @@ impl SourceEditor {
         }
         if let Some(clipboard) = clipboard {
             ui.copy_text(clipboard);
+        }
+        #[cfg(windows)]
+        if chose_image_paste
+            && let Err(error) = self.image_paste.start(self.buffer.revision(), self.buffer.selection().range(), ui.waker())
+        {
+            self.image_paste.error = Some(format!("无法读取剪贴板图片：{error}"));
         }
         if text_cursor {
             ui.set_cursor(CursorIcon::Text);

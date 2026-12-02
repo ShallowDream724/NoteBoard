@@ -17,6 +17,12 @@ pub struct RichTextSnapshot {
     pub text: Option<String>,
     pub html: Option<Vec<u8>>,
     pub document_slice: Option<Vec<u8>>,
+    pub image: Option<ClipboardImage>,
+}
+
+pub enum ClipboardImage {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
 }
 
 impl Clipboard {
@@ -63,11 +69,38 @@ pub fn read_rich_text() -> io::Result<RichTextSnapshot> {
             .replace("\r\n", "\n")
             .replace('\r', "\n")
     });
+    let document_slice = read_utf8_bytes(document_slice_format())?;
+    let image = if text.as_deref().is_none_or(str::is_empty) && document_slice.is_none() {
+        read_image()?
+    } else {
+        None
+    };
     Ok(RichTextSnapshot {
         text,
         html: read_utf8_bytes(html_format())?,
-        document_slice: read_utf8_bytes(document_slice_format())?,
+        document_slice,
+        image,
     })
+}
+
+fn read_image() -> io::Result<Option<ClipboardImage>> {
+    const MAX_IMAGE: usize = 36 * 1024 * 1024;
+    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    if let Some(png) = read_bytes(png_format, MAX_IMAGE)? {
+        return Ok(Some(ClipboardImage::Png(png)));
+    }
+    // CF_DIBV5 preserves alpha, while older applications can offer CF_DIB.
+    for format in [17, 8] {
+        if let Some(dib) = read_bytes(format, MAX_IMAGE)? {
+            return Ok(Some(ClipboardImage::Dib(dib)));
+        }
+    }
+    Ok(None)
+}
+
+pub fn read_bitmap() -> io::Result<Option<ClipboardImage>> {
+    let _clipboard = Clipboard::open_inner(0).map_err(io::Error::other)?;
+    read_image()
 }
 
 pub fn write_rich_text(

@@ -8,9 +8,13 @@ publish.workspace = true
 [dependencies]
 dom_query = "0.27"
 noteboard-document = { path = "../document" }
+noteboard-workspace = { path = "../workspace" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-noteboard-workspace = { path = "../workspace" }
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+
+[dev-dependencies]
+tempfile = "3"

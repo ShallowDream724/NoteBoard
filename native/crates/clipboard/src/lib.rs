@@ -1,6 +1,7 @@
 //! Interchange document slices, HTML and plain text through the host clipboard.
 mod export;
 mod html;
+mod images;
 mod markdown;
 mod structured;
 mod transport;
@@ -12,12 +13,28 @@ pub struct Snapshot {
     plain: String,
     html: Option<Vec<u8>>,
     document: Option<Vec<u8>>,
+    #[cfg(windows)]
+    image: Option<noteboard_workspace::win_clipboard::ClipboardImage>,
 }
 
 pub struct DecodedPaste {
     pub plain: String,
     pub nodes: Option<Vec<Value>>,
     pub structured: bool,
+}
+
+#[cfg(windows)]
+pub struct BitmapPaste(noteboard_workspace::win_clipboard::ClipboardImage);
+
+#[cfg(windows)]
+impl BitmapPaste {
+    pub fn capture() -> io::Result<Option<Self>> {
+        Ok(noteboard_workspace::win_clipboard::read_bitmap()?.map(Self))
+    }
+
+    pub fn stage(self) -> io::Result<String> {
+        images::stage_bitmap(self.0)
+    }
 }
 
 impl Snapshot {
@@ -35,6 +52,7 @@ impl Snapshot {
                         plain: snapshot.text.unwrap_or(plain),
                         html: snapshot.html,
                         document: snapshot.document_slice,
+                        image: snapshot.image,
                     });
                 }
             }
@@ -45,14 +63,19 @@ impl Snapshot {
             plain,
             html: None,
             document: None,
+            #[cfg(windows)]
+            image: None,
         })
     }
 
     pub fn is_large(&self) -> bool {
+        #[cfg(windows)]
+        if self.image.is_some() { return true; }
         let size = self.plain.len()
             + self.html.as_ref().map_or(0, Vec::len)
             + self.document.as_ref().map_or(0, Vec::len);
-        size > 24_000
+        size > 24_000 || [&self.html, &self.document].into_iter().flatten().any(|bytes| bytes.windows(11).any(|slice| slice.eq_ignore_ascii_case(b"data:image/")))
+            || self.plain.as_bytes().windows(11).any(|slice| slice.eq_ignore_ascii_case(b"data:image/"))
     }
 
     pub fn decode(self, destination: Option<&Path>) -> io::Result<DecodedPaste> {
@@ -61,7 +84,8 @@ impl Snapshot {
         }
         if let Some(document) = &self.document {
             match structured::decode(document, destination) {
-                Ok(nodes) if !nodes.is_empty() => {
+                Ok(mut nodes) if !nodes.is_empty() => {
+                    images::stage_inline(&mut nodes)?;
                     return Ok(DecodedPaste {
                         plain: self.plain,
                         nodes: Some(nodes),
@@ -72,7 +96,15 @@ impl Snapshot {
                 _ => {}
             }
         }
-        let nodes = import_flavors(&self.plain, self.html.as_deref())?;
+        let result = import_flavors(&self.plain, self.html.as_deref());
+        #[cfg(windows)]
+        if matches!(result, Ok(None) | Err(_)) && let Some(image) = self.image {
+            let source = images::stage_bitmap(image)?;
+            let node = serde_json::json!({"type":"image", "attrs":{"src":source, "alt":"图片"}});
+            return Ok(DecodedPaste { plain: self.plain, nodes: Some(vec![node]), structured: true });
+        }
+        let mut nodes = result?;
+        if let Some(nodes) = &mut nodes { images::stage_inline(nodes)?; }
         Ok(DecodedPaste {
             plain: self.plain,
             nodes,
@@ -158,6 +190,8 @@ mod tests {
         );
         assert!(!selection.fragment.contains("补充内容"));
         let decoded = Snapshot {
+            #[cfg(windows)]
+            image: None,
             plain: "中文 <x>".into(),
             html: Some(html),
             document: Some(structured::encode(&nodes, None).unwrap()),

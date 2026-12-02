@@ -19,3 +19,4 @@ pub use file::{
 pub use text_codec::{Encoding, Eol};
 #[cfg(windows)]
 pub use file::writer_lock::WriterGuard;
+pub mod image_assets;

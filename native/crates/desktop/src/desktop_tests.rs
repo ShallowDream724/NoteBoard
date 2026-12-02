@@ -986,3 +986,127 @@ fn primary_linked_nb_external_overwrite_keeps_the_pair_in_sync() {
     assert!(fs::read_to_string(&native).unwrap().contains("local text"));
     assert!(fs::read_to_string(&markdown).unwrap().contains("local text"));
 }
+
+fn test_image_png() -> Vec<u8> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&[128, 72, 35, 192], 1, 1, ExtendedColorType::Rgba8)
+        .unwrap();
+    png
+}
+
+#[test]
+fn image_archive_retry_leaves_markdown_readable_with_a_styled_caption() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("截图笔记.md");
+    let assets = temp.path().join("img");
+    let original = "# 上下文\r\n";
+    let png = test_image_png();
+    let staged = noteboard_workspace::image_assets::stage_bytes(&temp.path().join("drafts"), "png", &png).unwrap();
+    let name = std::path::Path::new(&staged).file_name().unwrap().to_str().unwrap();
+    fs::write(&path, original).unwrap();
+    fs::write(&assets, "占用图片目录的文件").unwrap();
+    let mut harness = open_external_fixture(&path);
+    let id = harness.app.active.unwrap();
+    let addition = format!("\r\n::: pic align=center width=70%\r\n![截图](<{staged}>)\r\n\r\n**图注**：[出处](https://example.test)\r\n:::\r\n\r\n![再次使用](<{staged}>)\r\n");
+    assert!(harness.app.tab_mut(id).unwrap().ready_mut().unwrap().source.replace(original.len()..original.len(), &addition));
+    harness.shortcut('s');
+    harness.wait_until(|app| app.saving.is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&assets).unwrap(), "占用图片目录的文件");
+    assert!(external_source(&harness.app).contains(&staged));
+
+    fs::remove_file(&assets).unwrap();
+    harness.shortcut('s');
+    harness.wait_until(|app| !app.active_tab().unwrap().dirty());
+    let published = format!("./img/{name}");
+    let markdown = fs::read_to_string(&path).unwrap();
+    assert!(markdown.starts_with(original));
+    assert!(markdown.contains(&format!("![截图](<{published}>)")));
+    assert!(markdown.contains("**图注**：[出处](https://example.test)\r\n"));
+    assert_eq!(markdown.matches(&published).count(), 2);
+    assert_eq!(external_source(&harness.app), markdown);
+    assert_eq!(fs::read_dir(&assets).unwrap().count(), 1);
+    assert_eq!(fs::read(assets.join(name)).unwrap(), png);
+    assert_eq!(fs::read(&staged).unwrap(), png);
+    harness.shortcut('z');
+    assert_eq!(external_source(&harness.app), original);
+    harness.shortcut('y');
+    assert_eq!(external_source(&harness.app), markdown);
+}
+
+#[test]
+fn image_archive_publishes_an_unnamed_draft_on_the_first_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = temp.path().join("新文档.md");
+    let png = test_image_png();
+    let stage = noteboard_workspace::image_assets::stage_bytes(temp.path(), "png", &png).unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(Vec::new(), false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.frame();
+    harness.shortcut('n');
+    let id = harness.app.active.unwrap();
+    assert!(harness.app.active_tab().unwrap().path.is_none());
+    let body = format!("![草稿图片](<{stage}>)\n");
+    assert!(harness.app.tab_mut(id).unwrap().ready_mut().unwrap().source.replace(0..0, &body));
+    let dialog = harness.save_dialog();
+    harness.context.input.file_dialog = Some((dialog, vec![result.clone()]));
+    harness.frame();
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.path.is_some() && !tab.dirty()));
+    let disk = fs::read_to_string(result).unwrap();
+    assert!(disk.contains("![草稿图片](<./img/"));
+    assert_eq!(disk, external_source(&harness.app));
+    assert_eq!(fs::read(stage).unwrap(), png);
+}
+
+#[test]
+fn linked_nb_save_as_publishes_new_image_to_the_new_document_directory() {
+    use noteboard_document::{BlockKind, Document, Format};
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    let native = old.join("note.nb");
+    let sidecar = old.join("note.md");
+    let target = new.join("note.nb");
+    let initial = "#!noteboard 1\n@block {\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"text\"}]}\n";
+    let markdown = Document::open(Format::NoteBoard, initial).portable_markdown(None).unwrap();
+    fs::write(&sidecar, &markdown).unwrap();
+    let initial = initial.replacen("#!noteboard 1\n", &format!("#!noteboard 1\n@meta {{\"markdown\":{{\"path\":\"note.md\",\"baselineHash\":\"{}\",\"projectionVersion\":1}}}}\n", noteboard_workspace::native_bundle::hash_text(&markdown)), 1);
+    fs::write(&native, &initial).unwrap();
+    let png = test_image_png();
+    let staged = noteboard_workspace::image_assets::stage_bytes(temp.path(), "png", &png).unwrap();
+    let mut harness = open_external_fixture(&native);
+    let id = harness.app.active.unwrap();
+    let text = external_source(&harness.app);
+    let image = format!("\n\n::: pic align=center width=60%\n![照片](<{staged}>)\n\n**图注保留**\n:::\n");
+    assert!(harness.app.tab_mut(id).unwrap().ready_mut().unwrap().source.replace(text.len()..text.len(), &image));
+    harness.context.input.shortcuts.push(Shortcut::command('s').shift());
+    let save = harness.frame().file_dialog.expect("save as picker").0;
+    harness.context.input.file_dialog = Some((save, vec![target.clone()]));
+    harness.frame();
+    harness.wait_until(|app| app.saving.is_empty());
+    let disk = fs::read_to_string(&target).unwrap();
+    let document = Document::open(Format::NoteBoard, &disk);
+    let image = document.block_slice().iter().find(|block| block.kind == BlockKind::Image).unwrap().node.as_ref().unwrap();
+    let relative = image["attrs"]["src"].as_str().unwrap();
+    let published = new.join(relative);
+    assert!(relative.starts_with("./img/"));
+    assert_eq!(fs::read(&published).unwrap(), png);
+    assert_eq!(image["attrs"]["captionContent"][0]["marks"][0]["type"], "bold");
+    let markdown = fs::read_to_string(&sidecar).unwrap();
+    let sidecar = Document::open(Format::Markdown, &markdown);
+    let image = sidecar.block_slice().iter().find(|block| block.kind == BlockKind::Image).unwrap().node.as_ref().unwrap();
+    let sidecar_source = image["attrs"]["src"].as_str().unwrap();
+    let file = reqwest::Url::parse(sidecar_source).ok().and_then(|uri| uri.to_file_path().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from(sidecar_source));
+    assert_eq!(noteboard_workspace::file_key(&file).unwrap(), noteboard_workspace::file_key(&published).unwrap());
+    assert!(external_source(&harness.app).contains(relative));
+    assert_eq!(fs::read_to_string(native).unwrap(), initial);
+    assert_eq!(fs::read(staged).unwrap(), png);
+}

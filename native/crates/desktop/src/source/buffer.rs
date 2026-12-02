@@ -30,6 +30,8 @@ struct Snapshot {
     id: u64,
     eol: LineEnding,
     output_eol: Option<LineEnding>,
+    link: Option<crate::linked_save::LinkState>,
+    reference_origin: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 struct HistoryEntry {
@@ -63,12 +65,14 @@ pub(super) struct Buffer {
     undo: std::collections::VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     group: Option<Group>,
-    saved_id: u64,
+    saved_id: Option<u64>,
+    disk_missing: bool,
     revision: u64,
     last_edit_order: Option<u64>,
     dirty_from: Option<usize>,
     pub indentation: Indentation,
     auto_pairs: Vec<AutoPair>,
+    reference_target: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 impl Buffer {
@@ -84,16 +88,20 @@ impl Buffer {
                 id: 0,
                 eol,
                 output_eol: None,
+                link: None,
+                reference_origin: None,
             },
             undo: Default::default(),
             redo: Vec::new(),
             group: None,
-            saved_id: 0,
+            saved_id: Some(0),
+            disk_missing: false,
             revision: 0,
             last_edit_order: None,
             dirty_from: None,
             indentation: Indentation::default(),
             auto_pairs: Vec::new(),
+            reference_target: None,
         }
     }
 
@@ -113,6 +121,10 @@ impl Buffer {
         self.revision
     }
 
+    pub fn advance_revision_after(&mut self, previous: u64) {
+        self.revision = previous + 1;
+    }
+
     pub fn last_edit_order(&self) -> Option<u64> {
         self.last_edit_order
     }
@@ -127,7 +139,11 @@ impl Buffer {
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved_id == self.current.id
+        !self.disk_missing && self.saved_id == Some(self.current.id)
+    }
+
+    pub fn set_disk_missing(&mut self, missing: bool) {
+        self.disk_missing = missing;
     }
 
     pub fn line_ending(&self) -> LineEnding {
@@ -168,8 +184,83 @@ impl Buffer {
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved_id = self.current.id;
+        self.saved_id = Some(self.current.id);
+        self.disk_missing = false;
         self.group = None;
+    }
+
+    pub fn invalidate_saved_snapshot(&mut self) {
+        self.saved_id = None;
+        self.group = None;
+    }
+
+    pub fn link_state(&self) -> Option<&crate::linked_save::LinkState> {
+        self.current.link.as_ref()
+    }
+
+    pub fn set_link_state(&mut self, state: crate::linked_save::LinkState, with_text: bool) {
+        if self.current.link.as_ref() == Some(&state) {
+            return;
+        }
+        if !with_text {
+            self.record_edit(0, false);
+            self.mark_changed(0);
+            self.current.id = self.revision;
+            self.group = None;
+        }
+        self.current.link = Some(state);
+    }
+
+    pub fn adopt_rebased_source(&mut self, value: crate::linked_save::RebasedSource) {
+        let from = std::sync::Arc::new(value.from);
+        let to = std::sync::Arc::new(value.to);
+        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+            entry.snapshot.reference_origin.get_or_insert_with(|| from.clone());
+        }
+        self.current.reference_origin = Some(to.clone());
+        self.reference_target = Some(to);
+        self.adopt_projected_text(&value.authored);
+    }
+
+    pub fn adopt_saved_images(&mut self, references: &crate::app::document_images::References) {
+        if references.is_empty() {
+            return;
+        }
+        let input = self.current.text.to_string();
+        let result = noteboard_document::image_assets::rewrite(noteboard_document::Format::Markdown, &input, |source| {
+            Ok::<_, std::convert::Infallible>(references.get(source).cloned())
+        });
+        if let Ok(Some(updated)) = result {
+            self.adopt_projected_text(&updated);
+        }
+    }
+
+    fn adopt_projected_text(&mut self, text: &str) {
+        self.current.text = Rope::from_str(text);
+        let selection = self.current.selection;
+        self.select(selection.anchor, selection.head);
+        self.dirty_from = Some(0);
+        self.revision += 1;
+        self.selection_history = Default::default();
+        self.group = None;
+        self.auto_pairs.clear();
+    }
+
+    fn rebase_history_snapshot(&self, snapshot: &mut Snapshot) -> Option<bool> {
+        let (Some(from), Some(to)) = (&snapshot.reference_origin, &self.reference_target) else {
+            return Some(false);
+        };
+        if from == to {
+            return Some(false);
+        }
+        let text = snapshot.text.to_string();
+        let mut document = noteboard_document::Document::open(noteboard_document::Format::Markdown, &text);
+        let changed = document.rebase_file_references(from, to).ok()?;
+        if changed {
+            snapshot.text = Rope::from_str(document.source());
+        }
+        snapshot.reference_origin = Some(to.clone());
+        Some(changed)
     }
 
     pub fn select(&mut self, anchor: usize, head: usize) {
@@ -308,7 +399,11 @@ impl Buffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(entry) = self.undo.pop_back() else {
+        let Some(mut entry) = self.undo.pop_back() else {
+            return false;
+        };
+        let Some(rebased) = self.rebase_history_snapshot(&mut entry.snapshot) else {
+            self.undo.push_back(entry);
             return false;
         };
         self.redo.push(HistoryEntry {
@@ -318,12 +413,17 @@ impl Buffer {
         });
         self.auto_pairs.clear();
         self.group = None;
-        self.mark_changed(entry.first_line);
+        self.normalize_selections();
+        self.mark_changed(if rebased { 0 } else { entry.first_line });
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(entry) = self.redo.pop() else {
+        let Some(mut entry) = self.redo.pop() else {
+            return false;
+        };
+        let Some(rebased) = self.rebase_history_snapshot(&mut entry.snapshot) else {
+            self.redo.push(entry);
             return false;
         };
         self.undo.push_back(HistoryEntry {
@@ -333,7 +433,8 @@ impl Buffer {
         });
         self.auto_pairs.clear();
         self.group = None;
-        self.mark_changed(entry.first_line);
+        self.normalize_selections();
+        self.mark_changed(if rebased { 0 } else { entry.first_line });
         true
     }
 

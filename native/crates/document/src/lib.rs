@@ -411,3 +411,4 @@ fn display(range: Range<usize>, n: Value) -> Block {
         extension_end: None,
     }
 }
+pub mod image_assets;

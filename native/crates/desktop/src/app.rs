@@ -23,6 +23,7 @@ use std::{
 };
 
 mod closing;
+pub(crate) mod document_images;
 mod files;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
@@ -113,7 +114,7 @@ enum Work {
     LayoutMarkdown(TabId, u64, ropey::Rope),
     Redecode(source_status::DecodeRequest),
     Directory(u64, Vec<PathBuf>, bool),
-    Save(TabId, TextFile, String, Option<Encoding>, Option<LinkState>, Option<TextFile>),
+    Save(TabId, TextFile, String, Option<Encoding>, Option<LinkState>, Option<TextFile>, String),
     SaveAs(
         TabId,
         PathBuf,
@@ -122,6 +123,7 @@ enum Work {
         Option<Encoding>,
         Option<PathBuf>,
         Option<LinkState>,
+        String,
     ),
     Files(files::FileTask),
 }
@@ -203,42 +205,50 @@ impl Work {
                 }
                 return;
             }
-            Self::Save(id, original, source, encoding, state, approved) => {
+            Self::Save(id, original, source, encoding, state, approved, image_folder) => {
                 let primary_overwrite = approved.is_some();
                 let mut file = approved.unwrap_or_else(|| original.clone());
                 let result = (|| {
-                    if FileFormat::for_path(&file.path).kind == FileKind::NoteBoard
+                    let kind = FileFormat::for_path(&file.path).kind;
+                    let prepared = kind.note().map(|format| document_images::prepare(format, &source, &file.path, &image_folder)).transpose()?.flatten();
+                    let source = prepared.as_ref().map_or(source.as_str(), |prepared| prepared.content.as_str());
+                    if kind == FileKind::NoteBoard
                         && let Some(paired) =
-                            linked_save::save(&mut file, &source, &[], state.as_ref(), !primary_overwrite)?
+                            linked_save::save(&mut file, source, &[], state.as_ref(), !primary_overwrite)?
                     {
-                        return Ok(Some(paired));
+                        return Ok(LinkedSaved::add_images(Some(paired), prepared));
                     }
                     let encoding = encoding.unwrap_or_else(|| file.encoding());
-                    file.save_as_encoding(&source, encoding)?;
-                    Ok(None)
+                    file.save_as_encoding(source, encoding)?;
+                    Ok(LinkedSaved::add_images(None, prepared))
                 })();
                 Completed::Save(id, if result.is_ok() { file } else { original }, encoding, result)
             }
-            Self::SaveAs(id, path, overwrite, source, encoding, owner, state) => {
+            Self::SaveAs(id, path, overwrite, source, encoding, owner, state, image_folder) => {
                 let result = (|| {
-                    if let Some(paired) =
-                        linked_save::save_as(owner.as_deref(), &path, overwrite, &source, &[], state.as_ref())?
+                    let kind = FileFormat::for_path(&path).kind;
+                    if kind == FileKind::NoteBoard && let Some(paired) =
+                        linked_save::save_as(owner.as_deref(), &path, overwrite, &source, &[], state.as_ref(), &image_folder)?
                     {
                         return Ok((paired.0, Some(paired.1)));
                     }
+                    let prepared = if kind == FileKind::Markdown {
+                        document_images::prepare(noteboard_document::Format::Markdown, &source, &path, &image_folder)?
+                    } else { None };
+                    let source = prepared.as_ref().map_or(source.as_str(), |prepared| prepared.content.as_str());
                     let file = if overwrite {
                         let (mut file, _) = open_text(&path)?;
                         let encoding = encoding.unwrap_or_else(|| file.encoding());
-                        file.save_as_encoding(&source, encoding)?;
+                        file.save_as_encoding(source, encoding)?;
                         file
                     } else {
                         TextFile::create_new_as_encoding(
                             &path,
-                            &source,
+                            source,
                             encoding.unwrap_or(Encoding::Utf8),
                         )?
                     };
-                    Ok((file, None))
+                    Ok((file, LinkedSaved::add_images(None, prepared)))
                 })();
                 Completed::SaveAs(id, encoding, result)
             }
@@ -1170,17 +1180,18 @@ impl Desktop {
             return false;
         }
         let sibling = sibling.map(|tab| tab.id);
+        let image_folder = self.preferences.values().file.image_dir_name.clone();
         let work = if let Some(path) = target {
             let overwrite = !recreate && path.is_file();
             self.save_targets.insert(id, path.clone());
-            Work::SaveAs(id, path, overwrite, source, encoding, owner, state)
+            Work::SaveAs(id, path, overwrite, source, encoding, owner, state, image_folder)
         } else if let Some(file) = self
             .tab_mut(id)
             .and_then(Tab::ready_mut)
             .and_then(|loaded| loaded.file.take())
         {
             let approved = self.external.overwrite(id);
-            Work::Save(id, file, source, encoding, state, approved)
+            Work::Save(id, file, source, encoding, state, approved, image_folder)
         } else {
             return false;
         };
@@ -1261,12 +1272,15 @@ impl Desktop {
                 self.observed_link_update.remove(&id);
                 let mut merged_blocks = 0;
                 if unchanged && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                    if let Some(saved) = &mut linked {
+                        if let Some(rebase) = saved.rebase.take() {
+                            loaded.source.adopt_rebased_source(rebase);
+                        }
+                        loaded.source.adopt_saved_images(&saved.images);
+                    }
                     if let Some(update) = linked.as_mut().and_then(|saved| saved.update.take()) {
                         merged_blocks = update.changed_blocks;
                         loaded.source.apply_linked_update(update);
-                    }
-                    if let Some(rebase) = linked.as_mut().and_then(|saved| saved.rebase.take()) {
-                        loaded.source.adopt_rebased_source(rebase);
                     }
                     if let (Some(linked), Some(note)) = (&linked, &mut loaded.note) {
                         note.document.adopt_saved_disk(&linked.native_disk);

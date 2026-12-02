@@ -2363,10 +2363,12 @@ name = "noteboard-clipboard"
 version = "0.1.0"
 dependencies = [
  "dom_query",
+ "image",
  "noteboard-document",
  "noteboard-workspace",
  "serde",
  "serde_json",
+ "tempfile",
  "url",
 ]
 

@@ -1,30 +1,5 @@
-use sha2::{Digest, Sha256};
-use std::{fs::File, io::{Read, Write}, path::Path};
-
-fn image_extension(extension: &str) -> bool { matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico") }
-fn commit_image(temporary: tempfile::NamedTempFile, target: &Path, expected: &str) -> Result<(), String> {
-    temporary.as_file().sync_all().map_err(|error| error.to_string())?;
-    if let Err(error) = temporary.persist_noclobber(target) {
-        if !target.exists() || digest(target)? != expected { return Err(format!("无法保存图片：{}", error.error)); }
-    }
-    Ok(())
-}
-fn store_bytes(directory: &Path, extension: &str, data: &[u8]) -> Result<String, String> {
-    if !directory.is_absolute() { return Err("图片目录需要绝对路径".into()); }
-    if !image_extension(extension) { return Err("图片扩展名无效".into()); }
-    let hash = format!("{:x}", Sha256::digest(data));
-    let filename = format!("{}.{}", hash, extension);
-    let target = directory.join(&filename);
-    if target.exists() {
-        if digest(&target)? != hash { return Err("已有图片内容与资源标识不一致，未覆盖文件".into()); }
-        return Ok(filename);
-    }
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    temporary.write_all(data).map_err(|error| error.to_string())?;
-    commit_image(temporary, &target, &hash)?;
-    Ok(filename)
-}
+use noteboard_workspace::image_assets::{publish, store_bytes};
+use std::path::Path;
 
 #[tauri::command]
 pub async fn store_image_asset(request: tauri::ipc::Request<'_>) -> Result<String, String> {
@@ -39,51 +14,6 @@ pub async fn store_image_asset(request: tauri::ipc::Request<'_>) -> Result<Strin
         .await.map_err(|error| error.to_string())?
 }
 
-fn digest(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|error| format!("无法读取图片 {}：{}", path.display(), error))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
-        if count == 0 { break; }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-fn publish(source: &Path, directory: &Path) -> Result<String, String> {
-    if !source.is_absolute() || !directory.is_absolute() { return Err("恢复图片与目标目录需要绝对路径".into()); }
-    let filename = source.file_name().and_then(|name| name.to_str()).ok_or("恢复图片路径无效")?;
-    let stem = source.file_stem().and_then(|name| name.to_str()).ok_or("恢复图片路径无效")?;
-    let extension = source.extension().and_then(|name| name.to_str()).unwrap_or("");
-    if source.parent().and_then(Path::file_name).and_then(|name| name.to_str()) != Some(".noteboard-assets")
-        || stem.len() != 64 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || !image_extension(extension) {
-        return Err("仅可发布 NoteBoard 恢复图片".into());
-    }
-    let target = directory.join(filename);
-    if target.exists() {
-        if digest(source)? != stem || digest(&target)? != stem { return Err("图片内容与资源标识不一致，已保留现有文件".into()); }
-        return Ok(filename.into());
-    }
-    std::fs::create_dir_all(directory).map_err(|error| format!("无法创建图片目录：{}", error))?;
-    let mut input = File::open(source).map_err(|error| format!("无法读取恢复图片 {}：{}", source.display(), error))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = input.read(&mut buffer).map_err(|error| error.to_string())?;
-        if count == 0 { break; }
-        hash.update(&buffer[..count]);
-        temporary.write_all(&buffer[..count]).map_err(|error| error.to_string())?;
-    }
-    if format!("{:x}", hash.finalize()) != stem { return Err("恢复图片内容已改变，未发布图片".into()); }
-    // A concurrent save may publish identical content, but cannot replace an
-    // unrelated destination or remove the durable recovery source.
-    commit_image(temporary, &target, stem)?;
-    Ok(filename.into())
-}
-
 /** The source is a durable recovery asset, including a user-selected staging
  * directory from an earlier process. No plugin-fs scope or JS binary copy. */
 #[tauri::command]
@@ -95,6 +25,7 @@ pub async fn publish_recovery_image(source: String, directory: String) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     #[test]
     fn stores_data_images_once_and_refuses_an_existing_wrong_hash() {
         let directory = tempfile::tempdir().unwrap();

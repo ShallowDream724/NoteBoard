@@ -1,4 +1,5 @@
 //! Prepare the linked sidecar at the disk save boundary.
+use crate::app::document_images::{self, Prepared, References};
 use noteboard_document::{Document, Format, LinkedTextPatch};
 use noteboard_workspace::{
     Encoding, TextFile, file_key,
@@ -20,6 +21,22 @@ pub(crate) struct LinkedSaved {
     pub markdown_path: Option<PathBuf>,
     pub update: Option<LinkedUpdate>,
     pub rebase: Option<RebasedSource>,
+    pub images: References,
+}
+
+impl LinkedSaved {
+    pub fn add_images(saved: Option<Self>, prepared: Option<Prepared>) -> Option<Self> {
+        let Some(prepared) = prepared else { return saved };
+        let mut saved = saved.unwrap_or(Self {
+            native_disk: prepared.content,
+            markdown_path: None,
+            update: None,
+            rebase: None,
+            images: References::new(),
+        });
+        saved.images = prepared.references;
+        Some(saved)
+    }
 }
 
 pub(crate) struct RebasedSource {
@@ -155,6 +172,7 @@ pub(crate) fn save(
             markdown_path: None,
             update: None,
             rebase: None,
+            images: References::new(),
         }));
     }
     let Some((file_saved, result)) = save_bundle(
@@ -181,8 +199,9 @@ pub(crate) fn save_as(
     source: &str,
     unavailable: &[PathBuf],
     state: Option<&LinkState>,
+    image_folder: &str,
 ) -> io::Result<Option<(TextFile, LinkedSaved)>> {
-    let Some(owner) = owner else { return Ok(None) };
+    let owner = owner.unwrap_or(path);
     let has_link = linked_path(owner, source)
         .map_err(io::Error::other)?
         .is_some();
@@ -204,10 +223,12 @@ pub(crate) fn save_as(
     } else {
         (None, None)
     };
-    if !has_link && rebase.is_none() {
+    let source = rewritten.as_deref().unwrap_or(source);
+    let prepared = document_images::prepare(Format::NoteBoard, source, path, image_folder)?;
+    if !has_link && rebase.is_none() && prepared.is_none() {
         return Ok(None);
     }
-    let source = rewritten.as_deref().unwrap_or(source);
+    let source = prepared.as_ref().map_or(source, |prepared| &prepared.content);
     let snapshot = if overwrite {
         let (snapshot, _) = open_text(path)
             .map_err(|error| io::Error::other(format!("无法读取另存为的目标文件：{error}")))?;
@@ -234,6 +255,7 @@ pub(crate) fn save_as(
                 markdown_path: None,
                 update: None,
                 rebase,
+                images: prepared.map_or_else(References::new, |prepared| prepared.references),
             },
         )));
     }
@@ -249,6 +271,7 @@ pub(crate) fn save_as(
     )?;
     if let Some((_, saved)) = &mut result {
         saved.rebase = rebase;
+        saved.images = prepared.map_or_else(References::new, |prepared| prepared.references);
     }
     Ok(result)
 }
@@ -302,7 +325,7 @@ fn save_bundle(
             receipt,
         )?);
     }
-    let rebase = owner
+    let rebase = target
         .parent()
         .filter(|directory| Some(*directory) != sidecar.file.path.parent());
     let markdown = document
@@ -370,6 +393,7 @@ fn save_bundle(
             markdown_path: Some(sidecar.file.path),
             update,
             rebase: None,
+            images: References::new(),
         },
     )))
 }

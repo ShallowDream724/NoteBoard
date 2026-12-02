@@ -183,6 +183,8 @@ impl Desktop {
                             .children(|ui| match view {
                                 View::Source => {
                                     loaded.source.set_shortcuts(&bindings);
+                                    #[cfg(windows)]
+                                    loaded.source.allow_image_paste(!saving && kind.is_some_and(|kind| kind.note().is_some()));
                                     loaded.source.show(
                                         ui,
                                         palette,
@@ -190,6 +192,10 @@ impl Desktop {
                                         height,
                                         focus && !saving,
                                     );
+                                    #[cfg(windows)]
+                                    if let Some(error) = loaded.source.take_image_paste_error() {
+                                        issue = Some(error);
+                                    }
                                 }
                                 View::Html => {
                                     let canvas = ui
