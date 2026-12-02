@@ -4,7 +4,9 @@ use std::ops::Range;
 use ropey::RopeSlice;
 
 use super::buffer::Buffer;
-use super::syntax::{Mode, RowMode, Syntax, directive_delimiter, fence_delimiter};
+use super::syntax::{
+    Mode, RowMode, Syntax, Tone, directive_delimiter, fence_delimiter, highlights,
+};
 
 pub(super) struct Pair {
     pub token: Range<usize>,
@@ -236,6 +238,129 @@ pub(super) fn in_inline_literal(text: &str) -> bool {
         }
     }
     code.is_some() || math.is_some()
+}
+
+pub(super) fn enclosing_range(buffer: &Buffer, selection: Range<usize>) -> Option<Range<usize>> {
+    let rope = buffer.rope();
+    let mut byte = selection.start;
+    let mut characters = rope.chars_at(rope.byte_to_char(byte));
+    let mut probes = 0;
+    while selection.start - byte < 32 * 1024 {
+        let character = characters.prev()?;
+        byte -= character.len_utf8();
+        if bracket(character).is_some_and(|(_, opens)| opens) && !escaped(buffer, byte) {
+            if let Some(end) = bracket_partner(buffer, byte)
+                && end + 1 >= selection.end
+            {
+                return Some(byte..end + 1);
+            }
+            probes += 1;
+            if probes == 32 {
+                break;
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn all_folds(buffer: &Buffer, syntax: &Syntax) -> Vec<Range<usize>> {
+    let markdown = matches!(syntax.row(0), RowMode::Lex(Mode::Markdown) | RowMode::Fence);
+    let plain = matches!(syntax.row(0), RowMode::Lex(Mode::Plain));
+    if plain {
+        return Vec::new();
+    }
+    let mut folds = Vec::new();
+    let mut headings = Vec::<(usize, usize)>::new();
+    let mut directives = Vec::<(usize, usize)>::new();
+    let mut fence = None;
+    let mut brackets = Vec::<(char, usize, bool)>::new();
+    for (line, row) in buffer.rope().lines().enumerate() {
+        let text = row_prefix(row);
+        if markdown {
+            if let Some((marker, width, tail)) = fence_delimiter(&text) {
+                if let Some((open, style, minimum)) = fence {
+                    if style == marker && width >= minimum && tail.trim().is_empty() {
+                        folds.push(open + 1..line + 1);
+                        fence = None;
+                    }
+                } else {
+                    fence = Some((line, marker, width));
+                }
+                continue;
+            }
+            if fence.is_some() {
+                continue;
+            }
+            if let Some(level) = heading(&text) {
+                while headings
+                    .last()
+                    .is_some_and(|(previous, _)| *previous >= level)
+                {
+                    let (_, header) = headings.pop().unwrap();
+                    folds.push(header + 1..line);
+                }
+                headings.push((level, line));
+            } else if let Some((_, width, label)) = directive_delimiter(&text) {
+                if label.is_empty() {
+                    if directives
+                        .last()
+                        .is_some_and(|(minimum, _)| *minimum <= width)
+                    {
+                        let (_, open) = directives.pop().unwrap();
+                        folds.push(open + 1..line + 1);
+                    }
+                } else {
+                    directives.push((width, line));
+                }
+            }
+            continue;
+        }
+        let last = trailing_brace(&text);
+        let spans = highlights(syntax.row(line), &text);
+        let mut excluded = spans
+            .iter()
+            .filter(|(_, tone)| matches!(tone, Tone::String | Tone::Comment))
+            .peekable();
+        for (offset, character) in text.char_indices() {
+            let Some((expected, opens)) = bracket(character) else {
+                continue;
+            };
+            while excluded.peek().is_some_and(|(span, _)| span.end <= offset) {
+                excluded.next();
+            }
+            if excluded
+                .peek()
+                .is_some_and(|(span, _)| span.contains(&offset))
+            {
+                continue;
+            }
+            if opens {
+                brackets.push((expected, line, last == Some(offset)));
+            } else if brackets
+                .last()
+                .is_some_and(|(expected, _, _)| *expected == character)
+            {
+                let (_, open, at_end) = brackets.pop().unwrap();
+                if at_end && open < line {
+                    folds.push(open + 1..line + 1);
+                }
+            }
+        }
+    }
+    folds.extend(
+        headings
+            .into_iter()
+            .map(|(_, line)| line + 1..buffer.line_count()),
+    );
+    folds.retain(|range| !range.is_empty());
+    folds.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    let mut visible = Vec::<Range<usize>>::new();
+    for range in folds {
+        if visible.last().is_none_or(|last| last.end < range.start) {
+            visible.push(range);
+        }
+    }
+    visible
 }
 
 fn bracket(c: char) -> Option<(char, bool)> {

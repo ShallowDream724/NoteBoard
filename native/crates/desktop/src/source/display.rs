@@ -70,6 +70,11 @@ impl Display {
         self.open(|range| range.start == line + 1)
     }
 
+    pub fn replace_folds(&mut self, ranges: Vec<Range<usize>>) {
+        self.folds = ranges;
+        self.reset_rows();
+    }
+
     pub fn reveal(&mut self, line: usize) -> bool {
         self.open(|range| range.contains(&line))
     }

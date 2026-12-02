@@ -77,6 +77,7 @@ impl Desktop {
             let height = (height - tool_height - search_height).max(1.0);
             let focus = std::mem::take(&mut self.focus_editor);
             let bindings = self.preferences.bindings().clone();
+            let source_presentation = crate::source::Presentation::new(self.preferences.values());
             let mut embedded = None;
             let mut issue = None;
             let mut rich_link = None;
@@ -179,11 +180,16 @@ impl Desktop {
                             });
                     }
                     TabContent::Ready(loaded) => {
+                        loaded.source.configure(source_presentation);
+                        if let Some(block) = &mut loaded.block {
+                            block.source.configure(source_presentation);
+                            block.source.set_shortcuts(&bindings, true);
+                        }
                         ui.container(Style::column().size(width, height).overflow_hidden())
                             .disabled(saving)
                             .children(|ui| match view {
                                 View::Source => {
-                                    loaded.source.set_shortcuts(&bindings);
+                                    loaded.source.set_shortcuts(&bindings, kind == Some(FileKind::Source));
                                     #[cfg(windows)]
                                     loaded.source.allow_image_paste(!saving && kind.is_some_and(|kind| kind.note().is_some()));
                                     loaded.source.show(

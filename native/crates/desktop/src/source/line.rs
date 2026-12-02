@@ -9,7 +9,6 @@ use super::buffer::Buffer;
 use super::syntax::{self, RowMode, Tone};
 use crate::palette::Palette;
 
-pub(super) const FONT: Font = Font::mono(14.0);
 const MAX_HIGHLIGHT_BYTES: usize = 16_384;
 
 #[derive(Default)]
@@ -17,12 +16,14 @@ pub(super) struct Lines {
     rows: BTreeMap<usize, Line>,
     widths: HashMap<String, f32>,
     pub cell: f32,
+    font_size: f32,
 }
 
 impl Lines {
-    pub fn set_cell(&mut self, cell: f32) {
-        if self.cell != cell {
+    pub fn set_metrics(&mut self, font_size: f32, cell: f32) {
+        if self.cell != cell || self.font_size != font_size {
             self.cell = cell;
+            self.font_size = font_size;
             self.rows.clear();
             self.widths.clear();
         }
@@ -38,6 +39,7 @@ impl Lines {
 
     pub fn get(&mut self, buffer: &Buffer, number: usize, p: &Painter<'_>) -> &mut Line {
         let cell = self.cell;
+        let font = Font::mono(self.font_size);
         let widths = &mut self.widths;
         self.rows.entry(number).or_insert_with(|| {
             let start = buffer.line_start(number);
@@ -47,7 +49,7 @@ impl Lines {
                 if let Some(&width) = widths.get(glyph) {
                     return width;
                 }
-                let width = p.measure(FONT, glyph).max(cell);
+                let width = p.measure(font, glyph).max(cell);
                 if widths.len() < 1024 && glyph.len() <= 32 {
                     widths.insert(glyph.to_owned(), width);
                 }
@@ -70,6 +72,7 @@ enum Stops {
 
 pub(super) struct Line {
     text: String,
+    leading: usize,
     stops: Stops,
     cell: f32,
     highlights: Option<(RowMode, Vec<(Range<usize>, Tone)>)>,
@@ -107,6 +110,10 @@ impl Line {
             Stops::Shaped(stops)
         };
         Self {
+            leading: text
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count(),
             text,
             stops,
             cell,
@@ -263,6 +270,35 @@ impl Line {
         let to = self
             .index_at_byte(row.bytes.end)
             .min((self.index_at_x(row.visible.end - row.origin) + 1).min(self.count()));
+        if row.guide > 0.0 {
+            let first = ((row.visible.start - row.origin) / row.guide)
+                .ceil()
+                .max(1.0) as usize;
+            let end = (self.x(self.leading).min(row.visible.end - row.origin) / row.guide).floor()
+                as usize;
+            let color = palette.border.alpha(0.7);
+            for column in first..=end {
+                let x = row.origin + column as f32 * row.guide;
+                p.line((x, row.y), (x, row.y + self.cell * 1.7), 1.0, color);
+            }
+        }
+        if row.whitespace {
+            for index in from..to {
+                let start = self.stop(index);
+                let end = self.stop(index + 1);
+                let marker = match &self.text[start.byte..end.byte] {
+                    " " => "·",
+                    "\t" => "→",
+                    _ => continue,
+                };
+                p.text(
+                    row.font,
+                    (row.origin + start.x, row.y),
+                    marker,
+                    palette.muted.alpha(0.6),
+                );
+            }
+        }
         let spans = self
             .highlights
             .as_ref()
@@ -306,14 +342,19 @@ impl Line {
                         j
                     }
                 };
-                p.text(FONT, at, &self.text[start.byte..self.stop(i).byte], color);
+                p.text(
+                    row.font,
+                    at,
+                    &self.text[start.byte..self.stop(i).byte],
+                    color,
+                );
             } else {
                 let glyph = if glyph.starts_with(char::is_control) {
                     "·"
                 } else {
                     glyph
                 };
-                p.text(FONT, at, glyph, color);
+                p.text(row.font, at, glyph, color);
                 i += 1;
             }
         }
@@ -325,6 +366,9 @@ pub(super) struct DrawLine {
     pub visible: Range<f32>,
     pub origin: f32,
     pub y: f32,
+    pub font: Font,
+    pub whitespace: bool,
+    pub guide: f32,
 }
 
 fn tone_color(tone: Tone, p: Palette) -> Color {

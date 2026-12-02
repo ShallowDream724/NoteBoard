@@ -161,6 +161,51 @@ pub(super) fn convert(
     }
 }
 
+pub(super) fn auto_indent(buffer: &mut Buffer, language: &str) -> bool {
+    if markdown(language) {
+        return buffer.indent(false);
+    }
+    let selected = buffer.selected_lines();
+    let indent = buffer.indentation;
+    let colon_indent = matches!(language, "py" | "python");
+    let mut depth = 0_usize;
+    let mut increased = false;
+    let mut edits = Vec::new();
+    let status = scan(
+        buffer,
+        language,
+        selected.end,
+        usize::MAX,
+        |from, leading| {
+            let line = buffer.line(from);
+            let end = buffer.line_end(line);
+            let text = Cow::from(buffer.rope().byte_slice(from + leading.len()..end));
+            let actual = indent.column(leading.bytes());
+            let change = if selected.contains(&line) {
+                if text.starts_with(['}', ']', ')']) {
+                    depth.saturating_sub(indent.width)
+                } else if colon_indent && !increased && actual < depth {
+                    actual
+                } else {
+                    depth
+                }
+            } else {
+                actual
+            };
+            if selected.contains(&line) && (change != actual || increased) {
+                let replacement = indent.prefix(change);
+                if replacement != leading {
+                    edits.push((from, leading.len(), replacement));
+                }
+            }
+            let tail = text.trim_end();
+            increased = tail.ends_with(['{', '[', '(']) || (colon_indent && tail.ends_with(':'));
+            depth = change + if increased { indent.width } else { 0 };
+        },
+    );
+    status.is_ok() && buffer.replace_prefixes(edits)
+}
+
 pub(super) fn detect(buffer: &Buffer, language: &str) -> Result<Option<Indentation>, &'static str> {
     let mut spaces = 0;
     let mut tabs = 0;

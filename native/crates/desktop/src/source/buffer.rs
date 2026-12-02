@@ -8,10 +8,13 @@ use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 use super::format::{Indentation, LineEnding};
 
+#[path = "buffer_edit.rs"]
+mod buffer_edit;
+
 const HISTORY_LIMIT: usize = 500;
 const TYPE_INTERVAL: Duration = Duration::from_millis(650);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection {
     pub anchor: usize,
     pub head: usize,
@@ -27,6 +30,7 @@ impl Selection {
 struct Snapshot {
     text: Rope,
     selection: Selection,
+    extra_selections: Vec<Selection>,
     id: u64,
     eol: LineEnding,
     output_eol: Option<LineEnding>,
@@ -62,6 +66,7 @@ struct AutoPair {
 
 pub(super) struct Buffer {
     current: Snapshot,
+    selection_history: buffer_edit::SelectionHistory,
     undo: std::collections::VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     group: Option<Group>,
@@ -85,12 +90,14 @@ impl Buffer {
             current: Snapshot {
                 text,
                 selection: Selection::default(),
+                extra_selections: Vec::new(),
                 id: 0,
                 eol,
                 output_eol: None,
                 link: None,
                 reference_origin: None,
             },
+            selection_history: buffer_edit::SelectionHistory::default(),
             undo: Default::default(),
             redo: Vec::new(),
             group: None,
@@ -242,6 +249,7 @@ impl Buffer {
         self.dirty_from = Some(0);
         self.revision += 1;
         self.selection_history = Default::default();
+        self.selection_history = Default::default();
         self.group = None;
         self.auto_pairs.clear();
     }
@@ -264,10 +272,15 @@ impl Buffer {
     }
 
     pub fn select(&mut self, anchor: usize, head: usize) {
-        self.current.selection = Selection {
+        let selected = Selection {
             anchor: self.clamp_boundary(anchor),
             head: self.clamp_boundary(head),
         };
+        if self.current.selection != selected || self.has_extra_selections() {
+            self.remember_selection();
+        }
+        self.current.extra_selections.clear();
+        self.current.selection = selected;
         let chosen = self.selection().range();
         self.auto_pairs
             .retain(|pair| pair.open < chosen.start && pair.close >= chosen.end);
@@ -329,6 +342,7 @@ impl Buffer {
     }
 
     fn mark_changed(&mut self, line: usize) {
+        self.selection_history = Default::default();
         self.dirty_from = Some(self.dirty_from.map_or(line, |prior| prior.min(line)));
         self.revision += 1;
     }
@@ -390,6 +404,7 @@ impl Buffer {
         self.current.id = self.revision;
         let head = self.clamp_boundary(range.start + text.len());
         self.current.selection = Selection { anchor: head, head };
+        self.current.extra_selections.clear();
         self.group = (kind != Edit::Separate).then_some(Group {
             kind,
             end: head,
@@ -445,6 +460,9 @@ impl Buffer {
         } else {
             Cow::Borrowed(text)
         };
+        if self.has_extra_selections() {
+            return self.replace_selections(&normalized);
+        }
         let kind = if group && selection.is_empty() && !text.contains(['\r', '\n']) {
             Edit::Typing
         } else {

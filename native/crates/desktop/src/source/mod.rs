@@ -1,3 +1,4 @@
+mod authoring;
 mod buffer;
 mod completion;
 mod data_format;
@@ -7,6 +8,7 @@ mod format;
 mod image_paste;
 mod indentation;
 mod line;
+mod presentation;
 mod structure;
 mod syntax;
 
@@ -18,12 +20,14 @@ use cpui::{Color, CursorIcon, Font, Ime, Key, Painter, Rect, Shortcut, Ui, acces
 
 use crate::palette::Palette;
 
+pub(crate) use self::authoring::supports as supports_shortcut;
 use self::buffer::{Buffer, Edit};
 use self::completion::Suggestions;
 pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
-use self::line::{DrawLine, FONT, Lines};
+use self::line::{DrawLine, Lines};
+pub(crate) use self::presentation::Presentation;
 use self::syntax::{Mode, RowMode, Syntax};
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -51,6 +55,7 @@ struct View {
     composing: bool,
     escape_tab: bool,
     refocus_after_tab: bool,
+    tab_navigation: bool,
 }
 
 struct Input {
@@ -64,9 +69,7 @@ struct Input {
     shift: bool,
     command: bool,
     keys: Vec<Key>,
-    fold: bool,
-    unfold: bool,
-    blank_line: bool,
+    authoring: Option<authoring::Action>,
     paste: bool,
 }
 
@@ -83,10 +86,10 @@ impl From<&cpui::Input> for Input {
             scroll_x: input.scroll_x,
             shift: input.shift,
             command: input.command,
-            keys: input.keys.clone(),
-            fold: false,
-            unfold: false,
-            blank_line: false,
+            keys: input.keys.iter().copied().filter(|key| *key != Key::Enter ||
+                !input.shortcuts.iter().any(|key| key.key == Key::Enter.into()
+                    && (key.mods.ctrl || key.mods.alt || key.mods.cmd))).collect(),
+            authoring: None,
             paste: input.shortcuts.iter().any(|key| {
                 key.key == paste.key
                     && ((paste.mods.ctrl && key.mods.ctrl) || (paste.mods.cmd && key.mods.cmd))
@@ -97,7 +100,11 @@ impl From<&cpui::Input> for Input {
 
 pub(crate) struct SourceEditor {
     buffer: Buffer,
+    read_only: bool,
     bindings: crate::preferences::Bindings,
+    code_shortcuts: bool,
+    presentation: Presentation,
+    custom_indentation: bool,
     lines: Lines,
     syntax: Syntax,
     language: String,
@@ -127,7 +134,11 @@ impl SourceEditor {
         Self {
             display: Display::new(buffer.line_count()),
             buffer,
+            read_only: false,
             bindings: crate::preferences::Bindings::default(),
+            code_shortcuts: true,
+            presentation: Presentation::default(),
+            custom_indentation: false,
             lines: Lines::default(),
             syntax: Syntax::new(),
             language: "markdown".into(),
@@ -150,6 +161,13 @@ impl SourceEditor {
 
     pub(crate) fn text_rope(&self) -> &ropey::Rope {
         self.buffer.rope()
+    }
+
+    pub(crate) fn read_only(source: &str, language: &str) -> Self {
+        let mut editor = Self::new(source);
+        editor.set_language(language);
+        editor.read_only = true;
+        editor
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -207,6 +225,7 @@ impl SourceEditor {
     }
 
     pub(crate) fn convert_line_ending(&mut self, ending: LineEnding) -> bool {
+        if self.read_only { return false; }
         let changed = self.buffer.convert_line_ending(ending);
         if changed {
             self.reveal();
@@ -220,6 +239,11 @@ impl SourceEditor {
 
     pub(crate) fn set_indentation(&mut self, mut indentation: Indentation) {
         indentation.width = indentation.width.clamp(1, 8);
+        self.custom_indentation = true;
+        self.apply_indentation(indentation);
+    }
+
+    fn apply_indentation(&mut self, indentation: Indentation) {
         if self.buffer.indentation.width != indentation.width {
             self.lines.invalidate_from(0);
             self.display.reset_rows();
@@ -229,7 +253,9 @@ impl SourceEditor {
     }
 
     pub(crate) fn convert_indentation(&mut self, spaces: bool) -> Result<bool, &'static str> {
+        if self.read_only { return Ok(false); }
         let changed = indentation::convert(&mut self.buffer, &self.language, spaces)?;
+        self.custom_indentation = true;
         if changed {
             self.reveal();
         }
@@ -275,6 +301,7 @@ impl SourceEditor {
     }
 
     pub(crate) fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
+        if self.read_only { return false; }
         let changed = self.buffer.replace(range, text, Edit::Separate);
         self.reveal();
         changed
@@ -334,6 +361,7 @@ impl SourceEditor {
     }
 
     pub(crate) fn undo(&mut self) -> bool {
+        if self.read_only { return false; }
         let changed = self.buffer.undo();
         if changed {
             self.reveal();
@@ -342,6 +370,7 @@ impl SourceEditor {
     }
 
     pub(crate) fn redo(&mut self) -> bool {
+        if self.read_only { return false; }
         let changed = self.buffer.redo();
         if changed {
             self.reveal();
@@ -360,8 +389,9 @@ impl SourceEditor {
         }
     }
 
-    pub(crate) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings) {
+    pub(crate) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings, code_context: bool) {
         self.bindings = bindings.clone();
+        self.code_shortcuts = code_context;
     }
 
     pub(crate) fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
@@ -411,9 +441,7 @@ impl SourceEditor {
         self.dismiss_stale_completion();
         let raw = ui.input();
         let mut input = Input::from(raw);
-        input.fold = self.bindings.matches(raw, "code.fold");
-        input.unfold = self.bindings.matches(raw, "code.unfold");
-        input.blank_line = self.bindings.matches(raw, "code.blankLine");
+        input.authoring = authoring::shortcut(&self.bindings, raw, self.code_shortcuts);
         let mut clipboard = None;
         let mut repaint = false;
         let mut text_cursor = false;
@@ -437,8 +465,9 @@ impl SourceEditor {
                 } else {
                     (width, height)
                 };
-                let cell = p.measure(FONT, "0").max(1.0);
-                self.lines.set_cell(cell);
+                let font = Font::mono(self.presentation.font_size);
+                let cell = p.measure(font, "0").max(1.0);
+                self.lines.set_metrics(self.presentation.font_size, cell);
                 self.invalidate_lines();
                 let mut area = self.configure_area(p, size);
                 let pointer = input
@@ -480,8 +509,8 @@ impl SourceEditor {
                 let first = self.display.at(visible.start).line;
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
-                self.refresh_authoring(ime.is_some_and(|ime| ime.preedit().is_empty()));
-                self.paint(p, palette, &area, visible, ime);
+                self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
+                self.paint(p, palette, &area, visible, ime.filter(|_| !self.read_only));
                 self.lines
                     .keep(first.saturating_sub(16)..last.saturating_add(17));
             });
@@ -536,7 +565,9 @@ impl SourceEditor {
             self.match_for = None;
         }
         if self.syntax.knows(line) && self.completion_for != Some(key) {
-            self.completion = if matches!(self.syntax.row(line), RowMode::Lex(Mode::Markdown)) {
+            self.completion = if !self.buffer.has_extra_selections()
+                && matches!(self.syntax.row(line), RowMode::Lex(Mode::Markdown))
+            {
                 Suggestions::suggest(&self.buffer, &self.syntax)
             } else {
                 None
@@ -593,6 +624,7 @@ impl SourceEditor {
             self.buffer.line_count(),
             self.lines.cell,
             self.display.len(),
+            self.presentation,
         );
         let wrap_width = if self.soft_wrap {
             area.text_width()
@@ -605,7 +637,7 @@ impl SourceEditor {
             self.display.configure(self.buffer.line_count(), wrap_width);
             self.ensure_line(p, anchor);
             self.view.top +=
-                (self.display.first(anchor) as f64 - old as f64) * f64::from(ROW_HEIGHT);
+                (self.display.first(anchor) as f64 - old as f64) * f64::from(area.row_height);
             area.rows = self.display.len();
         }
         area
@@ -630,7 +662,7 @@ impl SourceEditor {
 
     fn ensure_visible(&mut self, p: &Painter<'_>, area: &mut Area) -> Range<usize> {
         let first = area.row_at(self.view.top);
-        let end = first + (area.height / ROW_HEIGHT).ceil() as usize + 2;
+        let end = first + (area.height / area.row_height).ceil() as usize + 2;
         for row in first..end {
             if row >= self.display.len() {
                 break;
@@ -650,20 +682,21 @@ impl SourceEditor {
         let part = self.lines.get(&self.buffer, line, p).part_at(offset);
         area.rows = self.display.len();
         let first = self.display.first(line);
-        let top_of = |row: usize| f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT);
+        let row_height = area.row_height;
+        let top_of = |row: usize| f64::from(TOP_PAD) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
         if row_top < self.view.top + f64::from(TOP_PAD) {
             self.view.top = (row_top - f64::from(TOP_PAD)).max(0.0);
-        } else if row_top + f64::from(ROW_HEIGHT + TOP_PAD) > self.view.top + f64::from(area.height)
+        } else if row_top + f64::from(row_height + TOP_PAD) > self.view.top + f64::from(area.height)
         {
             if self.soft_wrap {
                 // Unmeasured wrapping above a distant target would otherwise move it again.
-                let before = ((area.height / ROW_HEIGHT).ceil() as usize).saturating_sub(part);
+                let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
                 self.ensure_preceding_rows(p, first, before);
                 area.rows = self.display.len();
                 row_top = top_of(self.display.first(line) + part);
             }
-            self.view.top = (row_top + f64::from(ROW_HEIGHT + TOP_PAD - area.height))
+            self.view.top = (row_top + f64::from(row_height + TOP_PAD - area.height))
                 .clamp(0.0, area.max_top());
         }
         if self.soft_wrap {
@@ -688,7 +721,7 @@ impl SourceEditor {
     ) -> Option<String> {
         let composing = !ime.preedit().is_empty();
         let committing = self.view.composing && !ime.text().is_empty();
-        if composing || committing {
+        if !self.read_only && (composing || committing) {
             self.view.escape_tab = false;
             if !ime.text().is_empty() {
                 self.buffer.insert(ime.text(), false);
@@ -699,15 +732,8 @@ impl SourceEditor {
         }
         self.view.composing = false;
         let mut clipboard = None;
-        if input.fold || input.unfold {
-            let line = self.buffer.line(self.caret());
-            self.toggle_fold(line, input.fold, input.unfold);
-            return None;
-        }
-        if input.blank_line && !self.read_only {
-            let line = self.buffer.line(self.caret());
-            let position = self.buffer.line_end(line);
-            self.replace(position..position, self.line_ending().separator());
+        if let Some(action) = input.authoring {
+            self.authoring_action(p, action);
             return None;
         }
         for key in input.keys.iter().copied() {
@@ -729,7 +755,10 @@ impl SourceEditor {
                         self.view.escape_tab = true;
                         continue;
                     }
-                    Key::Enter | Key::Tab if !input.command && !input.shift => {
+                    Key::Enter | Key::Tab
+                        if !input.command && !input.shift
+                            && (key != Key::Tab || !self.view.tab_navigation) =>
+                    {
                         if key == Key::Tab {
                             self.view.refocus_after_tab = true;
                         }
@@ -740,27 +769,48 @@ impl SourceEditor {
                 }
             }
             match key {
-                Key::Copy | Key::Cut if !selection.is_empty() => {
-                    clipboard = Some(self.buffer.selected_text().to_string());
-                    if key == Key::Cut {
-                        self.replace(selection, "");
+                Key::Backspace | Key::Delete | Key::Tab | Key::Enter if self.read_only => {}
+                Key::Copy | Key::Cut => {
+                    clipboard = self.buffer.copy_selections();
+                    if key == Key::Cut && !self.read_only && clipboard.is_some() {
+                        self.buffer.replace_selections("");
+                        self.reveal();
                         self.invalidate_lines();
                     }
                 }
                 Key::SelectAll => self.select_range(0..self.buffer.len()),
-                Key::Escape => self.view.escape_tab = true,
-                Key::Tab if !input.command && !std::mem::take(&mut self.view.escape_tab) => {
-                    self.buffer.indent(input.shift);
+                Key::Escape => {
+                    self.buffer.clear_extra_selections();
+                    self.view.escape_tab = true;
+                }
+                Key::Tab if !input.command && !self.view.tab_navigation
+                    && !std::mem::take(&mut self.view.escape_tab) =>
+                {
+                    if self.buffer.has_extra_selections() {
+                        self.buffer.indent_at_selections(input.shift);
+                    } else {
+                        self.buffer.indent(input.shift);
+                    }
                     self.view.refocus_after_tab = true;
                     self.reveal();
                     self.invalidate_lines();
                 }
                 Key::Enter => {
-                    self.buffer.enter();
+                    if self.buffer.has_extra_selections() {
+                        self.buffer.enter_at_selections();
+                    } else {
+                        self.buffer.enter();
+                    }
                     self.reveal();
                     self.invalidate_lines();
                 }
                 Key::Backspace | Key::Delete => {
+                    if self.buffer.has_extra_selections() {
+                        self.buffer.delete_at_selections(key == Key::Delete, input.command);
+                        self.reveal();
+                        self.invalidate_lines();
+                        continue;
+                    }
                     if key == Key::Backspace && !input.command && self.buffer.delete_pair() {
                         self.reveal();
                         self.invalidate_lines();
@@ -816,7 +866,7 @@ impl SourceEditor {
                 }
                 Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
                     let step = if matches!(key, Key::PageUp | Key::PageDown) {
-                        ((area.height / ROW_HEIGHT) as usize)
+                        ((area.height / area.row_height) as usize)
                             .saturating_sub(1)
                             .max(1)
                     } else {
@@ -849,7 +899,7 @@ impl SourceEditor {
                 _ => {}
             }
         }
-        if !ime.text().is_empty() {
+        if !self.read_only && !ime.text().is_empty() {
             self.view.escape_tab = false;
             self.type_text(ime.text(), input.paste);
             self.reveal();
@@ -858,7 +908,7 @@ impl SourceEditor {
     }
 
     fn type_text(&mut self, text: &str, paste: bool) {
-        if !paste && let [byte] = text.as_bytes() {
+        if !self.buffer.has_extra_selections() && !paste && let [byte] = text.as_bytes() {
             if matches!(byte, b')' | b']' | b'}') && self.buffer.skip_closer(*byte) {
                 return;
             }
@@ -1080,13 +1130,19 @@ impl SourceEditor {
         let caret = self.caret();
         let caret_line = self.buffer.line(caret);
         let selection = self.selection();
+        let extra_selections = self.buffer.extra_selections();
         let composition = ime.filter(|ime| !ime.preedit().is_empty());
         let composition_line = self.buffer.line(selection.start);
         let cell = self.lines.cell;
+        let appearance = self.presentation;
+        let font = Font::mono(appearance.font_size);
+        let glyph_top = (area.row_height - appearance.font_size) * 0.5;
+        let guide = if appearance.guides { cell * self.buffer.indentation.width as f32 } else { 0.0 };
         let mut caret_for_suggestions = None;
         for row in visible.clone() {
             let Visual { line: number, part } = self.display.at(row);
             let y = area.y(row, self.view.top);
+            let glyph_y = y + glyph_top;
             let start = self.buffer.line_start(number);
             let end = self.buffer.line_end(number);
             let line = self.lines.get(&self.buffer, number, p);
@@ -1098,7 +1154,7 @@ impl SourceEditor {
                 number == composition_line && line.part_at(selection.start - start) == part;
             if active {
                 p.rect(
-                    Rect::new(area.gutter, y, area.track_x - area.gutter, ROW_HEIGHT),
+                    Rect::new(area.gutter, y, area.track_x - area.gutter, area.row_height),
                     palette.hover,
                 );
             }
@@ -1112,18 +1168,18 @@ impl SourceEditor {
                 } else {
                     0
                 };
-            if !selection.is_empty()
-                && selection.start < selection_end
-                && selection.end > visual_start
-            {
-                let x1 = origin + line.x(selection.start.max(visual_start) - start);
-                let tail = if last_part && selection.end > end {
+            for span in std::iter::once(selection.clone()).chain(extra_selections.iter().map(|range| range.range())) {
+                if span.is_empty() || span.start >= selection_end || span.end <= visual_start {
+                    continue;
+                }
+                let x1 = origin + line.x(span.start.max(visual_start) - start);
+                let tail = if last_part && span.end > end {
                     cell * 0.75
                 } else {
                     0.0
                 };
-                let x2 = origin + line.x(selection.end.min(visual_end) - start) + tail;
-                fill_horizontal(p, clipped.clone(), x1..x2, y, ROW_HEIGHT, palette.selected);
+                let x2 = origin + line.x(span.end.min(visual_end) - start) + tail;
+                fill_horizontal(p, clipped.clone(), x1..x2, y, area.row_height, palette.selected);
             }
             if p.response().focused()
                 && let Some(pair) = self.pair.as_ref()
@@ -1137,7 +1193,7 @@ impl SourceEditor {
                     if token.start < visual_end && token.end > visual_start {
                         let left = origin + line.x(token.start.max(visual_start) - start);
                         let right = origin + line.x(token.end.min(visual_end) - start);
-                        fill_horizontal(p, clipped.clone(), left..right, y, ROW_HEIGHT, color);
+                        fill_horizontal(p, clipped.clone(), left..right, y, area.row_height, color);
                     }
                 }
             }
@@ -1145,14 +1201,14 @@ impl SourceEditor {
                 origin + line.x(caret.saturating_sub(start)),
                 y + 2.0,
                 1.5,
-                ROW_HEIGHT - 4.0,
+                area.row_height - 4.0,
             );
             if let Some(ime) = composition.filter(|_| composing) {
                 let head = selection.start.saturating_sub(start);
                 let suffix = selection.end.min(visual_end).saturating_sub(start);
                 let x = origin + line.x(head);
                 let composed = ime.preedit();
-                let width = p.measure(FONT, composed);
+                let width = p.measure(font, composed);
                 line.paint(
                     p,
                     palette,
@@ -1160,16 +1216,19 @@ impl SourceEditor {
                         bytes: bytes.start..head,
                         visible: clipped.clone(),
                         origin,
-                        y: y + 3.0,
+                        y: glyph_y,
+                        font,
+                        whitespace: appearance.whitespace,
+                        guide,
                     },
                 );
                 if x + width > area.text_left && x < area.track_x {
-                    p.text(FONT, (x, y + 3.0), composed, palette.ink);
+                    p.text(font, (x, glyph_y), composed, palette.ink);
                     fill_horizontal(
                         p,
                         clipped.clone(),
                         x..x + width,
-                        y + ROW_HEIGHT - 3.0,
+                        y + area.row_height - 3.0,
                         1.0,
                         palette.accent,
                     );
@@ -1181,13 +1240,16 @@ impl SourceEditor {
                         bytes: suffix..bytes.end,
                         visible: clipped.clone(),
                         origin: x + width - line.x(suffix),
-                        y: y + 3.0,
+                        y: glyph_y,
+                        font,
+                        whitespace: appearance.whitespace,
+                        guide,
                     },
                 );
                 let index = ime
                     .preedit_cursor()
                     .map_or(composed.len(), |range| range.start);
-                caret_rect.x = x + p.measure(FONT, &composed[..index]);
+                caret_rect.x = x + p.measure(font, &composed[..index]);
             } else {
                 line.paint(
                     p,
@@ -1196,11 +1258,31 @@ impl SourceEditor {
                         bytes,
                         visible: clipped,
                         origin,
-                        y: y + 3.0,
+                        y: glyph_y,
+                        font,
+                        whitespace: appearance.whitespace,
+                        guide,
                     },
                 );
             }
+            if appearance.endings && last_part && selection_end > end && !(composing && composition.is_some()) {
+                let x = origin + line.x(end - start) + 2.0;
+                if area.text_left <= x && x < area.track_x {
+                    p.text(font, (x, glyph_y), "↵", palette.muted.alpha(0.6));
+                }
+            }
             let show_caret = composition.map_or(active, |_| composing);
+            if p.response().focused() {
+                for cursor in extra_selections.iter().filter(|cursor| cursor.head >= start && cursor.head <= end) {
+                    let byte = cursor.head - start;
+                    if line.part_at(byte) == part {
+                        let x = origin + line.x(byte);
+                        if x >= area.text_left && x < area.track_x {
+                            p.rect(Rect::new(x, y + 2.0, 1.5, area.row_height - 4.0), palette.accent);
+                        }
+                    }
+                }
+            }
             if p.response().focused() && show_caret {
                 let max_x = (area.track_x - 1.5).max(area.text_left);
                 p.ime_caret(Rect::new(
@@ -1232,19 +1314,15 @@ impl SourceEditor {
             if part > 0 {
                 continue;
             }
-            let text = (number + 1).to_string();
-            let x = area.gutter - 10.0 - p.measure(Font::mono(12.0), &text);
-            let y = area.y(row, self.view.top) + 4.0;
-            p.text(
-                Font::mono(12.0),
-                (x.max(1.0), y),
-                text,
-                if number == caret_line {
-                    palette.ink
-                } else {
-                    palette.muted
-                },
-            );
+            let size = (appearance.font_size - 2.0).max(8.0);
+            let gutter_font = Font::mono(size);
+            let y = area.y(row, self.view.top) + (area.row_height - size) * 0.5;
+            if appearance.numbers {
+                let text = (number + 1).to_string();
+                let x = area.gutter - 10.0 - p.measure(gutter_font, &text);
+                p.text(gutter_font, (x.max(1.0), y), text,
+                    if number == caret_line { palette.ink } else { palette.muted });
+            }
             let folded = self.display.folded(number);
             let line = self.lines.get(&self.buffer, number, p);
             if folded || structure::foldable(&self.syntax, number, line.text()) {
@@ -1307,7 +1385,7 @@ fn paint_suggestions(
         if row + first == suggestions.selected {
             p.rect(Rect::new(x, y, width, SUGGESTION_HEIGHT), palette.selected);
         }
-        p.text(FONT, (x + 10.0, y + 5.0), &choice.label, palette.ink);
+        p.text(Font::mono(14.0), (x + 10.0, y + 5.0), &choice.label, palette.ink);
         if width > 182.0 {
             p.text(
                 Font::ui(12.0),
@@ -1327,13 +1405,14 @@ struct Area {
     gutter: f32,
     text_left: f32,
     track_x: f32,
+    row_height: f32,
 }
 
 impl Area {
-    fn new((width, height): (f32, f32), line_count: usize, cell: f32, rows: usize) -> Self {
+    fn new((width, height): (f32, f32), line_count: usize, cell: f32, rows: usize, presentation: Presentation) -> Self {
         let width = width.max(1.0);
         let digits = (line_count.ilog10() + 1).max(2) as f32;
-        let gutter = (digits * cell + 26.0).min(width * 0.42);
+        let gutter = (if presentation.numbers { digits * cell + 26.0 } else { FOLD_WIDTH }).min(width * 0.42);
         let track_x = (width - SCROLL_WIDTH).max(gutter);
         let text_left = (gutter + TEXT_PAD).min(track_x);
         Self {
@@ -1343,6 +1422,7 @@ impl Area {
             gutter,
             text_left,
             track_x,
+            row_height: presentation.row_height,
         }
     }
 
@@ -1351,7 +1431,7 @@ impl Area {
     }
 
     fn extent(&self) -> f64 {
-        self.rows as f64 * f64::from(ROW_HEIGHT) + 2.0 * f64::from(TOP_PAD)
+        self.rows as f64 * f64::from(self.row_height) + 2.0 * f64::from(TOP_PAD)
     }
 
     fn max_top(&self) -> f64 {
@@ -1359,7 +1439,7 @@ impl Area {
     }
 
     fn row_at(&self, document_y: f64) -> usize {
-        (((document_y - f64::from(TOP_PAD)).max(0.0) / f64::from(ROW_HEIGHT)) as usize)
+        (((document_y - f64::from(TOP_PAD)).max(0.0) / f64::from(self.row_height)) as usize)
             .min(self.rows - 1)
     }
 
@@ -1370,7 +1450,7 @@ impl Area {
     }
 
     fn y(&self, row: usize, top: f64) -> f32 {
-        (f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT) - top) as f32
+        (f64::from(TOP_PAD) + row as f64 * f64::from(self.row_height) - top) as f32
     }
 
     fn bar(&self, view: &View) -> Option<Rect> {
@@ -1422,6 +1502,117 @@ mod tests {
             );
             ui.button("下一个");
         }
+    }
+
+    #[test]
+    fn native_line_commands_keep_crlf_lf_and_the_unterminated_final_line() {
+        let original = "甲\r\nsecond\n末尾";
+        let mut pane = Pane { editor: SourceEditor::new(original), focus: true };
+        let start = "甲\r\n".len();
+        pane.editor.select_range(start..start + "second".len());
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Down);
+        ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt());
+        ctx.frame(&mut target, &mut pane);
+        let moved = "甲\r\n末尾\nsecond";
+        assert_eq!(pane.editor.text(), moved);
+        assert_eq!(pane.editor.selection(), moved.find("second").unwrap()..moved.len());
+        ctx.input.keys.push(Key::Down);
+        ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt().shift());
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), format!("{moved}{}second", pane.editor.line_ending().separator()));
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), moved);
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), original);
+        assert_eq!(pane.editor.selection(), start..start + "second".len());
+    }
+
+    #[test]
+    fn multiple_native_carets_commit_ime_and_undo_as_one_edit() {
+        let original = "甲😀\r\n乙🎈\n丙";
+        let mut pane = Pane { editor: SourceEditor::new(original), focus: true };
+        let at = "甲".len();
+        pane.editor.select_range(at..at);
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down).alt());
+        ctx.input.keys.push(Key::Down);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.buffer.extra_selections().len(), 1);
+        ctx.input.preedit = "zhong".into();
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), original);
+        ctx.input.preedit.clear();
+        ctx.input.text.push_str("中");
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "甲中😀\r\n乙中🎈\n丙");
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), original);
+        assert_eq!(pane.editor.buffer.extra_selections().len(), 1);
+        assert!(!pane.editor.undo());
+    }
+
+    #[test]
+    fn source_display_settings_update_geometry_and_inherit_indentation() {
+        let mut settings = noteboard_settings::Settings::default();
+        settings.typography.mono_font_size = 18;
+        settings.typography.mono_line_height = 1.75;
+        settings.editor.show_line_numbers = false;
+        settings.editor.show_line_endings = true;
+        settings.editor.show_whitespace = true;
+        settings.editor.tab_size = 4;
+        let presentation = super::Presentation::new(&settings);
+        let mut pane = Pane { editor: SourceEditor::new("x\r\n"), focus: true };
+        pane.editor.configure(presentation);
+        let area = super::Area::new((540.0, 300.0), 2, 8.0, 2, presentation);
+        assert_eq!(area.row_height, 32.0);
+        assert_eq!(area.gutter, super::FOLD_WIDTH);
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "    x\r\n");
+
+        pane.editor.set_indentation(Indentation { width: 2, spaces: false });
+        pane.editor.configure(presentation);
+        assert_eq!(pane.editor.indentation(), Indentation { width: 2, spaces: false });
+    }
+
+    #[test]
+    fn source_shortcuts_fold_comment_and_replay_the_selection() {
+        let original = "function f() {\n  call(foo);\n}\nsecond();";
+        let mut pane = Pane { editor: SourceEditor::new(original), focus: true };
+        pane.editor.set_language("javascript");
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut pane);
+        let mut press = |shortcut, pane: &mut Pane| {
+            ctx.input.shortcuts.push(shortcut);
+            ctx.frame(&mut target, pane);
+        };
+        press(Shortcut::command('[').alt(), &mut pane);
+        assert!(pane.editor.display.folded(0));
+        press(Shortcut::command(']').alt(), &mut pane);
+        assert!(!pane.editor.display.folded(0));
+        let start = original.find("foo").unwrap();
+        pane.editor.select_range(start..start);
+        press(Shortcut::command('i'), &mut pane);
+        assert_eq!(pane.editor.selection(), start..start + 3);
+        press(Shortcut::command('i'), &mut pane);
+        assert_eq!(pane.editor.selection(), start - 1..start + 4);
+        press(Shortcut::command('u'), &mut pane);
+        assert_eq!(pane.editor.selection(), start..start + 3);
+        press(Shortcut::new('u').alt(), &mut pane);
+        assert_eq!(pane.editor.selection(), start - 1..start + 4);
+        press(Shortcut::command('/'), &mut pane);
+        assert_eq!(pane.editor.text(), original.replace("  call", "  // call"));
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), original);
     }
 
     #[test]

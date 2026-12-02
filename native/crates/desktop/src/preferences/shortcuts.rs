@@ -59,14 +59,12 @@ const EDITOR: &[&str] = &[
     "json.format",
     "json.minify",
     "json.validate",
-    "code.fold",
-    "code.unfold",
-    "code.blankLine",
 ];
 
 fn registered(id: &str) -> bool {
     (cfg!(windows) || !matches!(id, "file.export" | "file.print"))
-        && (FILES.contains(&id) || EXPLORER.contains(&id) || EDITOR.contains(&id))
+        && (FILES.contains(&id) || EXPLORER.contains(&id) || EDITOR.contains(&id)
+            || crate::source::supports_shortcut(id))
 }
 
 type Map = BTreeMap<String, Vec<Shortcut>>;
