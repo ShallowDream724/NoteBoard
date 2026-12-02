@@ -155,6 +155,10 @@ impl RichView {
         self.editor.selection().filter(|(from, to)| from != to)
     }
 
+    pub(crate) fn transfer_blocked(&self) -> bool {
+        self.editor.transfer_blocked() || self.form.is_some() || self.insert.is_some() || self.annotation.is_some()
+    }
+
     pub(crate) fn open_find(&mut self) {
         self.navigation.open_find();
     }

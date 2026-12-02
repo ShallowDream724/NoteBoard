@@ -96,6 +96,10 @@ struct Formula {
 }
 
 impl Editor {
+    pub(super) fn transfer_blocked(&self) -> bool {
+        self.pending_paste.is_some() || self.input.as_ref().is_some_and(|input| input.composing)
+    }
+
     pub(super) fn set_annotation_body(&mut self) {
         self.annotation_body = true;
     }
