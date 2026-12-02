@@ -23,6 +23,7 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
             return Ok(());
         }
         RichAction::Rejected(error) => return Err(error),
+        RichAction::FollowLink(_) => return Ok(()),
         RichAction::Navigate(command) => {
             let selection = loaded.source.selection();
             if let Some(note) = &mut loaded.note {

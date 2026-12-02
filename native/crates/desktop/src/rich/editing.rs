@@ -15,6 +15,7 @@ pub(crate) enum RichAction {
     MoveSelection(Range<usize>),
     InsertBelow(SemanticAnchor),
     Navigate(super::navigation::NavigationAction),
+    FollowLink(String),
     OpenAnnotation(super::annotations::Target),
     SaveAnnotation {
         target: super::annotations::Target,

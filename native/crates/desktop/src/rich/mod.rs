@@ -4,6 +4,7 @@ mod commands;
 mod editing;
 mod infographic;
 mod inline;
+pub(crate) mod links;
 mod markers;
 mod navigation;
 mod numbering;

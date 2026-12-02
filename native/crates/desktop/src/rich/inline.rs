@@ -1,6 +1,10 @@
 use super::assets::{self, Flavor, Key, Preview};
-use super::{Draw, attr, children, kind, parse_color, theme};
+use super::{
+    Draw, RichAction, attr, children, commands::InsertKind, kind, links, parse_color,
+    selection::InlineClick, theme,
+};
 use cpui::{Align, Color, CursorIcon, FontKind, Ui};
+use noteboard_document::SemanticAnchor;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
@@ -78,7 +82,7 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         if !self.content.read_only && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
-                let formula = self.editor.draw(
+                let click = self.editor.draw(
                     ui,
                     self.version,
                     self.index,
@@ -94,12 +98,30 @@ impl Draw<'_, '_> {
                     },
                     palette,
                 );
-                if let Some(child) = formula {
-                    let path = self.path.iter().copied().chain([child]).collect();
-                    self.open_form(
-                        ui,
-                        super::editing::Form::inline_math(self.block, self.raw, path),
-                    );
+                match click {
+                    Some(InlineClick::EditFormula(child)) => {
+                        let path = self.path.iter().copied().chain([child]).collect();
+                        self.open_form(
+                            ui,
+                            super::editing::Form::inline_math(self.block, self.raw, path),
+                        );
+                    }
+                    Some(InlineClick::EditLink(child)) => {
+                        let anchor = SemanticAnchor {
+                            block_index: self.index,
+                            path: self.path.iter().copied().chain([child]).collect(),
+                            byte_in_value: 0,
+                        };
+                        *self.action = Some(RichAction::BeginInsert {
+                            from: anchor.clone(),
+                            to: anchor,
+                            kind: InsertKind::Link,
+                        });
+                    }
+                    Some(InlineClick::FollowLink(href)) => {
+                        *self.action = Some(RichAction::FollowLink(href))
+                    }
+                    None => {}
                 }
             });
         } else {
@@ -204,8 +226,19 @@ impl Draw<'_, '_> {
                                     match kind(node) {
                                         "text" => {
                                             let text = node["text"].as_str().unwrap_or_default();
-                                            if render_style.link.is_some() {
-                                                inline_text(ui, text, render_style);
+                                            if let Some(href) = render_style.link {
+                                                if inline_text(ui, text, render_style) {
+                                                    if self.content.read_only
+                                                        && let Ok(links::Target::External(url)) =
+                                                            links::target(href, None)
+                                                    {
+                                                        links::open_external(&url);
+                                                    } else {
+                                                        *self.action = Some(
+                                                            RichAction::FollowLink(href.into()),
+                                                        );
+                                                    }
+                                                }
                                             } else {
                                                 for part in
                                                     text.split_inclusive(char::is_whitespace)
@@ -293,9 +326,9 @@ fn alignment_value(alignment: &str) -> Align {
     }
 }
 
-fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) {
+fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) -> bool {
     if text.is_empty() {
-        return;
+        return false;
     }
     let body = ui.column().max_w(820.0);
     let body = if let Some(background) = style.background {
@@ -334,35 +367,7 @@ fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) {
             ui.set_cursor(CursorIcon::Pointer);
             ui.tooltip(&container, url);
         }
-        if text_response.clicked() || container.clicked() {
-            open_link(url);
-        }
+        return text_response.clicked() || container.clicked();
     }
-}
-
-pub(super) fn open_link(link: &str) {
-    let Ok(url) = reqwest::Url::parse(link) else {
-        return;
-    };
-    if !matches!(url.scheme(), "http" | "https" | "mailto") {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("rundll32.exe");
-        command
-            .creation_flags(0x08000000)
-            .arg("url.dll,FileProtocolHandler");
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = std::process::Command::new("open");
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let mut command = std::process::Command::new("xdg-open");
-    if let Ok(mut child) = command.arg(url.as_str()).spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    false
 }

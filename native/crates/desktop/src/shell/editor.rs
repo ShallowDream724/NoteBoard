@@ -79,6 +79,7 @@ impl Desktop {
             let bindings = self.preferences.bindings().clone();
             let mut embedded = None;
             let mut issue = None;
+            let mut rich_link = None;
             let mut encoding = None;
             let mut retry = false;
             let mut external = None;
@@ -259,8 +260,15 @@ impl Desktop {
                                             path.as_deref(),
                                         )
                                     {
-                                        if let Err(error) = handle_rich_action(loaded, action) {
-                                            issue = Some(error);
+                                        match action {
+                                            crate::rich::RichAction::FollowLink(href) => {
+                                                rich_link = Some(href);
+                                            }
+                                            action => {
+                                                if let Err(error) = handle_rich_action(loaded, action) {
+                                                    issue = Some(error);
+                                                }
+                                            }
                                         }
                                         ui.request_repaint();
                                     }
@@ -274,6 +282,9 @@ impl Desktop {
             });
             if let Some(error) = issue {
                 self.report(format!("无法更新正文：{error}"), true);
+            }
+            if let Some(href) = rich_link {
+                self.follow_rich_link(id, &href, ui);
             }
             if let Some((action, path)) = external
                 && let Err(error) = action.perform(&path)
@@ -289,6 +300,51 @@ impl Desktop {
             }
             embedded
         })
+    }
+
+    fn follow_rich_link(&mut self, id: TabId, href: &str, ui: &mut Ui<'_>) {
+        use crate::rich::links::{self, Target};
+        use std::path::Path;
+
+        let directory = self
+            .tab(id)
+            .and_then(Tab::resource_path)
+            .and_then(Path::parent)
+            .or(self.tree.root.as_deref());
+        match links::target(href, directory) {
+            Ok(Target::External(url)) => links::open_external(&url),
+            Ok(Target::Anchor(name)) => {
+                let target = self
+                    .tab_mut(id)
+                    .and_then(Tab::ready_mut)
+                    .and_then(|loaded| {
+                        let note = loaded.note.as_mut()?;
+                        let target = links::anchor(&note.document, &name)?;
+                        note.view.scroll_to_source(target);
+                        Some(())
+                    });
+                if target.is_none() {
+                    self.report(format!("找不到页内锚点：{name}"), true);
+                } else {
+                    ui.request_repaint();
+                }
+            }
+            Ok(Target::File(path)) => {
+                if path.is_file() {
+                    self.open_file(&path, ui);
+                } else {
+                    let mut fallback = path.as_os_str().to_os_string();
+                    fallback.push(".md");
+                    let fallback = std::path::PathBuf::from(fallback);
+                    if fallback.is_file() {
+                        self.open_file(&fallback, ui);
+                    } else {
+                        self.report(format!("无法打开链接：{}", path.display()), true);
+                    }
+                }
+            }
+            Err(error) => self.report(error, true),
+        }
     }
 
     fn editor_toolbar(
@@ -450,6 +506,53 @@ fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {
 mod rich_history_tests {
     use super::*;
     use crate::{format::FileFormat, rich::RichAction};
+
+    #[test]
+    fn rich_link_click_opens_a_local_tab_and_keeps_the_origin_available() {
+        use crate::palette::ThemeName;
+        use cpui::{Context, Offscreen};
+        let directory = tempfile::tempdir().unwrap();
+        let origin = directory.path().join("起点.md");
+        let target = directory.path().join("中文 笔记.md");
+        let source = "[进入笔记](<中文 笔记.md>)\n";
+        std::fs::write(&origin, source).unwrap();
+        std::fs::write(&target, "# 目标文档\n").unwrap();
+        let mut desktop = Desktop::new(vec![origin], false);
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(920.0, 580.0, 1.0).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let bounds = loop {
+            context.frame(&mut surface, &mut desktop);
+            if let Some(bounds) = context
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("正文段落"))
+                .and_then(|(_, node)| node.bounds())
+            {
+                break bounds;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            assert!(std::time::Instant::now() < deadline, "origin note did not render");
+        };
+        let id = desktop.active.unwrap();
+        context.input.pointer = Some((bounds.x0 as f32 + 10.0, bounds.y0 as f32 + 10.0));
+        context.input.command = true;
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut surface, &mut desktop);
+        context.input.released = true;
+        context.input.down = false;
+        context.frame(&mut surface, &mut desktop);
+        assert_eq!(
+            desktop.active_tab().and_then(|tab| tab.path.as_deref()),
+            Some(target.as_path()),
+        );
+        assert_eq!(
+            desktop.tab(id).and_then(Tab::ready).unwrap().source.text(),
+            source,
+        );
+    }
 
     #[test]
     fn semantic_paste_is_one_shared_source_history_entry() {

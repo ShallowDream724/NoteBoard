@@ -92,7 +92,7 @@ impl Draft {
             .title(title)
             .children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
-                    let submitted = self.editor(ui, palette, document_path);
+                    let editor_action = self.editor(ui, palette, document_path);
                     if let Some(error) = &self.error {
                         ui.text(error).text_sm().text_color(palette.muted);
                     }
@@ -117,7 +117,13 @@ impl Draft {
                             .primary()
                             .disabled(!available || !changed)
                             .clicked();
-                        if (pressed || submitted) && available && changed {
+                        if let Some(action @ RichAction::FollowLink(_)) = editor_action {
+                            return Some(action);
+                        }
+                        if (pressed || matches!(editor_action, Some(RichAction::SubmitAnnotation)))
+                            && available
+                            && changed
+                        {
                             self.body.apply_block();
                             if let Err(error) = self.body.sync_note() {
                                 self.error = Some(error);
@@ -143,17 +149,25 @@ impl Draft {
                 })
             })
             .flatten();
-        if action.is_some() {
+        if matches!(
+            &action,
+            Some(RichAction::SaveAnnotation { .. } | RichAction::RemoveAnnotation(_))
+        ) {
             ui.close_dialog(DIALOG);
         }
         action
     }
 
-    fn editor(&mut self, ui: &mut Ui<'_>, palette: Palette, path: Option<&Path>) -> bool {
+    fn editor(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        path: Option<&Path>,
+    ) -> Option<RichAction> {
         let pane = &mut *self.body;
         if let Err(error) = pane.sync_note() {
             self.error = Some(error);
-            return false;
+            return None;
         }
         let resize = ui.window_size().1;
         let height = (resize * 0.43).clamp(190.0, 345.0);
@@ -225,13 +239,13 @@ impl Draft {
             None
         };
         match action {
-            Some(RichAction::SubmitAnnotation) => true,
+            action @ Some(RichAction::SubmitAnnotation | RichAction::FollowLink(_)) => action,
             Some(action) => {
                 self.error = handle_rich_action(pane, action).err();
                 ui.request_repaint();
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 }

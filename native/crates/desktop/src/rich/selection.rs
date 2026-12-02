@@ -42,6 +42,12 @@ pub(super) struct TextStyle<'a> {
     pub font_revision: u64,
 }
 
+pub(super) enum InlineClick {
+    EditFormula(usize),
+    EditLink(usize),
+    FollowLink(String),
+}
+
 impl TextStyle<'_> {
     fn line_height(self) -> f32 {
         (self.base.size * self.line_spacing).ceil()
@@ -265,7 +271,7 @@ impl Editor {
         dpi: u16,
         style: TextStyle<'_>,
         palette: Palette,
-    ) -> Option<usize> {
+    ) -> Option<InlineClick> {
         let width = ui.available_width().max(1.0);
         let formulas = nodes
             .iter()
@@ -313,7 +319,7 @@ impl Editor {
             (input.pointer, input.pressed, input.shift, input.command)
         };
         let mut next_layout = None;
-        let mut formula_to_edit = None;
+        let mut click = None;
         if let Some(layout) = &cached {
             layout.draw_formulas(ui, &formulas, nodes);
         }
@@ -341,6 +347,7 @@ impl Editor {
                     layout,
                 };
                 if pressed
+                    && !command
                     && p.response().hovered()
                     && let Some((x, y)) = pointer
                 {
@@ -356,7 +363,7 @@ impl Editor {
                     if let Some(child) = region.child_at(x, y)
                         && kind(&nodes[child]) == "mathInline"
                     {
-                        formula_to_edit = Some(child);
+                        click = Some(InlineClick::EditFormula(child));
                         self.dragging = false;
                     } else if let Some(child) = caret.path.get(path.len()).copied()
                         && let Some(text) = nodes[child]["text"].as_str()
@@ -406,33 +413,36 @@ impl Editor {
             ui.request_repaint();
         }
         if response.hovered() {
-            let link = if command {
-                self.regions
-                    .last()
-                    .filter(|region| region.rect == response.rect())
-                    .zip(pointer)
-                    .and_then(|(region, (x, y))| region.child_at(x, y))
-                    .and_then(|child| nodes.get(child))
-                    .and_then(|node| style.base.with_marks(node, palette).link)
-            } else {
-                None
-            };
-            if let Some(link) = link {
+            let child = self
+                .regions
+                .last()
+                .filter(|region| region.rect == response.rect())
+                .zip(pointer)
+                .and_then(|(region, (x, y))| region.child_at(x, y));
+            if let Some((child, link)) = child.and_then(|child| {
+                style
+                    .base
+                    .with_marks(&nodes[child], palette)
+                    .link
+                    .map(|link| (child, link))
+            }) {
                 ui.set_cursor(CursorIcon::Pointer);
                 ui.tooltip(&response, link);
-                if response.clicked() {
-                    super::inline::open_link(link);
+                if response.clicked() && !shift {
+                    if command {
+                        click = Some(InlineClick::FollowLink(link.into()));
+                    } else if self
+                        .selection
+                        .as_ref()
+                        .is_none_or(|(anchor, head)| anchor == head)
+                    {
+                        click = Some(InlineClick::EditLink(child));
+                        self.dragging = false;
+                    }
                 }
             } else {
                 ui.set_cursor(CursorIcon::Text);
-                if self
-                    .regions
-                    .last()
-                    .filter(|region| region.rect == response.rect())
-                    .zip(pointer)
-                    .and_then(|(region, (x, y))| region.child_at(x, y))
-                    .is_some_and(|child| kind(&nodes[child]) == "mathInline")
-                {
+                if child.is_some_and(|child| kind(&nodes[child]) == "mathInline") {
                     ui.tooltip(&response, "双击编辑行内公式");
                 }
             }
@@ -449,7 +459,7 @@ impl Editor {
                 shift: input.shift,
             });
         }
-        formula_to_edit
+        click
     }
 
     pub(super) fn finish(

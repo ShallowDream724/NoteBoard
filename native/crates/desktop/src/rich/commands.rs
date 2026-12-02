@@ -491,7 +491,7 @@ impl InsertDraft {
                         .autofocus()
                         .response();
                     let href = self.source.trim();
-                    let valid = valid_link(href);
+                    let valid = super::links::valid_href(href);
                     ui.row().justify_end().gap(6).children(|ui| {
                         if self.replace_link && ui.button("移除链接").ghost().clicked() {
                             return Some(None);
@@ -567,16 +567,4 @@ impl InsertDraft {
         };
         vec![node]
     }
-}
-
-fn valid_link(href: &str) -> bool {
-    if href.is_empty() || href.chars().any(char::is_control) {
-        return false;
-    }
-    let separator = href.find(['/', '?', '#']).unwrap_or(href.len());
-    href[..separator].split_once(':').is_none_or(|(scheme, _)| {
-        ["http", "https", "mailto"]
-            .iter()
-            .any(|value| scheme.eq_ignore_ascii_case(value))
-    })
 }
