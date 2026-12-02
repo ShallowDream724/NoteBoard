@@ -1,13 +1,32 @@
 use super::{attr, children, kind, text_of};
 use crate::palette::Palette;
 use cpui::Ui;
-use noteboard_document::{Block, NumberingEdit, SemanticAnchor, TableEdit, authored_block};
+use noteboard_document::{
+    Block, NumberingEdit, RichFormat, SemanticAnchor, TableEdit, authored_block,
+};
 use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
 
 pub(crate) enum RichAction {
     Edit(Range<usize>),
     MoveSelection(Range<usize>),
+    InsertBelow(SemanticAnchor),
+    Navigate(super::navigation::NavigationAction),
+    OpenAnnotation(super::annotations::Target),
+    SaveAnnotation {
+        target: super::annotations::Target,
+        text: String,
+    },
+    FormatSelection {
+        from: SemanticAnchor,
+        to: SemanticAnchor,
+        format: RichFormat,
+    },
+    BeginInsert {
+        from: SemanticAnchor,
+        to: SemanticAnchor,
+        kind: super::commands::InsertKind,
+    },
     Replace {
         range: Range<usize>,
         replacement: String,

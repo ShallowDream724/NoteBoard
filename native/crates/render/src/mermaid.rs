@@ -76,6 +76,7 @@ fn build_renderer(theme: Theme) -> HeadlessRenderer {
     }
     let svg_output = SvgOutputPolicy {
         preset: SvgPipelinePreset::ResvgSafe,
+        root_background_color: Some("transparent".into()),
         ..SvgOutputPolicy::default()
     };
     let clock = RuntimePolicy::deterministic()

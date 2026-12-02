@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use merman::svg::HeadlessRenderer;
 
-pub use raster::rasterize_svg;
+pub use raster::{rasterize_svg, rasterize_svg_at_scale};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Theme {
@@ -25,6 +25,8 @@ pub struct RenderedImage {
     pub svg: String,
     pub width: u32,
     pub height: u32,
+    pub logical_width: f32,
+    pub logical_height: f32,
     /// Straight-alpha RGBA pixels in row-major order.
     pub rgba: Vec<u8>,
 }
@@ -69,6 +71,25 @@ impl Renderer {
         theme: Theme,
         cancelled: impl Fn() -> bool,
     ) -> Result<RenderedImage, RenderError> {
+        self.mermaid_at_scale(source, theme, 1.0, cancelled)
+    }
+
+    pub fn render_mermaid_at_scale(
+        &self,
+        source: &str,
+        theme: Theme,
+        pixel_scale: f32,
+    ) -> Result<RenderedImage, RenderError> {
+        self.mermaid_at_scale(source, theme, pixel_scale, || false)
+    }
+
+    fn mermaid_at_scale(
+        &self,
+        source: &str,
+        theme: Theme,
+        pixel_scale: f32,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RenderedImage, RenderError> {
         checkpoint(&cancelled)?;
         let renderer = match theme {
             Theme::Light => &self.light,
@@ -76,7 +97,7 @@ impl Renderer {
             Theme::Dark => &self.dark,
         };
         let svg = mermaid::render(renderer, source, theme, &cancelled)?;
-        raster::rasterize(svg, &cancelled)
+        raster::rasterize(svg, pixel_scale, &cancelled)
     }
 
     pub fn render_math(
@@ -96,9 +117,30 @@ impl Renderer {
         theme: Theme,
         cancelled: impl Fn() -> bool,
     ) -> Result<RenderedImage, RenderError> {
+        self.math_at_scale(source, display, theme, 1.0, cancelled)
+    }
+
+    pub fn render_math_at_scale(
+        &self,
+        source: &str,
+        display: bool,
+        theme: Theme,
+        pixel_scale: f32,
+    ) -> Result<RenderedImage, RenderError> {
+        self.math_at_scale(source, display, theme, pixel_scale, || false)
+    }
+
+    fn math_at_scale(
+        &self,
+        source: &str,
+        display: bool,
+        theme: Theme,
+        pixel_scale: f32,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RenderedImage, RenderError> {
         checkpoint(&cancelled)?;
         let svg = math::render(source, display, theme, &cancelled)?;
-        raster::rasterize(svg, &cancelled)
+        raster::rasterize(svg, pixel_scale, &cancelled)
     }
 }
 

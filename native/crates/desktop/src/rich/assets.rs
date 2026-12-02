@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cpui::{Bitmap, Ui};
 use flate2::{Compression, read::GzDecoder, write::DeflateEncoder};
-use noteboard_render::{Renderer, Theme, rasterize_svg};
+use noteboard_render::{RenderedImage, Renderer, Theme, rasterize_svg_at_scale};
 use percent_encoding::percent_decode_str;
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use std::collections::HashMap;
@@ -22,8 +22,8 @@ pub(super) enum Key {
     File(PathBuf),
     Remote(Arc<str>),
     Data(Arc<str>),
-    Diagram(Arc<str>, Flavor, bool, u8),
-    PlantUml(Arc<str>),
+    Diagram(Arc<str>, Flavor, bool, u8, u16),
+    PlantUml(Arc<str>, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,8 +35,8 @@ pub(super) enum Flavor {
 impl Key {
     fn storage_bytes(&self) -> usize {
         match self {
-            Self::Diagram(source, _, _, _)
-            | Self::PlantUml(source)
+            Self::Diagram(source, _, _, _, _)
+            | Self::PlantUml(source, _)
             | Self::Data(source)
             | Self::Remote(source) => source.len(),
             Self::File(path) => path.as_os_str().len(),
@@ -80,9 +80,34 @@ impl Key {
 #[derive(Clone)]
 pub(super) enum Preview {
     Pending,
-    Ready(Arc<Bitmap>),
+    Ready(Arc<Rendition>),
     Error(Arc<str>),
     Disabled,
+}
+
+pub(super) struct Rendition {
+    pub bitmap: Bitmap,
+    pub logical_size: (f32, f32),
+}
+
+impl Rendition {
+    pub(super) fn natural(bitmap: Bitmap) -> Self {
+        let (w, h) = bitmap.size();
+        Self {
+            bitmap,
+            logical_size: (w as f32, h as f32),
+        }
+    }
+
+    fn rendered(rendered: RenderedImage) -> Result<Self, String> {
+        let logical_size = (rendered.logical_width, rendered.logical_height);
+        let bitmap = Bitmap::from_rgba(rendered.width, rendered.height, rendered.rgba)
+            .ok_or_else(|| "渲染尺寸无效".to_owned())?;
+        Ok(Self {
+            bitmap,
+            logical_size,
+        })
+    }
 }
 
 struct Entry {
@@ -102,7 +127,7 @@ impl Cache {
     fn insert(&mut self, key: Key, preview: Preview) {
         let bytes = match &preview {
             Preview::Ready(bitmap) => {
-                let (w, h) = bitmap.size();
+                let (w, h) = bitmap.bitmap.size();
                 w as usize * h as usize * 4
             }
             _ => 0,
@@ -207,7 +232,7 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
         CACHE.lock().unwrap().insert(worker_key, result);
         waker.wake();
     });
-    let queue = if matches!(key, Key::Remote(_) | Key::PlantUml(_)) {
+    let queue = if matches!(key, Key::Remote(_) | Key::PlantUml(..)) {
         &*NETWORK
     } else {
         &*LOCAL
@@ -229,6 +254,11 @@ pub(super) fn retry(key: &Key) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn ready(key: &Key) -> bool {
+    matches!(CACHE.lock().unwrap().get(key), Some(Preview::Ready(_)))
+}
+
 #[derive(Default)]
 struct Worker {
     renderer: Option<Renderer>,
@@ -237,7 +267,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn load(&mut self, key: &Key) -> Result<Bitmap, String> {
+    fn load(&mut self, key: &Key) -> Result<Rendition, String> {
         match key {
             Key::File(path) => {
                 let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
@@ -249,22 +279,22 @@ impl Worker {
                 decode_image(&download(client, src, IMAGE_BYTES)?)
             }
             Key::Data(src) => decode_image(&decode_data_url(src)?),
-            Key::Diagram(source, flavor, display, palette) => {
+            Key::Diagram(source, flavor, display, palette, dpi) => {
                 let theme = match palette {
                     1 => Theme::Dark,
                     2 => Theme::Sepia,
                     _ => Theme::Light,
                 };
                 let renderer = self.renderer.get_or_insert_with(Renderer::new);
+                let density = f32::from(*dpi) / 96.0;
                 let render = match flavor {
-                    Flavor::Math => renderer.render_math(source, *display, theme),
-                    Flavor::Mermaid => renderer.render_mermaid(source, theme),
+                    Flavor::Math => renderer.render_math_at_scale(source, *display, theme, density),
+                    Flavor::Mermaid => renderer.render_mermaid_at_scale(source, theme, density),
                 }
                 .map_err(|error| error.to_string())?;
-                Bitmap::from_rgba(render.width, render.height, render.rgba)
-                    .ok_or("渲染尺寸无效".into())
+                Rendition::rendered(render)
             }
-            Key::PlantUml(source) => {
+            Key::PlantUml(source, dpi) => {
                 let client = client(&mut self.plantuml, Policy::none())?;
                 let url = plantuml_url(source)?;
                 let svg = download(client, &url, SVG_BYTES)?;
@@ -275,7 +305,7 @@ impl Worker {
                 {
                     return Err("PlantUML 语法或格式错误".into());
                 }
-                raster_svg(&svg)
+                raster_svg(&svg, *dpi)
             }
         }
     }
@@ -342,7 +372,7 @@ fn decode_data_url(src: &str) -> Result<Vec<u8>, String> {
     Ok(decoded)
 }
 
-fn decode_image(bytes: &[u8]) -> Result<Bitmap, String> {
+fn decode_image(bytes: &[u8]) -> Result<Rendition, String> {
     if bytes
         .iter()
         .copied()
@@ -351,7 +381,7 @@ fn decode_image(bytes: &[u8]) -> Result<Bitmap, String> {
         == Some(b'<')
         || bytes.starts_with(&[0x1f, 0x8b])
     {
-        return raster_svg(bytes);
+        return raster_svg(bytes, 96);
     }
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -376,10 +406,11 @@ fn decode_image(bytes: &[u8]) -> Result<Bitmap, String> {
     }
     let bitmap = decoded.into_rgba8();
     Bitmap::from_rgba(bitmap.width(), bitmap.height(), bitmap.into_vec())
+        .map(Rendition::natural)
         .ok_or("图片尺寸无效".into())
 }
 
-fn raster_svg(bytes: &[u8]) -> Result<Bitmap, String> {
+fn raster_svg(bytes: &[u8], dpi: u16) -> Result<Rendition, String> {
     if bytes.len() > SVG_BYTES {
         return Err("SVG 预览资源超过大小限制".into());
     }
@@ -389,8 +420,9 @@ fn raster_svg(bytes: &[u8]) -> Result<Bitmap, String> {
         bytes.to_vec()
     };
     let svg = String::from_utf8(data).map_err(|error| error.to_string())?;
-    let image = rasterize_svg(svg).map_err(|error| error.to_string())?;
-    Bitmap::from_rgba(image.width, image.height, image.rgba).ok_or("SVG 像素无效".into())
+    let image =
+        rasterize_svg_at_scale(svg, f32::from(dpi) / 96.0).map_err(|error| error.to_string())?;
+    Rendition::rendered(image)
 }
 
 fn plantuml_url(source: &str) -> Result<String, String> {

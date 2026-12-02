@@ -5,6 +5,39 @@ use serde_json::Value;
 use super::*;
 
 #[test]
+fn diagrams_keep_logical_dimensions_when_physical_density_doubles() {
+    let renderer = Renderer::new();
+    for theme in [Theme::Light, Theme::Sepia, Theme::Dark] {
+        let check = |normal: RenderedImage, detailed: RenderedImage| {
+            assert_eq!(
+                (normal.logical_width, normal.logical_height),
+                (detailed.logical_width, detailed.logical_height)
+            );
+            assert!((2 * normal.width).abs_diff(detailed.width) <= 1);
+            assert!((2 * normal.height).abs_diff(detailed.height) <= 1);
+            assert!(detailed.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+        };
+        let math = r"\int_0^1 x^2\,dx = \frac13";
+        check(
+            renderer.render_math(math, true, theme).unwrap(),
+            renderer
+                .render_math_at_scale(math, true, theme, 2.0)
+                .unwrap(),
+        );
+        let graph = "flowchart LR\n  A[采集] --> B[检查]";
+        let normal = renderer.render_mermaid(graph, theme).unwrap();
+        assert_eq!(
+            normal.rgba[3], 0,
+            "host paper must be visible around the diagram"
+        );
+        check(
+            normal,
+            renderer.render_mermaid_at_scale(graph, theme, 2.0).unwrap(),
+        );
+    }
+}
+
+#[test]
 fn mermaid_11_16_1_renders_each_registered_diagram() {
     let diagrams = [
         (

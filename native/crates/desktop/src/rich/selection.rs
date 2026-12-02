@@ -1,22 +1,33 @@
 use super::{assets, attr, children, inline::Style, kind, theme};
 use crate::palette::Palette;
-use cpui::{Bitmap, CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
-use noteboard_document::{Document, SemanticAnchor};
-use serde_json::Value;
-use std::{cmp::Ordering, sync::Arc};
+use cpui::{CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
+use noteboard_document::{Document, SemanticAnchor, TextMark};
+use serde_json::{Value, json};
+use std::{cmp::Ordering, path::Path, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::RichAction;
+use super::{
+    RichAction,
+    commands::{Slash, SlashOutcome},
+};
+
+type Selection = (SemanticAnchor, SemanticAnchor);
+
+#[path = "selection_clipboard.rs"]
+mod clipboard;
 
 #[derive(Default)]
 pub(super) struct Editor {
     selection: Option<(SemanticAnchor, SemanticAnchor)>,
-    restore: Option<(u64, SemanticAnchor)>,
+    restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
     dragging: bool,
     regions: Vec<Region>,
     input: Option<Input>,
+    slash: Option<Slash>,
+    pending_marks: Option<Vec<Value>>,
+    pending_paste: Option<clipboard::PendingPaste>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +41,7 @@ struct Input {
     text: String,
     composing: bool,
     paste: bool,
+    insert_below: bool,
     keys: Vec<Key>,
     shift: bool,
 }
@@ -75,7 +87,7 @@ type LayoutCache = Option<(u64, u32, Vec<(usize, u32, u32)>, Arc<Layout>)>;
 
 struct Formula {
     child: usize,
-    bitmap: Arc<Bitmap>,
+    bitmap: Arc<assets::Rendition>,
 }
 
 impl Editor {
@@ -88,9 +100,15 @@ impl Editor {
         source_anchor: usize,
     ) {
         if changed {
-            if let Some((_, caret)) = self.restore.take().filter(|(target, _)| *target == version) {
-                self.set_caret(caret);
+            if let Some((_, selection)) =
+                self.restore.take().filter(|(target, _)| *target == version)
+            {
+                self.selection = Some(selection);
+                self.focus = true;
+                self.selection_changed = true;
             } else if self.selection.is_some() {
+                self.pending_marks = None;
+                self.slash = None;
                 self.selection =
                     anchor_at(document, source_anchor).zip(anchor_at(document, source_head));
                 self.focus = self.selection.is_some();
@@ -107,9 +125,11 @@ impl Editor {
         self.selection_changed = true;
     }
 
-    pub(super) fn restore_caret(&mut self, version: u64, caret: SemanticAnchor) {
-        self.restore = Some((version, caret.clone()));
-        self.set_caret(caret);
+    pub(super) fn restore_selection(&mut self, version: u64, selection: Selection) {
+        self.restore = Some((version, selection.clone()));
+        self.selection = Some(selection);
+        self.focus = true;
+        self.selection_changed = true;
     }
 
     pub(super) fn focus_at_source(&mut self, document: &Document, byte: usize) {
@@ -124,6 +144,43 @@ impl Editor {
 
     pub(super) fn selection(&self) -> Option<&(SemanticAnchor, SemanticAnchor)> {
         self.selection.as_ref()
+    }
+
+    pub(super) fn mark_active(
+        &self,
+        document: &Document,
+        head: &SemanticAnchor,
+        mark: TextMark,
+    ) -> bool {
+        self.marks(document, head)
+            .iter()
+            .any(|value| kind(value) == mark.name())
+    }
+
+    pub(super) fn toggle_mark(
+        &mut self,
+        document: &Document,
+        head: &SemanticAnchor,
+        mark: TextMark,
+    ) {
+        let mut marks = self.marks(document, head).to_vec();
+        if let Some(index) = marks.iter().position(|value| kind(value) == mark.name()) {
+            marks.remove(index);
+        } else {
+            marks.push(json!({"type":mark.name()}));
+        }
+        self.selection = Some((head.clone(), head.clone()));
+        self.pending_marks = Some(marks);
+        self.focus = true;
+    }
+
+    fn marks<'a>(&'a self, document: &'a Document, head: &SemanticAnchor) -> &'a [Value] {
+        if let Some(marks) = &self.pending_marks {
+            return marks;
+        }
+        node_at(document, head)
+            .and_then(|node| node["marks"].as_array())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn focus_block(&self) -> Option<usize> {
@@ -141,6 +198,7 @@ impl Editor {
         block: usize,
         path: &[usize],
         nodes: &[Value],
+        dpi: u16,
         style: TextStyle<'_>,
         palette: Palette,
     ) {
@@ -157,6 +215,7 @@ impl Editor {
                     assets::Flavor::Math,
                     false,
                     theme(palette),
+                    dpi,
                 );
                 match assets::request(ui, key, true) {
                     assets::Preview::Ready(bitmap) => Some(Formula { child, bitmap }),
@@ -167,8 +226,8 @@ impl Editor {
         let sizes = formulas
             .iter()
             .map(|formula| {
-                let (w, h) = formula.bitmap.size();
-                (formula.child, w, h)
+                let (w, h) = formula.bitmap.logical_size;
+                (formula.child, w.to_bits(), h.to_bits())
             })
             .collect::<Vec<_>>();
         let cached: LayoutCache = ui.local("rich-text-layout", || None);
@@ -193,6 +252,7 @@ impl Editor {
         let response = ui
             .canvas(Sizing::FILL, height)
             .ime()
+            .keys(&[Key::Escape])
             .aria_role(cpui::accesskit::Role::MultilineTextInput)
             .aria_label("正文段落")
             .paint(|p| {
@@ -300,13 +360,20 @@ impl Editor {
                 text: ime.text().to_owned(),
                 composing: !ime.preedit().is_empty(),
                 paste: input.shortcuts.contains(&Shortcut::command('v')),
+                insert_below: input.shortcuts.contains(&Shortcut::command(Key::Enter)),
                 keys: input.keys.clone(),
                 shift: input.shift,
             });
         }
     }
 
-    pub(super) fn finish(&mut self, ui: &mut Ui<'_>, document: &Document) -> Option<RichAction> {
+    pub(super) fn finish(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        palette: Palette,
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
         if self.dragging {
             let (cancel, down, released, pressed, pointer) = {
                 let input = ui.input();
@@ -341,10 +408,29 @@ impl Editor {
                 self.dragging = false;
             }
         }
-        let action = self.keyboard(ui, document);
+        let action = self
+            .keyboard(ui, document, document_path)
+            .or_else(|| clipboard::complete(&mut self.pending_paste, document));
         if action.is_some() {
             self.selection_changed = false;
             return action;
+        }
+        if let Some(slash) = &self.slash
+            && let Some((_, head)) = &self.selection
+            && let Some((region, row, slot)) = self.locate(head)
+        {
+            let region = &self.regions[region];
+            let line = &region.layout.lines[row];
+            let rect = Rect::new(
+                region.rect.x + line.origin + line.stops[slot].x,
+                region.rect.y + row as f32 * region.layout.line_height,
+                1.0,
+                region.layout.line_height,
+            );
+            if let Some(action) = slash.show(ui, rect, palette) {
+                self.slash = None;
+                return Some(action);
+            }
         }
         if std::mem::take(&mut self.selection_changed) {
             let (anchor, head) = self.selection.as_ref()?;
@@ -355,37 +441,85 @@ impl Editor {
         None
     }
 
-    fn keyboard(&mut self, ui: &mut Ui<'_>, document: &Document) -> Option<RichAction> {
+    fn keyboard(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
         let input = self.input.take()?;
         let (anchor, head) = self.selection.clone()?;
         let (from, to) = ordered(&anchor, &head);
+        if let Some(slash) = &mut self.slash {
+            if input.composing {
+                return None;
+            }
+            let outcome = slash.update(&input.text, &input.keys);
+            ui.request_repaint();
+            return match outcome {
+                SlashOutcome::Active => None,
+                SlashOutcome::Cancel => {
+                    self.slash = None;
+                    None
+                }
+                SlashOutcome::Apply(action) => {
+                    self.slash = None;
+                    Some(action)
+                }
+            };
+        }
+        if input.text == "/" && !input.paste && from == to && slash_boundary(document, from) {
+            self.slash = Some(Slash::new((from.clone(), to.clone())));
+            ui.request_repaint();
+            return None;
+        }
         if input.keys.contains(&Key::Copy) || input.keys.contains(&Key::Cut) {
             if from != to {
-                match document.rich_selection_text(from, to) {
-                    Ok(text) => ui.copy_text(text),
-                    Err(error) => return Some(RichAction::Rejected(error.to_string())),
-                }
-                if input.keys.contains(&Key::Cut) && !input.composing {
-                    return Some(replace(from, to, ""));
+                match clipboard::copy(ui, document, from, to, document_path) {
+                    Ok(true) if input.keys.contains(&Key::Cut) && !input.composing => {
+                        return Some(replace(from, to, ""));
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Some(RichAction::Rejected(error)),
                 }
             }
             return None;
         }
-        if input.paste
-            && let Ok(Some(nodes)) = noteboard_clipboard::read_for_paste(&input.text)
-        {
-            return Some(RichAction::PasteSelection {
-                from: from.clone(),
-                to: to.clone(),
-                nodes,
-                fallback: input.text,
-            });
+        if input.paste {
+            return if input.composing {
+                None
+            } else {
+                clipboard::paste(
+                    &mut self.pending_paste,
+                    ui,
+                    document,
+                    from.clone(),
+                    to.clone(),
+                    input.text,
+                    document_path,
+                )
+            };
         }
         if !input.text.is_empty() {
+            let marks = self.marks(document, from);
+            if from == to && !input.paste && !marks.is_empty() {
+                let nodes = input.text.split('\n').map(|text| {
+                    json!({"type":"paragraph","content":[{"type":"text","text":text,"marks":marks}]})
+                }).collect();
+                return Some(RichAction::PasteSelection {
+                    from: from.clone(),
+                    to: to.clone(),
+                    nodes,
+                    fallback: input.text,
+                });
+            }
             return Some(replace(from, to, &input.text));
         }
         if input.composing {
             return None;
+        }
+        if input.insert_below {
+            return Some(RichAction::InsertBelow(head));
         }
         for key in input.keys {
             let next = match key {
@@ -441,6 +575,13 @@ impl Editor {
     }
 
     fn move_to(&mut self, caret: SemanticAnchor, extend: bool) {
+        if self
+            .selection
+            .as_ref()
+            .is_none_or(|(_, head)| *head != caret)
+        {
+            self.pending_marks = None;
+        }
         if extend && let Some((_, head)) = &mut self.selection {
             *head = caret;
             self.focus = true;
@@ -563,6 +704,30 @@ impl Editor {
             last.edge(last.layout.lines.last()?, true)?,
         ))
     }
+}
+
+fn node_at<'a>(document: &'a Document, anchor: &SemanticAnchor) -> Option<&'a Value> {
+    let mut node = document
+        .block_slice()
+        .get(anchor.block_index)?
+        .node
+        .as_ref()?;
+    for &index in &anchor.path {
+        node = children(node).get(index)?;
+    }
+    Some(node)
+}
+
+fn slash_boundary(document: &Document, anchor: &SemanticAnchor) -> bool {
+    let Some(node) = node_at(document, anchor) else {
+        return anchor.byte_in_value == 0;
+    };
+    let Some(text) = node["text"].as_str() else {
+        return anchor.byte_in_value == 0;
+    };
+    text.get(..anchor.byte_in_value)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_none_or(char::is_whitespace)
 }
 
 fn paragraph_edge(block: usize, nodes: &[Value], end: bool) -> SemanticAnchor {
@@ -813,8 +978,8 @@ impl Layout {
                     .map_or_else(
                         || p.measure(Font::mono(style.base.size), latex).max(8.0),
                         |formula| {
-                            let (w, h) = formula.bitmap.size();
-                            w as f32 * (max_height / (h as f32).max(1.0)).min(1.0)
+                            let (w, h) = formula.bitmap.logical_size;
+                            w * (max_height / h.max(1.0)).min(1.0)
                         },
                     )
                     .min(width);
@@ -884,8 +1049,8 @@ impl Layout {
                 let start = line.stops[*fragment.stops.start()].x;
                 let end = line.stops[*fragment.stops.end()].x;
                 let width = end - start;
-                let (w, h) = formula.bitmap.size();
-                let height = width * h as f32 / (w as f32).max(1.0);
+                let (w, h) = formula.bitmap.logical_size;
+                let height = width * h / w.max(1.0);
                 let y = row as f32 * self.line_height + (self.line_height - height) * 0.5;
                 // Keep image layout out of the text flow. The transparent canvas
                 // above the image owns the text selection and both atom edges.
@@ -895,7 +1060,7 @@ impl Layout {
                         .h(0)
                         .offset(line.origin + start, y)
                         .children(|ui| {
-                            ui.image(&formula.bitmap)
+                            ui.image(&formula.bitmap.bitmap)
                                 .size(width, height)
                                 .alt(attr(&nodes[formula.child], "latex"));
                         });
@@ -1020,6 +1185,32 @@ mod tests {
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
 
+    #[test]
+    fn slash_keyboard_reaches_heading_command_without_inserting_query() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::empty(Format::Markdown),
+            action: None,
+        };
+        pane.view.focus_at_source(&pane.document, 0);
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(620.0, 420.0, 1.0).unwrap();
+        assert!(context.frame(&mut target, &mut pane).ime);
+        context.input.text.push('/');
+        context.frame(&mut target, &mut pane);
+        context.input.text.push_str("h1");
+        context.frame(&mut target, &mut pane);
+        assert!(pane.action.is_none());
+        context.input.keys.push(Key::Enter);
+        context.frame(&mut target, &mut pane);
+        let Some(RichAction::FormatSelection { from, to, format }) = pane.action.take() else {
+            panic!("slash command must complete through the rich editor");
+        };
+        assert_eq!(format, noteboard_document::RichFormat::Heading(1));
+        assert_eq!(from, to);
+        assert_eq!(pane.document.source(), "");
+    }
+
     struct Pane {
         view: RichView,
         document: Document,
@@ -1104,13 +1295,14 @@ mod tests {
                     lines: vec![line],
                     line_height: 30.0,
                 };
-                let bitmap = Bitmap::from_rgba(20, 20, [242, 21, 53, 255].repeat(400)).unwrap();
+                let bitmap =
+                    cpui::Bitmap::from_rgba(20, 20, [242, 21, 53, 255].repeat(400)).unwrap();
                 ui.column().w_fill().children(|ui| {
                     layout.draw_formulas(
                         ui,
                         &[Formula {
                             child: 0,
-                            bitmap: Arc::new(bitmap),
+                            bitmap: Arc::new(assets::Rendition::natural(bitmap)),
                         }],
                         &[serde_json::json!({"type":"mathInline","attrs":{"latex":"x^2"}})],
                     );

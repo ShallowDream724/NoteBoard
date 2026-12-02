@@ -1,14 +1,19 @@
+mod annotations;
 mod assets;
+mod commands;
 mod editing;
 mod infographic;
 mod inline;
+mod navigation;
 mod numbering;
 mod selection;
 mod table;
+mod welcome;
 
 use crate::palette::Palette;
-use assets::{Flavor, Key as MediaKey, Preview};
-use cpui::{Bitmap, Color, CursorIcon, Font, IconName, Key, Sizing, Ui};
+pub(crate) use annotations::Target as AnnotationTarget;
+use assets::{Flavor, Key as MediaKey, Preview, Rendition};
+use cpui::{Color, CursorIcon, Font, IconName, Key, Sizing, Ui};
 pub(crate) use editing::RichAction;
 use editing::{FORM_DIALOG, Form};
 use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
@@ -24,6 +29,9 @@ const BLOCKS_PER_PAGE: usize = 56;
 const ITEMS_PER_PAGE: usize = 80;
 
 pub(crate) struct RichView {
+    read_only: bool,
+    #[cfg(test)]
+    test_dpi: Option<u16>,
     version: Option<u64>,
     visible_blocks: Vec<usize>,
     three_line_tables: bool,
@@ -31,17 +39,23 @@ pub(crate) struct RichView {
     viewer: Option<ImageViewer>,
     form: Option<Form>,
     scroll_target: Option<usize>,
+    target_end: Option<usize>,
     editor: selection::Editor,
+    insert: Option<commands::InsertDraft>,
+    navigation: navigation::Navigation,
+    annotation: Option<annotations::Draft>,
 }
 
 struct ImageViewer {
-    bitmap: Arc<Bitmap>,
+    bitmap: Arc<Rendition>,
     title: String,
     zoom: f32,
 }
 
 #[derive(Clone, Copy)]
 struct Content<'a> {
+    read_only: bool,
+    dpi: u16,
     palette: Palette,
     path: Option<&'a Path>,
     three_line_tables: bool,
@@ -64,6 +78,9 @@ struct Draw<'a, 'view> {
 impl RichView {
     pub fn new() -> Self {
         Self {
+            read_only: false,
+            #[cfg(test)]
+            test_dpi: None,
             version: None,
             visible_blocks: Vec::new(),
             three_line_tables: false,
@@ -71,21 +88,93 @@ impl RichView {
             viewer: None,
             form: None,
             scroll_target: None,
+            target_end: None,
             editor: selection::Editor::default(),
+            insert: None,
+            navigation: navigation::Navigation::default(),
+            annotation: None,
         }
+    }
+
+    pub(crate) fn read_only() -> Self {
+        Self {
+            read_only: true,
+            ..Self::new()
+        }
+    }
+
+    fn device_dpi(&self) -> u16 {
+        #[cfg(test)]
+        if let Some(dpi) = self.test_dpi {
+            return dpi;
+        }
+        crate::platform::device_dpi()
     }
 
     pub(crate) fn dialog_open(&self, ui: &Ui<'_>) -> bool {
         self.form.is_some() && ui.is_dialog_open(FORM_DIALOG)
+            || self.insert.as_ref().is_some_and(|draft| draft.showing(ui))
+            || self
+                .annotation
+                .as_ref()
+                .is_some_and(|draft| draft.showing(ui))
     }
 
     pub(crate) fn scroll_to_source(&mut self, byte: usize) {
         self.scroll_target = Some(byte);
+        self.target_end = None;
         self.viewer = None;
     }
 
-    pub(crate) fn restore_caret(&mut self, version: u64, caret: SemanticAnchor) {
-        self.editor.restore_caret(version, caret);
+    pub(crate) fn open_find(&mut self) {
+        self.navigation.open_find();
+    }
+
+    pub(crate) fn open_annotation(&mut self, document: &Document, target: annotations::Target) {
+        self.annotation = annotations::Draft::new(document, target);
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        command: navigation::NavigationAction,
+        selection: std::ops::Range<usize>,
+        document: &Document,
+    ) {
+        self.navigation.command(command, Some(selection), document);
+    }
+
+    pub(crate) fn restore_selection(
+        &mut self,
+        version: u64,
+        selection: (SemanticAnchor, SemanticAnchor),
+    ) {
+        self.editor.restore_selection(version, selection);
+    }
+
+    pub(crate) fn toggle_pending_mark(
+        &mut self,
+        document: &Document,
+        head: &SemanticAnchor,
+        mark: noteboard_document::TextMark,
+    ) {
+        self.editor.toggle_mark(document, head, mark);
+    }
+
+    fn authoring_target(
+        &self,
+        document: &Document,
+        head: usize,
+    ) -> Option<(SemanticAnchor, SemanticAnchor)> {
+        self.editor.selection().cloned().or_else(|| {
+            let caret = document.semantic_anchor_at(head).or_else(|| {
+                document.block_slice().is_empty().then_some(SemanticAnchor {
+                    block_index: 0,
+                    path: vec![],
+                    byte_in_value: 0,
+                })
+            })?;
+            Some((caret.clone(), caret))
+        })
     }
 
     pub(crate) fn focus_at_source(&mut self, document: &Document, byte: usize) {
@@ -93,6 +182,57 @@ impl RichView {
     }
 
     pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        source_version: u64,
+        source_caret: usize,
+        source_anchor: usize,
+        palette: Palette,
+        area_height: f32,
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
+        if !self.read_only {
+            self.navigation.attach(document_path);
+        }
+        if !self.navigation.visible() {
+            return self.show_body(
+                ui,
+                document,
+                source_version,
+                source_caret,
+                source_anchor,
+                palette,
+                area_height,
+                document_path,
+            );
+        }
+        ui.row().w_fill().h(area_height).children(|ui| {
+            let action = ui.column().w_fill().children(|ui| {
+                self.show_body(
+                    ui,
+                    document,
+                    source_version,
+                    source_caret,
+                    source_anchor,
+                    palette,
+                    area_height,
+                    document_path,
+                )
+            });
+            if let Some(range) =
+                self.navigation
+                    .show(ui, document, source_version, area_height, palette)
+            {
+                self.scroll_to_source(range.start);
+                self.target_end = Some(range.end);
+                ui.request_repaint();
+            }
+            action
+        })
+    }
+
+    fn show_body(
         &mut self,
         ui: &mut Ui<'_>,
         document: &Document,
@@ -122,7 +262,12 @@ impl RichView {
                     .filter(|node| kind(node) == "documentPresentation")
                 {
                     self.three_line_tables = attr(node, "tableStyle") == "three-line";
-                } else {
+                } else if self.read_only
+                    || !block
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| kind(node) == "annotationStore")
+                {
                     self.visible_blocks.push(index);
                 }
             }
@@ -141,6 +286,8 @@ impl RichView {
         }
         let mut action = None;
         let content = Content {
+            read_only: self.read_only,
+            dpi: self.device_dpi(),
             palette,
             path: document_path,
             three_line_tables: self.three_line_tables,
@@ -153,7 +300,20 @@ impl RichView {
         }
         let focused_block = self.scroll_target.take().and_then(|target| {
             if let Some(caret) = document.semantic_anchor_at(target) {
-                self.editor.set_caret(caret);
+                if let Some(end) = self.target_end.take().filter(|end| *end != target) {
+                    let head = blocks[caret.block_index]
+                        .semantic_anchor_at(end)
+                        .map(|(path, byte_in_value)| SemanticAnchor {
+                            block_index: caret.block_index,
+                            path,
+                            byte_in_value,
+                        })
+                        .or_else(|| document.semantic_anchor_at(end))
+                        .unwrap_or_else(|| caret.clone());
+                    self.editor.restore_selection(source_version, (caret, head));
+                } else {
+                    self.editor.set_caret(caret);
+                }
             }
             if shown.is_empty() {
                 return None;
@@ -196,20 +356,22 @@ impl RichView {
                                 .gap(12)
                                 .text_color(palette.ink)
                                 .children(|ui| {
-                                    if blocks.is_empty() {
+                                    if !self.read_only && blocks.is_empty() {
                                         self.editor.draw(
                                             ui,
                                             source_version,
                                             0,
                                             &[],
                                             &[],
+                                            content.dpi,
                                             selection::TextStyle {
                                                 base: inline::Style::base(16.0, false, palette.ink),
                                                 alignment: "",
                                             },
                                             palette,
                                         );
-                                    } else if shown.is_empty()
+                                    } else if !self.read_only
+                                        && shown.is_empty()
                                         && ui.button("开始写作").outline().clicked()
                                     {
                                         let end = document.source().len();
@@ -252,8 +414,18 @@ impl RichView {
             if !ui.is_dialog_open(FORM_DIALOG) {
                 self.form = None;
             }
-        } else if action.is_none() && self.viewer.is_none() {
-            action = self.editor.finish(ui, document);
+        } else if let Some(draft) = &mut self.insert {
+            action = draft.show(ui, document_path);
+            if !draft.showing(ui) {
+                self.insert = None;
+            }
+        } else if let Some(draft) = &mut self.annotation {
+            action = draft.show(ui);
+            if !draft.showing(ui) {
+                self.annotation = None;
+            }
+        } else if !self.read_only && action.is_none() && self.viewer.is_none() {
+            action = self.editor.finish(ui, document, palette, document_path);
         }
         action
     }
@@ -303,7 +475,7 @@ impl RichView {
                     .h((area_height - 48.0).max(1.0))
                     .children(|ui| {
                         let width = (ui.available_width() - 32.0).max(1.0);
-                        let (w, h) = viewer.bitmap.size();
+                        let (w, h) = viewer.bitmap.logical_size;
                         let fit =
                             (width / w as f32).min(((area_height - 80.0).max(1.0)) / h as f32);
                         let scale = fit * viewer.zoom;
@@ -316,12 +488,12 @@ impl RichView {
                                     .w_fill()
                                     .h(height_at_zoom + 10.0)
                                     .children(|ui| {
-                                        ui.image(&viewer.bitmap)
+                                        ui.image(&viewer.bitmap.bitmap)
                                             .size(width_at_zoom, height_at_zoom)
                                             .alt(&viewer.title);
                                     });
                             } else {
-                                ui.image(&viewer.bitmap)
+                                ui.image(&viewer.bitmap.bitmap)
                                     .size(width_at_zoom, height_at_zoom)
                                     .alt(&viewer.title);
                             }
@@ -337,7 +509,24 @@ impl RichView {
 impl Draw<'_, '_> {
     fn block(&mut self, ui: &mut Ui<'_>, focus: bool) {
         let block = self.block;
-        ui.row().w_fill().gap(5).items_start().children(|ui| {
+        let needs_form = !self.content.read_only
+            && block.node.as_ref().is_none_or(|node| match kind(node) {
+                "paragraph" | "heading" => !selection::supported(children(node)),
+                "orderedList" | "bulletList" | "taskList" | "table" | "blockquote"
+                | "horizontalRule" | "annotationStore" => false,
+                _ => true,
+            });
+        let tools_visible = ui.local("block-tools-visible", || false);
+        let annotation_ids = ui.local(("annotation-ids", self.version), || {
+            let mut ids = Vec::new();
+            if !self.content.read_only
+                && let Some(node) = &block.node
+            {
+                annotations::ids(node, &mut ids);
+            }
+            Arc::new(ids)
+        });
+        let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
             ui.column().w_fill().children(|ui| {
                 if let Some(node) = block.node.as_ref() {
                     self.node(ui, node, 0);
@@ -345,37 +534,85 @@ impl Draw<'_, '_> {
                     self.fallback(ui, block);
                 }
             });
-            let edit = ui
-                .button("")
-                .icon(IconName::Edit)
-                .icon_only()
-                .ghost()
-                .small()
-                .tooltip("编辑此块")
-                .response();
-            if focus
-                && block.node.as_ref().is_none_or(|node| {
-                    !matches!(
-                        kind(node),
-                        "paragraph"
-                            | "heading"
-                            | "orderedList"
-                            | "bulletList"
-                            | "taskList"
-                            | "table"
-                            | "blockquote"
-                    )
-                })
-            {
-                ui.focus(&edit);
-            }
-            if edit.clicked() {
-                self.open_form(ui, Form::for_block(block, self.raw));
+            if !annotation_ids.is_empty() || needs_form && (tools_visible || focus) {
+                ui.row()
+                    .gap(3)
+                    .justify_self_end()
+                    .self_start()
+                    .children(|ui| {
+                        if !annotation_ids.is_empty() {
+                            let open = ui
+                                .button("?")
+                                .small()
+                                .outline()
+                                .tooltip("补充说明")
+                                .response();
+                            if let [id] = annotation_ids.as_slice() {
+                                if open.clicked() {
+                                    *self.action = Some(RichAction::OpenAnnotation(
+                                        AnnotationTarget::Existing(id.clone()),
+                                    ));
+                                }
+                            } else {
+                                ui.dropdown_menu(&open).children(|ui| {
+                                    for (index, id) in annotation_ids.iter().enumerate() {
+                                        if ui.menu_item(format!("说明 {}", index + 1)).clicked() {
+                                            *self.action = Some(RichAction::OpenAnnotation(
+                                                AnnotationTarget::Existing(id.clone()),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        if needs_form && (tools_visible || focus) {
+                            if ui
+                                .button("在下方插入段落")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .outline()
+                                .small()
+                                .tooltip("在下方插入段落")
+                                .clicked()
+                            {
+                                *self.action = Some(RichAction::InsertBelow(SemanticAnchor {
+                                    block_index: self.index,
+                                    path: Vec::new(),
+                                    byte_in_value: 0,
+                                }));
+                            }
+                            let edit = ui
+                                .button("编辑此块")
+                                .icon(IconName::Edit)
+                                .icon_only()
+                                .outline()
+                                .small()
+                                .tooltip("编辑此块")
+                                .response();
+                            if focus {
+                                ui.focus(&edit);
+                            }
+                            if edit.clicked() {
+                                self.open_form(ui, Form::for_block(block, self.raw));
+                            }
+                        }
+                    });
             }
         });
+        if needs_form && response.hovered() != tools_visible {
+            ui.local_mut(
+                "block-tools-visible",
+                || false,
+                |value| *value = response.hovered(),
+            );
+            ui.request_repaint();
+        }
     }
 
     fn open_form(&mut self, ui: &mut Ui<'_>, form: Option<Form>) {
+        if self.content.read_only {
+            return;
+        }
         if let Some(form) = form {
             *self.form = Some(form);
             ui.open_dialog(FORM_DIALOG);
@@ -662,6 +899,7 @@ impl Draw<'_, '_> {
                         if let Some(mut checked) = item["attrs"]["checked"].as_bool() {
                             if ui
                                 .checkbox(&mut checked, "")
+                                .disabled(self.content.read_only)
                                 .tooltip("切换完成状态")
                                 .changed()
                             {
@@ -687,25 +925,6 @@ impl Draw<'_, '_> {
                             .w_fill()
                             .gap(4)
                             .children(|ui| self.at_child(i, |view| view.nested(ui, item, depth)));
-                        if children(item)
-                            .first()
-                            .is_some_and(|node| kind(node) == "paragraph")
-                            && ui
-                                .button("")
-                                .icon(IconName::Edit)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip("编辑列表项")
-                                .clicked()
-                        {
-                            let mut path = self.path.clone();
-                            path.extend([i, 0]);
-                            self.open_form(
-                                ui,
-                                Form::text(self.block, self.raw, path, "编辑列表项"),
-                            );
-                        }
                     });
                 });
             }
@@ -819,7 +1038,9 @@ impl Draw<'_, '_> {
             .rounded(7)
             .border(1, palette.border)
             .children(|ui| {
-                if !children(slot).iter().any(|node| kind(node) == "image") {
+                if !self.content.read_only
+                    && !children(slot).iter().any(|node| kind(node) == "image")
+                {
                     ui.column().w_fill().h(62).center().children(|ui| {
                         if ui
                             .button("")
@@ -840,42 +1061,47 @@ impl Draw<'_, '_> {
                     ui.key(i, |ui| {
                         self.at_child(i, |view| match kind(node) {
                             "image" => {
-                                view.photo(ui, node, in_grid);
-                                if ui
-                                    .button("")
-                                    .icon(IconName::Edit)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip("编辑槽位图片")
-                                    .clicked()
-                                {
-                                    view.open_form(
-                                        ui,
-                                        Form::image(view.block, view.raw, view.path.clone(), false),
+                                let controls = ui.local("slot-image-controls", || false);
+                                let (_, surface) =
+                                    ui.stack().w_fill().children_with_response(|ui| {
+                                        view.photo(ui, node, in_grid);
+                                        if controls && !view.content.read_only {
+                                            ui.row().self_start().justify_self_end().children(
+                                                |ui| {
+                                                    if ui
+                                                        .button("编辑图片")
+                                                        .icon(IconName::Edit)
+                                                        .icon_only()
+                                                        .small()
+                                                        .outline()
+                                                        .tooltip("编辑槽位图片")
+                                                        .clicked()
+                                                    {
+                                                        view.open_form(
+                                                            ui,
+                                                            Form::image(
+                                                                view.block,
+                                                                view.raw,
+                                                                view.path.clone(),
+                                                                false,
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                                if !view.content.read_only && controls != surface.hovered() {
+                                    ui.local_mut(
+                                        "slot-image-controls",
+                                        || false,
+                                        |value| *value = surface.hovered(),
                                     );
+                                    ui.request_repaint();
                                 }
                             }
                             "paragraph" => {
-                                view.inlines(
-                                    ui,
-                                    children(node),
-                                    13.0,
-                                    false,
-                                    "center",
-                                    palette.muted,
-                                );
-                                if ui.button("编辑槽位图注").ghost().small().clicked() {
-                                    view.open_form(
-                                        ui,
-                                        Form::text(
-                                            view.block,
-                                            view.raw,
-                                            view.path.clone(),
-                                            "编辑槽位图注",
-                                        ),
-                                    );
-                                }
+                                view.paragraph(ui, children(node), 13.0, false, "center");
                             }
                             _ => view.node(ui, node, depth + 1),
                         })
@@ -897,8 +1123,8 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         match preview {
             Preview::Ready(bitmap) => {
-                let (w, h) = bitmap.size();
-                let scale = (width / w as f32).min(height / h as f32);
+                let (w, h) = bitmap.logical_size;
+                let scale = (width / w).min(height / h);
                 let scale = if alignment.is_some() {
                     scale.min(0.75)
                 } else {
@@ -912,8 +1138,8 @@ impl Draw<'_, '_> {
                 };
                 host.children(|ui| {
                     let image = ui
-                        .image(&bitmap)
-                        .size(w as f32 * scale, h as f32 * scale)
+                        .image(&bitmap.bitmap)
+                        .size(w * scale, h * scale)
                         .alt(label)
                         .response();
                     if image.hovered() {
@@ -948,6 +1174,7 @@ impl Draw<'_, '_> {
             Flavor::Math,
             display,
             theme(self.content.palette),
+            self.content.dpi,
         );
         let bitmap = assets::request(ui, key.clone(), true);
         let width = ui.available_width().max(1.0);
@@ -964,10 +1191,14 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         let language = language.to_ascii_lowercase();
         let key = match language.as_str() {
-            "mermaid" | "mmd" => {
-                MediaKey::Diagram(source.into(), Flavor::Mermaid, true, theme(palette))
-            }
-            "plantuml" | "puml" => MediaKey::PlantUml(source.trim().into()),
+            "mermaid" | "mmd" => MediaKey::Diagram(
+                source.into(),
+                Flavor::Mermaid,
+                true,
+                theme(palette),
+                self.content.dpi,
+            ),
+            "plantuml" | "puml" => MediaKey::PlantUml(source.trim().into(), self.content.dpi),
             "infographic" | "ig" => {
                 infographic::show(ui, source, palette);
                 return;
@@ -977,7 +1208,7 @@ impl Draw<'_, '_> {
                 return;
             }
         };
-        let plant = matches!(key, MediaKey::PlantUml(_));
+        let plant = matches!(key, MediaKey::PlantUml(..));
         let label = if plant { "PlantUML" } else { "Mermaid" };
         let mut source_hash = DefaultHasher::new();
         source.hash(&mut source_hash);
@@ -1332,6 +1563,8 @@ mod tests {
     struct Example {
         view: RichView,
         document: Document,
+        theme: ThemeName,
+        height: f32,
     }
 
     impl App for Example {
@@ -1342,8 +1575,8 @@ mod tests {
                 0,
                 0,
                 0,
-                ThemeName::ChenGuang.palette(),
-                950.0,
+                self.theme.palette(),
+                self.height,
                 None,
             );
         }
@@ -1388,6 +1621,8 @@ fn main() { println!("hello"); }
         let mut app = Example {
             view: RichView::new(),
             document,
+            theme: ThemeName::ChenGuang,
+            height: 950.0,
         };
         let mut ctx = Context::new(ThemeName::ChenGuang.theme());
         let mut target = Offscreen::new(740.0, 950.0, 1.0).unwrap();
@@ -1414,6 +1649,66 @@ fn main() { println!("hello"); }
             let width = snapshot.width as u32;
             let height = snapshot.height as u32;
             image::save_buffer(path, &bytes, width, height, image::ColorType::Rgba8).unwrap();
+        }
+    }
+
+    #[test]
+    fn high_dpi_previews_use_scaled_bitmaps_in_all_themes() {
+        use std::time::{Duration, Instant};
+
+        const INLINE: &str = r"\sqrt{x^2+1}";
+        const BLOCK: &str = r"\int_0^1 x^2\,dx = \frac{1}{3}";
+        const GRAPH: &str = "flowchart LR\n  A[采集] --> B[检查] --> C[记录]";
+        let src = format!(
+            "# 原生图文阅读\n\n行内公式 \\({INLINE}\\)\n\n~~~mermaid\n{GRAPH}\n~~~\n\n$$\n{BLOCK}\n$$",
+        );
+        for (name, appearance) in [
+            ("morning", ThemeName::ChenGuang),
+            ("amber", ThemeName::HuPo),
+            ("night", ThemeName::MoYe),
+        ] {
+            let mut view = RichView::new();
+            view.test_dpi = Some(192);
+            let mut app = Example {
+                view,
+                document: Document::open(Format::Markdown, &src),
+                theme: appearance,
+                height: 470.0,
+            };
+            let palette = theme(appearance.palette());
+            let keys = [
+                MediaKey::Diagram(INLINE.into(), Flavor::Math, false, palette, 192),
+                MediaKey::Diagram(BLOCK.into(), Flavor::Math, true, palette, 192),
+                MediaKey::Diagram(GRAPH.into(), Flavor::Mermaid, true, palette, 192),
+            ];
+            let mut ctx = Context::new(appearance.theme());
+            let mut target = Offscreen::new(720.0, 470.0, 2.0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                ctx.frame(&mut target, &mut app);
+                if keys.iter().all(assets::ready) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "preview incomplete in {name}");
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            let snapshot = target.snapshot();
+            assert_eq!((snapshot.width, snapshot.height), (1440, 940));
+            if let Some(dir) = std::env::var_os("NOTEBOARD_HIDPI_TEST_DIR") {
+                let samples: Vec<_> = snapshot
+                    .pixels
+                    .iter()
+                    .flat_map(|pixel| {
+                        let [a, r, g, b] = pixel.to_be_bytes();
+                        [r, g, b, a]
+                    })
+                    .collect();
+                let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+                image::save_buffer(path, &samples, 1440, 940, image::ColorType::Rgba8).unwrap();
+            }
         }
     }
 }

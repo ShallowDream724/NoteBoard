@@ -43,6 +43,7 @@ impl<'a> Style<'a> {
                     self.background = Some(palette.bar);
                 }
                 "underline" => self.underline = true,
+                "annotationReference" => self.underline = true,
                 "strike" => self.strike = true,
                 "conceal" => self.concealed = true,
                 "link" => {
@@ -75,7 +76,7 @@ impl Draw<'_, '_> {
         alignment: &str,
     ) {
         let palette = self.content.palette;
-        if super::selection::supported(nodes) {
+        if !self.content.read_only && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
                 self.editor.draw(
                     ui,
@@ -83,6 +84,7 @@ impl Draw<'_, '_> {
                     self.index,
                     &self.path,
                     nodes,
+                    self.content.dpi,
                     super::selection::TextStyle {
                         base: Style::base(size, bold, palette.ink),
                         alignment,
@@ -206,15 +208,15 @@ impl Draw<'_, '_> {
                                                 Flavor::Math,
                                                 false,
                                                 theme(palette),
+                                                self.content.dpi,
                                             );
                                             match assets::request(ui, key, true) {
                                                 Preview::Ready(bitmap) => {
-                                                    let (w, h) = bitmap.size();
-                                                    let scale = (size * 1.65 / h as f32)
-                                                        .min(width / w as f32)
-                                                        .min(1.0);
-                                                    ui.image(&bitmap)
-                                                        .size(w as f32 * scale, h as f32 * scale)
+                                                    let (w, h) = bitmap.logical_size;
+                                                    let scale =
+                                                        (size * 1.65 / h).min(width / w).min(1.0);
+                                                    ui.image(&bitmap.bitmap)
+                                                        .size(w * scale, h * scale)
                                                         .alt(latex)
                                                         .tooltip(latex);
                                                 }

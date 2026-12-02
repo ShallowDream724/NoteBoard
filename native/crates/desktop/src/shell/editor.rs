@@ -285,21 +285,27 @@ impl Desktop {
         palette: Palette,
         saving: bool,
     ) {
-        let Some(loaded) = self.tab(id).and_then(Tab::ready) else { return };
+        let Some(loaded) = self.tab(id).and_then(Tab::ready) else {
+            return;
+        };
         let Some(note) = &loaded.note else { return };
-        let action = ui.container(
-            Style::row()
-                .items_center()
-                .size(width, TOOLS)
-                .px(10)
-                .gap(2)
-                .overflow_hidden()
-                .bg(palette.bar),
-        )
-        .disabled(saving)
-        .children(|ui| ui.key(("rich-format", id), |ui| {
-            note.view.formatting_toolbar(ui, &note.document, loaded.source.caret(), palette)
-        }));
+        let action = ui
+            .container(
+                Style::row()
+                    .items_center()
+                    .size(width, TOOLS)
+                    .px(10)
+                    .gap(2)
+                    .overflow_hidden()
+                    .bg(palette.bar),
+            )
+            .disabled(saving)
+            .children(|ui| {
+                ui.key(("rich-format", id), |ui| {
+                    note.view
+                        .formatting_toolbar(ui, &note.document, loaded.source.caret(), palette)
+                })
+            });
         if let Some(action) = action
             && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut)
             && let Err(error) = loaded
@@ -498,14 +504,20 @@ fn apply_semantic_edit(
         | RichAction::PasteSelection { from, to, .. }
         | RichAction::Numbering { from, to, .. }
         | RichAction::FormatSelection { from, to, .. }
-        | RichAction::SaveAnnotation { target: AnnotationTarget::Selection(from, to), .. } => note
+        | RichAction::SaveAnnotation {
+            target: AnnotationTarget::Selection(from, to),
+            ..
+        } => note
             .document
             .source_byte_at(from)
             .zip(note.document.source_byte_at(to)),
         _ => None,
     };
     let caret = match action {
-        RichAction::InsertBelow(anchor) => note.document.insert_rich_paragraph_after(&anchor).map(collapse),
+        RichAction::InsertBelow(anchor) => note
+            .document
+            .insert_rich_paragraph_after(&anchor)
+            .map(collapse),
         RichAction::ReplaceSelection { from, to, text } => note
             .document
             .replace_rich_selection(&from, &to, &text)
@@ -542,7 +554,11 @@ fn apply_semantic_edit(
             .document
             .edit_numbering(&from, &to, operation)
             .map(collapse),
-        RichAction::FormatSelection { from, to, format: RichFormat::Mark(mark) } if from == to => {
+        RichAction::FormatSelection {
+            from,
+            to,
+            format: RichFormat::Mark(mark),
+        } if from == to => {
             note.view.toggle_pending_mark(&note.document, &to, mark);
             Ok(None)
         }
@@ -550,11 +566,19 @@ fn apply_semantic_edit(
             .document
             .format_rich_selection(&from, &to, format)
             .map(Some),
-        RichAction::SaveAnnotation { target: AnnotationTarget::Selection(from, to), text } => note
-            .document.create_rich_annotation(&from, &to, &text)
+        RichAction::SaveAnnotation {
+            target: AnnotationTarget::Selection(from, to),
+            text,
+        } => note
+            .document
+            .create_rich_annotation(&from, &to, &text)
             .map(collapse),
-        RichAction::SaveAnnotation { target: AnnotationTarget::Existing(id), text } => note
-            .document.update_rich_annotation(&id, &text)
+        RichAction::SaveAnnotation {
+            target: AnnotationTarget::Existing(id),
+            text,
+        } => note
+            .document
+            .update_rich_annotation(&id, &text)
             .map(|()| None),
         _ => unreachable!("only semantic operations are routed here"),
     }
@@ -566,12 +590,15 @@ fn apply_semantic_edit(
         loaded.source.replace(range, &text);
     }
     if let Some((anchor, head)) = caret {
-        if let Some((anchor, head)) = note.document.source_byte_at(&anchor)
+        if let Some((anchor, head)) = note
+            .document
+            .source_byte_at(&anchor)
             .zip(note.document.source_byte_at(&head))
         {
             loaded.source.select_range(anchor..head);
         }
-        note.view.restore_selection(loaded.source.revision(), (anchor, head));
+        note.view
+            .restore_selection(loaded.source.revision(), (anchor, head));
     }
     Ok(())
 }

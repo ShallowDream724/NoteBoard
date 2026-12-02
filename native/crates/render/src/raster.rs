@@ -12,11 +12,17 @@ static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
 
 /// Rasterize an SVG preview. External image references are ignored.
 pub fn rasterize_svg(svg: String) -> Result<RenderedImage, RenderError> {
-    rasterize(svg, &|| false)
+    rasterize_svg_at_scale(svg, 1.0)
+}
+
+/// Rasterize at the requested pixel density, retaining the intrinsic layout size.
+pub fn rasterize_svg_at_scale(svg: String, pixel_scale: f32) -> Result<RenderedImage, RenderError> {
+    rasterize(svg, pixel_scale, &|| false)
 }
 
 pub(crate) fn rasterize(
     svg: String,
+    pixel_scale: f32,
     cancelled: &impl Fn() -> bool,
 ) -> Result<RenderedImage, RenderError> {
     checkpoint(cancelled)?;
@@ -60,10 +66,16 @@ pub(crate) fn rasterize(
     let size = tree.size();
     // Reserve enough pixels for rounding both dimensions up to integers.
     let area = MAX_PIXELS - 2.0 * MAX_SIDE;
-    let scale = 1.0_f32
-        .min(MAX_SIDE / size.width())
+    let limit = (MAX_SIDE / size.width())
         .min(MAX_SIDE / size.height())
         .min((area / size.width() / size.height()).sqrt());
+    let base = limit.min(1.0);
+    let pixel_scale = if pixel_scale.is_finite() {
+        pixel_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let scale = (base * pixel_scale).min(limit);
     let width = (size.width() * scale).ceil() as u32;
     let height = (size.height() * scale).ceil() as u32;
     let mut pixmap =
@@ -87,6 +99,8 @@ pub(crate) fn rasterize(
         svg,
         width,
         height,
+        logical_width: (size.width() * base).ceil(),
+        logical_height: (size.height() * base).ceil(),
         rgba,
     })
 }

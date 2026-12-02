@@ -15,7 +15,7 @@ impl Draw<'_, '_> {
             self.caption(ui, node);
             return;
         }
-        let editing = ui.local("table-editing", || false);
+        let editing = !self.content.read_only && ui.local("table-editing", || false);
         let mut selection: Option<CellSelection> =
             ui.local(("table-selection", self.version), || None);
         let header_count = rows
@@ -52,252 +52,300 @@ impl Draw<'_, '_> {
         let width =
             widths.iter().sum::<f32>() + column_gap * (widths.len().saturating_sub(1)) as f32;
         let alignment = attr(node, "tableAlign");
-        let label = if editing {
-            "结束编辑"
-        } else {
-            "编辑单元格"
-        };
-        let toggled = ui.row().w_fill().justify_end().gap(5).children(|ui| {
-            if editing {
-                let anchor = ui
-                    .button("表格操作")
-                    .small()
-                    .ghost()
-                    .icon(IconName::ChevronDown)
-                    .disabled(selection.is_none())
-                    .response();
-                if let Some(selection) = &selection
-                    && let Some(operation) = ui
-                        .dropdown_menu(&anchor)
-                        .children(|ui| table_menu(ui, selection, rows.len(), layout.widths.len()))
-                        .flatten()
-                {
-                    *self.action = Some(super::RichAction::Table {
-                        index: self.index,
-                        path: self.path.clone(),
-                        operation,
-                    });
-                }
-            }
-            ui.button(label).ghost().small().clicked()
-        });
-        if toggled {
-            ui.local_mut("table-editing", || false, |value| *value = !editing);
-            ui.request_repaint();
-        }
-        let mut draw = |ui: &mut Ui<'_>| {
-            let three_line = self.content.three_line_tables;
-            let table = super::aligned(
-                ui.column()
-                    .w(width)
-                    .gap(if three_line { 0 } else { 1 })
-                    .rounded(5)
-                    .bg(palette.border),
-                alignment,
-            );
-            let table = if three_line {
-                table.py(2)
-            } else {
-                table.border(1, palette.border)
-            };
-            table.children(|ui| {
-                for (index, cells) in &layout.rows {
-                    let index = *index;
-                    let row = &rows[index];
-                    let head = index < header_count;
-                    ui.key(index, |ui| {
-                        let surface = if head && !three_line {
-                            palette.bar
-                        } else {
-                            palette.paper
-                        };
-                        let min_height = row["attrs"]["height"]
-                            .as_f64()
-                            .unwrap_or(34.0)
-                            .clamp(28.0, 600.0) as f32;
-                        ui.row()
-                            .w_fill()
-                            .gap(column_gap)
-                            .items_stretch()
-                            .children(|ui| {
-                                let mut col = 0;
-                                for placed in cells {
-                                    if placed.col > col {
-                                        empty_cell(
-                                            ui,
-                                            width_for(&widths, col, placed.col, column_gap),
-                                            surface,
-                                            min_height,
-                                        );
-                                    }
-                                    col = placed.col + placed.span;
-                                    let cell = &children(row)[placed.index];
-                                    let row_span = cell["attrs"]["rowspan"]
-                                        .as_u64()
-                                        .unwrap_or(1)
-                                        .clamp(1, rows.len() as u64)
-                                        as usize;
-                                    let target = CellRect {
-                                        rows: index..(index + row_span).min(rows.len()),
-                                        columns: placed.col..col,
-                                    };
-                                    let selected = editing
-                                        && selection.as_ref().is_some_and(|selection| {
-                                            intersects(&selection.area(), &target)
-                                        });
-                                    let background =
-                                        parse_color(attr(cell, "background")).unwrap_or(surface);
-                                    let background = if selected {
-                                        palette.accent.alpha(0.18)
-                                    } else {
-                                        background
-                                    };
-                                    let cell_view = ui
-                                        .column()
-                                        .w(width_for(&widths, placed.col, col, column_gap))
-                                        .min_h(min_height)
-                                        .px(8)
-                                        .py(6)
-                                        .gap(4)
-                                        .bg(background);
-                                    let cell_view = match attr(cell, "verticalAlign") {
-                                        "middle" | "center" => cell_view.justify_center(),
-                                        "bottom" => cell_view.justify_end(),
-                                        _ => cell_view,
-                                    };
-                                    cell_view.children(|ui| {
-                                        if editing
-                                            && ui
-                                                .button(if selected {
-                                                    "已选中"
-                                                } else {
-                                                    "选中"
-                                                })
-                                                .small()
-                                                .ghost()
-                                                .tooltip("单击选中单元格，按住 Shift 扩展区域")
-                                                .clicked()
-                                        {
-                                            if ui.input().shift
-                                                && let Some(selection) = &mut selection
-                                            {
-                                                selection.head = target.clone();
-                                            } else {
-                                                selection = Some(CellSelection {
-                                                    anchor: target.clone(),
-                                                    head: target.clone(),
-                                                });
+        let (hovered, menu_open) = ui.local("table-tools-visible", || (false, false));
+        let mut open = false;
+        let mut toggle = false;
+        let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
+            ui.column().w_fill().children(|ui| {
+                let mut draw = |ui: &mut Ui<'_>| {
+                    let three_line = self.content.three_line_tables;
+                    let table = super::aligned(
+                        ui.column()
+                            .w(width)
+                            .gap(if three_line { 0 } else { 1 })
+                            .rounded(5)
+                            .bg(palette.border),
+                        alignment,
+                    );
+                    let table = if three_line {
+                        table.py(2)
+                    } else {
+                        table.border(1, palette.border)
+                    };
+                    table.children(|ui| {
+                        for (index, cells) in &layout.rows {
+                            let index = *index;
+                            let row = &rows[index];
+                            let head = index < header_count;
+                            ui.key(index, |ui| {
+                                let surface = if head && !three_line {
+                                    palette.bar
+                                } else {
+                                    palette.paper
+                                };
+                                let min_height = row["attrs"]["height"]
+                                    .as_f64()
+                                    .unwrap_or(34.0)
+                                    .clamp(28.0, 600.0)
+                                    as f32;
+                                ui.row()
+                                    .w_fill()
+                                    .gap(column_gap)
+                                    .items_stretch()
+                                    .children(|ui| {
+                                        let mut col = 0;
+                                        for placed in cells {
+                                            if placed.col > col {
+                                                empty_cell(
+                                                    ui,
+                                                    width_for(&widths, col, placed.col, column_gap),
+                                                    surface,
+                                                    min_height,
+                                                );
                                             }
-                                            ui.request_repaint();
-                                        }
-                                        let align = attr(cell, "textAlign");
-                                        for (i, content) in children(cell).iter().enumerate() {
-                                            ui.key(i, |ui| {
-                                                if kind(content) == "paragraph" {
-                                                    let paragraph_align =
-                                                        attr(content, "textAlign");
-                                                    self.path.extend([index, placed.index, i]);
-                                                    self.paragraph(
-                                                        ui,
-                                                        children(content),
-                                                        13.0,
-                                                        head || kind(cell) == "tableHeader",
-                                                        if paragraph_align.is_empty() {
-                                                            align
+                                            col = placed.col + placed.span;
+                                            let cell = &children(row)[placed.index];
+                                            let row_span = cell["attrs"]["rowspan"]
+                                                .as_u64()
+                                                .unwrap_or(1)
+                                                .clamp(1, rows.len() as u64)
+                                                as usize;
+                                            let target = CellRect {
+                                                rows: index..(index + row_span).min(rows.len()),
+                                                columns: placed.col..col,
+                                            };
+                                            let selected = editing
+                                                && selection.as_ref().is_some_and(|selection| {
+                                                    intersects(&selection.area(), &target)
+                                                });
+                                            let background = parse_color(attr(cell, "background"))
+                                                .unwrap_or(surface);
+                                            let background = if selected {
+                                                palette.accent.alpha(0.18)
+                                            } else {
+                                                background
+                                            };
+                                            let cell_view = ui
+                                                .column()
+                                                .w(width_for(&widths, placed.col, col, column_gap))
+                                                .min_h(min_height)
+                                                .px(8)
+                                                .py(6)
+                                                .gap(4)
+                                                .bg(background);
+                                            let cell_view = match attr(cell, "verticalAlign") {
+                                                "middle" | "center" => cell_view.justify_center(),
+                                                "bottom" => cell_view.justify_end(),
+                                                _ => cell_view,
+                                            };
+                                            cell_view.children(|ui| {
+                                                if editing
+                                                    && ui
+                                                        .button(if selected {
+                                                            "已选中"
                                                         } else {
-                                                            paragraph_align
-                                                        },
-                                                    );
-                                                    self.path.truncate(self.path.len() - 3);
-                                                    let edit_label = if Form::can_edit_text(content)
-                                                    {
-                                                        "编辑单元格"
-                                                    } else {
-                                                        "编辑单元格所在块的源码"
-                                                    };
-                                                    if editing
-                                                        && ui
-                                                            .button("")
-                                                            .icon(cpui::IconName::Edit)
-                                                            .icon_only()
-                                                            .ghost()
-                                                            .small()
-                                                            .tooltip(edit_label)
-                                                            .clicked()
-                                                    {
-                                                        let mut path = self.path.clone();
-                                                        path.extend([index, placed.index, i]);
-                                                        self.open_form(
-                                                            ui,
-                                                            Form::text(
-                                                                self.block,
-                                                                self.raw,
-                                                                path,
-                                                                "编辑表格单元格",
-                                                            ),
-                                                        );
-                                                    }
-                                                } else {
-                                                    self.at_child(index, |view| {
-                                                        view.at_child(placed.index, |view| {
-                                                            view.at_child(i, |view| {
-                                                                view.node(ui, content, depth + 1)
-                                                            })
+                                                            "选中"
                                                         })
+                                                        .small()
+                                                        .ghost()
+                                                        .tooltip(
+                                                            "单击选中单元格，按住 Shift 扩展区域",
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    if ui.input().shift
+                                                        && let Some(selection) = &mut selection
+                                                    {
+                                                        selection.head = target.clone();
+                                                    } else {
+                                                        selection = Some(CellSelection {
+                                                            anchor: target.clone(),
+                                                            head: target.clone(),
+                                                        });
+                                                    }
+                                                    ui.request_repaint();
+                                                }
+                                                let align = attr(cell, "textAlign");
+                                                for (i, content) in
+                                                    children(cell).iter().enumerate()
+                                                {
+                                                    ui.key(i, |ui| {
+                                                        if kind(content) == "paragraph" {
+                                                            let paragraph_align =
+                                                                attr(content, "textAlign");
+                                                            self.path.extend([
+                                                                index,
+                                                                placed.index,
+                                                                i,
+                                                            ]);
+                                                            self.paragraph(
+                                                                ui,
+                                                                children(content),
+                                                                13.0,
+                                                                head || kind(cell) == "tableHeader",
+                                                                if paragraph_align.is_empty() {
+                                                                    align
+                                                                } else {
+                                                                    paragraph_align
+                                                                },
+                                                            );
+                                                            self.path.truncate(self.path.len() - 3);
+                                                            let edit_label =
+                                                                if Form::can_edit_text(content) {
+                                                                    "编辑单元格"
+                                                                } else {
+                                                                    "编辑单元格所在块的源码"
+                                                                };
+                                                            if editing
+                                                                && !super::selection::supported(
+                                                                    children(content),
+                                                                )
+                                                                && ui
+                                                                    .button("")
+                                                                    .icon(cpui::IconName::Edit)
+                                                                    .icon_only()
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .tooltip(edit_label)
+                                                                    .clicked()
+                                                            {
+                                                                let mut path = self.path.clone();
+                                                                path.extend([
+                                                                    index,
+                                                                    placed.index,
+                                                                    i,
+                                                                ]);
+                                                                self.open_form(
+                                                                    ui,
+                                                                    Form::text(
+                                                                        self.block,
+                                                                        self.raw,
+                                                                        path,
+                                                                        "编辑表格单元格",
+                                                                    ),
+                                                                );
+                                                            }
+                                                        } else {
+                                                            self.at_child(index, |view| {
+                                                                view.at_child(
+                                                                    placed.index,
+                                                                    |view| {
+                                                                        view.at_child(i, |view| {
+                                                                            view.node(
+                                                                                ui,
+                                                                                content,
+                                                                                depth + 1,
+                                                                            )
+                                                                        })
+                                                                    },
+                                                                )
+                                                            });
+                                                        }
                                                     });
                                                 }
                                             });
                                         }
+                                        if col < widths.len() {
+                                            empty_cell(
+                                                ui,
+                                                width_for(&widths, col, widths.len(), column_gap),
+                                                surface,
+                                                min_height,
+                                            );
+                                        }
                                     });
-                                }
-                                if col < widths.len() {
-                                    empty_cell(
-                                        ui,
-                                        width_for(&widths, col, widths.len(), column_gap),
-                                        surface,
-                                        min_height,
-                                    );
+                                if three_line && index + 1 == header_count {
+                                    ui.column()
+                                        .w_fill()
+                                        .h(1)
+                                        .bg(palette.border)
+                                        .children(|_| {});
                                 }
                             });
-                        if three_line && index + 1 == header_count {
-                            ui.column()
-                                .w_fill()
-                                .h(1)
-                                .bg(palette.border)
-                                .children(|_| {});
                         }
                     });
+                };
+                if width > available + 0.5 {
+                    let height = (layout.rows.len() as f32 * if editing { 65.0 } else { 43.0 })
+                        .clamp(74.0, 420.0);
+                    ui.scroll()
+                        .flex_row()
+                        .w_fill()
+                        .h(height + 10.0)
+                        .children(|ui| {
+                            ui.scroll().w(width + 12.0).h(height).children(&mut draw);
+                        });
+                } else {
+                    draw(ui);
                 }
+                super::aligned(ui.column().w(width.min(available)).pt(4), alignment).children(
+                    |ui| {
+                        self.caption(ui, node);
+                    },
+                );
             });
-        };
-        if width > available + 0.5 {
-            let height =
-                (layout.rows.len() as f32 * if editing { 65.0 } else { 43.0 }).clamp(74.0, 420.0);
-            ui.scroll()
-                .flex_row()
-                .w_fill()
-                .h(height + 10.0)
-                .children(|ui| {
-                    ui.scroll().w(width + 12.0).h(height).children(&mut draw);
+            if !self.content.read_only && (hovered || menu_open || editing) {
+                ui.row().justify_self_end().self_start().children(|ui| {
+                    let menu = ui
+                        .button("表格操作")
+                        .icon(IconName::ChevronDown)
+                        .icon_only()
+                        .small()
+                        .outline()
+                        .tooltip("表格操作")
+                        .response();
+                    open = ui
+                        .dropdown_menu(&menu)
+                        .children(|ui| {
+                            let label = if editing {
+                                "结束单元格框选"
+                            } else {
+                                "选择单元格"
+                            };
+                            toggle = ui.menu_item(label).clicked();
+                            if ui.menu_item("编辑表注").clicked() {
+                                self.open_form(
+                                    ui,
+                                    Form::caption(self.block, self.raw, self.path.clone()),
+                                );
+                            }
+                            if let Some(selection) = &selection
+                                && let Some(operation) =
+                                    table_menu(ui, selection, rows.len(), layout.widths.len())
+                            {
+                                *self.action = Some(super::RichAction::Table {
+                                    index: self.index,
+                                    path: self.path.clone(),
+                                    operation,
+                                });
+                            }
+                        })
+                        .is_some();
                 });
-        } else {
-            draw(ui);
+            }
+        });
+        if response.hovered() != hovered || open != menu_open {
+            ui.local_mut(
+                "table-tools-visible",
+                || (false, false),
+                |state| {
+                    *state = (response.hovered(), open);
+                },
+            );
+            ui.request_repaint();
+        }
+        if toggle {
+            ui.local_mut("table-editing", || false, |value| *value = !editing);
+            if editing {
+                selection = None;
+            }
+            ui.request_repaint();
         }
         ui.local_mut(
             ("table-selection", self.version),
             || None,
-            |value| {
-                *value = selection;
-            },
+            |value| *value = selection,
         );
-        super::aligned(ui.column().w(width.min(available)).pt(4), alignment).children(|ui| {
-            self.caption(ui, node);
-            ui.row().w_fill().justify_end().gap(4).children(|ui| {
-                if ui.button("编辑表注").ghost().small().clicked() {
-                    self.open_form(ui, Form::caption(self.block, self.raw, self.path.clone()));
-                }
-            });
-        });
     }
 }
 

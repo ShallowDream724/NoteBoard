@@ -12,6 +12,7 @@ mod portable;
 mod rich_edit;
 mod table;
 pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
+pub use rich_edit::{RichFormat, TextMark};
 pub use table::TableEdit;
 
 use serde_json::Value;

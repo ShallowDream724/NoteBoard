@@ -5,6 +5,15 @@ use crate::{
 use serde_json::Value;
 use std::ops::Range;
 
+#[path = "rich_annotation.rs"]
+mod rich_annotation;
+#[path = "rich_format.rs"]
+mod rich_format;
+pub use rich_format::{RichFormat, TextMark};
+
+#[path = "rich_copy.rs"]
+mod rich_copy;
+
 impl Document {
     /// Replace a visual selection with plain text. Newlines create paragraphs.
     /// Code blocks receive the literal text, including newlines.
@@ -22,7 +31,7 @@ impl Document {
                 markdown::node("paragraph", content.into_iter().collect())
             })
             .collect::<Vec<_>>();
-        self.replace_selection(start, end, &fragments, Some(&normalized))
+        self.replace_selection(start, end, &fragments, Some(&normalized), &[])
     }
 
     /// Replace a visual selection with structural clipboard blocks. Paragraphs
@@ -35,11 +44,23 @@ impl Document {
     ) -> Result<SemanticAnchor, EditError> {
         if nodes.iter().any(|node| {
             !native::has_shape(node)
-                || matches!(ty(node), "text" | "hardBreak" | "mathInline" | "doc")
+                || matches!(
+                    ty(node),
+                    "text"
+                        | "hardBreak"
+                        | "mathInline"
+                        | "doc"
+                        | "annotationBody"
+                        | "documentPresentation"
+                )
         }) {
             return Err(EditError("剪贴板中包含无效的富文本块。".into()));
         }
-        self.replace_selection(start, end, nodes, None)
+        let (content, bodies) = rich_copy::prepare(self, nodes);
+        if content.is_empty() && !nodes.is_empty() {
+            return Err(EditError("剪贴板中没有可粘贴的正文。".into()));
+        }
+        self.replace_selection(start, end, &content, None, &bodies)
     }
 
     /// Plain text in reading order, separated by line breaks at block boundaries.
@@ -76,6 +97,7 @@ impl Document {
         end: &SemanticAnchor,
         nodes: &[Value],
         plain: Option<&str>,
+        annotation_bodies: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
         let mut route = Vec::new();
         let (start, end) = ordered(start, end);
@@ -90,7 +112,12 @@ impl Document {
                 vec![],
                 nodes,
             );
-            return self.commit_selection(self.source().len()..self.source().len(), paste, &[]);
+            return self.commit_selection(
+                self.source().len()..self.source().len(),
+                paste,
+                &[],
+                annotation_bodies,
+            );
         }
         let left = Point::read(self, start)?;
         let right = Point::read(self, end)?;
@@ -171,7 +198,7 @@ impl Document {
         }
         let range = self.block_slice()[start.block_index].range.start
             ..self.block_slice()[end.block_index].edit_range().end;
-        self.commit_selection(range, paste, &route)
+        self.commit_selection(range, paste, &route, annotation_bodies)
     }
 
     fn commit_selection(
@@ -179,8 +206,10 @@ impl Document {
         range: Range<usize>,
         paste: Paste,
         path: &[usize],
+        annotation_bodies: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
-        let edit = project_change(self, range, &paste.nodes)?;
+        let edit =
+            project_changes_with_annotations(self, &[(range, &paste.nodes)], annotation_bodies)?;
         let block_index = edit.indices[paste.index];
         let block = &edit.blocks[block_index];
         let target = node_at(block.node.as_ref().unwrap(), path).ok_or_else(selection_error)?;
@@ -479,6 +508,14 @@ pub(crate) fn project_changes(
     document: &Document,
     changes: &[(Range<usize>, &[Value])],
 ) -> Result<ProjectedEdit, EditError> {
+    project_changes_with_annotations(document, changes, &[])
+}
+
+fn project_changes_with_annotations(
+    document: &Document,
+    changes: &[(Range<usize>, &[Value])],
+    annotation_bodies: &[Value],
+) -> Result<ProjectedEdit, EditError> {
     let source = document.source();
     let eol = if source
         .find('\n')
@@ -508,14 +545,18 @@ pub(crate) fn project_changes(
         .collect();
     let definitions: Vec<_> = changes
         .iter()
-        .map(|(range, _)| {
-            let retained: Vec<_> = annotations
+        .enumerate()
+        .map(|(index, (range, _))| {
+            let mut retained: Vec<_> = annotations
                 .iter()
                 .filter_map(|(authored, node)| {
                     (range.start <= authored.start && authored.end <= range.end)
                         .then(|| (*node).clone())
                 })
                 .collect();
+            if index == 0 {
+                retained.extend_from_slice(annotation_bodies);
+            }
             (!retained.is_empty())
                 .then(|| markdown::project(&markdown::node("annotationStore", retained)))
         })
@@ -556,6 +597,16 @@ pub(crate) fn project_changes(
         }
         candidate.push_str(&source[cursor..]);
         let blocks = markdown::parse(&candidate);
+        if !annotation_bodies.iter().all(|body| {
+            blocks
+                .iter()
+                .filter_map(|block| block.node.as_ref())
+                .filter(|node| ty(node) == "annotationStore")
+                .flat_map(children)
+                .any(|found| native::equivalent(found, body))
+        }) {
+            return Err(EditError("无法将剪贴板的补充说明写入正文。".into()));
+        }
         let indices: Vec<_> = starts
             .iter()
             .zip(&expected)
