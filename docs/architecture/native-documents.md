@@ -44,7 +44,7 @@ NB 支持可视化和声明式源码模式。错误块提供“修复原始记�
 
 ## 桌面关联
 
-Tauri 注册 `.nbdoc` 的 `NoteBoard.Document` ProgID；NSIS hook 将 `.nb` 添加到同一 ProgID 的打开方式列表，仅在系统及用户合并视图中没有既有默认程序时设置 `.nb` 默认值，不修改 Windows UserChoice。两个后缀均提供“用 NoteBoard 打开”系统右键入口。卸载只移除自身注册项，不删除其他软件的关联。
+NSIS hooks 为 `.nbdoc` 注册 `NoteBoard.Document` ProgID，并将 `.nb` 添加到同一 ProgID 的打开方式列表。仅在系统及用户合并视图无默认程序时设置 `.nb` 默认值。两个后缀均提供“用 NoteBoard 打开”系统右键入口。覆盖安装保留既有默认程序和 Windows `UserChoice`，卸载移除 NoteBoard 的登记并保留其他软件的关联。
 
 应用内的文件树、标签页、浏览窗口和新建入口共用 `NoteBoardFileIcon`，与 Markdown 及其他文件类型区分。双击与右键的启动参数沿用统一的冷启动和单实例转交入口。
 

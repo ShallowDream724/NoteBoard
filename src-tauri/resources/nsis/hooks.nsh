@@ -1,7 +1,7 @@
 ; NoteBoard NSIS Hooks
-; NSIS_HOOK_POSTINSTALL: 手写文件关联注册表项
-; NSIS_HOOK_POSTUNINSTALL: 清理注册表项
-; 详见 docs/09-开发路线图.md 14.4/14.5
+; Keep association names compatible with previous Tauri installers.
+
+Var NBExistingInstall
 
 !macro NSIS_HOOK_PREINSTALL
   ; A freshly opened NoteBoard session takes precedence over an unattended
@@ -15,12 +15,20 @@
       Quit
     ${EndIf}
   ${EndIf}
+  ReadRegStr $R0 HKCU "${UNINSTKEY}" "UninstallString"
+  StrCpy $NBExistingInstall 0
+  ${If} $UpdateMode = 1
+  ${OrIf} $R0 != ""
+    StrCpy $NBExistingInstall 1
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   ; 清理旧版内置更新器遗留的批处理，防止卸载旧版并安装完成后再次启动 NoteBoard
   ; 仅处理系统临时目录中的更新脚本，不触碰 %APPDATA%\NoteBoard 用户数据
   Delete "$TEMP\NoteBoard-updates\apply_update.cmd"
+
+  !insertmacro NB_ASSOCIATIONS "Install"
 
   ; 注册应用程序
   WriteRegStr HKCU "Software\Classes\Applications\NoteBoard.exe" "" "NoteBoard"
@@ -45,18 +53,6 @@
   !insertmacro NB_DOCUMENT_CONTEXT "nb"
   !insertmacro NB_DOCUMENT_CONTEXT "nbdoc"
 
-  ; 为每个扩展名注册 OpenWithProgids
-  !define EXTENSIONS ".md;.markdown;.txt;.json;.yaml;.yml;.sql;.js;.ts;.py;.rs;.go;.java;.c;.cpp;.cs;.sh;.css;.xml;.html;.excalidraw"
-
-  ; Markdown 文件关联
-  WriteRegStr HKCU "Software\Classes\.md\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.markdown\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.txt\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.json\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.yaml\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.yml\OpenWithProgids" "NoteBoard" ""
-  WriteRegStr HKCU "Software\Classes\.excalidraw\OpenWithProgids" "NoteBoard" ""
-
   ; Tauri's update mode leaves existing shortcuts intact. Give NoteBoard-owned
   ; shortcuts a dedicated icon path and repair desktop links made by Codex's
   ; LocalCache installer so they launch this installation.
@@ -71,30 +67,95 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; 清理应用程序注册
+  !insertmacro NB_ASSOCIATIONS "Uninstall"
+
   DeleteRegKey HKCU "Software\Classes\Applications\NoteBoard.exe"
   ReadRegStr $R0 HKCU "Software\Classes\.nb" ""
   ${If} $R0 == "NoteBoard.Document"
     DeleteRegValue HKCU "Software\Classes\.nb" ""
   ${EndIf}
   DeleteRegValue HKCU "Software\Classes\.nb\OpenWithProgids" "NoteBoard.Document"
-  DeleteRegValue HKCU "Software\Classes\.nbdoc\OpenWithProgids" "NoteBoard.Document"
   DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "NoteBoard.PDF"
   DeleteRegKey HKCU "Software\Classes\NoteBoard.PDF"
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.nb\shell\NoteBoard.Open"
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.nbdoc\shell\NoteBoard.Open"
 
-  ; 清理文件关联
-  DeleteRegValue HKCU "Software\Classes\.md\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.markdown\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.txt\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.json\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.yaml\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.yml\OpenWithProgids" "NoteBoard"
-  DeleteRegValue HKCU "Software\Classes\.excalidraw\OpenWithProgids" "NoteBoard"
-
   ; 刷新 Shell 缓存
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, i 0, i 0)'
+!macroend
+
+!macro NB_ASSOCIATIONS ACTION
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Document" "NoteBoard 文档"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Markdown" "NoteBoard Markdown 笔记"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Text" "NoteBoard 文本文件"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Sql" "NoteBoard SQL 文件"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Json" "NoteBoard JSON 文件"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Yaml" "NoteBoard YAML 文件"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Xml" "NoteBoard XML 文件"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Board" "NoteBoard 画板"
+  !insertmacro NB_ASSOCIATION_CLASS "${ACTION}" "Image" "NoteBoard 图片"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "nbdoc" "Document"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "md" "Markdown"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "markdown" "Markdown"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "txt" "Text"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "sql" "Sql"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "json" "Json"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "yaml" "Yaml"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "yml" "Yaml"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "xml" "Xml"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "excalidraw" "Board"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "board" "Board"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "canvas" "Board"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "png" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "jpg" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "jpeg" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "gif" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "webp" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "ico" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "svg" "Image"
+  !insertmacro NB_ASSOCIATION_EXTENSION "${ACTION}" "bmp" "Image"
+!macroend
+
+!macro NB_ASSOCIATION_CLASS ACTION CLASS DESCRIPTION
+  !if "${ACTION}" == "Install"
+    WriteRegStr HKCU "Software\Classes\NoteBoard.${CLASS}" "" "${DESCRIPTION}"
+    WriteRegStr HKCU "Software\Classes\NoteBoard.${CLASS}\DefaultIcon" "" '"$INSTDIR\${MAINBINARYNAME}.exe",0'
+    WriteRegStr HKCU "Software\Classes\NoteBoard.${CLASS}\shell" "" "open"
+    WriteRegStr HKCU "Software\Classes\NoteBoard.${CLASS}\shell\open" "" "Open with ${PRODUCTNAME}"
+    WriteRegStr HKCU "Software\Classes\NoteBoard.${CLASS}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  !else
+    DeleteRegKey HKCU "Software\Classes\NoteBoard.${CLASS}"
+  !endif
+!macroend
+
+!macro NB_ASSOCIATION_EXTENSION ACTION EXT CLASS
+  !if "${ACTION}" == "Install"
+    ReadRegStr $R0 HKCU "Software\Classes\.${EXT}" ""
+    ${If} $R0 != "NoteBoard.${CLASS}"
+      ReadRegStr $R1 HKCR ".${EXT}" ""
+      ${If} $NBExistingInstall = 0
+      ${OrIf} $R1 == ""
+        WriteRegStr HKCU "Software\Classes\.${EXT}" "NoteBoard.${CLASS}_backup" "$R0"
+        WriteRegStr HKCU "Software\Classes\.${EXT}" "" "NoteBoard.${CLASS}"
+      ${EndIf}
+    ${EndIf}
+    WriteRegStr HKCU "Software\Classes\.${EXT}\OpenWithProgids" "NoteBoard.${CLASS}" ""
+  !else
+    ReadRegStr $R0 HKCU "Software\Classes\.${EXT}" ""
+    ${If} $R0 == "NoteBoard.${CLASS}"
+      ReadRegStr $R1 HKCU "Software\Classes\.${EXT}" "NoteBoard.${CLASS}_backup"
+      ${If} $R1 == ""
+      ${OrIf} $R1 == "NoteBoard.${CLASS}"
+        DeleteRegValue HKCU "Software\Classes\.${EXT}" ""
+      ${Else}
+        WriteRegStr HKCU "Software\Classes\.${EXT}" "" "$R1"
+      ${EndIf}
+    ${EndIf}
+    DeleteRegValue HKCU "Software\Classes\.${EXT}" "NoteBoard.${CLASS}_backup"
+    DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "NoteBoard.${CLASS}"
+  !endif
+  ; Previous installers wrote this value without a matching ProgID.
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "NoteBoard"
 !macroend
 
 !macro NB_DOCUMENT_CONTEXT EXT
