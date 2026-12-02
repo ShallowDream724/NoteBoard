@@ -1,16 +1,18 @@
 use crate::{
     format::{FileFormat, FileKind},
-    linked_save::{self, LinkedSaved},
+    linked_save::{self, LinkState, LinkedIssue, LinkedSaved, LinkedUpdate},
     palette::ThemeName,
+    recovery::{Recovery, Reopen, Revision as RecoveryRevision},
     session::{SavedTab, Session, View},
-    tab::{Tab, TabContent, TabId, default_view},
+    tab::{OpenedTab, Tab, TabContent, TabId, default_view},
     tree::Tree,
 };
 use cpui::{FileDialog, Ui, Waker};
 use noteboard_workspace::{
-    DirectoryEntry, Encoding, TextFile, file_key, list_directory,
+    DirectoryEntry, Encoding, TextFile, file_key, list_directory_with_hidden,
     native_bundle::{RecoveryDiagnostic, coordinator},
     open_text, open_text_with_encoding,
+    read::FileReadError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -25,6 +27,10 @@ mod files;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
 mod instance_app_tests;
+#[cfg(test)]
+mod large_text_tests;
+mod linked;
+mod external;
 mod source_status;
 pub(crate) use files::{MOVE_FOLDER, RenameInput};
 pub(crate) use source_status::EncodingAction;
@@ -38,15 +44,16 @@ const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
 pub(crate) struct Desktop {
     startup_paths: Option<Vec<PathBuf>>,
+    startup_showcase: bool,
     instance: Option<crate::instance::Inbox>,
     next_id: TabId,
     persist_session: bool,
+    pub(super) recovery: Recovery,
     work: Sender<(Work, Waker)>,
     completed: Receiver<Completed>,
     pub theme: ThemeName,
     pub preferences: crate::preferences::Preferences,
     pub navigation: crate::navigation::Navigator,
-    startup_showcase: bool,
     pub reference: crate::reference::ReferencePane,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
@@ -62,13 +69,20 @@ pub(crate) struct Desktop {
     pub focus_line_input: bool,
     pub pending_close: Option<closing::CloseReview>,
     closing_after_save: Option<closing::ClosingSave>,
+    staging_close: Option<closing::StagingClose>,
     window_review: Vec<closing::DirtyDocument>,
     pub quitting: bool,
     pub saving: HashSet<TabId>,
     save_targets: HashMap<TabId, PathBuf>,
+    save_revisions: HashMap<TabId, RecoveryRevision>,
     linked_saves: HashMap<TabId, TabId>,
+    linked_issues: HashMap<TabId, LinkedIssue>,
+    linked_prompt: Option<TabId>,
+    observed_link_update: HashMap<TabId, LinkState>,
+    external: external::External,
     pub save_dialog: Option<TabId>,
     save_dialog_encoding: Option<Encoding>,
+    save_dialog_create_only: bool,
     pub source_formats: source_status::SourceFormats,
     #[cfg(windows)]
     pub html: crate::platform::HtmlPreview,
@@ -95,10 +109,11 @@ pub(crate) struct Search {
 
 enum Work {
     Recover,
-    Read(TabId, PathBuf, Option<Encoding>),
+    Read(ReadRequest),
+    LayoutMarkdown(TabId, u64, ropey::Rope),
     Redecode(source_status::DecodeRequest),
-    Directory(u64, Vec<PathBuf>),
-    Save(TabId, TextFile, String, Option<Encoding>),
+    Directory(u64, Vec<PathBuf>, bool),
+    Save(TabId, TextFile, String, Option<Encoding>, Option<LinkState>, Option<TextFile>),
     SaveAs(
         TabId,
         PathBuf,
@@ -106,17 +121,30 @@ enum Work {
         String,
         Option<Encoding>,
         Option<PathBuf>,
+        Option<LinkState>,
     ),
     Files(files::FileTask),
 }
 
+struct ReadRequest {
+    id: TabId,
+    path: PathBuf,
+    kind: FileKind,
+    encoding: Option<Encoding>,
+    threshold: u64,
+    maximum: u64,
+    inspect_link: bool,
+    reopen: Option<Reopen>,
+}
+
 enum Completed {
     Recovery(Result<Vec<RecoveryDiagnostic>, String>),
-    Read(TabId, io::Result<(TextFile, String)>),
+    Read(ReadRequest, Result<(OpenedTab, io::Result<Option<LinkedUpdate>>), FileReadError>),
+    LayoutMarkdown(TabId, u64, noteboard_document::Document),
     Redecode(source_status::DecodeRequest, io::Result<(TextFile, String)>),
     Directory(u64, PathBuf, io::Result<Vec<DirectoryEntry>>),
-    Save(TabId, TextFile, io::Result<Option<LinkedSaved>>),
-    SaveAs(TabId, io::Result<(TextFile, Option<LinkedSaved>)>),
+    Save(TabId, TextFile, Option<Encoding>, io::Result<Option<LinkedSaved>>),
+    SaveAs(TabId, Option<Encoding>, io::Result<(TextFile, Option<LinkedSaved>)>),
     Files(files::FileResult),
 }
 
@@ -124,16 +152,37 @@ impl Work {
     fn complete(self, output: &Sender<Completed>, waker: &Waker) {
         let result = match self {
             Self::Recover => Completed::Recovery(coordinator().recover()),
-            Self::Read(id, path, encoding) => Completed::Read(
-                id,
-                coordinator()
+            Self::Read(request) => {
+                let mut linked = Ok(None);
+                if let Some(reopen) = &request.reopen {
+                    let result = OpenedTab::read_recovery(
+                        reopen, request.kind, request.threshold, request.maximum,
+                    );
+                    let result = Completed::Read(request, result.map(|opened| (opened, linked)));
+                    if output.send(result).is_ok() {
+                        waker.wake();
+                    }
+                    return;
+                }
+                let result = coordinator()
                     .ensure_recovered_before_read()
-                    .map_err(io::Error::other)
-                    .and_then(|_| match encoding {
-                        Some(encoding) => open_text_with_encoding(&path, encoding),
-                        None => open_text(&path),
-                    }),
-            ),
+                    .map_err(FileReadError::Io)
+                    .and_then(|_| OpenedTab::read(
+                        &request.path, request.kind, request.encoding, request.threshold, Some(request.maximum),
+                        |file, source| {
+                            if request.inspect_link {
+                                linked = linked_save::inspect(&file.path, source);
+                            }
+                        },
+                    ));
+                Completed::Read(request, result.map(|opened| (opened, linked)))
+            }
+            Self::LayoutMarkdown(id, revision, source) => {
+                let document =
+                    noteboard_document::Document::from_markdown_source(source.to_string());
+                let _ = document.block_slice();
+                Completed::LayoutMarkdown(id, revision, document)
+            }
             Self::Redecode(request) => {
                 let result = coordinator()
                     .ensure_recovered_before_read()
@@ -141,9 +190,9 @@ impl Work {
                     .and_then(|_| open_text_with_encoding(&request.path, request.encoding));
                 Completed::Redecode(request, result)
             }
-            Self::Directory(generation, paths) => {
+            Self::Directory(generation, paths, show_hidden) => {
                 for path in paths {
-                    let listing = list_directory(&path);
+                    let listing = list_directory_with_hidden(&path, show_hidden);
                     if output
                         .send(Completed::Directory(generation, path, listing))
                         .is_err()
@@ -154,11 +203,13 @@ impl Work {
                 }
                 return;
             }
-            Self::Save(id, mut file, source, encoding) => {
+            Self::Save(id, original, source, encoding, state, approved) => {
+                let primary_overwrite = approved.is_some();
+                let mut file = approved.unwrap_or_else(|| original.clone());
                 let result = (|| {
                     if FileFormat::for_path(&file.path).kind == FileKind::NoteBoard
                         && let Some(paired) =
-                            linked_save::save(&mut file, &source, &[]).map_err(io::Error::other)?
+                            linked_save::save(&mut file, &source, &[], state.as_ref(), !primary_overwrite)?
                     {
                         return Ok(Some(paired));
                     }
@@ -166,13 +217,12 @@ impl Work {
                     file.save_as_encoding(&source, encoding)?;
                     Ok(None)
                 })();
-                Completed::Save(id, file, result)
+                Completed::Save(id, if result.is_ok() { file } else { original }, encoding, result)
             }
-            Self::SaveAs(id, path, overwrite, source, encoding, owner) => {
+            Self::SaveAs(id, path, overwrite, source, encoding, owner, state) => {
                 let result = (|| {
                     if let Some(paired) =
-                        linked_save::save_as(owner.as_deref(), &path, overwrite, &source, &[])
-                            .map_err(io::Error::other)?
+                        linked_save::save_as(owner.as_deref(), &path, overwrite, &source, &[], state.as_ref())?
                     {
                         return Ok((paired.0, Some(paired.1)));
                     }
@@ -190,7 +240,7 @@ impl Work {
                     };
                     Ok((file, None))
                 })();
-                Completed::SaveAs(id, result)
+                Completed::SaveAs(id, encoding, result)
             }
             Self::Files(task) => {
                 let Some(result) = task.complete() else {
@@ -210,13 +260,29 @@ impl Desktop {
         let preferences = crate::preferences::Preferences::load();
         let should_restore = restore && preferences.values().file.restore_session;
         let soft_wrap = preferences.values().editor.soft_wrap;
-        let (session, status) = match should_restore.then(Session::load) {
+        let (mut session, mut status) = match should_restore.then(Session::load) {
             Some(Ok(session)) => (session, None),
             Some(Err(error)) => (
                 Session::default(),
                 Some((format!("无法恢复工作区：{error}"), true)),
             ),
             None => (Session::default(), None),
+        };
+        let mut recovery = if restore {
+            match Recovery::open(&mut session) {
+                Ok((recovery, errors)) => {
+                    if errors != 0 {
+                        status = Some((format!("{errors} 份恢复暂存无法读取，文件已保留。"), true));
+                    }
+                    recovery
+                }
+                Err(error) => {
+                    status = Some((format!("无法打开恢复暂存：{error}"), true));
+                    Recovery::default()
+                }
+            }
+        } else {
+            Recovery::default()
         };
         let mut next_id = 1;
         let mut active = None;
@@ -231,7 +297,14 @@ impl Desktop {
                 if Some(&saved.path) == session.active.as_ref() {
                     active = Some(id);
                 }
-                Tab::named(id, saved)
+                let original = recovery.claim(id, &saved.path);
+                let managed = crate::recovery::managed(&saved.path);
+                let mut tab = Tab::named(id, saved);
+                if managed && let Some(draft) = &mut tab.restored_draft {
+                    draft.original = original;
+                    tab.title = format!("恢复 · {}", tab.title);
+                }
+                tab
             })
             .collect();
         let active = active.or_else(|| {
@@ -247,11 +320,16 @@ impl Desktop {
                 request.complete(&output, &waker);
             }
         });
+        let startup_showcase = !cfg!(test) && restore && paths.is_empty() && tabs.is_empty()
+            && session.root.is_none() && preferences.values().revision == 0
+            && crate::rich::first_run_showcase();
         Self {
             startup_paths: Some(paths),
+            startup_showcase,
             instance: None,
             next_id,
             persist_session: restore,
+            recovery,
             work,
             completed,
             theme: session.theme,
@@ -275,13 +353,20 @@ impl Desktop {
             focus_line_input: false,
             pending_close: None,
             closing_after_save: None,
+            staging_close: None,
             window_review: Vec::new(),
             quitting: false,
             saving: HashSet::new(),
             save_targets: HashMap::new(),
+            save_revisions: HashMap::new(),
             linked_saves: HashMap::new(),
+            linked_issues: HashMap::new(),
+            linked_prompt: None,
+            observed_link_update: HashMap::new(),
+            external: external::External::new(),
             save_dialog: None,
             save_dialog_encoding: None,
+            save_dialog_create_only: false,
             source_formats: source_status::SourceFormats::default(),
             #[cfg(windows)]
             html: crate::platform::HtmlPreview::default(),
@@ -292,6 +377,9 @@ impl Desktop {
 
     pub fn begin_frame(&mut self, ui: &mut Ui<'_>) {
         self.update_editor_preferences();
+        for completion in self.recovery.poll() {
+            self.finish_recovery_write(completion, ui);
+        }
         #[cfg(windows)]
         {
             let was_closing = self.specialties.closing_window;
@@ -322,12 +410,8 @@ impl Desktop {
                     self.refresh_tree(ui);
                 }
             }
-        let startup_showcase = !cfg!(test) && restore && paths.is_empty() && tabs.is_empty()
-            && session.root.is_none() && preferences.values().revision == 0
-            && crate::rich::first_run_showcase();
             if self.specialties.closing_window
                 && self.specialties.waiting_for.is_none()
-            startup_showcase,
                 && let Some(id) = self.specialties.first(self.active)
             {
                 self.activate(id, ui);
@@ -344,6 +428,7 @@ impl Desktop {
                 self.quitting = true;
             }
             if was_closing && !self.specialties.closing_window {
+                self.recovery.reset_retention();
                 self.preferences.cancel_update_close();
             }
         }
@@ -360,27 +445,21 @@ impl Desktop {
                 Completed::Recovery(Ok(diagnostics)) => {
                     if let Some(diagnostic) = diagnostics.first() {
                         self.report(diagnostic.message.clone(), true);
+                    } else if std::mem::take(&mut self.startup_showcase)
+                        && self.tabs.is_empty() && self.active.is_none()
+                    {
+                        self.open_showcase(ui);
                     }
                 }
                 Completed::Recovery(Err(error)) => {
                     self.report(format!("无法恢复配对保存：{error}"), true)
                 }
-                Completed::Read(id, result) => {
-                    let soft_wrap = self.soft_wrap;
-                    self.preferences.forget_autosave(id);
-                    if let Some(tab) = self.tab_mut(id) {
-                        match result {
-                            Ok((file, source)) => {
-                                tab.finish_open(file, source);
-                                if let Some(loaded) = tab.ready_mut() {
-                                    loaded.source.set_soft_wrap(soft_wrap);
-                                }
-                            }
-                            Err(error) => tab.content = TabContent::Failed(error.to_string()),
-                        }
-                        if self.active == Some(id) {
-                            self.focus_editor = !self.files.focused;
-                        }
+                Completed::Read(request, result) => {
+                    self.finish_open_read(request, result);
+                }
+                Completed::LayoutMarkdown(id, revision, document) => {
+                    if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                        loaded.finish_markdown_layout(revision, document);
                     }
                 }
                 Completed::Redecode(request, result) => self.finish_redecode(request, result),
@@ -389,16 +468,24 @@ impl Desktop {
                         self.report(format!("无法读取 {}：{error}", display_path(&path)), true);
                     }
                 }
-                Completed::Save(id, file, result) => {
-                    if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
-                        loaded.file = Some(file);
+                Completed::Save(id, file, encoding, result) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        if result.is_ok() && encoding.is_some() {
+                            tab.preferred_encoding = Some(file.encoding());
+                        }
+                        if let Some(loaded) = tab.ready_mut() {
+                            loaded.file = Some(file);
+                        }
                     }
                     self.finish_save(id, result, ui);
                 }
-                Completed::SaveAs(id, result) => match result {
+                Completed::SaveAs(id, encoding, result) => match result {
                     Ok((mut file, linked)) => {
                         let path = file_key(&file.path).unwrap_or_else(|_| file.path.clone());
                         if let Some(tab) = self.tab_mut(id) {
+                            if encoding.is_some() || tab.preferred_encoding.is_some() {
+                                tab.preferred_encoding = Some(file.encoding());
+                            }
                             file.path = path.clone();
                             tab.rename_from_save(path, file);
                         }
@@ -410,7 +497,14 @@ impl Desktop {
                 Completed::Files(result) => self.finish_file_task(result, ui),
             }
         }
+        if let Some(id) = self.active
+            && let Some(tab) = self.tab_mut(id).filter(|tab| tab.view == View::Note)
+            && let Some((revision, source)) = tab.ready_mut().and_then(|loaded| loaded.request_markdown_layout())
+        {
+            self.queue(Work::LayoutMarkdown(id, revision, source), ui);
+        }
 
+        self.poll_external(ui);
         if let Some(paths) = ui.file_dialog_result(OPEN_FILES) {
             self.open_paths(paths.to_vec(), ui);
         }
@@ -424,9 +518,10 @@ impl Desktop {
             && let Some(id) = self.save_dialog.take()
         {
             let encoding = self.save_dialog_encoding.take();
+            let create_only = std::mem::take(&mut self.save_dialog_create_only);
             let target = paths.first().cloned();
             if let Some(path) = target {
-                if !self.save_text_with_encoding(id, Some(path), encoding, ui) {
+                if !self.save_text_to(id, Some(path), encoding, create_only, ui) {
                     self.cancel_close_save();
                 }
             } else {
@@ -452,10 +547,6 @@ impl Desktop {
         #[cfg(windows)]
         inbox.remember_window();
         let ready = !self.files.busy
-                    } else if std::mem::take(&mut self.startup_showcase)
-                        && self.tabs.is_empty() && self.active.is_none()
-                    {
-                        self.open_showcase(ui);
             && !self.quitting
             && self.pending_close.is_none()
             && self.save_dialog.is_none();
@@ -585,6 +676,7 @@ impl Desktop {
                 path,
                 view: default_view(kind),
                 caret: 0,
+                encoding: None,
                 restored_draft: None,
                 legacy_utf16: None,
             },
@@ -685,12 +777,28 @@ impl Desktop {
     }
 
     pub fn load_tab(&mut self, id: TabId, encoding: Option<Encoding>, ui: &Ui<'_>) {
+        self.load_tab_bounded(id, encoding, None, ui);
+    }
+
+    pub fn approve_large_file(&mut self, id: TabId, ui: &Ui<'_>) {
+        if let Some(TabContent::LargeFile { size, encoding }) = self.tab(id).map(|tab| &tab.content) {
+            self.load_tab_bounded(id, *encoding, Some(*size), ui);
+        }
+    }
+
+    fn load_tab_bounded(&mut self, id: TabId, encoding: Option<Encoding>, approved: Option<u64>, ui: &Ui<'_>) {
         if self.files.busy {
             return;
         }
+        let threshold = self.large_file_threshold();
+        let reopen = self.tab(id).filter(|tab| tab.restored_draft.is_some())
+            .and_then(|_| self.recovery.reopen(id));
         let Some(tab) = self.tab_mut(id) else { return };
         if tab.parked || tab.format.kind == FileKind::Specialty {
             return;
+        }
+        if let (Some(draft), Some(reopen)) = (&mut tab.restored_draft, &reopen) {
+            draft.source = reopen.body.clone();
         }
         let Some(path) = tab.path.clone().or_else(|| {
             tab.restored_draft
@@ -704,8 +812,67 @@ impl Desktop {
         {
             tab.preview = Some(preview);
         } else if tab.format.kind != FileKind::External {
+            let request = ReadRequest {
+                id, path,
+                kind: tab.format.kind,
+                // Managed snapshots use their own UTF-8 reader. A legacy staging
+                // file keeps its own detected encoding and original save preference.
+                encoding: encoding.or(if tab.restored_draft.is_none() { tab.preferred_encoding } else { None }),
+                threshold,
+                maximum: approved.unwrap_or(threshold).max(threshold),
+                inspect_link: tab.restored_draft.is_none(),
+                reopen,
+            };
             tab.content = TabContent::Loading;
-            self.queue(Work::Read(id, path, encoding), ui);
+            self.queue(Work::Read(request), ui);
+        }
+    }
+
+    fn large_file_threshold(&self) -> u64 {
+        let configured = self.preferences.values().file.large_file_confirm_mb;
+        u64::from(if configured == 0 { 50 } else { configured }) * 1024 * 1024
+    }
+
+    fn finish_open_read(
+        &mut self,
+        request: ReadRequest,
+        result: Result<(OpenedTab, io::Result<Option<LinkedUpdate>>), FileReadError>,
+    ) {
+        let id = request.id;
+        if !self.tab(id).is_some_and(|tab| {
+            !tab.parked && tab.format.kind == request.kind
+                && matches!(tab.content, TabContent::Loading)
+                && tab.path.as_ref().or_else(|| tab.restored_draft.as_ref().map(|draft| &draft.source))
+                    == Some(&request.path)
+        }) {
+            return;
+        }
+        let soft_wrap = self.soft_wrap;
+        self.preferences.forget_autosave(id);
+        self.clear_link_issue(id);
+        self.observed_link_update.remove(&id);
+        let tab = self.tab_mut(id).expect("read request still owns tab");
+        match result {
+            Ok((opened, linked)) => {
+                if tab.restored_draft.is_none() {
+                    tab.preferred_encoding = request.encoding;
+                }
+                tab.install(opened);
+                if let Some(loaded) = tab.ready_mut() {
+                    loaded.source.set_soft_wrap(soft_wrap);
+                    if let Some(ending) = request.reopen.as_ref().and_then(|reopen| reopen.ending) {
+                        loaded.source.convert_line_ending(ending);
+                    }
+                }
+                if self.active == Some(id) {
+                    self.focus_editor = !self.files.focused;
+                }
+                self.finish_linked_open(id, linked);
+            }
+            Err(FileReadError::SizeLimitExceeded { size }) => {
+                tab.content = TabContent::LargeFile { size, encoding: request.encoding };
+            }
+            Err(error) => tab.content = TabContent::Failed(error.to_string()),
         }
     }
 
@@ -792,14 +959,14 @@ impl Desktop {
 
     pub fn toggle_folder(&mut self, path: PathBuf, ui: &Ui<'_>) {
         if self.tree.toggle(&path) {
-            self.queue(Work::Directory(self.tree.generation, vec![path]), ui);
+            self.queue(Work::Directory(self.tree.generation, vec![path], self.tree.show_hidden), ui);
         }
     }
 
     pub fn refresh_tree(&self, ui: &Ui<'_>) {
         let paths = self.tree.paths();
         if !paths.is_empty() {
-            self.queue(Work::Directory(self.tree.generation, paths), ui);
+            self.queue(Work::Directory(self.tree.generation, paths, self.tree.show_hidden), ui);
         }
     }
 
@@ -856,7 +1023,18 @@ impl Desktop {
         &mut self,
         id: TabId,
         target: Option<PathBuf>,
+        encoding: Option<Encoding>,
+        ui: &mut Ui<'_>,
+    ) -> bool {
+        self.save_text_to(id, target, encoding, false, ui)
+    }
+
+    fn save_text_to(
+        &mut self,
+        id: TabId,
+        target: Option<PathBuf>,
         mut encoding: Option<Encoding>,
+        create_only: bool,
         ui: &mut Ui<'_>,
     ) -> bool {
         if self.files.busy || self.saving.contains(&id) {
@@ -868,6 +1046,9 @@ impl Desktop {
         if tab.parked {
             return false;
         }
+        if tab.restored_draft.is_some() && encoding.is_none() {
+            encoding = tab.preferred_encoding;
+        }
         if tab.format.kind == FileKind::NoteBoard {
             if encoding.is_some_and(|encoding| encoding != Encoding::Utf8) {
                 self.report("NoteBoard 文档以 UTF-8 保存。", true);
@@ -875,7 +1056,9 @@ impl Desktop {
             }
             encoding = Some(Encoding::Utf8);
         }
-        let mut target = target.filter(|target| tab.path.as_deref() != Some(target));
+        let deleted = self.external.is_deleted(id);
+        let protect_original = deleted || create_only;
+        let mut target = target.filter(|target| protect_original || tab.path.as_deref() != Some(target));
         if let Some(path) = &mut target {
             let original_kind = tab.format.kind;
             if path.extension().is_none() && original_kind != FileKind::Source {
@@ -888,7 +1071,12 @@ impl Desktop {
                 };
                 path.set_extension(extension);
             }
-            *path = file_key(path).unwrap_or_else(|_| path.clone());
+            *path = match tab.path.as_ref().filter(|origin| {
+                protect_original && external::same_path(path, origin)
+            }) {
+                Some(origin) => origin.clone(),
+                None => file_key(path).unwrap_or_else(|_| path.clone()),
+            };
             if self
                 .tabs
                 .iter()
@@ -920,16 +1108,21 @@ impl Desktop {
                 return false;
             }
         }
-        if target
+        if !protect_original && target
             .as_ref()
             .is_some_and(|path| Some(path) == tab.path.as_ref())
         {
             target = None;
         }
-        if target.is_none() && tab.path.is_none() {
+        if target.is_none() && (tab.path.is_none() || deleted) {
             return self.prompt_save_as_encoded(id, encoding, ui);
         }
+        if target.is_none() && self.external.blocks_save(id) {
+            self.report("请先处理此文档的磁盘变化。", true);
+            return false;
+        }
         let title = tab.title.clone();
+        let recreate = protect_original && target.as_ref() == tab.path.as_ref();
         let owner = tab
             .path
             .clone()
@@ -940,12 +1133,17 @@ impl Desktop {
         let source = match loaded.save_text() {
             Ok(source) => source,
             Err(error) => {
+                loaded.save_error = Some(error.clone());
                 self.report(format!("无法保存 {title}：{error}"), true);
                 return false;
             }
         };
+        let state = loaded.source.link_state().cloned().or_else(|| {
+            self.observed_link_update.get(&id).and_then(LinkState::undone)
+        });
         let associated = match owner
             .as_deref()
+            .filter(|_| state != Some(LinkState::Unlinked))
             .map(|path| linked_save::linked_path(path, &source))
             .transpose()
         {
@@ -961,7 +1159,10 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|path| tab.path.as_ref() == Some(path))
         });
-        if sibling.is_some_and(|tab| tab.dirty() || self.saving.contains(&tab.id)) {
+        if sibling.is_some_and(|tab| {
+            tab.dirty() || self.saving.contains(&tab.id)
+                || tab.ready().is_some_and(|loaded| loaded.source.is_composing())
+        }) {
             self.report(
                 "关联 Markdown 有未保存的修改或正在保存，请先处理该标签。",
                 true,
@@ -970,18 +1171,22 @@ impl Desktop {
         }
         let sibling = sibling.map(|tab| tab.id);
         let work = if let Some(path) = target {
-            let overwrite = path.is_file();
+            let overwrite = !recreate && path.is_file();
             self.save_targets.insert(id, path.clone());
-            Work::SaveAs(id, path, overwrite, source, encoding, owner)
+            Work::SaveAs(id, path, overwrite, source, encoding, owner, state)
         } else if let Some(file) = self
             .tab_mut(id)
             .and_then(Tab::ready_mut)
             .and_then(|loaded| loaded.file.take())
         {
-            Work::Save(id, file, source, encoding)
+            let approved = self.external.overwrite(id);
+            Work::Save(id, file, source, encoding, state, approved)
         } else {
             return false;
         };
+        if let Some(revision) = self.tab(id).and_then(RecoveryRevision::of) {
+            self.save_revisions.insert(id, revision);
+        }
         self.saving.insert(id);
         if let Some(sibling) = sibling {
             self.saving.insert(sibling);
@@ -1031,6 +1236,7 @@ impl Desktop {
         }
         self.save_dialog = Some(id);
         self.save_dialog_encoding = encoding;
+        self.save_dialog_create_only = self.external.is_deleted(id);
         ui.show_file_dialog(SAVE_FILE, dialog);
         true
     }
@@ -1038,24 +1244,52 @@ impl Desktop {
     fn finish_save(&mut self, id: TabId, result: io::Result<Option<LinkedSaved>>, ui: &mut Ui<'_>) {
         self.saving.remove(&id);
         self.save_targets.remove(&id);
+        if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+            loaded.save_error = result.as_ref().err().map(ToString::to_string);
+        }
+        let saved = self.save_revisions.remove(&id);
+        let unchanged = saved.is_none_or(|revision| {
+            self.tab(id).and_then(RecoveryRevision::of) == Some(revision)
+        });
         if let Some(sibling) = self.linked_saves.remove(&id) {
             self.saving.remove(&sibling);
         }
         match result {
-            Ok(linked) => {
-                if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+            Ok(mut linked) => {
+                self.external.saved(id);
+                self.clear_link_issue(id);
+                self.observed_link_update.remove(&id);
+                let mut merged_blocks = 0;
+                if unchanged && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                    if let Some(update) = linked.as_mut().and_then(|saved| saved.update.take()) {
+                        merged_blocks = update.changed_blocks;
+                        loaded.source.apply_linked_update(update);
+                    }
+                    if let Some(rebase) = linked.as_mut().and_then(|saved| saved.rebase.take()) {
+                        loaded.source.adopt_rebased_source(rebase);
+                    }
                     if let (Some(linked), Some(note)) = (&linked, &mut loaded.note) {
                         note.document.adopt_saved_disk(&linked.native_disk);
                     }
                     loaded.mark_saved();
                 }
-                if let Some(linked) = linked
+                if !unchanged && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                    // The disk now holds the earlier save. Even an undo to the
+                    // former baseline must remain dirty against that write.
+                    loaded.source.invalidate_saved_snapshot();
+                }
+                let cleanup_error = if unchanged {
+                    self.recovery.close(id, false).err()
+                } else {
+                    None
+                };
+                if let Some(path) = linked.and_then(|saved| saved.markdown_path)
                     && let Some(sibling) = self
                         .tabs
                         .iter()
                         .find(|tab| {
                             tab.id != id
-                                && tab.path.as_ref() == Some(&linked.markdown_path)
+                                && tab.path.as_ref() == Some(&path)
                                 && tab.ready().is_some()
                                 && !tab.dirty()
                                 && !self.saving.contains(&tab.id)
@@ -1064,14 +1298,24 @@ impl Desktop {
                 {
                     self.load_tab(sibling, None, ui);
                 }
-                self.report("已保存", false);
+                if let Some(error) = cleanup_error {
+                    self.report(format!("已保存，无法清理恢复副本：{error}"), true);
+                } else if !unchanged {
+                    self.report("已保存先前版本，当前修改仍待保存。", false);
+                } else if merged_blocks > 0 {
+                    self.report(format!("已合并并保存关联 Markdown 的 {merged_blocks} 处修改。"), false);
+                } else {
+                    self.report("已保存", false);
+                }
                 if !self.resume_close_save(id, ui) && self.active == Some(id) {
                     self.focus_editor = true;
                 }
             }
             Err(error) => {
+                self.external.save_failed(id, &error);
                 let name = self.tab(id).map_or("", |tab| tab.title.as_str());
                 self.report(format!("无法保存 {name}：{error}"), true);
+                self.report_link_error(id, &error);
                 self.cancel_close_save();
             }
         }
@@ -1093,7 +1337,14 @@ impl Desktop {
                     Ok(false) => self.specialties.forget(id),
                 }
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-                    self.tabs.remove(index);
+                    let tab = self.tabs.remove(index);
+                    self.external.forget(id);
+                    let unread = tab.restored_draft.is_some() && tab.ready().is_none();
+                    if let Err(error) = self.recovery.close(id, unread) {
+                        self.report(format!("无法清理恢复副本：{error}"), true);
+                    }
+                    self.clear_link_issue(id);
+                    self.observed_link_update.remove(&id);
                     self.reference.forget(id);
                     self.preferences.forget_autosave(id);
                     if self.active == Some(id) {
@@ -1117,6 +1368,12 @@ impl Desktop {
     }
 
     pub fn write_session(&mut self) {
+        for tab in &self.tabs {
+            let unread = tab.restored_draft.is_some() && tab.ready().is_none();
+            if let Err(error) = self.recovery.close(tab.id, unread) {
+                eprintln!("无法清理恢复副本：{error}");
+            }
+        }
         if !self.persist_session || !self.preferences.values().file.restore_session {
             return;
         }

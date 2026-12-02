@@ -453,6 +453,184 @@ fn desktop_save_updates_and_reloads_the_linked_markdown_tab() {
 }
 
 #[test]
+fn merges_external_sidecar_on_open_and_resolves_a_later_conflict_by_explicit_choice() {
+    use noteboard_document::{Document, Format};
+    use noteboard_workspace::native_bundle::hash_text;
+
+    let temp = tempfile::tempdir().unwrap();
+    let native = temp.path().join("merge.nb");
+    let markdown = temp.path().join("merge.md");
+    let diagram = "@block { \"type\":\"mermaidBlock\", \"attrs\":{\"code\":\"graph TD; A-->B\",\"width\":\"50%\"} }\r\n";
+    let original = format!(
+        "#!noteboard 1\r\n@block {{\"type\":\"paragraph\",\"attrs\":{{\"textAlign\":\"right\"}},\"content\":[{{\"type\":\"text\",\"text\":\"alpha middle omega\"}}]}}\n{diagram}"
+    );
+    let base = Document::open(Format::NoteBoard, &original)
+        .portable_markdown(None)
+        .unwrap()
+        .replace("```", "````");
+    let native_disk = original.replacen("#!noteboard 1\r\n", &format!(
+        "#!noteboard 1\r\n@meta {{\"markdown\":{{\"path\":\"merge.md\",\"baselineHash\":\"{}\",\"projectionVersion\":1}}}}\r\n",
+        hash_text(&base),
+    ), 1);
+    fs::write(&native, &native_disk).unwrap();
+    fs::write(&markdown, base.replace("omega", "OMEGA")).unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(vec![native.clone()], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| {
+        app.active_tab()
+            .and_then(|tab| tab.ready())
+            .is_some_and(|loaded| loaded.source.text().contains("OMEGA"))
+    });
+    assert_eq!(fs::read_to_string(&native).unwrap(), native_disk);
+    assert!(harness.app.active_tab().unwrap().dirty());
+    let id = harness.app.active.unwrap();
+    replace_text(&mut harness, id, "alpha", "ALPHA");
+    fs::write(&markdown, base.replace("omega", "末尾")).unwrap();
+    harness.shortcut('s');
+    harness.wait_until(|app| app.saving.is_empty());
+    let saved = fs::read_to_string(&native).unwrap();
+    assert_eq!(
+        Document::open(Format::NoteBoard, &saved).block_slice()[0].text,
+        "ALPHA middle 末尾",
+        "save status: {:?}",
+        harness.app.status
+    );
+    assert!(saved.contains(diagram));
+    assert!(saved.contains("\"textAlign\":\"right\""));
+    let markdown_saved = fs::read_to_string(&markdown).unwrap();
+    assert!(markdown_saved.contains("ALPHA middle 末尾"));
+
+    replace_text(&mut harness, id, "ALPHA", "本地");
+    let external = markdown_saved.replace("ALPHA", "外部");
+    fs::write(&markdown, &external).unwrap();
+    harness.shortcut('s');
+    harness.wait_until(|app| app.saving.is_empty());
+    assert_eq!(fs::read_to_string(&native).unwrap(), saved);
+    assert_eq!(fs::read_to_string(&markdown).unwrap(), external);
+    let newer = external.replace("middle", "NEWER");
+    fs::write(&markdown, &newer).unwrap();
+    let confirm = |harness: &mut Harness| {
+        let choice = harness.context.accessibility().nodes.iter()
+            .find(|(_, node)| node.label() == Some("保留 NB，更新 Markdown"))
+            .and_then(|(_, node)| node.bounds()).expect("linked conflict action");
+        harness.click(((choice.x0 + choice.x1) * 0.5) as f32, ((choice.y0 + choice.y1) * 0.5) as f32);
+        harness.wait_until(|app| app.saving.is_empty());
+    };
+    confirm(&mut harness);
+    assert_eq!(fs::read_to_string(&native).unwrap(), saved);
+    assert_eq!(fs::read_to_string(&markdown).unwrap(), newer);
+    confirm(&mut harness);
+    assert!(
+        fs::read_to_string(&markdown)
+            .unwrap()
+            .contains("本地 middle 末尾")
+    );
+    assert!(fs::read_to_string(&native).unwrap().contains(diagram));
+}
+
+fn replace_text(harness: &mut Harness, id: crate::tab::TabId, old: &str, new: &str) {
+    let loaded = harness.app.tab_mut(id).unwrap().ready_mut().unwrap();
+    let start = loaded.source.text().find(old).unwrap();
+    assert!(loaded.source.replace(start..start + old.len(), new));
+}
+
+#[test]
+fn native_save_as_rebases_assets_in_disk_and_editor_history() {
+    verify_save_as_rebases_assets(false);
+}
+
+#[test]
+fn linked_save_as_rebases_assets_in_both_files_and_editor_history() {
+    verify_save_as_rebases_assets(true);
+}
+
+fn verify_save_as_rebases_assets(linked: bool) {
+    use noteboard_document::{Document, Format};
+    let temp = tempfile::tempdir().unwrap();
+    let origin = temp.path().join("origin");
+    let destination = temp.path().join("destination");
+    fs::create_dir_all(origin.join("assets")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let image = origin.join("assets").join("example.png");
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 40, 30])).save(&image).unwrap();
+    let image_bytes = fs::read(&image).unwrap();
+    let native = origin.join("note.nb");
+    let relocated = destination.join("copy.nb");
+    let original = concat!(
+        "#!noteboard 1\n",
+        "@block {\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"draft text\"}]}\n",
+        "@block {\"type\":\"image\",\"attrs\":{\"src\":\"./assets/example.png\",\"alt\":\"photo\"}}\n",
+    );
+    let markdown = origin.join("note.md");
+    let original = if linked {
+        let rendered = Document::open(Format::NoteBoard, original).portable_markdown(None).unwrap();
+        fs::write(&markdown, &rendered).unwrap();
+        original.replacen("#!noteboard 1\n", &format!(
+            "#!noteboard 1\n@meta {{\"markdown\":{{\"path\":\"note.md\",\"baselineHash\":\"{}\",\"projectionVersion\":1}}}}\n",
+            noteboard_workspace::native_bundle::hash_text(&rendered),
+        ), 1)
+    } else { original.to_owned() };
+    fs::write(&native, &original).unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(vec![native.clone()], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    let id = harness.app.active.unwrap();
+    replace_text(&mut harness, id, "draft", "edited");
+    harness.context.input.shortcuts.push(Shortcut::command('s').shift());
+    let save = harness.frame().file_dialog.expect("save as picker").0;
+    harness.context.input.file_dialog = Some((save, vec![relocated.clone()]));
+    harness.frame();
+    harness.wait_until(|app| app.saving.is_empty());
+    let exact_image = noteboard_workspace::file_key(&image).unwrap();
+    let verify = |text: &str, format| {
+        let document = Document::open(format, text);
+        let image = document.block_slice().iter().find(|block| block.kind == noteboard_document::BlockKind::Image)
+            .and_then(|block| block.node.as_ref()).unwrap();
+        let resolved = reqwest::Url::parse(image["attrs"]["src"].as_str().unwrap())
+            .unwrap().to_file_path().unwrap();
+        assert_eq!(noteboard_workspace::file_key(&resolved).unwrap(), exact_image);
+        assert_eq!(fs::read(&resolved).unwrap(), image_bytes);
+    };
+    assert_eq!(harness.app.active_tab().unwrap().path.as_ref(), Some(&relocated));
+    let current = |harness: &Harness| harness.app.active_tab().unwrap().ready().unwrap().source.text();
+    verify(&current(&harness), Format::Markdown);
+    verify(&fs::read_to_string(&relocated).unwrap(), Format::NoteBoard);
+    if linked {
+        verify(&fs::read_to_string(&markdown).unwrap(), Format::Markdown);
+    }
+    harness.shortcut('z');
+    assert!(current(&harness).contains("draft text"));
+    verify(&current(&harness), Format::Markdown);
+    harness.shortcut('y');
+    assert!(current(&harness).contains("edited text"));
+    verify(&current(&harness), Format::Markdown);
+    replace_text(&mut harness, id, "edited", "saved again");
+    harness.shortcut('s');
+    harness.wait_until(|app| app.saving.is_empty());
+    verify(&fs::read_to_string(&relocated).unwrap(), Format::NoteBoard);
+    harness.shortcut('z');
+    verify(&current(&harness), Format::Markdown);
+    assert!(current(&harness).contains("edited text"));
+    harness.shortcut('y');
+    verify(&current(&harness), Format::Markdown);
+    assert!(current(&harness).contains("saved again text"));
+    if linked {
+        verify(&fs::read_to_string(&markdown).unwrap(), Format::Markdown);
+        let disk = fs::read_to_string(&relocated).unwrap();
+        let link = noteboard_workspace::native_bundle::resolve_markdown_link(&relocated, &disk).unwrap().unwrap();
+        assert_eq!(noteboard_workspace::file_key(&link.path).unwrap(), noteboard_workspace::file_key(&markdown).unwrap());
+    }
+    assert_eq!(fs::read_to_string(native).unwrap(), original);
+    assert_eq!(fs::read(image).unwrap(), image_bytes);
+}
+
+#[test]
 fn tree_rename_preserves_open_editor_and_interleaves_file_and_text_history() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("原稿.txt");
@@ -685,4 +863,115 @@ fn desktop_saves_a_source_edit_and_refuses_to_overwrite_an_external_change() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "磁盘上的另一份修改\r\n");
     assert!(harness.app.active_tab().unwrap().dirty());
     assert!(harness.app.status.as_ref().is_some_and(|(_, error)| *error));
+}
+
+fn open_external_fixture(path: &std::path::Path) -> Harness {
+    let mut harness = Harness {
+        app: Desktop::new(vec![path.into()], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    harness
+}
+
+fn external_source(app: &Desktop) -> String {
+    app.active_tab().unwrap().ready().unwrap().source.text()
+}
+
+fn wait_for_external_choice(harness: &mut Harness, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !harness.context.accessibility().nodes.iter().any(|(_, node)| node.label() == Some(label)) {
+        assert!(Instant::now() < deadline, "missing external change action {label}");
+        harness.frame();
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[test]
+fn watches_source_file_and_requires_an_explicit_resolution_for_dirty_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("外部更新.rs");
+    fs::write(&path, "const N: u8 = 1;\n").unwrap();
+    let mut harness = open_external_fixture(&path);
+    let id = harness.app.active.unwrap();
+
+    fs::write(&path, "const N: u8 = 2;\n").unwrap();
+    harness.wait_until(|app| external_source(app).contains("2;"));
+    assert!(!harness.app.active_tab().unwrap().dirty());
+
+    replace_text(&mut harness, id, "2;", "3;");
+    fs::write(&path, "const N: u8 = 4;\n").unwrap();
+    wait_for_external_choice(&mut harness, "覆盖磁盘文件");
+    assert!(external_source(&harness.app).contains("3;"));
+    harness.shortcut('s');
+    assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 4;\n");
+    harness.click_label("覆盖磁盘文件");
+    harness.wait_until(|app| !app.active_tab().unwrap().dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 3;\n");
+
+    replace_text(&mut harness, id, "3;", "5;");
+    fs::write(&path, "const N: u8 = 6;\n").unwrap();
+    wait_for_external_choice(&mut harness, "重新加载");
+    assert!(external_source(&harness.app).contains("5;"));
+    harness.click_label("重新加载");
+    harness.wait_until(|app| external_source(app).contains("6;"));
+    assert!(!harness.app.active_tab().unwrap().dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 6;\n");
+}
+
+#[test]
+fn a_deleted_markdown_can_be_saved_as_without_replacing_a_recreated_original() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("原文件.md");
+    let copy = temp.path().join("另存.md");
+    fs::write(&path, "# 保留这些内容\n").unwrap();
+    let mut harness = open_external_fixture(&path);
+    fs::remove_file(&path).unwrap();
+    wait_for_external_choice(&mut harness, "另存为");
+    assert!(harness.app.active_tab().unwrap().dirty());
+
+    let dialog = harness.save_dialog();
+    fs::write(&path, "# 另一个程序重新创建的文件\n").unwrap();
+    harness.context.input.file_dialog = Some((dialog, vec![path.clone()]));
+    harness.frame();
+    harness.wait_until(|app| app.saving.is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# 另一个程序重新创建的文件\n");
+    assert_eq!(external_source(&harness.app), "# 保留这些内容\n");
+
+    harness.context.input.shortcuts.push(Shortcut::command('s').shift());
+    let dialog = harness.frame().file_dialog.expect("save as picker").0;
+    harness.context.input.file_dialog = Some((dialog, vec![copy.clone()]));
+    harness.frame();
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| !tab.dirty()));
+    assert_eq!(fs::read_to_string(copy).unwrap(), "# 保留这些内容\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), "# 另一个程序重新创建的文件\n");
+}
+
+#[test]
+fn primary_linked_nb_external_overwrite_keeps_the_pair_in_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let native = temp.path().join("linked.nb");
+    let markdown = temp.path().join("linked.md");
+    let original = "#!noteboard 1\n@block {\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"opened text\"}]}\n";
+    let projected = noteboard_document::Document::open(noteboard_document::Format::NoteBoard, original)
+        .portable_markdown(None).unwrap();
+    let original = original.replacen("#!noteboard 1\n", &format!(
+        "#!noteboard 1\n@meta {{\"markdown\":{{\"path\":\"linked.md\",\"baselineHash\":\"{}\",\"projectionVersion\":1}}}}\n",
+        noteboard_workspace::native_bundle::hash_text(&projected),
+    ), 1);
+    fs::write(&native, &original).unwrap();
+    fs::write(&markdown, &projected).unwrap();
+    let mut harness = open_external_fixture(&native);
+    let id = harness.app.active.unwrap();
+    replace_text(&mut harness, id, "opened", "local");
+
+    fs::write(&native, original.replace("opened", "external")).unwrap();
+    wait_for_external_choice(&mut harness, "重新加载");
+    assert!(external_source(&harness.app).contains("local text"));
+    assert_eq!(fs::read_to_string(&markdown).unwrap(), projected);
+    harness.click_label("覆盖磁盘文件");
+    harness.wait_until(|app| !app.active_tab().unwrap().dirty());
+    assert!(fs::read_to_string(&native).unwrap().contains("local text"));
+    assert!(fs::read_to_string(&markdown).unwrap().contains("local text"));
 }

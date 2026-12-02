@@ -9,14 +9,14 @@ mod rope;
 pub use rope::open_text_rope;
 
 /// Holds the version actually opened. Text and undo history belong to the editor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TextFile {
     pub path: PathBuf,
     encoding: Encoding,
     expected: DiskVersion,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DiskVersion {
     size: u64,
     sha256: [u8; 32],
@@ -113,6 +113,11 @@ impl TextFile {
 
     pub fn encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    /// Test file identity and the raw bytes captured at open or at a successful save.
+    pub fn same_saved_version(&self, current: &Self) -> bool {
+        self.path == current.path && self.expected == current.expected
     }
 
     /// Read the exact version captured at open or by a successful write.

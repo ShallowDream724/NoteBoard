@@ -6,9 +6,15 @@ use crate::{
     session::{SavedTab, View},
     source::{LineEnding, SourceEditor},
 };
-use noteboard_document::Document;
-use noteboard_workspace::TextFile;
-use std::{ops::Range, path::PathBuf};
+use noteboard_document::{Document, Format};
+use noteboard_workspace::{
+    Encoding, TextFile, open_text_bounded, open_text_rope, read::FileReadError,
+};
+use ropey::Rope;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 pub(crate) type TabId = u64;
 
@@ -20,6 +26,7 @@ pub(crate) struct Tab {
     pub format: FileFormat,
     pub view: View,
     pub caret: usize,
+    pub preferred_encoding: Option<Encoding>,
     legacy_utf16: Option<usize>,
     pub content: TabContent,
     pub preview: Option<FilePreview>,
@@ -30,11 +37,16 @@ pub(crate) struct Tab {
 pub(crate) struct RestoredDraft {
     pub identity: PathBuf,
     pub source: PathBuf,
+    pub original: Option<PathBuf>,
 }
 
 pub(crate) enum TabContent {
     Dormant,
     Loading,
+    LargeFile {
+        size: u64,
+        encoding: Option<Encoding>,
+    },
     Failed(String),
     Ready(Box<LoadedTab>),
 }
@@ -44,6 +56,18 @@ pub(crate) struct LoadedTab {
     pub source: SourceEditor,
     pub note: Option<Note>,
     pub block: Option<BlockDraft>,
+    pub statistics: crate::shell::text_stats::Cache,
+    pub save_error: Option<String>,
+    deferred_markdown: bool,
+    requested_markdown: Option<u64>,
+}
+
+pub(crate) struct OpenedTab {
+    file: TextFile,
+    source: Rope,
+    original_ending: LineEnding,
+    document: Option<Document>,
+    deferred_markdown: bool,
 }
 
 pub(crate) struct Note {
@@ -70,7 +94,7 @@ impl Tab {
     }
 
     #[cfg(windows)]
-    fn specialty_tab(id: TabId, title: String) -> Self {
+    pub(crate) fn specialty_tab(id: TabId, title: String) -> Self {
         Self {
             id,
             path: None,
@@ -79,6 +103,7 @@ impl Tab {
             format: FileFormat::draft(FileKind::Specialty),
             view: View::Source,
             caret: 0,
+            preferred_encoding: None,
             legacy_utf16: None,
             content: TabContent::Dormant,
             preview: None,
@@ -104,6 +129,7 @@ impl Tab {
         let restored_draft = saved.restored_draft.map(|source| RestoredDraft {
             identity: saved.path.clone(),
             source,
+            original: None,
         });
         let delimited = format.delimiter.map(DelimitedPreview::new);
         Self {
@@ -114,6 +140,7 @@ impl Tab {
             format,
             view,
             caret: saved.caret,
+            preferred_encoding: saved.encoding,
             legacy_utf16: saved.legacy_utf16,
             content: TabContent::Dormant,
             preview: None,
@@ -142,12 +169,17 @@ impl Tab {
             format,
             view: default_view(format.kind),
             caret: 0,
+            preferred_encoding: None,
             legacy_utf16: None,
             content: TabContent::Ready(Box::new(LoadedTab {
                 file: None,
                 source,
                 note,
                 block: None,
+                statistics: Default::default(),
+                save_error: None,
+                deferred_markdown: false,
+                requested_markdown: None,
             })),
             preview: None,
             delimited: format.delimiter.map(DelimitedPreview::new),
@@ -156,27 +188,36 @@ impl Tab {
     }
 
     pub fn finish_open(&mut self, file: TextFile, text: String) {
+        let opened = OpenedTab::from_text(file, text, self.format.kind.note(), false);
+        self.install(opened);
+    }
+
+    pub fn install(&mut self, opened: OpenedTab) {
+        let previous = self.ready().map(|loaded| loaded.source.revision());
         self.delimited = self.format.delimiter.map(DelimitedPreview::new);
-        let document = self
-            .format
-            .kind
-            .note()
-            .map(|format| Document::open(format, &text));
-        let mut source =
-            SourceEditor::new(document.as_ref().map_or(text.as_str(), Document::source));
-        source.initial_line_ending(LineEnding::detect(&text));
-        source.set_language(self.format.source_language());
-        let editing_source = document.as_ref().map_or(text.as_str(), Document::source);
-        let mut caret = self
+        let OpenedTab {
+            file,
+            source,
+            original_ending,
+            document,
+            deferred_markdown,
+        } = opened;
+        if deferred_markdown {
+            self.view = View::Source;
+        }
+        let caret = self
             .legacy_utf16
             .take()
             .map_or(self.caret, |offset| {
-                crate::session_legacy::byte_from_utf16(editing_source, offset)
+                source.char_to_byte(source.utf16_cu_to_char(offset.min(source.len_utf16_cu())))
             })
-            .min(editing_source.len());
-        while !editing_source.is_char_boundary(caret) {
-            caret -= 1;
+            .min(source.len_bytes());
+        let caret = source.char_to_byte(source.byte_to_char(caret));
+        let mut source = SourceEditor::from_rope(source, original_ending);
+        if let Some(previous) = previous {
+            source.advance_revision_after(previous);
         }
+        source.set_language(self.format.source_language());
         source.select_range(caret..caret);
         self.caret = caret;
         let note = document.map(|document| Note {
@@ -189,6 +230,10 @@ impl Tab {
             source,
             note,
             block: None,
+            statistics: Default::default(),
+            save_error: None,
+            deferred_markdown,
+            requested_markdown: None,
         }));
     }
 
@@ -211,6 +256,8 @@ impl Tab {
             loaded.file = Some(file);
             loaded.source.set_language(next.source_language());
             if previous != next.kind {
+                loaded.deferred_markdown = false;
+                loaded.requested_markdown = None;
                 loaded.note = next.kind.note().map(|format| Note {
                     document: Document::open(format, &loaded.source.text()),
                     view: RichView::new(),
@@ -278,8 +325,14 @@ impl Tab {
         })
     }
 
+    pub fn resource_path(&self) -> Option<&Path> {
+        self.path.as_deref().or_else(|| self.restored_draft.as_ref()?.original.as_deref())
+    }
+
     pub fn saved_tab(&self) -> Option<SavedTab> {
-        if self.parked {
+        if self.parked || self.restored_draft.as_ref().is_some_and(|draft| {
+            crate::recovery::managed(&draft.identity)
+        }) {
             return None;
         }
         Some(SavedTab {
@@ -288,6 +341,7 @@ impl Tab {
             caret: self
                 .ready()
                 .map_or(self.caret, |loaded| loaded.source.caret()),
+            encoding: self.preferred_encoding,
             restored_draft: self
                 .restored_draft
                 .as_ref()
@@ -297,7 +351,127 @@ impl Tab {
     }
 }
 
+impl OpenedTab {
+    pub fn file_version(&self) -> &TextFile {
+        &self.file
+    }
+
+    pub fn read_recovery(
+        reopen: &crate::recovery::Reopen,
+        kind: FileKind,
+        threshold: u64,
+        maximum: u64,
+    ) -> Result<Self, FileReadError> {
+        let Some(seed) = &reopen.native else {
+            return Self::read(
+                &reopen.body, kind, Some(Encoding::Utf8Bom), threshold, Some(maximum), |_, _| {},
+            );
+        };
+        let (file, text) = open_text_bounded(&reopen.body, Some(Encoding::Utf8Bom), Some(maximum))?;
+        let (_, disk) = open_text_bounded(seed, Some(Encoding::Utf8Bom), Some(maximum))?;
+        let mut document = Document::open(Format::NoteBoard, &disk);
+        document.sync_source(&text).map_err(|error| FileReadError::Io(error.to_string()))?;
+        let original_ending = LineEnding::detect(&text);
+        Ok(Self {
+            file,
+            source: Rope::from_str(&text),
+            original_ending,
+            document: Some(document),
+            deferred_markdown: false,
+        })
+    }
+
+    pub fn read(
+        path: &Path,
+        kind: FileKind,
+        encoding: Option<Encoding>,
+        threshold: u64,
+        limit: Option<u64>,
+        inspect_native: impl FnOnce(&TextFile, &str),
+    ) -> Result<Self, FileReadError> {
+        let large_markdown = kind == FileKind::Markdown
+            && limit.is_none_or(|limit| limit > threshold)
+            && path.metadata().is_ok_and(|meta| meta.len() > threshold);
+        if let Some(format) = kind.note()
+            && !large_markdown
+        {
+            let (file, text) = open_text_bounded(path, encoding, limit)?;
+            if format == Format::NoteBoard {
+                inspect_native(&file, &text);
+            }
+            let deferred = format == Format::Markdown && file.raw_len() > threshold;
+            return Ok(Self::from_text(
+                file,
+                text,
+                (!deferred).then_some(format),
+                deferred,
+            ));
+        }
+        let (file, text) = open_text_rope(path, encoding, limit)?;
+        let deferred = kind == FileKind::Markdown && file.raw_len() > threshold;
+        if kind == FileKind::Markdown && !deferred {
+            return Ok(Self::from_text(
+                file,
+                text.to_string(),
+                Some(Format::Markdown),
+                false,
+            ));
+        }
+        let original_ending = LineEnding::detect_rope(&text);
+        Ok(Self {
+            file,
+            source: text,
+            original_ending,
+            document: None,
+            deferred_markdown: deferred,
+        })
+    }
+
+    fn from_text(
+        file: TextFile,
+        text: String,
+        format: Option<Format>,
+        deferred_markdown: bool,
+    ) -> Self {
+        let original_ending = LineEnding::detect(&text);
+        let document = format.map(|format| Document::open(format, &text));
+        let source = Rope::from_str(document.as_ref().map_or(text.as_str(), Document::source));
+        Self {
+            file,
+            source,
+            original_ending,
+            document,
+            deferred_markdown,
+        }
+    }
+}
+
 impl LoadedTab {
+    pub fn awaiting_markdown(&self) -> bool {
+        self.deferred_markdown && self.note.is_none()
+    }
+
+    pub fn request_markdown_layout(&mut self) -> Option<(u64, Rope)> {
+        let revision = self.source.revision();
+        if self.awaiting_markdown() && self.requested_markdown != Some(revision) {
+            self.requested_markdown = Some(revision);
+            return Some((revision, self.source.text_rope().clone()));
+        }
+        None
+    }
+
+    pub fn finish_markdown_layout(&mut self, revision: u64, document: Document) {
+        if self.requested_markdown == Some(revision) {
+            self.requested_markdown = None;
+            if self.awaiting_markdown() && self.source.revision() == revision {
+                self.note = Some(Note {
+                    document,
+                    view: RichView::new(),
+                    revision,
+                });
+            }
+        }
+    }
     pub fn sync_note(&mut self) -> Result<(), String> {
         if let Some(note) = &mut self.note {
             let revision = self.source.revision();

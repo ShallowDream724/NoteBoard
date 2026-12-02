@@ -22,6 +22,7 @@ noteboard-render = { path = "../render" }
 noteboard-settings = { path = "../settings" }
 noteboard-update = { path = "../update" }
 noteboard-workspace = { path = "../workspace" }
+notify = "8.2"
 percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
@@ -31,6 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+tempfile = "3"
 tokio = { version = "1", features = ["rt"] }
 unicode-segmentation = "1"
 
@@ -39,9 +41,6 @@ noteboard-web-surface = { path = "../web-surface" }
 sha2 = "0.10"
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"

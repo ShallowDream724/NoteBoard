@@ -145,6 +145,7 @@ pub(crate) fn save(
     source: &str,
     unavailable: &[PathBuf],
     state: Option<&LinkState>,
+    allow_merge: bool,
 ) -> io::Result<Option<LinkedSaved>> {
     if state == Some(&LinkState::Unlinked) {
         let disk = unlink_markdown(source).map_err(io::Error::other)?;
@@ -164,6 +165,7 @@ pub(crate) fn save(
         source,
         unavailable,
         state,
+        allow_merge,
     )?
     else {
         return Ok(None);
@@ -243,6 +245,7 @@ pub(crate) fn save_as(
         source,
         unavailable,
         state,
+        false,
     )?;
     if let Some((_, saved)) = &mut result {
         saved.rebase = rebase;
@@ -258,6 +261,7 @@ fn save_bundle(
     source: &str,
     unavailable: &[PathBuf],
     state: Option<&LinkState>,
+    allow_merge: bool,
 ) -> io::Result<Option<(TextFile, LinkedSaved)>> {
     let Some(link) = resolve_markdown_link(owner, source).map_err(io::Error::other)? else {
         return Ok(None);
@@ -282,12 +286,12 @@ fn save_bundle(
         if receipt.is_some_and(|receipt| receipt.baseline.is_none()) {
             return Err(sidecar.issue("确认之后，关联 Markdown 又发生了变化。"));
         }
-        let base = if owner == target {
+        let base = if owner == target && allow_merge {
             target_snapshot
                 .ok_or_else(|| sidecar.issue("缺少已打开的原生文档版本。"))?
                 .read_saved_text()?
         } else {
-            return Err(sidecar.issue("请先处理关联 Markdown 的外部修改，再另存为。"));
+            return Err(sidecar.issue("请先处理关联 Markdown 的外部修改，再保存。"));
         };
         update = Some(merge(
             owner,
@@ -355,6 +359,7 @@ fn save_bundle(
                 message: error.message,
             })
         }
+        Some(error) if error.code == "conflict" => io::Error::new(io::ErrorKind::AlreadyExists, error.message),
         Some(error) => io::Error::other(error.message),
         None => io::Error::other("保存配对文档失败。"),
     })?;
@@ -490,6 +495,7 @@ mod tests {
                 &source,
                 &[canonical.clone()],
                 None,
+                true,
             )
             .is_err()
         );
@@ -502,6 +508,7 @@ mod tests {
             &source,
             &[],
             None,
+            true,
         )
         .unwrap()
         .unwrap();
@@ -528,6 +535,7 @@ mod tests {
             &source,
             &[],
             None,
+            true,
         )
         .unwrap()
         .unwrap();
@@ -541,7 +549,8 @@ mod tests {
                 Some(&file),
                 &source,
                 &[],
-                None
+                None,
+                true,
             )
             .is_err()
         );
