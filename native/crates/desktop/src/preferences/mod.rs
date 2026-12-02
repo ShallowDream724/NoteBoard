@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 mod autosave;
 mod font_pack;
+mod fonts;
 mod guide;
 mod pages;
 mod shortcuts;
@@ -30,6 +31,7 @@ pub(crate) struct Preferences {
     pandoc: pages::Pandoc,
     staging: staging::Editor,
     font_pack: font_pack::Editor,
+    typefaces: fonts::Picker,
 }
 
 struct Draft {
@@ -83,6 +85,7 @@ impl Preferences {
             pandoc: pages::Pandoc::default(),
             staging: staging::Editor::default(),
             font_pack: font_pack::Editor::default(),
+            typefaces: fonts::Picker::default(),
         }
     }
 
@@ -273,7 +276,9 @@ impl Preferences {
                     ui.scroll().w_fill().h(body_height).children(|ui| {
                         ui.column().w_fill().gap(8.).children(|ui| match self.page {
                             Page::Appearance => appearance_ui(ui, &mut draft.values),
-                            Page::Typography => pages::typography(ui, &mut draft.values.typography),
+                            Page::Typography => {
+                                pages::typography(ui, &mut draft.values.typography, &mut self.typefaces)
+                            }
                             Page::Editor => pages::editor(ui, &mut draft.values.editor),
                             Page::Files => {
                                 pages::files(ui, &mut draft.values.file);

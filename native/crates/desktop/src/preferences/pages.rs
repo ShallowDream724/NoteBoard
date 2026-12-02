@@ -14,7 +14,7 @@ const WIDTHS: &[(&str, &str)] = &[
     ("full", "全宽"),
 ];
 
-pub(super) fn typography(ui: &mut Ui<'_>, t: &mut TypographySettings) {
+pub(super) fn typography(ui: &mut Ui<'_>, t: &mut TypographySettings, fonts: &mut super::fonts::Picker) {
     for (label, value, min, max) in [
         ("界面字号", &mut t.ui_font_size, 12, 18),
         ("正文字号", &mut t.content_font_size, 12, 26),
@@ -39,19 +39,7 @@ pub(super) fn typography(ui: &mut Ui<'_>, t: &mut TypographySettings) {
     }
     choice(ui, "正文宽度", &mut t.content_width, WIDTHS);
     choice(ui, "源码宽度", &mut t.mono_content_width, WIDTHS);
-    for (label, value) in [
-        ("正文字体", &mut t.content_font_family),
-        ("正文中文字体", &mut t.content_font_family_zh),
-        ("源码字体", &mut t.mono_font_family),
-        ("源码中文字体", &mut t.mono_font_family_zh),
-        ("文件树字体", &mut t.explorer_font_family),
-        ("文件树中文字体", &mut t.explorer_font_family_zh),
-        ("界面字体", &mut t.ui_font_family),
-        ("界面中文字体", &mut t.ui_font_family_zh),
-    ] {
-        field(ui, label, value, "系统默认");
-    }
-    ui.text("字体在下次启动时生效。").muted();
+    fonts.ui(ui, t);
 }
 
 fn number(ui: &mut Ui<'_>, label: &str, value: &mut u32, min: u32, max: u32) {

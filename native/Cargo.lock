@@ -2378,6 +2378,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "cpui",
+ "cpui-render",
  "flate2",
  "image",
  "noteboard-clipboard",
