@@ -14,6 +14,17 @@ impl LineEnding {
         }
     }
 
+    pub fn detect_rope(text: &ropey::Rope) -> Self {
+        let mut bytes = text.bytes();
+        match bytes.find(|byte| matches!(byte, b'' | b'
+')) {
+            Some(b'') if bytes.next() == Some(b'
+') => Self::Crlf,
+            Some(b'') => Self::Cr,
+            _ => Self::Lf,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Lf => "LF",

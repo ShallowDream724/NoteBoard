@@ -73,12 +73,16 @@ pub(super) struct Buffer {
 
 impl Buffer {
     pub fn new(text: &str) -> Self {
+        Self::from_rope(Rope::from_str(text), LineEnding::detect(text))
+    }
+
+    pub fn from_rope(text: Rope, eol: LineEnding) -> Self {
         Self {
             current: Snapshot {
-                text: Rope::from_str(text),
+                text,
                 selection: Selection::default(),
                 id: 0,
-                eol: LineEnding::detect(text),
+                eol,
                 output_eol: None,
             },
             undo: Default::default(),
@@ -132,10 +136,6 @@ impl Buffer {
 
     pub fn output_line_ending(&self) -> Option<LineEnding> {
         self.current.output_eol
-    }
-
-    pub fn initial_line_ending(&mut self, ending: LineEnding) {
-        self.current.eol = ending;
     }
 
     pub fn convert_line_ending(&mut self, ending: LineEnding) -> bool {

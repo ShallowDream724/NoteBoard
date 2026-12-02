@@ -106,7 +106,14 @@ pub(crate) struct SourceEditor {
 
 impl SourceEditor {
     pub(crate) fn new(source: &str) -> Self {
-        let buffer = Buffer::new(source);
+        Self::with_buffer(Buffer::new(source))
+    }
+
+    pub(crate) fn from_rope(source: ropey::Rope, ending: LineEnding) -> Self {
+        Self::with_buffer(Buffer::from_rope(source, ending))
+    }
+
+    fn with_buffer(buffer: Buffer) -> Self {
         Self {
             display: Display::new(buffer.line_count()),
             buffer,
@@ -125,6 +132,10 @@ impl SourceEditor {
 
     pub(crate) fn text(&self) -> String {
         self.buffer.rope().to_string()
+    }
+
+    pub(crate) fn text_rope(&self) -> &ropey::Rope {
+        self.buffer.rope()
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -167,10 +178,6 @@ impl SourceEditor {
 
     pub(crate) fn line_ending(&self) -> LineEnding {
         self.buffer.line_ending()
-    }
-
-    pub(crate) fn initial_line_ending(&mut self, ending: LineEnding) {
-        self.buffer.initial_line_ending(ending);
     }
 
     pub(crate) fn output_line_ending(&self) -> Option<LineEnding> {
