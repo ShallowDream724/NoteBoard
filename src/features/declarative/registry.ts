@@ -1,29 +1,9 @@
 import { isCalloutIcon, isCalloutTitle } from '../editor-md/calloutPresentation';
+import commands from './commands.json';
 /** The language catalog is shared by parsing, authoring assistance and AI instructions. */
 export interface CommandSpec { name: string; aliases?: readonly string[]; fields: readonly string[]; groups?: number; description: string; example: string; internal?: boolean }
-export const inlineCommands: readonly CommandSpec[] = [
-  { name: 'b', aliases: ['bold'], fields: [], groups: 1, description: '加粗', example: '\\b{内容}' },
-  { name: 'i', aliases: ['italic'], fields: [], groups: 1, description: '斜体', example: '\\i{内容}' },
-  { name: 's', aliases: ['strike'], fields: [], groups: 1, description: '删除线', example: '\\s{内容}' },
-  { name: 'u', aliases: ['underline'], fields: [], groups: 1, description: '下划线', example: '\\u{内容}' },
-  { name: 'blur', fields: [], groups: 1, description: '模糊隐藏', example: '\\blur{答案}' },
-  { name: 'color', fields: ['color'], groups: 1, description: '文字颜色', example: '\\color[#2563eb]{内容}' },
-  { name: 'bg', fields: ['bg'], groups: 1, description: '文字底色', example: '\\bg[#fef08a]{内容}' },
-  { name: 'note', fields: ['ref'], groups: 2, description: '文字说明', example: '\\note{锚点}{说明}' },
-  { name: 'native', fields: ['version'], groups: 1, description: '原生行内内容保留', example: '\\native[version=1]{编码内容}', internal: true },
-];
-export const blockCommands: readonly CommandSpec[] = [
-  { name: 'pic', fields: ['grid', 'align', 'width'], description: '图片或宫格', example: '::: pic 2*3 center\n- ![图](image.png)\n:::' },
-  { name: 'slide', fields: ['align', 'width', 'print-cols'], description: '图片轮播', example: '::: slide print-cols=2\n- ![图](image.png)\n:::' },
-  { name: 'table', fields: ['size', 'align', 'widths'], description: '表格', example: '::: table 2*3\n:::' },
-  { name: 'fold', fields: ['title', 'open'], description: '折叠内容', example: '::: fold "详情"\n内容\n:::' },
-  ...['note', 'tip', 'important', 'warning', 'caution'].map(name => ({ name, fields: ['title', 'icon', 'bg', 'border'], description: '醒目块', example: `::: ${name}\n内容\n:::` })),
-  ...['left', 'center', 'right'].map(name => ({ name, fields: [], description: '内容对齐', example: `::: ${name}\n内容\n:::` })),
-  { name: 'bg', fields: ['bg'], description: '块底色', example: '::: bg #eff6ff\n内容\n:::' },
-  { name: 'annotation', fields: ['id'], description: '共享说明定义', example: '::: annotation scene\n说明\n:::' },
-  { name: 'explain', fields: ['ref'], description: '前一个内容块的说明', example: '::: explain\n说明\n:::' },
-  { name: 'native', fields: ['version'], description: '原生内容保留', example: '::: native version=1\n{"type":"paragraph"}\n:::', internal: true },
-];
+export const inlineCommands: readonly CommandSpec[] = commands.inline;
+export const blockCommands: readonly CommandSpec[] = commands.block;
 export const authoringRegistry = { inline: inlineCommands, block: blockCommands };
 export const definitions = [...inlineCommands.map(spec => ({ ...spec, canonical: spec.name, kind: 'inline' as const, parameters: spec.fields, template: spec.example })), ...blockCommands.map(spec => ({ ...spec, canonical: spec.name, kind: 'block' as const, parameters: spec.fields, template: spec.example }))];
 export function commandSpec(name: string, block = false) { return (block ? blockCommands : inlineCommands).find(item => item.name === name.toLowerCase() || item.aliases?.includes(name.toLowerCase())); }

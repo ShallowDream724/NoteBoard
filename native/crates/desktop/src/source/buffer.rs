@@ -1,0 +1,747 @@
+use std::borrow::Cow;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use regex::{Regex, RegexBuilder};
+use ropey::Rope;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+
+const HISTORY_LIMIT: usize = 500;
+const TYPE_INTERVAL: Duration = Duration::from_millis(650);
+pub(super) const TAB_SIZE: usize = 2;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn range(self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
+struct Snapshot {
+    text: Rope,
+    selection: Selection,
+    id: u64,
+}
+
+struct HistoryEntry {
+    snapshot: Snapshot,
+    first_line: usize,
+    order: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edit {
+    Typing,
+    Backspace,
+    Delete,
+    Separate,
+}
+
+struct Group {
+    kind: Edit,
+    end: usize,
+    at: Instant,
+}
+
+struct AutoPair {
+    open: usize,
+    close: usize,
+    closing: u8,
+}
+
+pub(super) struct Buffer {
+    current: Snapshot,
+    undo: std::collections::VecDeque<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    group: Option<Group>,
+    saved_id: u64,
+    revision: u64,
+    last_edit_order: Option<u64>,
+    dirty_from: Option<usize>,
+    preferred_eol: &'static str,
+    auto_pairs: Vec<AutoPair>,
+}
+
+impl Buffer {
+    pub fn new(text: &str) -> Self {
+        let preferred_eol = match text.find(['\r', '\n']).map(|i| &text[i..]) {
+            Some(rest) if rest.starts_with("\r\n") => "\r\n",
+            Some(rest) if rest.starts_with('\r') => "\r",
+            _ => "\n",
+        };
+        Self {
+            current: Snapshot {
+                text: Rope::from_str(text),
+                selection: Selection::default(),
+                id: 0,
+            },
+            undo: Default::default(),
+            redo: Vec::new(),
+            group: None,
+            saved_id: 0,
+            revision: 0,
+            last_edit_order: None,
+            dirty_from: None,
+            preferred_eol,
+            auto_pairs: Vec::new(),
+        }
+    }
+
+    pub fn rope(&self) -> &Rope {
+        &self.current.text
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.current.selection
+    }
+
+    pub fn caret(&self) -> usize {
+        self.current.selection.head
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn last_edit_order(&self) -> Option<u64> {
+        self.last_edit_order
+    }
+
+    pub fn history_order(&self, redo: bool) -> Option<u64> {
+        if redo {
+            self.redo.last()
+        } else {
+            self.undo.back()
+        }
+        .map(|entry| entry.order)
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.saved_id == self.current.id
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_id = self.current.id;
+        self.group = None;
+    }
+
+    pub fn select(&mut self, anchor: usize, head: usize) {
+        self.current.selection = Selection {
+            anchor: self.clamp_boundary(anchor),
+            head: self.clamp_boundary(head),
+        };
+        let chosen = self.selection().range();
+        self.auto_pairs
+            .retain(|pair| pair.open < chosen.start && pair.close >= chosen.end);
+        self.group = None;
+    }
+
+    pub fn move_to(&mut self, head: usize, extend: bool) {
+        self.select(
+            if extend {
+                self.selection().anchor
+            } else {
+                head
+            },
+            head,
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.rope().len_bytes()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.rope().len_lines()
+    }
+
+    pub fn line(&self, byte: usize) -> usize {
+        self.rope().byte_to_line(byte)
+    }
+
+    pub fn line_start(&self, line: usize) -> usize {
+        self.rope().line_to_byte(line)
+    }
+
+    pub fn line_end(&self, line: usize) -> usize {
+        let slice = self.rope().line(line);
+        let mut tail = slice.chars_at(slice.len_chars());
+        let eol = match tail.prev() {
+            Some('\n') if tail.prev() == Some('\r') => 2,
+            Some('\n' | '\r' | '\u{b}' | '\u{c}') => 1,
+            Some(c @ ('\u{85}' | '\u{2028}' | '\u{2029}')) => c.len_utf8(),
+            _ => 0,
+        };
+        self.line_start(line) + slice.len_bytes() - eol
+    }
+
+    pub fn position(&self) -> (usize, usize) {
+        let line = self.line(self.caret());
+        let start = self.line_start(line);
+        let column = self.rope().byte_to_char(self.caret()) - self.rope().byte_to_char(start);
+        (line + 1, column + 1)
+    }
+
+    pub fn selected_text(&self) -> ropey::RopeSlice<'_> {
+        self.rope().byte_slice(self.selection().range())
+    }
+
+    pub fn take_dirty_line(&mut self) -> Option<usize> {
+        self.dirty_from.take()
+    }
+
+    fn mark_changed(&mut self, line: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(line, |prior| prior.min(line)));
+        self.revision += 1;
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, text: &str, kind: Edit) -> bool {
+        if range.start > range.end
+            || range.end > self.len()
+            || self.clamp_boundary(range.start) != range.start
+            || self.clamp_boundary(range.end) != range.end
+        {
+            return false;
+        }
+        if self.rope().byte_slice(range.clone()) == text {
+            self.move_to(range.end, false);
+            return false;
+        }
+        let now = Instant::now();
+        let adjoining = match kind {
+            Edit::Typing | Edit::Delete => range.start,
+            Edit::Backspace => range.end,
+            Edit::Separate => usize::MAX,
+        };
+        let joining = kind != Edit::Separate
+            && self.group.as_ref().is_some_and(|group| {
+                group.kind == kind
+                    && group.end == adjoining
+                    && now.duration_since(group.at) < TYPE_INTERVAL
+            });
+        // A newline can join the CR on the previous row, changing that row's boundary.
+        let first_line = self.line(range.start).saturating_sub(1);
+        let order = crate::history::next_order();
+        self.last_edit_order = Some(order);
+        if joining {
+            if let Some(entry) = self.undo.back_mut() {
+                entry.first_line = entry.first_line.min(first_line);
+                entry.order = order;
+            }
+        } else {
+            if self.undo.len() == HISTORY_LIMIT {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(HistoryEntry {
+                snapshot: Snapshot {
+                    text: self.rope().clone(),
+                    selection: self.selection(),
+                    id: self.current.id,
+                },
+                first_line,
+                order,
+            });
+        }
+        self.redo.clear();
+        let start = self.rope().byte_to_char(range.start);
+        let end = self.rope().byte_to_char(range.end);
+        self.current.text.remove(start..end);
+        self.current.text.insert(start, text);
+        self.move_auto_pairs(&range, text.len());
+        self.mark_changed(first_line);
+        self.current.id = self.revision;
+        let head = self.clamp_boundary(range.start + text.len());
+        self.current.selection = Selection { anchor: head, head };
+        self.group = (kind != Edit::Separate).then_some(Group {
+            kind,
+            end: head,
+            at: now,
+        });
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(entry) = self.undo.pop_back() else {
+            return false;
+        };
+        self.redo.push(HistoryEntry {
+            snapshot: std::mem::replace(&mut self.current, entry.snapshot),
+            first_line: entry.first_line,
+            order: crate::history::next_order(),
+        });
+        self.auto_pairs.clear();
+        self.group = None;
+        self.mark_changed(entry.first_line);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(entry) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push_back(HistoryEntry {
+            snapshot: std::mem::replace(&mut self.current, entry.snapshot),
+            first_line: entry.first_line,
+            order: crate::history::next_order(),
+        });
+        self.auto_pairs.clear();
+        self.group = None;
+        self.mark_changed(entry.first_line);
+        true
+    }
+
+    pub fn insert(&mut self, text: &str, group: bool) -> bool {
+        let selection = self.selection().range();
+        let normalized = if text.contains(['\r', '\n']) {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            Cow::Owned(text.replace('\n', self.preferred_eol))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let kind = if group && selection.is_empty() && !text.contains(['\r', '\n']) {
+            Edit::Typing
+        } else {
+            Edit::Separate
+        };
+        self.replace(selection, &normalized, kind)
+    }
+
+    fn move_auto_pairs(&mut self, range: &Range<usize>, inserted: usize) {
+        let translate = |at| {
+            if at < range.start {
+                Some(at)
+            } else if at >= range.end {
+                Some(at - (range.end - range.start) + inserted)
+            } else {
+                None
+            }
+        };
+        self.auto_pairs.retain_mut(|pair| {
+            if let (Some(open), Some(close)) = (translate(pair.open), translate(pair.close)) {
+                pair.open = open;
+                pair.close = close;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn insert_pair(&mut self, open: u8, close: u8) -> bool {
+        let selection = self.selection();
+        let range = selection.range();
+        if range.is_empty()
+            && let Some(next) = self.rope().get_char(self.rope().byte_to_char(range.end))
+            && !next.is_whitespace()
+            && !")]}:;>".contains(next)
+        {
+            return false;
+        }
+        let mut text = String::with_capacity(range.len() + 2);
+        text.push(char::from(open));
+        for chunk in self.selected_text().chunks() {
+            text.push_str(chunk);
+        }
+        text.push(char::from(close));
+        if !self.replace(range.clone(), &text, Edit::Separate) {
+            return false;
+        }
+        self.select(selection.anchor + 1, selection.head + 1);
+        self.auto_pairs.push(AutoPair {
+            open: range.start,
+            close: range.end + 1,
+            closing: close,
+        });
+        true
+    }
+
+    pub fn skip_closer(&mut self, closing: u8) -> bool {
+        let at = self.caret();
+        if self.selection().range().is_empty()
+            && self
+                .auto_pairs
+                .iter()
+                .any(|pair| pair.close == at && pair.closing == closing)
+        {
+            self.move_to(at + 1, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_pair(&mut self) -> bool {
+        let at = self.caret();
+        if self.selection().range().is_empty()
+            && self
+                .auto_pairs
+                .iter()
+                .any(|pair| pair.open + 1 == at && pair.close == at)
+        {
+            self.replace(at - 1..at + 1, "", Edit::Separate)
+        } else {
+            false
+        }
+    }
+
+    pub fn enter(&mut self) -> bool {
+        let start = self.selection().range().start;
+        let line = self.line(start);
+        let indent: String = self
+            .rope()
+            .byte_slice(self.line_start(line)..start)
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect();
+        let text = format!("{}{indent}", self.preferred_eol);
+        self.replace(self.selection().range(), &text, Edit::Separate)
+    }
+
+    pub fn insert_template(
+        &mut self,
+        range: Range<usize>,
+        template: &str,
+        selection: Range<usize>,
+    ) -> bool {
+        let line_break_width = self.preferred_eol.len() - 1;
+        let map = |offset| {
+            range.start
+                + offset
+                + template.as_bytes()[..offset]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    * line_break_width
+        };
+        let anchor = map(selection.start);
+        let head = map(selection.end);
+        let text = template.replace('\n', self.preferred_eol);
+        if self.replace(range, &text, Edit::Separate) {
+            self.select(anchor, head);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn indent(&mut self, reverse: bool) -> bool {
+        let selection = self.selection();
+        let range = selection.range();
+        if range.is_empty() && !reverse {
+            let column = self.position().1 - 1;
+            return self.insert(&" ".repeat(TAB_SIZE - column % TAB_SIZE), false);
+        }
+        let first = self.line(range.start);
+        let last = self.line(if range.is_empty() {
+            range.end
+        } else {
+            range.end - 1
+        });
+        let start = self.line_start(first);
+        let end = self.line_start(last + 1);
+        let mut text = String::with_capacity(end - start);
+        let mut anchor = selection.anchor;
+        let mut head = selection.head;
+        for line in first..=last {
+            let from = self.line_start(line);
+            let to = self.line_start(line + 1);
+            let source = self.rope().byte_slice(from..to);
+            let (removed, inserted) = if reverse {
+                let mut chars = source.chars();
+                let remove = match chars.next() {
+                    Some('\t') => 1,
+                    Some(' ') => 1 + chars.take(TAB_SIZE - 1).take_while(|&c| c == ' ').count(),
+                    _ => 0,
+                };
+                (remove, 0)
+            } else {
+                text.extend(std::iter::repeat_n(' ', TAB_SIZE));
+                (0, TAB_SIZE)
+            };
+            for (byte, shifted) in [(selection.anchor, &mut anchor), (selection.head, &mut head)] {
+                if byte >= from {
+                    *shifted += inserted;
+                    *shifted -= removed.min(byte - from);
+                }
+            }
+            for chunk in source.byte_slice(removed..).chunks() {
+                text.push_str(chunk);
+            }
+        }
+        if self.replace(start..end, &text, Edit::Separate) {
+            self.select(anchor, head);
+            true
+        } else {
+            // An outdent on an unindented line keeps its caret or selection.
+            self.select(selection.anchor, selection.head);
+            false
+        }
+    }
+
+    pub fn offset_char(&self, byte: usize, forward: bool) -> usize {
+        let mut cursor = GraphemeCursor::new(byte, self.len(), true);
+        let lookup = if forward {
+            byte
+        } else {
+            byte.saturating_sub(1)
+        };
+        let (mut chunk, mut start, _, _) = self.rope().chunk_at_byte(lookup);
+        loop {
+            let result = if forward {
+                cursor.next_boundary(chunk, start)
+            } else {
+                cursor.prev_boundary(chunk, start)
+            };
+            let lookup = match result {
+                Ok(next) => return next.unwrap_or(byte),
+                Err(GraphemeIncomplete::NextChunk) => cursor.cur_cursor(),
+                Err(GraphemeIncomplete::PrevChunk) => start.saturating_sub(1),
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (text, offset, _, _) = self.rope().chunk_at_byte(end - 1);
+                    cursor.provide_context(&text[..end - offset], offset);
+                    continue;
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => return byte,
+            };
+            (chunk, start, _, _) = self.rope().chunk_at_byte(lookup);
+        }
+    }
+
+    fn clamp_boundary(&self, byte: usize) -> usize {
+        let byte = byte.min(self.len());
+        let rope = self.rope();
+        let boundary = rope.char_to_byte(rope.byte_to_char(byte));
+        if boundary > 0
+            && boundary < self.len()
+            && rope.byte(boundary - 1) == b'\r'
+            && rope.byte(boundary) == b'\n'
+        {
+            boundary - 1
+        } else {
+            boundary
+        }
+    }
+
+    pub fn offset_word(&self, byte: usize, forward: bool) -> usize {
+        let rope = self.rope();
+        let at = rope.byte_to_char(byte);
+        let mut cursor = rope.chars_at(at);
+        let mut count = 0;
+        let mut kind = None;
+        while let Some(c) = if forward {
+            cursor.next()
+        } else {
+            cursor.prev()
+        } {
+            let next_kind = if c.is_whitespace() {
+                0
+            } else if word_char(c) {
+                1
+            } else {
+                2
+            };
+            match kind {
+                Some(0) | None => kind = Some(next_kind),
+                Some(prior) if prior != next_kind => break,
+                _ => {}
+            }
+            count += 1;
+        }
+        let index = if forward { at + count } else { at - count };
+        let byte = rope.char_to_byte(index);
+        self.clamp_boundary(byte)
+    }
+
+    pub fn word_at(&self, byte: usize) -> Range<usize> {
+        let rope = self.rope();
+        let line = self.line(byte);
+        let first = rope.byte_to_char(self.line_start(line));
+        let last = rope.byte_to_char(self.line_end(line));
+        if first == last {
+            return byte..byte;
+        }
+        let index = rope.byte_to_char(byte).min(last - 1);
+        let is_word = word_char(rope.char(index));
+        let is_space = rope.char(index).is_whitespace();
+        let same = |c: char| word_char(c) == is_word && c.is_whitespace() == is_space;
+        let mut left = rope.chars_at(index);
+        let start = index
+            - (first..index)
+                .take_while(|_| left.prev().is_some_and(same))
+                .count();
+        let mut right = rope.chars_at(index + 1);
+        let end = index
+            + 1
+            + (index + 1..last)
+                .take_while(|_| right.next().is_some_and(same))
+                .count();
+        rope.char_to_byte(start)..rope.char_to_byte(end)
+    }
+
+    pub fn find(&self, query: &str, backwards: bool) -> Option<Range<usize>> {
+        if query.is_empty() {
+            return None;
+        }
+        let literal = RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        let selection = self.selection().range();
+        let pivot = if backwards {
+            selection.start
+        } else {
+            selection.end
+        };
+        let first = if backwards {
+            0..pivot
+        } else {
+            pivot..self.len()
+        };
+        for range in [first, 0..self.len()] {
+            if let Some(found) = self.find_in(
+                &literal,
+                range,
+                backwards,
+                query.contains([
+                    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+                ]),
+            ) {
+                let end = self.clamp_boundary(found.end);
+                let end = if end != found.end {
+                    self.offset_char(end, true)
+                } else {
+                    end
+                };
+                return Some(self.clamp_boundary(found.start)..end);
+            }
+        }
+        None
+    }
+
+    fn find_in(
+        &self,
+        query: &Regex,
+        range: Range<usize>,
+        backwards: bool,
+        multiline: bool,
+    ) -> Option<Range<usize>> {
+        if range.is_empty() {
+            return None;
+        }
+        let search = |start, end| {
+            let row = self.rope().byte_slice(start..end);
+            let text = Cow::from(row);
+            let mut matches = query.find_iter(&text);
+            let found = if backwards {
+                matches.last()?
+            } else {
+                matches.next()?
+            };
+            Some(start + found.start()..start + found.end())
+        };
+        if multiline {
+            return search(range.start, range.end);
+        }
+        let start = self.line(range.start);
+        let end = self.line(range.end);
+        for step in 0..=end - start {
+            let line = if backwards { end - step } else { start + step };
+            let from = self.line_start(line).max(range.start);
+            let to = self.line_end(line).min(range.end);
+            if from < to
+                && let Some(found) = search(from, to)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+fn word_char(value: char) -> bool {
+    static WORD: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\w$").expect("Unicode word regex"));
+    if value.is_ascii() {
+        value.is_ascii_alphanumeric() || value == '_'
+    } else {
+        WORD.is_match(value.encode_utf8(&mut [0; 4]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Buffer, Edit};
+
+    #[test]
+    fn editing_crlf_and_unicode_preserves_surrounding_document() {
+        let mut buffer = Buffer::new("第一行\r\n\t中e\u{301}🧑‍💻\r\n末行");
+        let at = buffer.line_start(1);
+        assert_eq!(buffer.offset_char(at, false), at - 2);
+        assert_eq!(buffer.offset_char(at - 2, true), at);
+        assert!(!buffer.replace(at - 1..at, "", Edit::Separate));
+        let end = buffer.line_end(1);
+        let emoji = buffer.offset_char(end, false);
+        assert_eq!(buffer.rope().byte_slice(emoji..end), "🧑‍💻");
+        assert_eq!(
+            buffer
+                .rope()
+                .byte_slice(buffer.offset_char(emoji, false)..emoji),
+            "e\u{301}"
+        );
+        buffer.move_to(end, false);
+        assert!(buffer.enter());
+        assert_eq!(buffer.rope(), "第一行\r\n\t中e\u{301}🧑‍💻\r\n\t\r\n末行");
+        assert_eq!(buffer.position(), (3, 2));
+    }
+
+    #[test]
+    fn undo_restores_saved_identity_and_does_not_join_across_saved_edits() {
+        let mut buffer = Buffer::new("abc");
+        assert_eq!(buffer.history_order(false), None);
+        assert_eq!(buffer.last_edit_order(), None);
+        buffer.move_to(3, false);
+        assert!(buffer.insert("d", true));
+        let order = buffer.history_order(false).unwrap();
+        assert!(buffer.insert("e", true));
+        assert!(buffer.history_order(false).unwrap() > order);
+        buffer.mark_saved();
+        assert!(buffer.insert("f", true));
+        let latest_edit = buffer.last_edit_order().unwrap();
+        assert_eq!(buffer.history_order(false), Some(latest_edit));
+        assert!(!buffer.is_saved());
+        assert!(buffer.undo());
+        assert!(buffer.history_order(true).unwrap() > latest_edit);
+        assert_eq!(buffer.last_edit_order(), Some(latest_edit));
+        assert!(buffer.is_saved());
+        assert_eq!(buffer.rope(), "abcde");
+        assert!(buffer.undo());
+        assert_eq!(buffer.rope(), "abc");
+        assert!(buffer.redo());
+        assert!(buffer.history_order(false).unwrap() > latest_edit);
+        assert_eq!(buffer.last_edit_order(), Some(latest_edit));
+        assert!(buffer.is_saved());
+        assert!(buffer.insert("g", true));
+        assert!(!buffer.redo());
+        assert!(!buffer.is_saved());
+    }
+
+    #[test]
+    fn finds_distant_unicode_and_multiline_matches_with_byte_ranges() {
+        let text = format!("{}中É then\nnext 中é", "开头\n".repeat(60_000));
+        let mut buffer = Buffer::new(&text);
+        let first = buffer.find("中é", false).unwrap();
+        assert_eq!(&text[first.clone()], "中É");
+        buffer.select(first.start, first.end);
+        let last = buffer.find("中é", false).unwrap();
+        assert_eq!(&text[last.clone()], "中é");
+        buffer.select(last.start, last.end);
+        assert_eq!(buffer.find("中é", true), Some(first));
+        let spanning = buffer.find("THEN\nnext", false).unwrap();
+        assert_eq!(&text[spanning], "then\nnext");
+    }
+}

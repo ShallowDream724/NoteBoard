@@ -1,0 +1,359 @@
+use std::borrow::Cow;
+use std::ops::Range;
+
+use ropey::RopeSlice;
+
+use super::buffer::Buffer;
+use super::syntax::{Mode, RowMode, Syntax, directive_delimiter, fence_delimiter};
+
+pub(super) struct Pair {
+    pub token: Range<usize>,
+    pub partner: Option<Range<usize>>,
+}
+
+fn prefix(buffer: &Buffer, line: usize) -> Cow<'_, str> {
+    row_prefix(buffer.rope().line(line))
+}
+
+fn row_prefix(row: RopeSlice<'_>) -> Cow<'_, str> {
+    if let Some(text) = row.as_str() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(row.chars().take(256).collect())
+    }
+}
+
+fn heading(text: &str) -> Option<usize> {
+    let text = text.trim_start_matches(' ');
+    let count = text.bytes().take_while(|&b| b == b'#').count();
+    ((1..=6).contains(&count) && text[count..].starts_with([' ', '\t'])).then_some(count)
+}
+
+pub(super) fn foldable(syntax: &Syntax, line: usize, text: &str) -> bool {
+    let row = syntax.row(line);
+    let markdown = matches!(row, RowMode::Lex(Mode::Markdown));
+    syntax.fence_open(line)
+        || (markdown
+            && (heading(text).is_some()
+                || directive_delimiter(text).is_some_and(|(_, _, label)| !label.is_empty())))
+        || (!matches!(row, RowMode::Lex(Mode::Plain)) && trailing_brace(text).is_some())
+}
+
+fn trailing_brace(text: &str) -> Option<usize> {
+    let trimmed = text.trim_end();
+    trimmed
+        .ends_with(['{', '[', '('])
+        .then(|| trimmed.len() - 1)
+}
+
+pub(super) fn fold_end(buffer: &Buffer, syntax: &Syntax, line: usize) -> Option<usize> {
+    let text = prefix(buffer, line);
+    if syntax.fence_open(line) {
+        return code_fence_partner(buffer, syntax, line).map(|row| row + 1);
+    }
+    if matches!(syntax.row(line), RowMode::Lex(Mode::Markdown)) {
+        if let Some(level) = heading(&text) {
+            let stop = forward_markdown(buffer, line + 1)
+                .find(|(_, row)| heading(row).is_some_and(|depth| depth <= level))
+                .map_or(buffer.line_count(), |(row, _)| row);
+            return (stop > line + 1).then_some(stop);
+        }
+        if let Some((indent, width, label)) = directive_delimiter(&text)
+            && !label.is_empty()
+        {
+            return directive_partner(buffer, syntax, line, indent, width, false)
+                .map(|row| row + 1);
+        }
+    }
+    let byte = trailing_brace(&text)?;
+    let end = bracket_partner(buffer, buffer.line_start(line) + byte)?;
+    let last = buffer.line(end);
+    (last > line).then_some(last + 1)
+}
+
+fn forward_markdown(buffer: &Buffer, from: usize) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
+    let mut fence = None;
+    buffer
+        .rope()
+        .lines_at(from)
+        .enumerate()
+        .filter_map(move |(offset, row)| {
+            let row = row_prefix(row);
+            if let Some((marker, length, rest)) = fence_delimiter(&row) {
+                if let Some((open, count)) = fence {
+                    if open == marker && length >= count && rest.trim().is_empty() {
+                        fence = None;
+                    }
+                } else if marker != b'`' || !rest.contains('`') {
+                    fence = Some((marker, length));
+                }
+                return None;
+            }
+            fence.is_none().then_some((from + offset, row))
+        })
+}
+
+pub(super) fn directive_partner(
+    buffer: &Buffer,
+    syntax: &Syntax,
+    line: usize,
+    indent: usize,
+    width: usize,
+    closing: bool,
+) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut matching = |row, text: Cow<'_, str>| {
+        let (other_indent, other_width, label) = directive_delimiter(&text)?;
+        if other_indent != indent || other_width != width {
+            return None;
+        }
+        if label.is_empty() == closing {
+            depth += 1;
+        } else if depth == 0 {
+            return Some(row);
+        } else {
+            depth -= 1;
+        }
+        None
+    };
+    if closing {
+        (0..line)
+            .rev()
+            .zip(buffer.rope().lines_at(line).reversed())
+            .filter(|(row, _)| matches!(syntax.row(*row), RowMode::Lex(Mode::Markdown)))
+            .find_map(|(row, text)| matching(row, row_prefix(text)))
+    } else {
+        forward_markdown(buffer, line + 1).find_map(|(row, text)| matching(row, text))
+    }
+}
+
+fn code_fence_partner(buffer: &Buffer, syntax: &Syntax, line: usize) -> Option<usize> {
+    if let Some(other) = syntax.indexed_code_fence_partner(line) {
+        return Some(other);
+    }
+    if !syntax.fence_open(line) {
+        return None;
+    }
+    let (marker, width, _) = fence_delimiter(&prefix(buffer, line))?;
+    let offset = buffer.rope().lines_at(line + 1).position(|row| {
+        fence_delimiter(&row_prefix(row))
+            .is_some_and(|(m, n, rest)| m == marker && n >= width && rest.trim().is_empty())
+    })?;
+    Some(line + 1 + offset)
+}
+
+fn code_fence_token(buffer: &Buffer, line: usize) -> Option<Range<usize>> {
+    let text = prefix(buffer, line);
+    let (_, width, _) = fence_delimiter(&text)?;
+    let start = buffer.line_start(line) + text.len() - text.trim_start_matches(' ').len();
+    Some(start..start + width)
+}
+
+pub(super) fn match_at(buffer: &Buffer, syntax: &Syntax) -> Option<Pair> {
+    let selection = buffer.selection().range();
+    let byte = buffer.caret();
+    let line = buffer.line(selection.start);
+    let start = buffer.line_start(line);
+    let touches = |token: &Range<usize>| {
+        (selection.is_empty() && (token.start..=token.end).contains(&byte)) || selection == *token
+    };
+    match syntax.row(line) {
+        RowMode::Fence => {
+            let token = code_fence_token(buffer, line)?;
+            return touches(&token).then(|| Pair {
+                token,
+                partner: code_fence_partner(buffer, syntax, line)
+                    .and_then(|other| code_fence_token(buffer, other)),
+            });
+        }
+        RowMode::Lex(Mode::Markdown) => {
+            if let Some((indent, width, label)) = directive_delimiter(&prefix(buffer, line)) {
+                let from = start + indent;
+                let token = from..from + width;
+                if touches(&token) {
+                    let partner =
+                        directive_partner(buffer, syntax, line, indent, width, label.is_empty())
+                            .map(|other| buffer.line_start(other) + indent)
+                            .map(|from| from..from + width);
+                    return Some(Pair { token, partner });
+                }
+            }
+        }
+        RowMode::Lex(_) => {}
+    }
+    let candidates = [byte.checked_sub(1), Some(selection.start)];
+    for at in candidates.into_iter().flatten() {
+        if at >= buffer.len() || (!selection.is_empty() && selection != (at..at + 1)) {
+            continue;
+        }
+        if bracket(buffer.rope().byte(at) as char).is_none() || escaped(buffer, at) {
+            continue;
+        }
+        let row = buffer.line(at);
+        if matches!(syntax.row(row), RowMode::Lex(Mode::Markdown)) {
+            let text = prefix(buffer, row);
+            let offset = at - buffer.line_start(row);
+            if offset <= text.len() && in_inline_literal(&text[..offset]) {
+                continue;
+            }
+        }
+        let partner = bracket_partner(buffer, at).map(|other| other..other + 1);
+        return Some(Pair {
+            token: at..at + 1,
+            partner,
+        });
+    }
+    None
+}
+
+pub(super) fn in_inline_literal(text: &str) -> bool {
+    let mut code = None;
+    let mut math = None;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' if math.is_none() => {
+                let n = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if code.is_none() {
+                    code = Some(n);
+                } else if code == Some(n) {
+                    code = None;
+                }
+                i += n;
+            }
+            b'$' if code.is_none() => {
+                let n = bytes[i..].iter().take_while(|&&b| b == b'$').count();
+                if math.is_none() {
+                    math = Some(n);
+                } else if math == Some(n) {
+                    math = None;
+                }
+                i += n;
+            }
+            _ => i += 1,
+        }
+    }
+    code.is_some() || math.is_some()
+}
+
+fn bracket(c: char) -> Option<(char, bool)> {
+    Some(match c {
+        '(' => (')', true),
+        ')' => ('(', false),
+        '[' => (']', true),
+        ']' => ('[', false),
+        '{' => ('}', true),
+        '}' => ('{', false),
+        _ => return None,
+    })
+}
+
+fn escaped(buffer: &Buffer, at: usize) -> bool {
+    let mut before = at;
+    while before > 0 && buffer.rope().byte(before - 1) == b'\\' {
+        before -= 1;
+    }
+    (at - before) % 2 != 0
+}
+
+fn bracket_partner(buffer: &Buffer, at: usize) -> Option<usize> {
+    let rope = buffer.rope();
+    let (first, forward) = bracket(rope.byte(at) as char)?;
+    let mut expected = vec![first];
+    let mut byte = at + usize::from(forward);
+    let mut chars = rope.chars_at(rope.byte_to_char(byte));
+    let mut quote = None;
+    while byte.abs_diff(at) < 196_608 {
+        let next = if forward {
+            chars.next()?
+        } else {
+            chars.prev()?
+        };
+        if !forward {
+            byte -= next.len_utf8();
+        }
+        let index = byte;
+        if forward {
+            byte += next.len_utf8();
+        }
+        if matches!(next, '\n' | '\r') {
+            quote = None;
+        } else if matches!(next, '"' | '`') && !escaped(buffer, index) {
+            if quote == Some(next) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(next);
+            }
+        } else if quote.is_none()
+            && let Some((partner, opens)) = bracket(next)
+            && !escaped(buffer, index)
+        {
+            if opens == forward {
+                expected.push(partner);
+            } else if expected.pop() != Some(next) {
+                return None;
+            } else if expected.is_empty() {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_nested_directive_and_brackets_without_fence_delimiters() {
+        let raw =
+            "::: fold \"外层\"\n~~~text\n:::\n~~~\n::: tip\n\\color[#def]{内容 [内]}\n:::\n:::";
+        let mut buffer = Buffer::new(raw);
+        let mut syntax = Syntax::new();
+        assert!(!syntax.advance(buffer.rope(), buffer.line_count()));
+        buffer.move_to(3, false);
+        let pair = match_at(&buffer, &syntax).unwrap();
+        assert_eq!(pair.partner, Some(raw.len() - 3..raw.len()));
+        assert_eq!(fold_end(&buffer, &syntax, 0), Some(8));
+        let brace = raw.find("{内容").unwrap();
+        buffer.move_to(brace + 1, false);
+        let pair = match_at(&buffer, &syntax).unwrap();
+        assert_eq!(pair.partner, raw.find("}\n").map(|end| end..end + 1));
+    }
+
+    #[test]
+    fn matches_the_full_width_of_nested_nb_and_markdown_fences() {
+        let raw = ":::: fold \"内容\"\n  ::: tip\n  ~~~~js\n~~~\n  ~~~~~\n  :::\n::::";
+        let mut buffer = Buffer::new(raw);
+        let mut syntax = Syntax::new();
+        assert!(!syntax.advance(buffer.rope(), 3));
+        let fence = raw.find("~~~~js").unwrap();
+        let closer = raw.find("~~~~~\n").unwrap();
+        let outer = raw.len() - 4;
+        let inner = raw.rfind(":::\n").unwrap();
+        buffer.move_to(fence + 2, false);
+        assert_eq!(
+            match_at(&buffer, &syntax).unwrap().partner,
+            Some(closer..closer + 5)
+        );
+
+        assert!(!syntax.advance(buffer.rope(), buffer.line_count()));
+        for (range, partner) in [
+            (0..4, outer..outer + 4),
+            (
+                inner..inner + 3,
+                raw.find("::: tip").unwrap()..raw.find("::: tip").unwrap() + 3,
+            ),
+            (closer..closer + 5, fence..fence + 4),
+        ] {
+            buffer.select(range.start, range.end);
+            let pair = match_at(&buffer, &syntax).unwrap();
+            assert_eq!(pair.token, range);
+            assert_eq!(pair.partner, Some(partner));
+        }
+        assert_eq!(fold_end(&buffer, &syntax, 0), Some(7));
+        assert_eq!(fold_end(&buffer, &syntax, 2), Some(5));
+    }
+}

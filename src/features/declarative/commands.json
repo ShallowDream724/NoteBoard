@@ -1,0 +1,31 @@
+{
+  "inline": [
+    {"name":"b","aliases":["bold"],"fields":[],"groups":1,"description":"加粗","example":"\\b{内容}"},
+    {"name":"i","aliases":["italic"],"fields":[],"groups":1,"description":"斜体","example":"\\i{内容}"},
+    {"name":"s","aliases":["strike"],"fields":[],"groups":1,"description":"删除线","example":"\\s{内容}"},
+    {"name":"u","aliases":["underline"],"fields":[],"groups":1,"description":"下划线","example":"\\u{内容}"},
+    {"name":"blur","fields":[],"groups":1,"description":"模糊隐藏","example":"\\blur{答案}"},
+    {"name":"color","fields":["color"],"groups":1,"description":"文字颜色","example":"\\color[#2563eb]{内容}"},
+    {"name":"bg","fields":["bg"],"groups":1,"description":"文字底色","example":"\\bg[#fef08a]{内容}"},
+    {"name":"note","fields":["ref"],"groups":2,"description":"文字说明","example":"\\note{锚点}{说明}"},
+    {"name":"native","fields":["version"],"groups":1,"description":"原生行内内容保留","example":"\\native[version=1]{编码内容}","internal":true}
+  ],
+  "block": [
+    {"name":"pic","fields":["grid","align","width"],"description":"图片或宫格","example":"::: pic 2*3 center\n- ![图](image.png)\n:::"},
+    {"name":"slide","fields":["align","width","print-cols"],"description":"图片轮播","example":"::: slide print-cols=2\n- ![图](image.png)\n:::"},
+    {"name":"table","fields":["size","align","widths"],"description":"表格","example":"::: table 2*3\n:::"},
+    {"name":"fold","fields":["title","open"],"description":"折叠内容","example":"::: fold \"详情\"\n内容\n:::"},
+    {"name":"note","fields":["title","icon","bg","border"],"description":"醒目块","example":"::: note\n内容\n:::"},
+    {"name":"tip","fields":["title","icon","bg","border"],"description":"醒目块","example":"::: tip\n内容\n:::"},
+    {"name":"important","fields":["title","icon","bg","border"],"description":"醒目块","example":"::: important\n内容\n:::"},
+    {"name":"warning","fields":["title","icon","bg","border"],"description":"醒目块","example":"::: warning\n内容\n:::"},
+    {"name":"caution","fields":["title","icon","bg","border"],"description":"醒目块","example":"::: caution\n内容\n:::"},
+    {"name":"left","fields":[],"description":"内容对齐","example":"::: left\n内容\n:::"},
+    {"name":"center","fields":[],"description":"内容对齐","example":"::: center\n内容\n:::"},
+    {"name":"right","fields":[],"description":"内容对齐","example":"::: right\n内容\n:::"},
+    {"name":"bg","fields":["bg"],"description":"块底色","example":"::: bg #eff6ff\n内容\n:::"},
+    {"name":"annotation","fields":["id"],"description":"共享说明定义","example":"::: annotation scene\n说明\n:::"},
+    {"name":"explain","fields":["ref"],"description":"前一个内容块的说明","example":"::: explain\n说明\n:::"},
+    {"name":"native","fields":["version"],"description":"原生内容保留","example":"::: native version=1\n{\"type\":\"paragraph\"}\n:::","internal":true}
+  ]
+}

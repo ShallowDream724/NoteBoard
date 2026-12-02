@@ -1,0 +1,1360 @@
+mod buffer;
+mod completion;
+mod display;
+mod line;
+mod structure;
+mod syntax;
+
+use std::borrow::Cow;
+use std::ops::Range;
+use std::time::Instant;
+
+use cpui::{Color, CursorIcon, Font, Ime, Key, Painter, Rect, Shortcut, Ui, accesskit};
+
+use crate::palette::Palette;
+
+use self::buffer::{Buffer, Edit};
+use self::completion::Suggestions;
+use self::display::{Display, Visual};
+use self::line::{DrawLine, FONT, Lines};
+use self::syntax::{Mode, RowMode, Syntax};
+
+const ROW_HEIGHT: f32 = 22.0;
+const TOP_PAD: f32 = 10.0;
+const TEXT_PAD: f32 = 12.0;
+const SCROLL_WIDTH: f32 = 12.0;
+const FOLD_WIDTH: f32 = 16.0;
+const SUGGESTION_HEIGHT: f32 = 26.0;
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Text,
+    Lines { anchor: usize },
+    Scrollbar { grip: f32 },
+}
+
+#[derive(Default)]
+struct View {
+    top: f64,
+    left: f32,
+    preferred_x: Option<f32>,
+    drag: Option<Drag>,
+    last_auto_scroll: Option<Instant>,
+    reveal: bool,
+    composing: bool,
+    escape_tab: bool,
+    refocus_after_tab: bool,
+}
+
+struct Input {
+    pointer: Option<(f32, f32)>,
+    down: bool,
+    pressed: bool,
+    released: bool,
+    cancel: bool,
+    scroll: f32,
+    scroll_x: f32,
+    shift: bool,
+    command: bool,
+    keys: Vec<Key>,
+    fold: bool,
+    unfold: bool,
+    paste: bool,
+}
+
+impl From<&cpui::Input> for Input {
+    fn from(input: &cpui::Input) -> Self {
+        let paste = Shortcut::command('v');
+        Self {
+            pointer: input.pointer,
+            down: input.down,
+            pressed: input.pressed,
+            released: input.released,
+            cancel: input.cancel,
+            scroll: input.scroll,
+            scroll_x: input.scroll_x,
+            shift: input.shift,
+            command: input.command,
+            keys: input.keys.clone(),
+            fold: input.shortcuts.contains(&Shortcut::command('[').shift()),
+            unfold: input.shortcuts.contains(&Shortcut::command(']').shift()),
+            paste: input.shortcuts.iter().any(|key| {
+                key.key == paste.key
+                    && ((paste.mods.ctrl && key.mods.ctrl) || (paste.mods.cmd && key.mods.cmd))
+            }),
+        }
+    }
+}
+
+pub(crate) struct SourceEditor {
+    buffer: Buffer,
+    lines: Lines,
+    syntax: Syntax,
+    display: Display,
+    view: View,
+    soft_wrap: bool,
+    match_for: Option<(u64, usize, usize)>,
+    pair: Option<structure::Pair>,
+    completion_for: Option<(u64, usize, usize)>,
+    completion: Option<Suggestions>,
+    suggestion_rect: Option<Rect>,
+}
+
+impl SourceEditor {
+    pub(crate) fn new(source: &str) -> Self {
+        let buffer = Buffer::new(source);
+        Self {
+            display: Display::new(buffer.line_count()),
+            buffer,
+            lines: Lines::default(),
+            syntax: Syntax::new(),
+            view: View::default(),
+            soft_wrap: true,
+            match_for: None,
+            pair: None,
+            completion_for: None,
+            completion: None,
+            suggestion_rect: None,
+        }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.buffer.rope().to_string()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.buffer.revision()
+    }
+
+    pub(crate) fn last_edit_order(&self) -> Option<u64> {
+        self.buffer.last_edit_order()
+    }
+
+    pub(crate) fn history_order(&self, redo: bool) -> Option<u64> {
+        self.buffer.history_order(redo)
+    }
+
+    pub(crate) fn is_saved(&self) -> bool {
+        self.buffer.is_saved()
+    }
+
+    pub(crate) fn mark_saved(&mut self) {
+        self.buffer.mark_saved();
+    }
+
+    pub(crate) fn set_language(&mut self, label: &str) {
+        self.syntax.set_language(label);
+        self.match_for = None;
+        self.completion_for = None;
+    }
+
+    pub(crate) fn soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
+    pub(crate) fn set_soft_wrap(&mut self, enabled: bool) {
+        if self.soft_wrap != enabled {
+            self.soft_wrap = enabled;
+            self.view.left = 0.0;
+        }
+    }
+
+    pub(crate) fn goto_line(&mut self, line: usize) {
+        let line = line.saturating_sub(1).min(self.buffer.line_count() - 1);
+        let byte = self.buffer.line_start(line);
+        self.select_range(byte..byte);
+    }
+
+    pub(crate) fn caret(&self) -> usize {
+        self.buffer.caret()
+    }
+
+    pub(crate) fn position(&self) -> (usize, usize) {
+        self.buffer.position()
+    }
+
+    pub(crate) fn selection(&self) -> Range<usize> {
+        self.buffer.selection().range()
+    }
+
+    pub(crate) fn select_range(&mut self, range: Range<usize>) {
+        self.buffer.select(range.start, range.end);
+        self.reveal();
+    }
+
+    pub(crate) fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
+        let changed = self.buffer.replace(range, text, Edit::Separate);
+        self.reveal();
+        changed
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        let changed = self.buffer.undo();
+        if changed {
+            self.reveal();
+        }
+        changed
+    }
+
+    pub(crate) fn redo(&mut self) -> bool {
+        let changed = self.buffer.redo();
+        if changed {
+            self.reveal();
+        }
+        changed
+    }
+
+    pub(crate) fn find(&mut self, query: &str, backwards: bool) -> bool {
+        if let Some(range) = self.buffer.find(query, backwards) {
+            self.display.reveal(self.buffer.line(range.start));
+            self.display.reveal(self.buffer.line(range.end));
+            self.select_range(range);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        width: f32,
+        height: f32,
+        focus: bool,
+    ) {
+        self.dismiss_stale_completion();
+        let input = Input::from(ui.input());
+        let mut clipboard = None;
+        let mut repaint = false;
+        let mut text_cursor = false;
+        let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
+        let canvas = ui.canvas(width.max(1.0), height.max(1.0));
+        let canvas = if self.completion.is_some() {
+            canvas.keys(&[Key::Escape])
+        } else {
+            canvas
+        };
+        let response = canvas
+            .ime()
+            .keys(&[Key::PageUp, Key::PageDown, Key::Tab])
+            .aria_role(accesskit::Role::MultilineTextInput)
+            .aria_label("源码编辑器")
+            .paint(|p| {
+                let response = p.response();
+                let actual = p.size();
+                let size = if actual.0 > 0.0 && actual.1 > 0.0 {
+                    actual
+                } else {
+                    (width, height)
+                };
+                let cell = p.measure(FONT, "0").max(1.0);
+                self.lines.set_cell(cell);
+                self.invalidate_lines();
+                let mut area = self.configure_area(p, size);
+                let pointer = input
+                    .pointer
+                    .map(|(x, y)| (x - response.rect().x, y - response.rect().y));
+                if response.hovered() || self.view.drag.is_some() {
+                    repaint |= self.pointer(
+                        p,
+                        &area,
+                        &input,
+                        pointer,
+                        response.hovered(),
+                        response.double_clicked(),
+                    );
+                }
+                text_cursor = response.hovered()
+                    && pointer.is_some_and(|(x, _)| {
+                        x >= area.gutter && (x < area.track_x || area.bar(&self.view).is_none())
+                    })
+                    && !matches!(self.view.drag, Some(Drag::Scrollbar { .. }));
+                let ime = p.ime();
+                if let Some(ime) = ime {
+                    clipboard = self.keyboard(p, &area, &input, ime);
+                } else {
+                    self.view.composing = false;
+                }
+                self.invalidate_lines();
+                area = self.configure_area(p, size);
+                self.view.top = self.view.top.clamp(0.0, area.max_top());
+                if std::mem::take(&mut self.view.reveal) {
+                    self.reveal_caret(p, &mut area);
+                }
+                let visible = self.ensure_visible(p, &mut area);
+                let first = self.display.at(visible.start).line;
+                let last = self.display.at(visible.end.saturating_sub(1)).line;
+                repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
+                self.refresh_authoring(ime.is_some_and(|ime| ime.preedit().is_empty()));
+                self.paint(p, palette, &area, visible, ime);
+                self.lines
+                    .keep(first.saturating_sub(16)..last.saturating_add(17));
+            });
+        if focus || pending_focus {
+            ui.focus(&response);
+        }
+        if let Some(clipboard) = clipboard {
+            ui.copy_text(clipboard);
+        }
+        if text_cursor {
+            ui.set_cursor(CursorIcon::Text);
+        }
+        if repaint {
+            ui.request_repaint();
+        }
+    }
+
+    fn reveal(&mut self) {
+        self.view.reveal = true;
+        self.view.preferred_x = None;
+    }
+
+    fn invalidate_lines(&mut self) {
+        if let Some(first) = self.buffer.take_dirty_line() {
+            self.lines.invalidate_from(first);
+            self.syntax.invalidate_from(first);
+            self.display.invalidate(first);
+            self.display
+                .configure(self.buffer.line_count(), self.display.width());
+        }
+    }
+
+    fn refresh_authoring(&mut self, active: bool) {
+        if !active {
+            self.completion = None;
+            self.completion_for = None;
+            return;
+        }
+        let key = self.authoring_key();
+        let line = self.buffer.line(self.caret());
+        if self.syntax.knows(line) && self.match_for != Some(key) {
+            self.pair = structure::match_at(&self.buffer, &self.syntax);
+            self.match_for = Some(key);
+        } else if !self.syntax.knows(line) {
+            self.pair = None;
+            self.match_for = None;
+        }
+        if self.syntax.knows(line) && self.completion_for != Some(key) {
+            self.completion = if matches!(self.syntax.row(line), RowMode::Lex(Mode::Markdown)) {
+                Suggestions::suggest(&self.buffer, &self.syntax)
+            } else {
+                None
+            };
+            self.completion_for = Some(key);
+        }
+    }
+
+    fn authoring_key(&self) -> (u64, usize, usize) {
+        let selection = self.buffer.selection();
+        (self.revision(), selection.anchor, selection.head)
+    }
+
+    fn dismiss_stale_completion(&mut self) {
+        if self.completion_for != Some(self.authoring_key()) {
+            self.completion = None;
+            self.suggestion_rect = None;
+        }
+    }
+
+    fn accept_suggestion(&mut self, index: Option<usize>) {
+        if let Some(mut completion) = self.completion.take() {
+            if let Some(index) = index {
+                completion.selected = index;
+            }
+            completion.apply(&mut self.buffer);
+            self.reveal();
+            self.invalidate_lines();
+        }
+        self.completion_for = Some(self.authoring_key());
+    }
+
+    fn toggle_fold(&mut self, line: usize, only_close: bool, only_open: bool) -> bool {
+        if !only_close && self.display.open_at(line) {
+            return true;
+        }
+        if only_open || self.display.folded(line) {
+            return false;
+        }
+        let Some(end) = structure::fold_end(&self.buffer, &self.syntax, line) else {
+            return false;
+        };
+        let hidden = line + 1..end;
+        if hidden.contains(&self.buffer.line(self.caret())) {
+            self.buffer.move_to(self.buffer.line_end(line), false);
+        }
+        self.display.fold(hidden);
+        true
+    }
+
+    fn configure_area(&mut self, p: &Painter<'_>, size: (f32, f32)) -> Area {
+        let mut area = Area::new(
+            size,
+            self.buffer.line_count(),
+            self.lines.cell,
+            self.display.len(),
+        );
+        let wrap_width = if self.soft_wrap {
+            area.text_width()
+        } else {
+            f32::INFINITY
+        };
+        if self.display.width() != wrap_width {
+            let old = area.row_at(self.view.top);
+            let anchor = self.display.at(old).line;
+            self.display.configure(self.buffer.line_count(), wrap_width);
+            self.ensure_line(p, anchor);
+            self.view.top +=
+                (self.display.first(anchor) as f64 - old as f64) * f64::from(ROW_HEIGHT);
+            area.rows = self.display.len();
+        }
+        area
+    }
+
+    fn ensure_line(&mut self, p: &Painter<'_>, line: usize) {
+        let rows = self
+            .lines
+            .get(&self.buffer, line, p)
+            .wrap(self.display.width());
+        self.display.set_rows(line, rows);
+    }
+
+    fn ensure_visible(&mut self, p: &Painter<'_>, area: &mut Area) -> Range<usize> {
+        let first = area.row_at(self.view.top);
+        let end = first + (area.height / ROW_HEIGHT).ceil() as usize + 2;
+        for row in first..end {
+            if row >= self.display.len() {
+                break;
+            }
+            self.ensure_line(p, self.display.at(row).line);
+        }
+        area.rows = self.display.len();
+        area.visible_rows(self.view.top)
+    }
+
+    fn reveal_caret(&mut self, p: &Painter<'_>, area: &mut Area) {
+        let byte = self.caret();
+        let line = self.buffer.line(byte);
+        self.display.reveal(line);
+        self.ensure_line(p, line);
+        let offset = byte - self.buffer.line_start(line);
+        let measured = self.lines.get(&self.buffer, line, p);
+        let part = measured.part_at(offset);
+        area.rows = self.display.len();
+        let row = self.display.first(line) + part;
+        let row_top = f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT);
+        if row_top < self.view.top + f64::from(TOP_PAD) {
+            self.view.top = (row_top - f64::from(TOP_PAD)).max(0.0);
+        } else if row_top + f64::from(ROW_HEIGHT + TOP_PAD) > self.view.top + f64::from(area.height)
+        {
+            self.view.top = (row_top + f64::from(ROW_HEIGHT + TOP_PAD - area.height))
+                .clamp(0.0, area.max_top());
+        }
+        if self.soft_wrap {
+            self.view.left = 0.0;
+            return;
+        }
+        let x = measured.x(offset);
+        let width = area.text_width();
+        if x < self.view.left {
+            self.view.left = (x - TEXT_PAD).max(0.0);
+        } else if x + TEXT_PAD > self.view.left + width {
+            self.view.left = (x + TEXT_PAD - width).max(0.0);
+        }
+    }
+
+    fn keyboard(
+        &mut self,
+        p: &Painter<'_>,
+        area: &Area,
+        input: &Input,
+        ime: Ime<'_>,
+    ) -> Option<String> {
+        let composing = !ime.preedit().is_empty();
+        let committing = self.view.composing && !ime.text().is_empty();
+        if composing || committing {
+            self.view.escape_tab = false;
+            if !ime.text().is_empty() {
+                self.buffer.insert(ime.text(), false);
+                self.reveal();
+            }
+            self.view.composing = composing;
+            return None;
+        }
+        self.view.composing = false;
+        let mut clipboard = None;
+        if input.fold || input.unfold {
+            let line = self.buffer.line(self.caret());
+            self.toggle_fold(line, input.fold, input.unfold);
+        }
+        for key in input.keys.iter().copied() {
+            self.dismiss_stale_completion();
+            let caret = self.caret();
+            let selection = self.selection();
+            let line = self.buffer.line(caret);
+            if key != Key::Tab && key != Key::Escape {
+                self.view.escape_tab = false;
+            }
+            if let Some(suggestions) = self.completion.as_mut() {
+                match key {
+                    Key::Up | Key::Down => {
+                        suggestions.shift(key == Key::Down);
+                        continue;
+                    }
+                    Key::Escape => {
+                        self.completion = None;
+                        self.view.escape_tab = true;
+                        continue;
+                    }
+                    Key::Enter | Key::Tab if !input.command && !input.shift => {
+                        if key == Key::Tab {
+                            self.view.refocus_after_tab = true;
+                        }
+                        self.accept_suggestion(None);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match key {
+                Key::Copy | Key::Cut if !selection.is_empty() => {
+                    clipboard = Some(self.buffer.selected_text().to_string());
+                    if key == Key::Cut {
+                        self.replace(selection, "");
+                        self.invalidate_lines();
+                    }
+                }
+                Key::SelectAll => self.select_range(0..self.buffer.len()),
+                Key::Escape => self.view.escape_tab = true,
+                Key::Tab if !input.command && !std::mem::take(&mut self.view.escape_tab) => {
+                    self.buffer.indent(input.shift);
+                    self.view.refocus_after_tab = true;
+                    self.reveal();
+                    self.invalidate_lines();
+                }
+                Key::Enter => {
+                    self.buffer.enter();
+                    self.reveal();
+                    self.invalidate_lines();
+                }
+                Key::Backspace | Key::Delete => {
+                    if key == Key::Backspace && !input.command && self.buffer.delete_pair() {
+                        self.reveal();
+                        self.invalidate_lines();
+                        continue;
+                    }
+                    let forwards = key == Key::Delete;
+                    let (range, kind) = if selection.is_empty() {
+                        let other = if input.command {
+                            self.buffer.offset_word(caret, forwards)
+                        } else {
+                            self.buffer.offset_char(caret, forwards)
+                        };
+                        let kind = if forwards {
+                            Edit::Delete
+                        } else {
+                            Edit::Backspace
+                        };
+                        (caret.min(other)..caret.max(other), kind)
+                    } else {
+                        (selection, Edit::Separate)
+                    };
+                    if !range.is_empty() {
+                        self.buffer.replace(range, "", kind);
+                        self.reveal();
+                        self.invalidate_lines();
+                    }
+                }
+                Key::Left | Key::Right | Key::WordLeft | Key::WordRight => {
+                    let forwards = matches!(key, Key::Right | Key::WordRight);
+                    let target = if !input.shift && !selection.is_empty() {
+                        if forwards {
+                            selection.end
+                        } else {
+                            selection.start
+                        }
+                    } else if matches!(key, Key::WordLeft | Key::WordRight) {
+                        self.buffer.offset_word(caret, forwards)
+                    } else {
+                        self.buffer.offset_char(caret, forwards)
+                    };
+                    self.buffer.move_to(target, input.shift);
+                    self.reveal();
+                }
+                Key::Home | Key::End => {
+                    let target = match (key, input.command) {
+                        (Key::Home, true) => 0,
+                        (Key::Home, false) => self.buffer.line_start(line),
+                        (_, true) => self.buffer.len(),
+                        (_, false) => self.buffer.line_end(line),
+                    };
+                    self.buffer.move_to(target, input.shift);
+                    self.reveal();
+                }
+                Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
+                    let step = if matches!(key, Key::PageUp | Key::PageDown) {
+                        ((area.height / ROW_HEIGHT) as usize)
+                            .saturating_sub(1)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    self.ensure_line(p, line);
+                    let source_line = self.lines.get(&self.buffer, line, p);
+                    let offset = caret - self.buffer.line_start(line);
+                    let part = source_line.part_at(offset);
+                    let active = self.display.first(line) + part;
+                    let x = self.view.preferred_x.unwrap_or_else(|| {
+                        source_line.x(offset) - source_line.x(source_line.part_bytes(part).start)
+                    });
+                    let target = if matches!(key, Key::Up | Key::PageUp) {
+                        active.saturating_sub(step)
+                    } else {
+                        (active + step).min(self.display.len() - 1)
+                    };
+                    let target = self.display.at(target);
+                    self.ensure_line(p, target.line);
+                    let offset = self
+                        .lines
+                        .get(&self.buffer, target.line, p)
+                        .byte_in_part(target.part, x);
+                    self.buffer
+                        .move_to(self.buffer.line_start(target.line) + offset, input.shift);
+                    self.view.preferred_x = Some(x);
+                    self.view.reveal = true;
+                }
+                _ => {}
+            }
+        }
+        if !ime.text().is_empty() {
+            self.view.escape_tab = false;
+            self.type_text(ime.text(), input.paste);
+            self.reveal();
+        }
+        clipboard
+    }
+
+    fn type_text(&mut self, text: &str, paste: bool) {
+        if !paste && let [byte] = text.as_bytes() {
+            if matches!(byte, b')' | b']' | b'}') && self.buffer.skip_closer(*byte) {
+                return;
+            }
+            let close = match byte {
+                b'(' => Some(b')'),
+                b'[' => Some(b']'),
+                b'{' => Some(b'}'),
+                _ => None,
+            };
+            if let Some(close) = close
+                && self.allows_pair()
+                && self.buffer.insert_pair(*byte, close)
+            {
+                return;
+            }
+        }
+        self.buffer.insert(text, !paste);
+    }
+
+    fn allows_pair(&self) -> bool {
+        let at = self.caret();
+        let line = self.buffer.line(at);
+        let start = self.buffer.line_start(line);
+        match self.syntax.row(line) {
+            RowMode::Fence => false,
+            RowMode::Lex(Mode::Markdown) if at - start <= 4096 => {
+                !structure::in_inline_literal(&Cow::from(self.buffer.rope().byte_slice(start..at)))
+            }
+            RowMode::Lex(_) => true,
+        }
+    }
+
+    fn pointer(
+        &mut self,
+        p: &Painter<'_>,
+        area: &Area,
+        input: &Input,
+        pointer: Option<(f32, f32)>,
+        hovered: bool,
+        double_click: bool,
+    ) -> bool {
+        if input.cancel {
+            self.view.drag = None;
+            return false;
+        }
+        let Some((x, y)) = pointer else {
+            if !input.down {
+                self.view.drag = None;
+            }
+            return false;
+        };
+        if hovered
+            && input.pressed
+            && let (Some(rect), Some(suggestions)) = (self.suggestion_rect, &self.completion)
+            && (rect.x..=rect.x + rect.w).contains(&x)
+            && (rect.y..rect.y + rect.h).contains(&y)
+        {
+            let shown = suggestions.choices.len().min(6);
+            let first = (suggestions.selected + 1).saturating_sub(shown);
+            let choice = first + ((y - rect.y) / SUGGESTION_HEIGHT) as usize;
+            self.accept_suggestion(Some(choice.min(first + shown - 1)));
+            return false;
+        }
+        if hovered && (input.scroll != 0.0 || input.scroll_x != 0.0) {
+            self.view.reveal = false;
+            let horizontal = if input.shift && input.scroll_x == 0.0 {
+                input.scroll
+            } else {
+                input.scroll_x
+            };
+            let vertical = if !self.soft_wrap && input.shift && input.scroll_x == 0.0 {
+                0.0
+            } else {
+                input.scroll
+            };
+            self.view.top = (self.view.top + f64::from(vertical)).clamp(0.0, area.max_top());
+            if !self.soft_wrap && horizontal != 0.0 {
+                let max_width = area
+                    .visible_rows(self.view.top)
+                    .map(|row| {
+                        self.lines
+                            .get(&self.buffer, self.display.at(row).line, p)
+                            .width()
+                    })
+                    .fold(0.0_f32, f32::max);
+                let max_left = (max_width + TEXT_PAD - area.text_width()).max(0.0);
+                self.view.left = (self.view.left + horizontal).clamp(0.0, max_left);
+            }
+        }
+        if hovered && input.pressed {
+            self.view.reveal = false;
+            self.view.preferred_x = None;
+            if let Some(bar) = area.bar(&self.view).filter(|_| x >= area.track_x) {
+                let grip = if (bar.y..=bar.y + bar.h).contains(&y) {
+                    y - bar.y
+                } else {
+                    bar.h / 2.0
+                };
+                self.view.drag = Some(Drag::Scrollbar { grip });
+                self.scroll_thumb(area, bar, y, grip);
+            } else {
+                let Visual { line, part } =
+                    self.display.at(area.row_at(f64::from(y) + self.view.top));
+                if x < FOLD_WIDTH
+                    && part == 0
+                    && !input.shift
+                    && self.toggle_fold(line, false, false)
+                {
+                    return false;
+                }
+                if x < area.gutter && !input.shift {
+                    self.buffer.select(
+                        self.buffer.line_start(line),
+                        self.buffer.line_start(line + 1),
+                    );
+                    self.view.drag = Some(Drag::Lines { anchor: line });
+                } else {
+                    let head = self.hit(p, area, (x, y));
+                    self.buffer.move_to(head, input.shift);
+                    self.view.drag = Some(Drag::Text);
+                }
+                self.view.last_auto_scroll = None;
+            }
+        }
+
+        let mut repaint = false;
+        match self.view.drag {
+            Some(Drag::Scrollbar { grip }) if input.down || input.released => {
+                if let Some(bar) = area.bar(&self.view) {
+                    self.scroll_thumb(area, bar, y, grip);
+                }
+            }
+            Some(Drag::Text | Drag::Lines { .. }) if input.down || input.released => {
+                if !input.pressed && !double_click {
+                    let outside = if y < 0.0 {
+                        y
+                    } else {
+                        (y - area.height).max(0.0)
+                    };
+                    if input.down && outside != 0.0 && area.max_top() > 0.0 {
+                        let now = Instant::now();
+                        let dt = self
+                            .view
+                            .last_auto_scroll
+                            .replace(now)
+                            .map_or(0.016, |last| {
+                                now.duration_since(last).as_secs_f32().min(0.050)
+                            });
+                        self.view.top = (self.view.top
+                            + f64::from(outside.clamp(-160.0, 160.0) * 14.0 * dt))
+                        .clamp(0.0, area.max_top());
+                        repaint = self.view.top > 0.0 && self.view.top < area.max_top();
+                    } else {
+                        self.view.last_auto_scroll = None;
+                    }
+                    let y = y.clamp(0.0, (area.height - 1.0).max(0.0));
+                    if let Some(Drag::Lines { anchor }) = self.view.drag {
+                        let line = self
+                            .display
+                            .at(area.row_at(f64::from(y) + self.view.top))
+                            .line;
+                        let (anchor, head) = if line < anchor {
+                            (anchor + 1, line)
+                        } else {
+                            (anchor, line + 1)
+                        };
+                        self.buffer
+                            .select(self.buffer.line_start(anchor), self.buffer.line_start(head));
+                    } else {
+                        let head = self.hit(p, area, (x, y));
+                        if head != self.caret() {
+                            self.buffer.move_to(head, true);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if double_click && x >= area.gutter && x < area.track_x {
+            let head = self.hit(p, area, (x, y));
+            let range = self.buffer.word_at(head);
+            self.buffer.select(range.start, range.end);
+        }
+        if !input.down {
+            self.view.drag = None;
+        }
+        repaint
+    }
+
+    fn scroll_thumb(&mut self, area: &Area, bar: Rect, y: f32, grip: f32) {
+        let travel = area.height - bar.h - 4.0;
+        if travel > 0.0 {
+            let portion = ((y - grip - 2.0) / travel).clamp(0.0, 1.0);
+            self.view.top = f64::from(portion) * area.max_top();
+        }
+    }
+
+    fn hit(&mut self, p: &Painter<'_>, area: &Area, (x, y): (f32, f32)) -> usize {
+        let Visual { line, part } = self.display.at(area.row_at(f64::from(y) + self.view.top));
+        self.ensure_line(p, line);
+        let start = self.buffer.line_start(line);
+        start
+            + self
+                .lines
+                .get(&self.buffer, line, p)
+                .byte_in_part(part, x - area.text_left + self.view.left)
+    }
+
+    fn paint(
+        &mut self,
+        p: &mut Painter<'_>,
+        palette: Palette,
+        area: &Area,
+        visible: Range<usize>,
+        ime: Option<Ime<'_>>,
+    ) {
+        p.rect(Rect::new(0.0, 0.0, area.width, area.height), palette.paper);
+        p.opaque();
+        let caret = self.caret();
+        let caret_line = self.buffer.line(caret);
+        let selection = self.selection();
+        let composition = ime.filter(|ime| !ime.preedit().is_empty());
+        let composition_line = self.buffer.line(selection.start);
+        let cell = self.lines.cell;
+        let mut caret_for_suggestions = None;
+        for row in visible.clone() {
+            let Visual { line: number, part } = self.display.at(row);
+            let y = area.y(row, self.view.top);
+            let start = self.buffer.line_start(number);
+            let end = self.buffer.line_end(number);
+            let line = self.lines.get(&self.buffer, number, p);
+            line.prepare(self.syntax.row(number));
+            let bytes = line.part_bytes(part);
+            let origin = area.text_left - self.view.left - line.x(bytes.start);
+            let active = number == caret_line && line.part_at(caret - start) == part;
+            let composing =
+                number == composition_line && line.part_at(selection.start - start) == part;
+            if active {
+                p.rect(
+                    Rect::new(area.gutter, y, area.track_x - area.gutter, ROW_HEIGHT),
+                    palette.hover,
+                );
+            }
+            let clipped = area.text_left..area.track_x;
+            let visual_start = start + bytes.start;
+            let visual_end = start + bytes.end;
+            let last_part = visual_end == end;
+            let selection_end = visual_end
+                + if last_part {
+                    self.buffer.line_start(number + 1) - end
+                } else {
+                    0
+                };
+            if !selection.is_empty()
+                && selection.start < selection_end
+                && selection.end > visual_start
+            {
+                let x1 = origin + line.x(selection.start.max(visual_start) - start);
+                let tail = if last_part && selection.end > end {
+                    cell * 0.75
+                } else {
+                    0.0
+                };
+                let x2 = origin + line.x(selection.end.min(visual_end) - start) + tail;
+                fill_horizontal(p, clipped.clone(), x1..x2, y, ROW_HEIGHT, palette.selected);
+            }
+            if p.response().focused()
+                && let Some(pair) = self.pair.as_ref()
+            {
+                let color = if pair.partner.is_some() {
+                    palette.accent.alpha(0.22)
+                } else {
+                    Color::hex(0xda5650).alpha(0.26)
+                };
+                for token in std::iter::once(&pair.token).chain(pair.partner.as_ref()) {
+                    if token.start < visual_end && token.end > visual_start {
+                        let left = origin + line.x(token.start.max(visual_start) - start);
+                        let right = origin + line.x(token.end.min(visual_end) - start);
+                        fill_horizontal(p, clipped.clone(), left..right, y, ROW_HEIGHT, color);
+                    }
+                }
+            }
+            let mut caret_rect = Rect::new(
+                origin + line.x(caret.saturating_sub(start)),
+                y + 2.0,
+                1.5,
+                ROW_HEIGHT - 4.0,
+            );
+            if let Some(ime) = composition.filter(|_| composing) {
+                let head = selection.start.saturating_sub(start);
+                let suffix = selection.end.min(visual_end).saturating_sub(start);
+                let x = origin + line.x(head);
+                let composed = ime.preedit();
+                let width = p.measure(FONT, composed);
+                line.paint(
+                    p,
+                    palette,
+                    DrawLine {
+                        bytes: bytes.start..head,
+                        visible: clipped.clone(),
+                        origin,
+                        y: y + 3.0,
+                    },
+                );
+                if x + width > area.text_left && x < area.track_x {
+                    p.text(FONT, (x, y + 3.0), composed, palette.ink);
+                    fill_horizontal(
+                        p,
+                        clipped.clone(),
+                        x..x + width,
+                        y + ROW_HEIGHT - 3.0,
+                        1.0,
+                        palette.accent,
+                    );
+                }
+                line.paint(
+                    p,
+                    palette,
+                    DrawLine {
+                        bytes: suffix..bytes.end,
+                        visible: clipped.clone(),
+                        origin: x + width - line.x(suffix),
+                        y: y + 3.0,
+                    },
+                );
+                let index = ime
+                    .preedit_cursor()
+                    .map_or(composed.len(), |range| range.start);
+                caret_rect.x = x + p.measure(FONT, &composed[..index]);
+            } else {
+                line.paint(
+                    p,
+                    palette,
+                    DrawLine {
+                        bytes,
+                        visible: clipped,
+                        origin,
+                        y: y + 3.0,
+                    },
+                );
+            }
+            let show_caret = composition.map_or(active, |_| composing);
+            if p.response().focused() && show_caret {
+                let max_x = (area.track_x - 1.5).max(area.text_left);
+                p.ime_caret(Rect::new(
+                    caret_rect.x.clamp(area.text_left, max_x),
+                    caret_rect.y,
+                    caret_rect.w,
+                    caret_rect.h,
+                ));
+                if caret_rect.x >= area.text_left && caret_rect.x <= max_x {
+                    p.rect(caret_rect, palette.accent);
+                }
+                if composition.is_none() {
+                    caret_for_suggestions = Some(caret_rect);
+                }
+            }
+        }
+
+        // The gutter and scrollbar mask any glyph clipped at the inner edges.
+        p.rect(
+            Rect::new(0.0, 0.0, area.gutter, area.height),
+            palette.sidebar,
+        );
+        p.rect(
+            Rect::new(area.gutter - 1.0, 0.0, 1.0, area.height),
+            palette.border,
+        );
+        for row in visible {
+            let Visual { line: number, part } = self.display.at(row);
+            if part > 0 {
+                continue;
+            }
+            let text = (number + 1).to_string();
+            let x = area.gutter - 10.0 - p.measure(Font::mono(12.0), &text);
+            let y = area.y(row, self.view.top) + 4.0;
+            p.text(
+                Font::mono(12.0),
+                (x.max(1.0), y),
+                text,
+                if number == caret_line {
+                    palette.ink
+                } else {
+                    palette.muted
+                },
+            );
+            let folded = self.display.folded(number);
+            let line = self.lines.get(&self.buffer, number, p);
+            if folded || structure::foldable(&self.syntax, number, line.text()) {
+                p.text(
+                    Font::ui(12.0),
+                    (5.0, y),
+                    if folded { "▸" } else { "▾" },
+                    palette.muted,
+                );
+            }
+        }
+        p.rect(
+            Rect::new(area.track_x, 0.0, SCROLL_WIDTH, area.height),
+            palette.paper,
+        );
+        if let Some(thumb) = area.bar(&self.view) {
+            let opacity = if matches!(self.view.drag, Some(Drag::Scrollbar { .. })) {
+                0.72
+            } else {
+                0.43
+            };
+            p.rounded(thumb, 3.0, palette.muted.alpha(opacity));
+        }
+        self.suggestion_rect = caret_for_suggestions.and_then(|caret| {
+            self.completion
+                .as_ref()
+                .and_then(|suggestions| paint_suggestions(p, palette, area, caret, suggestions))
+        });
+    }
+}
+
+fn paint_suggestions(
+    p: &mut Painter<'_>,
+    palette: Palette,
+    area: &Area,
+    caret: Rect,
+    suggestions: &Suggestions,
+) -> Option<Rect> {
+    let shown = suggestions.choices.len().min(6);
+    let measured = shown as f32 * SUGGESTION_HEIGHT;
+    let width = (area.track_x - area.text_left).min(280.0);
+    if width < 65.0 || measured >= area.height {
+        return None;
+    }
+    let x = caret.x.clamp(area.text_left, area.track_x - width);
+    let y = if caret.y + caret.h + measured + 4.0 < area.height {
+        caret.y + caret.h + 2.0
+    } else {
+        (caret.y - measured - 2.0).max(0.0)
+    };
+    let rect = Rect::new(x, y, width, measured);
+    p.rect(
+        Rect::new(x - 1.0, y - 1.0, width + 2.0, measured + 2.0),
+        palette.border,
+    );
+    p.rect(rect, palette.paper);
+    let first = (suggestions.selected + 1).saturating_sub(shown);
+    for (row, choice) in suggestions.choices[first..first + shown].iter().enumerate() {
+        let y = y + row as f32 * SUGGESTION_HEIGHT;
+        if row + first == suggestions.selected {
+            p.rect(Rect::new(x, y, width, SUGGESTION_HEIGHT), palette.selected);
+        }
+        p.text(FONT, (x + 10.0, y + 5.0), &choice.label, palette.ink);
+        if width > 182.0 {
+            p.text(
+                Font::ui(12.0),
+                (x + 118.0, y + 6.0),
+                choice.detail,
+                palette.muted,
+            );
+        }
+    }
+    Some(rect)
+}
+
+struct Area {
+    width: f32,
+    height: f32,
+    rows: usize,
+    gutter: f32,
+    text_left: f32,
+    track_x: f32,
+}
+
+impl Area {
+    fn new((width, height): (f32, f32), line_count: usize, cell: f32, rows: usize) -> Self {
+        let width = width.max(1.0);
+        let digits = (line_count.ilog10() + 1).max(2) as f32;
+        let gutter = (digits * cell + 26.0).min(width * 0.42);
+        let track_x = (width - SCROLL_WIDTH).max(gutter);
+        let text_left = (gutter + TEXT_PAD).min(track_x);
+        Self {
+            width,
+            height: height.max(1.0),
+            rows,
+            gutter,
+            text_left,
+            track_x,
+        }
+    }
+
+    fn text_width(&self) -> f32 {
+        (self.track_x - self.text_left).max(1.0)
+    }
+
+    fn extent(&self) -> f64 {
+        self.rows as f64 * f64::from(ROW_HEIGHT) + 2.0 * f64::from(TOP_PAD)
+    }
+
+    fn max_top(&self) -> f64 {
+        (self.extent() - f64::from(self.height)).max(0.0)
+    }
+
+    fn row_at(&self, document_y: f64) -> usize {
+        (((document_y - f64::from(TOP_PAD)).max(0.0) / f64::from(ROW_HEIGHT)) as usize)
+            .min(self.rows - 1)
+    }
+
+    fn visible_rows(&self, top: f64) -> Range<usize> {
+        let start = self.row_at(top);
+        let end = self.row_at(top + f64::from(self.height)) + 1;
+        start..end
+    }
+
+    fn y(&self, row: usize, top: f64) -> f32 {
+        (f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT) - top) as f32
+    }
+
+    fn bar(&self, view: &View) -> Option<Rect> {
+        let track = self.height - 4.0;
+        if self.max_top() <= 0.0 || track < 30.0 {
+            return None;
+        }
+        let height = ((f64::from(self.height) / self.extent()) as f32 * track).clamp(25.0, track);
+        let y = (view.top / self.max_top()) as f32 * (track - height) + 2.0;
+        Some(Rect::new(self.width - 8.0, y, 5.0, height))
+    }
+}
+
+fn fill_horizontal(
+    p: &mut Painter<'_>,
+    clip: Range<f32>,
+    span: Range<f32>,
+    y: f32,
+    height: f32,
+    color: Color,
+) {
+    let start = span.start.max(clip.start);
+    let end = span.end.min(clip.end);
+    if end > start {
+        p.rect(Rect::new(start, y, end - start, height), color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, Ui};
+
+    use super::SourceEditor;
+    use crate::palette::ThemeName;
+
+    struct Pane {
+        editor: SourceEditor,
+        focus: bool,
+    }
+
+    impl App for Pane {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.editor.show(
+                ui,
+                ThemeName::ChenGuang.palette(),
+                540.0,
+                300.0,
+                std::mem::take(&mut self.focus),
+            );
+            ui.button("下一个");
+        }
+    }
+
+    #[test]
+    fn focused_canvas_composes_and_commits_text_once() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let mut pane = Pane {
+            editor: SourceEditor::new("开头\r\n"),
+            focus: true,
+        };
+        let at = pane.editor.text().len();
+        pane.editor.select_range(at..at);
+        assert!(ctx.frame(&mut target, &mut pane).ime);
+        let start_revision = pane.editor.revision();
+
+        ctx.input.preedit = "zhong".into();
+        ctx.input.preedit_cursor = Some((2, 2));
+        assert!(ctx.frame(&mut target, &mut pane).ime_area.is_some());
+        assert_eq!(pane.editor.revision(), start_revision);
+
+        ctx.input.preedit.clear();
+        ctx.input.keys.push(Key::Enter);
+        ctx.input.text.push_str("中文");
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "开头\r\n中文");
+        assert_eq!(pane.editor.revision(), start_revision + 1);
+    }
+
+    #[test]
+    fn search_reveals_and_copies_a_selection_at_the_end_of_a_long_document() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let text = format!("{}目标条目", "- 项目\r\n".repeat(100_000));
+        let mut pane = Pane {
+            editor: SourceEditor::new(&text),
+            focus: true,
+        };
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.find("目标条目", false));
+        let output = ctx.frame(&mut target, &mut pane);
+        assert!(output.ime_area.is_some());
+        assert_eq!(pane.editor.position(), (100_001, 5));
+        assert!(pane.editor.view.top > 2_000_000.0);
+
+        ctx.input.keys.push(Key::Copy);
+        let output = ctx.frame(&mut target, &mut pane);
+        assert_eq!(output.clipboard.as_deref(), Some("目标条目"));
+
+        ctx.input.keys.push(Key::Left);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.position(), (100_001, 1));
+        ctx.input.keys.push(Key::Backspace);
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.text().ends_with("- 项目目标条目"));
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), text);
+    }
+
+    #[test]
+    fn tab_indents_or_completes_and_escape_tab_moves_focus() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 360.0, 1.0).unwrap();
+        let mut pane = Pane {
+            editor: SourceEditor::new(""),
+            focus: true,
+        };
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Tab);
+        let result = ctx.frame(&mut target, &mut pane);
+        assert!(result.ime);
+        assert_eq!(pane.editor.text(), "  ");
+        ctx.input.shift = true;
+        ctx.input.keys.push(Key::Tab);
+        assert!(ctx.frame(&mut target, &mut pane).ime);
+        assert_eq!(pane.editor.text(), "");
+        ctx.input.shift = false;
+        ctx.input.text.push_str("::: fo");
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.suggestion_rect.is_some());
+        ctx.input.keys.push(Key::Tab);
+        assert!(ctx.frame(&mut target, &mut pane).ime);
+        assert_eq!(pane.editor.text(), "::: fold \"详情\"\n内容\n:::");
+        assert_eq!(pane.editor.buffer.selected_text(), "内容");
+        ctx.input.keys.push(Key::Escape);
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Tab);
+        assert!(!ctx.frame(&mut target, &mut pane).ime);
+    }
+
+    #[test]
+    fn keyboard_pairs_nest_and_paste_keeps_its_own_undo_step() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let mut pane = Pane {
+            editor: SourceEditor::new(""),
+            focus: true,
+        };
+        ctx.frame(&mut target, &mut pane);
+        for c in ['(', '['] {
+            ctx.input.text.push(c);
+            ctx.frame(&mut target, &mut pane);
+        }
+        assert_eq!(pane.editor.text(), "([])");
+        ctx.input.keys.push(Key::Backspace);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "()");
+
+        ctx.input.text.push_str("中文");
+        ctx.frame(&mut target, &mut pane);
+        let revision = pane.editor.revision();
+        ctx.input.text.push(')');
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "(中文)");
+        assert_eq!(pane.editor.revision(), revision);
+        assert_eq!(pane.editor.caret(), "(中文)".len());
+
+        ctx.input.text.push('甲');
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.shortcuts.push(Shortcut::command('v'));
+        ctx.input.text.push('[');
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "(中文)甲[");
+        assert!(pane.editor.undo());
+        assert_eq!(pane.editor.text(), "(中文)甲");
+    }
+
+    #[test]
+    fn arrows_navigate_wrapped_rows_and_folding_preserves_bytes() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let text = format!("# 第一节 {}\n内容\n# 后续\n结尾", "长内容 ".repeat(120));
+        let mut pane = Pane {
+            editor: SourceEditor::new(&text),
+            focus: true,
+        };
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Down);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.position().0, 1);
+        assert!(pane.editor.caret() > 20);
+        ctx.input.keys.push(Key::Up);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.position(), (1, 1));
+        pane.editor.set_soft_wrap(false);
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.shortcuts.push(Shortcut::command('[').shift());
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.display.folded(0));
+        assert_eq!(pane.editor.display.len(), 3);
+        ctx.input.keys.push(Key::Down);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.position(), (3, 1));
+        assert!(pane.editor.find("内容\n#", false));
+        ctx.frame(&mut target, &mut pane);
+        assert!(!pane.editor.display.folded(0));
+        assert_eq!(pane.editor.text(), text);
+        assert!(pane.editor.is_saved());
+    }
+}
