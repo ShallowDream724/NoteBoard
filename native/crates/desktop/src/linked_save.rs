@@ -160,7 +160,7 @@ mod tests {
             "custom": {"keep": true},
         });
         let original = format!(
-            "#!noteboard 1\r\n@meta {meta}\r\n@node {{\"type\":\"paragraph\",\"content\":[{{\"type\":\"text\",\"text\":\"旧版\"}}]}}\n"
+            "#!noteboard 1\r\n@meta {meta}\r\n@block {{\"type\":\"paragraph\",\"content\":[{{\"type\":\"text\",\"text\":\"旧版\"}}]}}\n"
         );
         fs::write(&native, &original).unwrap();
         let (file, disk) = open_text(&native).unwrap();
