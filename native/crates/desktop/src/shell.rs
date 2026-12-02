@@ -11,6 +11,7 @@ use cpui::{
 };
 
 mod editor;
+mod navigation;
 mod source_status;
 
 #[cfg(test)]
@@ -35,6 +36,13 @@ enum Command {
     Close,
     Quit,
     Find,
+    Replace,
+    Home,
+    OpenExternal,
+    Settings,
+    ToggleSidebar,
+    ToggleView,
+    QuickAccess(crate::navigation::Mode),
     History(bool),
     FileHistory(bool),
     #[cfg(windows)]
@@ -70,6 +78,7 @@ enum TreeAction {
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_frame(ui);
+        self.navigation_frame();
         self.theme = self.preferences.sync_theme(ui, self.theme);
 
         #[cfg(windows)]
@@ -84,6 +93,12 @@ impl App for Desktop {
                 }
                 PreviewAction::PreviousTab => self.activate_next(true, ui),
                 PreviewAction::NextTab => self.activate_next(false, ui),
+                PreviewAction::QuickOpen => {
+                    self.start_quick_access(crate::navigation::Mode::Files, ui)
+                }
+                PreviewAction::CommandPalette => {
+                    self.start_quick_access(crate::navigation::Mode::Commands, ui)
+                }
             }
         }
 
@@ -179,7 +194,8 @@ impl App for Desktop {
             || self.line_dialog(ui)
             || self.rename_dialog(ui)
             || self.source_status_dialogs(ui)
-            || self.preferences.is_open(ui);
+            || self.preferences.is_open(ui)
+            || self.quick_access_dialog(ui);
         if !closing && !menu_open {
             self.shortcuts(ui);
         }
@@ -212,8 +228,9 @@ impl App for Desktop {
         #[cfg(not(windows))]
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
-        if self.quitting {
+        if self.quitting && self.confirm_window_exit(ui) {
             if self.prepare_instance_exit() {
+                self.navigation.save_recent();
                 self.write_session();
                 self.preferences.finish_exit();
                 ui.quit();
@@ -225,16 +242,7 @@ impl App for Desktop {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
-        if self.files.busy {
-            self.report("正在处理文件操作。", false);
-            return false;
-        }
-        if !self.saving.is_empty() || self.save_dialog.is_some() {
-            self.report("正在保存文件。", false);
-            return false;
-        }
-        if self.first_dirty(CloseTarget::Window).is_some() {
-            self.pending_close = Some(CloseTarget::Window);
+        if !self.review_close_request(CloseTarget::Window) {
             return false;
         }
         #[cfg(windows)]
@@ -245,6 +253,7 @@ impl App for Desktop {
         if !self.prepare_instance_exit() {
             return false;
         }
+        self.navigation.save_recent();
         self.write_session();
         self.preferences.finish_exit();
         true
@@ -259,6 +268,22 @@ impl Desktop {
             Command::New(kind) => self.new_tab(kind, ui),
             Command::Quit => self.request_close(CloseTarget::Window, ui),
             Command::Find => self.open_search(false),
+            Command::Replace => self.open_search(true),
+            Command::Home => self.show_home(),
+            Command::Settings => self.preferences.open(ui),
+            Command::QuickAccess(mode) => self.start_quick_access(mode, ui),
+            Command::ToggleSidebar => self.sidebar_hidden = !self.sidebar_hidden,
+            Command::ToggleView => {
+                self.toggle_view();
+                ui.request_repaint();
+            }
+            Command::OpenExternal => {
+                if let Some((path, _, _)) = self.external_action()
+                    && let Err(error) = crate::platform::open_external(path)
+                {
+                    self.report(error, true);
+                }
+            }
             Command::History(redo) => self.history(redo, ui),
             Command::FileHistory(redo) => self.file_history(redo, ui),
             #[cfg(windows)]
@@ -341,7 +366,13 @@ impl Desktop {
             if self.specialties.closing_window {
                 extra_width = 66.0;
             }
-            menu_open |= self.tab_strip(ui, (width - 184.0 - extra_width).max(120.0), palette);
+            let external = self.external_action().map(|(_, html, dirty)| (html, dirty));
+            let extra_tools = if external.is_some() { 64.0 } else { 32.0 };
+            menu_open |= self.tab_strip(
+                ui,
+                (width - 184.0 - extra_width - extra_tools).max(120.0),
+                palette,
+            );
             ui.spacer();
             #[cfg(windows)]
             if self.specialties.closing_window
@@ -350,6 +381,46 @@ impl Desktop {
                 self.specialties.closing_window = false;
                 self.specialties.waiting_for = None;
                 self.preferences.cancel_update_close();
+            }
+            if let Some((html, dirty)) = external {
+                let label = if html {
+                    "在浏览器中打开"
+                } else {
+                    "用系统默认应用打开"
+                };
+                let tooltip = if dirty {
+                    format!("{label}（打开磁盘上的版本）")
+                } else {
+                    label.to_owned()
+                };
+                if ui
+                    .button(label)
+                    .icon(if html {
+                        IconName::Globe
+                    } else {
+                        IconName::ExternalLink
+                    })
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .w(29.0)
+                    .tooltip(tooltip)
+                    .clicked()
+                {
+                    command = Some(Command::OpenExternal);
+                }
+            }
+            if ui
+                .button("快速打开文件")
+                .icon(IconName::Search)
+                .icon_only()
+                .ghost()
+                .small()
+                .w(29.0)
+                .tooltip("快速打开文件  Ctrl+Alt+P")
+                .clicked()
+            {
+                command = Some(Command::QuickAccess(crate::navigation::Mode::Files));
             }
             let more = ui
                 .button("更多操作")
@@ -365,6 +436,11 @@ impl Desktop {
                 .align(cpui::Align::End)
                 .children(|ui| {
                     for (label, item, enabled) in [
+                        (
+                            "命令面板…",
+                            Command::QuickAccess(crate::navigation::Mode::Commands),
+                            true,
+                        ),
                         ("打开文件…", Command::OpenFiles, !self.files.busy),
                         ("打开文件夹…", Command::OpenFolder, !self.files.busy),
                         ("另存为…", Command::SaveAs, can_save),
@@ -399,6 +475,7 @@ impl Desktop {
                         }
                     }
                     ui.menu_separator();
+                    self.source_data_menu(ui);
                     if ui.menu_item("退出    Ctrl+Q").clicked() {
                         command = Some(Command::Quit);
                     }
@@ -793,8 +870,6 @@ impl Desktop {
         let mut zoom = None;
         let mut open_line = false;
         let mut toggle_view = false;
-        let mut reveal_tree = None;
-        let mut reveal_system = None;
         let mut source_action = None;
         let mut menu_open = false;
         ui.container(
@@ -807,86 +882,8 @@ impl Desktop {
                 .bg(palette.bar),
         )
         .children(|ui| {
-            let path = match self.active_tab() {
-                Some(tab) => tab.path.as_deref(),
-                None => self.tree.root.as_deref(),
-            };
-            let trail = self
-                .active_tab()
-                .map(|tab| {
-                    if let Some(path) = &tab.path {
-                        if let Some(root) = self.tree.root.as_deref()
-                            && let Ok(part) = path.strip_prefix(root)
-                        {
-                            let mut parts = Vec::new();
-                            if let Some(name) = root.file_name() {
-                                parts.push(name.to_string_lossy().into_owned());
-                            }
-                            parts.extend(part.components().map(|component| {
-                                component.as_os_str().to_string_lossy().into_owned()
-                            }));
-                            return parts.join("  ›  ");
-                        }
-                        return display_path(path);
-                    }
-                    tab.title.clone()
-                })
-                .unwrap_or_else(|| {
-                    self.tree
-                        .root
-                        .as_deref()
-                        .map(display_path)
-                        .unwrap_or_else(|| "NoteBoard".to_owned())
-                });
             let path_width = (width * 0.24).clamp(122.0, 340.0);
-            if let Some(path) = path {
-                let units: usize = trail
-                    .chars()
-                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-                    .sum();
-                let short = if units as f32 * 7.0 > path_width - 22.0 {
-                    path.file_name()
-                        .map_or_else(|| trail.clone(), |name| name.to_string_lossy().into_owned())
-                } else {
-                    trail
-                };
-                let anchor = ui
-                    .container(Style::row().items_center().w(path_width).overflow_hidden())
-                    .children(|ui| {
-                        ui.button(&short)
-                            .small()
-                            .ghost()
-                            .tooltip(display_path(path))
-                            .response()
-                    });
-                menu_open |= ui
-                    .dropdown_menu(&anchor)
-                    .side(cpui::Side::Top)
-                    .children(|ui| {
-                        if self
-                            .tree
-                            .root
-                            .as_deref()
-                            .is_some_and(|root| path.starts_with(root))
-                            && ui.menu_item("在文件树中定位").clicked()
-                        {
-                            reveal_tree = Some(path.to_path_buf());
-                        }
-                        if ui.menu_item("在文件管理器中定位").clicked() {
-                            reveal_system = Some(path.to_path_buf());
-                        }
-                        if ui.menu_item("复制完整路径").clicked() {
-                            ui.copy_text(display_path(path));
-                        }
-                    })
-                    .is_some();
-            } else {
-                ui.text(&trail)
-                    .muted()
-                    .text_size(12)
-                    .truncate()
-                    .w(path_width);
-            }
+            menu_open |= self.footer_path(ui, path_width);
             if let Some((status, error)) = &self.status {
                 let color = if *error {
                     ui.theme().danger
@@ -1025,17 +1022,6 @@ impl Desktop {
             self.toggle_view();
             ui.request_repaint();
         }
-        if let Some(path) = reveal_tree {
-            self.tree.reveal(&path);
-            self.files.selected = Some(path);
-            self.sidebar_hidden = false;
-            self.refresh_tree(ui);
-        }
-        if let Some(path) = reveal_system
-            && let Err(error) = crate::platform::reveal_external(&path)
-        {
-            self.report(error, true);
-        }
         if open_line {
             self.open_line_input();
         }
@@ -1143,43 +1129,82 @@ impl Desktop {
     }
 
     fn close_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
-        let Some(target) = self.pending_close else {
+        let Some(review) = &self.pending_close else {
             return false;
         };
         if !ui.is_dialog_open(CLOSE_DIALOG) {
             ui.open_dialog(CLOSE_DIALOG);
         }
-        let title = match target {
+        let title = match review.target {
             CloseTarget::Window => "保存未保存的文档？",
             CloseTarget::Tab(_) => "保存此文档的修改？",
         };
+        let window = matches!(review.target, CloseTarget::Window);
+        let list_height = (review.documents.len().min(9) as f32 * 25.0).max(25.0);
         let mut action = None;
         ui.dialog(CLOSE_DIALOG).title(title).children(|ui| {
-            if let Some(id) = self.first_dirty(target)
-                && let Some(tab) = self.tab(id)
-            {
-                ui.text(&tab.title).muted();
-            }
-            ui.container(Style::row().items_center().w_fill().gap(7))
-                .children(|ui| {
-                    if ui.button("取消").ghost().clicked() {
-                        action = Some(0);
-                    }
-                    ui.spacer();
-                    if ui.button("放弃修改").outline().clicked() {
-                        action = Some(1);
-                    }
-                    if ui.button("保存并关闭").primary().clicked() {
-                        action = Some(2);
-                    }
-                });
+            ui.key((review.target, &review.documents), |ui| {
+                if review.updated {
+                    ui.text("未保存的修改已变化，请重新确认。").muted();
+                }
+                if window {
+                    ui.text(format!("以下 {} 个文档尚未保存。", review.documents.len()));
+                }
+                ui.list(review.documents.len())
+                    .w(Sizing::FILL)
+                    .h(list_height)
+                    .row_height(25.0)
+                    .show(|ui, index| {
+                        if let Some(tab) = self.tab(review.documents[index].id) {
+                            ui.text(&tab.title).truncate().w_fill().tooltip(
+                                tab.path
+                                    .as_ref()
+                                    .map_or_else(|| tab.title.clone(), |path| display_path(path)),
+                            );
+                        }
+                    });
+                if window {
+                    ui.text("全部放弃会丢弃上方所有未保存的修改，并关闭窗口。")
+                        .muted();
+                }
+                ui.container(Style::row().items_center().w_fill().gap(7))
+                    .children(|ui| {
+                        if ui.button("取消").ghost().clicked() {
+                            action = Some(0);
+                        }
+                        ui.spacer();
+                        if ui
+                            .button(if window {
+                                "全部放弃"
+                            } else {
+                                "放弃修改"
+                            })
+                            .outline()
+                            .clicked()
+                        {
+                            action = Some(1);
+                        }
+                        if ui
+                            .button(if window {
+                                "全部保存并关闭"
+                            } else {
+                                "保存并关闭"
+                            })
+                            .primary()
+                            .clicked()
+                        {
+                            action = Some(2);
+                        }
+                    });
+            });
         });
-        if let Some(action) = action {
-            self.pending_close = None;
+        if let Some(action) = action
+            && let Some(review) = self.pending_close.take()
+        {
             ui.close_dialog(CLOSE_DIALOG);
             match action {
-                1 => self.close(target, ui),
-                2 => self.save_and_close(target, ui),
+                1 => self.close_approved(review, ui),
+                2 => self.save_and_close(review, ui),
                 _ => {
                     self.preferences.cancel_update_close();
                     self.focus_editor = true;
@@ -1290,10 +1315,17 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if let Some(mode) = self.quick_access_shortcut(ui) {
+            self.start_quick_access(mode, ui);
+            return;
+        }
+        if self.source_data_shortcuts(ui) {
+            return;
+        }
         let command = |key| ui.shortcut_pressed(Shortcut::command(key));
         let shift = |key| ui.shortcut_pressed(Shortcut::command(key).shift());
         #[cfg(windows)]
-        if command('p') {
+        if command('p') || command('e') {
             self.print(ui);
             return;
         }

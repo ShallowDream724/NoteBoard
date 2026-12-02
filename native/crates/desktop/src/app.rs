@@ -20,6 +20,7 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
+mod closing;
 mod files;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
@@ -44,6 +45,7 @@ pub(crate) struct Desktop {
     completed: Receiver<Completed>,
     pub theme: ThemeName,
     pub preferences: crate::preferences::Preferences,
+    pub navigation: crate::navigation::Navigator,
     pub reference: crate::reference::ReferencePane,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
@@ -57,8 +59,9 @@ pub(crate) struct Desktop {
     pub search: Search,
     pub line_input: Option<String>,
     pub focus_line_input: bool,
-    pub pending_close: Option<CloseTarget>,
-    closing_after_save: Option<CloseTarget>,
+    pub pending_close: Option<closing::CloseReview>,
+    closing_after_save: Option<closing::ClosingSave>,
+    window_review: Vec<closing::DirtyDocument>,
     pub quitting: bool,
     pub saving: HashSet<TabId>,
     save_targets: HashMap<TabId, PathBuf>,
@@ -72,7 +75,7 @@ pub(crate) struct Desktop {
     pub specialties: crate::specialty::SpecialtyViews,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CloseTarget {
     Tab(TabId),
     Window,
@@ -252,6 +255,7 @@ impl Desktop {
             completed,
             theme: session.theme,
             preferences,
+            navigation: crate::navigation::Navigator::new(restore),
             reference: crate::reference::ReferencePane::default(),
             soft_wrap,
             tabs,
@@ -270,6 +274,7 @@ impl Desktop {
             focus_line_input: false,
             pending_close: None,
             closing_after_save: None,
+            window_review: Vec::new(),
             quitting: false,
             saving: HashSet::new(),
             save_targets: HashMap::new(),
@@ -298,7 +303,7 @@ impl Desktop {
                 if keep {
                     self.specialties.forget(id);
                 } else if !self.specialties.errors.contains_key(&id) || expected {
-                    self.close(CloseTarget::Tab(id), ui);
+                    self.close_unchecked(CloseTarget::Tab(id), ui);
                 }
                 if expected {
                     self.specialties.waiting_for = None;
@@ -323,7 +328,7 @@ impl Desktop {
                 self.activate(id, ui);
                 match self.specialties.request_close(id) {
                     Ok(true) => self.specialties.waiting_for = Some(id),
-                    Ok(false) => self.close(CloseTarget::Tab(id), ui),
+                    Ok(false) => self.close_unchecked(CloseTarget::Tab(id), ui),
                     Err(error) => {
                         self.specialties.closing_window = false;
                         self.report(error, true);
@@ -417,10 +422,10 @@ impl Desktop {
             let target = paths.first().cloned();
             if let Some(path) = target {
                 if !self.save_text_with_encoding(id, Some(path), encoding, ui) {
-                    self.closing_after_save = None;
+                    self.cancel_close_save();
                 }
             } else {
-                self.closing_after_save = None;
+                self.cancel_close_save();
             }
         }
         let dropped = ui.dropped_files().to_vec();
@@ -1051,58 +1056,19 @@ impl Desktop {
                     self.load_tab(sibling, None, ui);
                 }
                 self.report("已保存", false);
-                if let Some(target) = self.closing_after_save {
-                    self.save_and_close(target, ui);
-                } else if self.active == Some(id) {
+                if !self.resume_close_save(id, ui) && self.active == Some(id) {
                     self.focus_editor = true;
                 }
             }
             Err(error) => {
                 let name = self.tab(id).map_or("", |tab| tab.title.as_str());
                 self.report(format!("无法保存 {name}：{error}"), true);
-                self.closing_after_save = None;
+                self.cancel_close_save();
             }
         }
     }
 
-    pub fn request_close(&mut self, target: CloseTarget, ui: &Ui<'_>) {
-        if self.files.busy {
-            self.report("正在处理文件操作。", false);
-            return;
-        }
-        match target {
-            CloseTarget::Tab(id) if self.saving.contains(&id) || self.save_dialog == Some(id) => {
-                self.report("正在保存文件。", false);
-            }
-            CloseTarget::Window if !self.saving.is_empty() || self.save_dialog.is_some() => {
-                self.report("正在保存文件。", false);
-            }
-            _ if self.first_dirty(target).is_some() => self.pending_close = Some(target),
-            _ => self.close(target, ui),
-        }
-    }
-
-    pub fn first_dirty(&self, target: CloseTarget) -> Option<TabId> {
-        match target {
-            CloseTarget::Tab(id) => self.tab(id).filter(|tab| tab.dirty()).map(|tab| tab.id),
-            CloseTarget::Window => self.tabs.iter().find(|tab| tab.dirty()).map(|tab| tab.id),
-        }
-    }
-
-    pub fn save_and_close(&mut self, target: CloseTarget, ui: &mut Ui<'_>) {
-        if let Some(id) = self.first_dirty(target) {
-            self.activate(id, ui);
-            self.closing_after_save = Some(target);
-            if !self.save(id, None, ui) {
-                self.closing_after_save = None;
-            }
-        } else {
-            self.closing_after_save = None;
-            self.close(target, ui);
-        }
-    }
-
-    pub fn close(&mut self, target: CloseTarget, ui: &Ui<'_>) {
+    fn close_unchecked(&mut self, target: CloseTarget, ui: &Ui<'_>) {
         match target {
             CloseTarget::Tab(id) => {
                 #[cfg(windows)]

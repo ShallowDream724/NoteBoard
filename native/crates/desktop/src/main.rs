@@ -7,6 +7,7 @@ mod format;
 mod history;
 mod instance;
 mod linked_save;
+mod navigation;
 mod office;
 mod palette;
 mod platform;

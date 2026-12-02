@@ -2,8 +2,14 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
 #[derive(serde::Deserialize)]
-struct Definition { id: String, label: String, contexts: Vec<String>, defaults: Vec<String> }
-fn definitions() -> &'static Vec<Definition> {
+pub struct Definition {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    pub contexts: Vec<String>,
+    pub defaults: Vec<String>,
+}
+pub fn definitions() -> &'static Vec<Definition> {
     static CATALOG: OnceLock<Vec<Definition>> = OnceLock::new();
     CATALOG.get_or_init(|| serde_json::from_str(include_str!("../../../../src/core/shortcutCatalog.json")).expect("valid shortcut catalog"))
 }

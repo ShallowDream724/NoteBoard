@@ -48,6 +48,21 @@ impl Harness {
         self.frame();
     }
 
+    fn click_label(&mut self, label: &str) {
+        let bounds = self
+            .context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("missing button {label}"));
+        self.click(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+    }
+
     fn click_tree_row(&mut self, index: usize) {
         self.click(90.0, HEADER + 39.0 + 34.0 + TREE_ROW * (index as f32 + 0.5));
     }
@@ -75,6 +90,199 @@ impl Harness {
             .save(std::path::PathBuf::from(dir).join(name))
             .unwrap();
     }
+}
+
+fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..count)
+        .map(|index| {
+            let path = temp.path().join(format!("文档-{index}.txt"));
+            fs::write(&path, "original").unwrap();
+            path
+        })
+        .collect();
+    let mut harness = Harness {
+        app: Desktop::new(paths.clone(), false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    for index in 0..count - 1 {
+        harness.click(169.0 + 207.0 * index as f32, HEADER / 2.0);
+        harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    }
+    for tab in &mut harness.app.tabs[..2] {
+        tab.ready_mut().unwrap().source.replace(0..0, "changed ");
+    }
+    (temp, paths, harness)
+}
+
+#[test]
+fn window_discard_requires_new_confirmation_when_dirty_documents_change() {
+    let (_temp, paths, mut harness) = close_fixture(3);
+    harness.shortcut('q');
+    assert_eq!(
+        harness.app.pending_close.as_ref().unwrap().documents.len(),
+        2
+    );
+    let shown: Vec<_> = harness.app.pending_close.as_ref().unwrap().documents.iter()
+        .map(|doc| harness.app.tab(doc.id).unwrap().title.as_str()).collect();
+    assert_eq!(shown, ["文档-0.txt", "文档-1.txt"]);
+    harness.app.tabs[2]
+        .ready_mut()
+        .unwrap()
+        .source
+        .replace(0..0, "new ");
+    harness.click_label("全部放弃");
+    let review = harness.app.pending_close.as_ref().unwrap();
+    assert!(review.updated);
+    assert_eq!(review.documents.len(), 3);
+    assert!(!harness.app.quitting);
+    harness.frame();
+    harness.click_label("全部放弃");
+    assert!(harness.app.quitting);
+    assert!(
+        paths
+            .iter()
+            .all(|path| fs::read_to_string(path).unwrap() == "original")
+    );
+}
+
+#[test]
+fn window_save_failure_leaves_all_tabs_open_and_the_failed_edit_dirty() {
+    let (_temp, paths, mut harness) = close_fixture(2);
+    fs::write(&paths[1], "external file").unwrap();
+    harness.shortcut('q');
+    harness.click_label("全部保存并关闭");
+    harness.wait_until(|app| {
+        app.saving.is_empty() && app.status.as_ref().is_some_and(|(_, error)| *error)
+    });
+    assert!(!harness.app.quitting);
+    assert_eq!(harness.app.tabs.len(), 2);
+    assert!(!harness.app.tabs[0].dirty());
+    assert!(harness.app.tabs[1].dirty());
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "changed original");
+    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "external file");
+}
+
+#[test]
+fn cancelling_window_close_keeps_both_unsaved_buffers() {
+    let (_temp, paths, mut harness) = close_fixture(2);
+    harness.shortcut('q');
+    harness.click_label("取消");
+    assert!(harness.app.pending_close.is_none());
+    assert!(!harness.app.quitting);
+    assert!(harness.app.tabs.iter().all(|tab| tab.dirty()));
+    assert!(
+        paths
+            .iter()
+            .all(|path| fs::read_to_string(path).unwrap() == "original")
+    );
+}
+
+#[test]
+fn quick_access_searches_a_bounded_workspace_and_runs_commands() {
+    use crate::navigation::Mode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Workspace");
+    fs::create_dir(&root).unwrap();
+    for index in 0..280 {
+        let directory = root.join(format!("Folder-{index}"));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("entry.txt"), "").unwrap();
+    }
+    let first = root.join("index.txt");
+    let target = root.join("target-search.txt");
+    fs::write(&first, "index").unwrap();
+    fs::write(&target, "found by searching").unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(vec![root, first], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    harness
+        .context
+        .input
+        .shortcuts
+        .push(Shortcut::command('p').alt());
+    harness.frame();
+    harness.frame();
+    assert!(harness.app.navigation.mode == Some(Mode::Files));
+    assert!(harness.app.navigation.index().is_none());
+    harness.context.input.text.push_str("target search");
+    harness.frame();
+    harness.wait_until(|app| matches!(app.navigation.index(), Some(Ok(result)) if result.limited));
+    harness.frame();
+    harness.key(Key::Enter);
+    harness.wait_until(|app| {
+        app.active_tab()
+            .is_some_and(|tab| tab.title == "target-search.txt" && tab.ready().is_some())
+    });
+
+    harness
+        .context
+        .input
+        .shortcuts
+        .push(Shortcut::command('p').shift());
+    harness.frame();
+    harness.frame();
+    assert!(harness.app.navigation.mode == Some(Mode::Commands));
+    harness.context.input.text.push_str("回到主界面");
+    harness.frame();
+    harness.frame();
+    harness.key(Key::Enter);
+    assert!(harness.app.active.is_none());
+    assert_eq!(harness.app.tabs.len(), 2);
+}
+
+#[test]
+fn breadcrumb_drills_through_folders_with_the_sidebar_hidden() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("项目");
+    let folder = root.join("归档");
+    let nested = folder.join("正文");
+    fs::create_dir_all(&nested).unwrap();
+    let first = root.join("目录.txt");
+    let target = nested.join("第二份.txt");
+    fs::write(&first, "index").unwrap();
+    fs::write(&target, "opened from breadcrumb").unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(vec![root.clone(), first], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
+    };
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    harness.shortcut('b');
+    assert!(harness.app.sidebar_hidden);
+    harness.click_label("项目");
+    harness.wait_until(|app| {
+        app.navigation.browser.as_ref().is_some_and(|browser| {
+            browser.current == root && browser.result.as_ref().is_some_and(Result::is_ok)
+        })
+    });
+    harness.frame();
+    harness.click_label("归档");
+    harness.wait_until(|app| {
+        app.navigation.browser.as_ref().is_some_and(|browser| {
+            browser.current == folder && browser.result.as_ref().is_some_and(Result::is_ok)
+        })
+    });
+    harness.frame();
+    harness.click_label("正文");
+    harness.wait_until(|app| {
+        app.navigation.browser.as_ref().is_some_and(|browser| {
+            browser.current == nested && browser.result.as_ref().is_some_and(Result::is_ok)
+        })
+    });
+    harness.frame();
+    harness.click_label("第二份.txt");
+    harness.wait_until(|app| {
+        app.active_tab()
+            .is_some_and(|tab| tab.title == "第二份.txt" && tab.ready().is_some())
+    });
+    assert!(harness.app.sidebar_hidden);
 }
 
 #[test]

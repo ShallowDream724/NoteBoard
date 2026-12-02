@@ -24,7 +24,7 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_2, VK_PRIOR,
-                VK_RWIN, VK_SHIFT, VK_W,
+                VK_P, VK_RWIN, VK_SHIFT, VK_W,
             },
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
@@ -66,6 +66,8 @@ pub enum PreviewAction {
     CloseTab,
     PreviousTab,
     NextTab,
+    QuickOpen,
+    CommandPalette,
 }
 
 /// A WebView2 controller parented to the native editor's HWND. All methods
@@ -666,10 +668,22 @@ fn preview_accelerator(
     }
     if physical.WasKeyDown.as_bool()
         || unsafe { GetKeyState(VK_CONTROL.0.into()) >= 0 }
-        || [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+        || [VK_LWIN, VK_RWIN]
             .iter()
             .any(|key| unsafe { GetKeyState(key.0.into()) < 0 })
     {
+        return Ok(None);
+    }
+    let alt = unsafe { GetKeyState(VK_MENU.0.into()) < 0 };
+    let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) < 0 };
+    if key == u32::from(VK_P.0) {
+        return Ok(match (alt, shift) {
+            (true, false) => Some(PreviewAction::QuickOpen),
+            (false, true) => Some(PreviewAction::CommandPalette),
+            _ => None,
+        });
+    }
+    if alt || shift {
         return Ok(None);
     }
     // Chromium reports the physical slash key on other keyboard layouts.
