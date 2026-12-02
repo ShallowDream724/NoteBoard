@@ -1,6 +1,8 @@
 mod buffer;
 mod completion;
 mod display;
+mod format;
+mod indentation;
 mod line;
 mod structure;
 mod syntax;
@@ -16,6 +18,7 @@ use crate::palette::Palette;
 use self::buffer::{Buffer, Edit};
 use self::completion::Suggestions;
 use self::display::{Display, Visual};
+pub(crate) use self::format::{Indentation, LineEnding};
 use self::line::{DrawLine, FONT, Lines};
 use self::syntax::{Mode, RowMode, Syntax};
 
@@ -90,6 +93,7 @@ pub(crate) struct SourceEditor {
     buffer: Buffer,
     lines: Lines,
     syntax: Syntax,
+    language: String,
     display: Display,
     view: View,
     soft_wrap: bool,
@@ -108,6 +112,7 @@ impl SourceEditor {
             buffer,
             lines: Lines::default(),
             syntax: Syntax::new(),
+            language: "markdown".into(),
             view: View::default(),
             soft_wrap: true,
             match_for: None,
@@ -143,9 +148,67 @@ impl SourceEditor {
     }
 
     pub(crate) fn set_language(&mut self, label: &str) {
+        if self.language == label {
+            return;
+        }
+        self.language = label.to_owned();
         self.syntax.set_language(label);
         self.match_for = None;
         self.completion_for = None;
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub(crate) fn is_composing(&self) -> bool {
+        self.view.composing
+    }
+
+    pub(crate) fn line_ending(&self) -> LineEnding {
+        self.buffer.line_ending()
+    }
+
+    pub(crate) fn initial_line_ending(&mut self, ending: LineEnding) {
+        self.buffer.initial_line_ending(ending);
+    }
+
+    pub(crate) fn output_line_ending(&self) -> Option<LineEnding> {
+        self.buffer.output_line_ending()
+    }
+
+    pub(crate) fn convert_line_ending(&mut self, ending: LineEnding) -> bool {
+        let changed = self.buffer.convert_line_ending(ending);
+        if changed {
+            self.reveal();
+        }
+        changed
+    }
+
+    pub(crate) fn indentation(&self) -> Indentation {
+        self.buffer.indentation
+    }
+
+    pub(crate) fn set_indentation(&mut self, mut indentation: Indentation) {
+        indentation.width = indentation.width.clamp(1, 8);
+        if self.buffer.indentation.width != indentation.width {
+            self.lines.invalidate_from(0);
+            self.display.reset_rows();
+            self.reveal();
+        }
+        self.buffer.indentation = indentation;
+    }
+
+    pub(crate) fn convert_indentation(&mut self, spaces: bool) -> Result<bool, &'static str> {
+        let changed = indentation::convert(&mut self.buffer, &self.language, spaces)?;
+        if changed {
+            self.reveal();
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn detect_indentation(&self) -> Result<Option<Indentation>, &'static str> {
+        indentation::detect(&self.buffer, &self.language)
     }
 
     pub(crate) fn soft_wrap(&self) -> bool {
@@ -1196,7 +1259,7 @@ fn fill_horizontal(
 mod tests {
     use cpui::{App, Context, Key, Offscreen, Shortcut, Theme, Ui};
 
-    use super::SourceEditor;
+    use super::{Indentation, LineEnding, SourceEditor};
     use crate::palette::ThemeName;
 
     struct Pane {
@@ -1347,6 +1410,58 @@ mod tests {
         assert_eq!(pane.editor.text(), "(中文)甲[");
         assert!(pane.editor.undo());
         assert_eq!(pane.editor.text(), "(中文)甲");
+    }
+
+    #[test]
+    fn changing_line_ending_keeps_unicode_selection_and_history() {
+        let before = "首行\r\n乙丙\n末行";
+        let mut editor = SourceEditor::new(before);
+        let anchor = before.find("末").unwrap();
+        let head = before.find("丙").unwrap();
+        editor.buffer.select(anchor, head);
+        assert!(editor.convert_line_ending(LineEnding::Lf));
+        assert_eq!(editor.text(), "首行\n乙丙\n末行");
+        assert_eq!(editor.buffer.selected_text(), "丙\n");
+        assert_eq!(editor.caret(), head - 1);
+        assert_eq!(editor.output_line_ending(), Some(LineEnding::Lf));
+        assert!(!editor.is_saved());
+        assert!(editor.undo());
+        assert!(editor.is_saved());
+        assert_eq!(editor.text(), before);
+        assert_eq!(editor.line_ending(), LineEnding::Crlf);
+        assert_eq!(editor.output_line_ending(), None);
+        assert_eq!(editor.caret(), head);
+        assert!(editor.redo());
+        assert_eq!(editor.line_ending(), LineEnding::Lf);
+    }
+
+    #[test]
+    fn converts_indentation_and_preserves_multiline_string_bytes() {
+        let before = "const value = `\n    kept\n`;\n    run(value);\n";
+        let mut editor = SourceEditor::new(before);
+        editor.set_language("javascript");
+        editor.set_indentation(Indentation {
+            width: 4,
+            spaces: true,
+        });
+        let start = before.find("run").unwrap();
+        editor.select_range(start..start + 3);
+        assert_eq!(
+            editor.detect_indentation(),
+            Ok(Some(Indentation {
+                width: 4,
+                spaces: true
+            }))
+        );
+        assert_eq!(editor.convert_indentation(false), Ok(true));
+        assert_eq!(
+            editor.text(),
+            "const value = `\n    kept\n`;\n\trun(value);\n"
+        );
+        assert_eq!(editor.buffer.selected_text(), "run");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), before);
+        assert_eq!(editor.selection(), start..start + 3);
     }
 
     #[test]

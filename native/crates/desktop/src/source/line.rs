@@ -5,7 +5,7 @@ use std::ops::Range;
 use cpui::{Color, Font, Painter};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::buffer::{Buffer, TAB_SIZE};
+use super::buffer::Buffer;
 use super::syntax::{self, RowMode, Tone};
 use crate::palette::Palette;
 
@@ -43,7 +43,7 @@ impl Lines {
             let start = buffer.line_start(number);
             let end = buffer.line_end(number);
             let text = Cow::from(buffer.rope().byte_slice(start..end)).into_owned();
-            Line::new(text, cell, |glyph| {
+            Line::new(text, cell, buffer.indentation.width, |glyph| {
                 if let Some(&width) = widths.get(glyph) {
                     return width;
                 }
@@ -83,7 +83,7 @@ struct Wrap {
 }
 
 impl Line {
-    fn new(text: String, cell: f32, mut measure: impl FnMut(&str) -> f32) -> Self {
+    fn new(text: String, cell: f32, tab_size: usize, mut measure: impl FnMut(&str) -> f32) -> Self {
         let stops = if text.bytes().all(|b| matches!(b, b' '..=b'~')) {
             Stops::Ascii
         } else {
@@ -93,7 +93,7 @@ impl Line {
                 stops.push(Stop { byte, x });
                 x += match glyph {
                     "\t" => {
-                        let tab = cell * TAB_SIZE as f32;
+                        let tab = cell * tab_size as f32;
                         ((x / tab).floor() + 1.0) * tab - x
                     }
                     _ if glyph.is_ascii() => cell,
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn hit_testing_uses_tab_stops_and_whole_graphemes() {
-        let row = Line::new("A\t中e\u{301}Z".into(), 10.0, |s| {
+        let row = Line::new("A\t中e\u{301}Z".into(), 10.0, 2, |s| {
             if s == "中" { 20.0 } else { 10.0 }
         });
         assert_eq!(row.width(), 60.0);
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn wrap_boundaries_do_not_split_cjk_and_combining_characters() {
-        let mut line = Line::new("中e\u{301}中文".into(), 10.0, |s| {
+        let mut line = Line::new("中e\u{301}中文".into(), 10.0, 2, |s| {
             if s == "e\u{301}" { 10.0 } else { 20.0 }
         });
         assert_eq!(line.wrap(25.0), 4);

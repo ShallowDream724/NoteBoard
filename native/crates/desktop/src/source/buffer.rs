@@ -6,9 +6,10 @@ use regex::{Regex, RegexBuilder};
 use ropey::Rope;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
+use super::format::{Indentation, LineEnding};
+
 const HISTORY_LIMIT: usize = 500;
 const TYPE_INTERVAL: Duration = Duration::from_millis(650);
-pub(super) const TAB_SIZE: usize = 2;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Selection {
@@ -22,10 +23,13 @@ impl Selection {
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     text: Rope,
     selection: Selection,
     id: u64,
+    eol: LineEnding,
+    output_eol: Option<LineEnding>,
 }
 
 struct HistoryEntry {
@@ -63,22 +67,19 @@ pub(super) struct Buffer {
     revision: u64,
     last_edit_order: Option<u64>,
     dirty_from: Option<usize>,
-    preferred_eol: &'static str,
+    pub indentation: Indentation,
     auto_pairs: Vec<AutoPair>,
 }
 
 impl Buffer {
     pub fn new(text: &str) -> Self {
-        let preferred_eol = match text.find(['\r', '\n']).map(|i| &text[i..]) {
-            Some(rest) if rest.starts_with("\r\n") => "\r\n",
-            Some(rest) if rest.starts_with('\r') => "\r",
-            _ => "\n",
-        };
         Self {
             current: Snapshot {
                 text: Rope::from_str(text),
                 selection: Selection::default(),
                 id: 0,
+                eol: LineEnding::detect(text),
+                output_eol: None,
             },
             undo: Default::default(),
             redo: Vec::new(),
@@ -87,7 +88,7 @@ impl Buffer {
             revision: 0,
             last_edit_order: None,
             dirty_from: None,
-            preferred_eol,
+            indentation: Indentation::default(),
             auto_pairs: Vec::new(),
         }
     }
@@ -123,6 +124,47 @@ impl Buffer {
 
     pub fn is_saved(&self) -> bool {
         self.saved_id == self.current.id
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.current.eol
+    }
+
+    pub fn output_line_ending(&self) -> Option<LineEnding> {
+        self.current.output_eol
+    }
+
+    pub fn initial_line_ending(&mut self, ending: LineEnding) {
+        self.current.eol = ending;
+    }
+
+    pub fn convert_line_ending(&mut self, ending: LineEnding) -> bool {
+        let text = self.rope().to_string();
+        let converted = ending.normalize(&text);
+        if self.current.eol == ending && text == converted {
+            return false;
+        }
+        let selection = self.selection();
+        let logical = |at| {
+            let line = self.line(at);
+            (line, at - self.line_start(line))
+        };
+        let anchor = logical(selection.anchor);
+        let head = logical(selection.head);
+        self.record_edit(0, false);
+        if text != converted {
+            self.current.text = Rope::from_str(&converted);
+        }
+        self.current.eol = ending;
+        self.current.output_eol = Some(ending);
+        self.mark_changed(0);
+        self.current.id = self.revision;
+        self.auto_pairs.clear();
+        self.select(
+            self.line_start(anchor.0) + anchor.1,
+            self.line_start(head.0) + head.1,
+        );
+        true
     }
 
     pub fn mark_saved(&mut self) {
@@ -200,6 +242,27 @@ impl Buffer {
         self.revision += 1;
     }
 
+    fn record_edit(&mut self, first_line: usize, joining: bool) {
+        let order = crate::history::next_order();
+        self.last_edit_order = Some(order);
+        if joining {
+            if let Some(entry) = self.undo.back_mut() {
+                entry.first_line = entry.first_line.min(first_line);
+                entry.order = order;
+            }
+        } else {
+            if self.undo.len() == HISTORY_LIMIT {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(HistoryEntry {
+                snapshot: self.current.clone(),
+                first_line,
+                order,
+            });
+        }
+        self.redo.clear();
+    }
+
     pub fn replace(&mut self, range: Range<usize>, text: &str, kind: Edit) -> bool {
         if range.start > range.end
             || range.end > self.len()
@@ -226,28 +289,7 @@ impl Buffer {
             });
         // A newline can join the CR on the previous row, changing that row's boundary.
         let first_line = self.line(range.start).saturating_sub(1);
-        let order = crate::history::next_order();
-        self.last_edit_order = Some(order);
-        if joining {
-            if let Some(entry) = self.undo.back_mut() {
-                entry.first_line = entry.first_line.min(first_line);
-                entry.order = order;
-            }
-        } else {
-            if self.undo.len() == HISTORY_LIMIT {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(HistoryEntry {
-                snapshot: Snapshot {
-                    text: self.rope().clone(),
-                    selection: self.selection(),
-                    id: self.current.id,
-                },
-                first_line,
-                order,
-            });
-        }
-        self.redo.clear();
+        self.record_edit(first_line, joining);
         let start = self.rope().byte_to_char(range.start);
         let end = self.rope().byte_to_char(range.end);
         self.current.text.remove(start..end);
@@ -298,8 +340,7 @@ impl Buffer {
     pub fn insert(&mut self, text: &str, group: bool) -> bool {
         let selection = self.selection().range();
         let normalized = if text.contains(['\r', '\n']) {
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            Cow::Owned(text.replace('\n', self.preferred_eol))
+            Cow::Owned(self.current.eol.normalize(text))
         } else {
             Cow::Borrowed(text)
         };
@@ -398,7 +439,7 @@ impl Buffer {
             .chars()
             .take_while(|c| matches!(c, ' ' | '\t'))
             .collect();
-        let text = format!("{}{indent}", self.preferred_eol);
+        let text = format!("{}{indent}", self.current.eol.separator());
         self.replace(self.selection().range(), &text, Edit::Separate)
     }
 
@@ -408,7 +449,8 @@ impl Buffer {
         template: &str,
         selection: Range<usize>,
     ) -> bool {
-        let line_break_width = self.preferred_eol.len() - 1;
+        let separator = self.current.eol.separator();
+        let line_break_width = separator.len() - 1;
         let map = |offset| {
             range.start
                 + offset
@@ -420,7 +462,7 @@ impl Buffer {
         };
         let anchor = map(selection.start);
         let head = map(selection.end);
-        let text = template.replace('\n', self.preferred_eol);
+        let text = template.replace('\n', separator);
         if self.replace(range, &text, Edit::Separate) {
             self.select(anchor, head);
             true
@@ -432,9 +474,18 @@ impl Buffer {
     pub fn indent(&mut self, reverse: bool) -> bool {
         let selection = self.selection();
         let range = selection.range();
+        let indentation = self.indentation;
         if range.is_empty() && !reverse {
-            let column = self.position().1 - 1;
-            return self.insert(&" ".repeat(TAB_SIZE - column % TAB_SIZE), false);
+            let line = self.line(range.start);
+            let prefix = self.rope().byte_slice(self.line_start(line)..range.start);
+            let column =
+                indentation.column(prefix.chars().map(|c| if c == '\t' { b'\t' } else { b' ' }));
+            let text = if indentation.spaces {
+                indentation.prefix(indentation.width - column % indentation.width)
+            } else {
+                "\t".to_owned()
+            };
+            return self.insert(&text, false);
         }
         let first = self.line(range.start);
         let last = self.line(if range.is_empty() {
@@ -452,16 +503,23 @@ impl Buffer {
             let to = self.line_start(line + 1);
             let source = self.rope().byte_slice(from..to);
             let (removed, inserted) = if reverse {
-                let mut chars = source.chars();
-                let remove = match chars.next() {
-                    Some('\t') => 1,
-                    Some(' ') => 1 + chars.take(TAB_SIZE - 1).take_while(|&c| c == ' ').count(),
-                    _ => 0,
-                };
+                let mut remove = 0;
+                let mut column = 0;
+                for byte in source
+                    .bytes()
+                    .take_while(|&byte| matches!(byte, b' ' | b'\t'))
+                {
+                    if column >= indentation.width {
+                        break;
+                    }
+                    remove += 1;
+                    column = indentation.advance(column, byte);
+                }
                 (remove, 0)
             } else {
-                text.extend(std::iter::repeat_n(' ', TAB_SIZE));
-                (0, TAB_SIZE)
+                let prefix = indentation.prefix(indentation.width);
+                text.push_str(&prefix);
+                (0, prefix.len())
             };
             for (byte, shifted) in [(selection.anchor, &mut anchor), (selection.head, &mut head)] {
                 if byte >= from {

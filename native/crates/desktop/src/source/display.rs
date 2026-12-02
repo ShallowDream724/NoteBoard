@@ -28,11 +28,15 @@ impl Display {
         if self.count != count || self.width != width {
             self.count = count;
             self.width = width;
-            self.root = RowCounts::default();
             self.folds.retain(|range| range.end <= count);
-            for range in &self.folds {
-                self.root.change(0..count, range, Change::Fold(true));
-            }
+            self.reset_rows();
+        }
+    }
+
+    pub fn reset_rows(&mut self) {
+        self.root = RowCounts::default();
+        for range in &self.folds {
+            self.root.change(0..self.count, range, Change::Fold(true));
         }
     }
 
