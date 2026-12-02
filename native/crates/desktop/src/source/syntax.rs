@@ -1,27 +1,60 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use ropey::Rope;
+
+mod detect;
+mod grammar;
+mod lex;
+
+pub(super) use grammar::syntax_set;
+
+const DELIMITER_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Plain,
     Markdown,
-    Code,
-    HashCode,
     Data,
+    Yaml,
     Web,
+    Css,
+    JavaScript,
+    Python,
+    Swift,
+    Kotlin,
+    Dart,
+    Config,
+    PowerShell,
+    Dockerfile,
+    Mermaid,
+    PlantUml,
+    Grammar(usize),
 }
 
 impl Mode {
     pub fn from_label(label: &str) -> Self {
         match label.to_ascii_lowercase().as_str() {
             "md" | "mdx" | "markdown" | "nb" | "noteboard" => Self::Markdown,
-            "text" | "txt" | "plain" | "plaintext" | "csv" | "tsv" | "" => Self::Plain,
-            "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => Self::Web,
+            "text" | "txt" | "plain" | "plaintext" | "chunwenben" | "wb" | "csv" | "tsv" | "" => {
+                Self::Plain
+            }
+            "html" | "htm" | "xhtml" | "xml" | "svg" | "vue" | "svelte" => Self::Web,
             "json" | "jsonc" | "json5" => Self::Data,
-            "py" | "python" | "ruby" | "rb" | "sh" | "bash" | "shell" | "powershell" | "ps1"
-            | "yml" | "yaml" | "toml" | "ini" | "dockerfile" | "makefile" => Self::HashCode,
-            _ => Self::Code,
+            "yaml" | "yml" | "infographic" | "info" | "ig" => Self::Yaml,
+            "css" | "scss" | "less" | "style" => Self::Css,
+            "javascript" | "js" | "jsx" | "node" | "react" | "typescript" | "ts" | "tsx" => {
+                Self::JavaScript
+            }
+            "py" | "python" | "python3" | "py3" => Self::Python,
+            "swift" => Self::Swift,
+            "kotlin" | "kt" | "kts" => Self::Kotlin,
+            "dart" => Self::Dart,
+            "toml" | "ini" | "cfg" | "conf" => Self::Config,
+            "powershell" | "ps" | "ps1" | "pwsh" => Self::PowerShell,
+            "dockerfile" | "docker" => Self::Dockerfile,
+            "mermaid" | "mmd" => Self::Mermaid,
+            "plantuml" | "puml" | "uml" => Self::PlantUml,
+            other => grammar::mode(other),
         }
     }
 }
@@ -36,6 +69,14 @@ pub(super) enum Tone {
     String,
     Number,
     Comment,
+    Property,
+    Selector,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceLanguage {
+    Declared(Mode),
+    Inferred(Option<Mode>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,7 +84,23 @@ struct Fence {
     marker: u8,
     length: usize,
     indent: usize,
-    mode: Mode,
+    language: FenceLanguage,
+}
+
+impl Fence {
+    fn mode(self) -> Mode {
+        match self.language {
+            FenceLanguage::Declared(mode) | FenceLanguage::Inferred(Some(mode)) => mode,
+            FenceLanguage::Inferred(None) => Mode::Plain,
+        }
+    }
+
+    fn closes(self, marker: u8, length: usize, indent: usize, rest: &str) -> bool {
+        self.marker == marker
+            && (marker != b':' || (indent == self.indent && length == self.length))
+            && length >= self.length
+            && rest.trim().is_empty()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +137,11 @@ impl Syntax {
         self.next = self.next.min(line);
         self.states
             .truncate(self.states.partition_point(|state| state.0 <= self.next));
+        if let Some((_, Some(fence))) = self.states.last_mut()
+            && matches!(fence.language, FenceLanguage::Inferred(_))
+        {
+            fence.language = FenceLanguage::Inferred(None);
+        }
     }
 
     /// Keep a distant jump from blocking the UI while looking for Markdown fences.
@@ -99,32 +161,21 @@ impl Syntax {
             if !matches!(prefix.next(), Some('`' | '~' | ':')) {
                 continue;
             }
-            let bounded;
-            let row = if let Some(row) = row.as_str() {
-                row
-            } else {
-                bounded = row.chars().take(256).collect::<String>();
-                &bounded
-            };
-            let delimiter = fence_delimiter(row)
+            if row.len_bytes() > DELIMITER_LIMIT {
+                continue;
+            }
+            let row = Cow::from(row);
+            let delimiter = fence_delimiter(&row)
                 .map(|(marker, length, rest)| (marker, length, 0, rest))
                 .or_else(|| {
-                    directive_delimiter(row)
+                    directive_delimiter(&row)
                         .map(|(indent, length, label)| (b':', length, indent, label))
                 });
             let Some((marker, length, indent, rest)) = delimiter else {
                 continue;
             };
             match current {
-                Some(fence)
-                    if fence.marker == marker
-                        && (marker != b':'
-                            || (indent == fence.indent && length == fence.length))
-                        && length >= fence.length
-                        && rest.trim().is_empty() =>
-                {
-                    current = None
-                }
+                Some(fence) if fence.closes(marker, length, indent, rest) => current = None,
                 Some(_) => continue,
                 None if marker == b'`' && rest.contains('`') => continue,
                 None => {
@@ -140,10 +191,12 @@ impl Syntax {
                         marker,
                         length,
                         indent,
-                        mode: if marker == b':' {
-                            Mode::Data
+                        language: if marker == b':' {
+                            FenceLanguage::Declared(Mode::Data)
+                        } else if label.is_empty() {
+                            FenceLanguage::Inferred(None)
                         } else {
-                            Mode::from_label(label)
+                            FenceLanguage::Declared(Mode::from_label(label))
                         },
                     });
                 }
@@ -152,6 +205,27 @@ impl Syntax {
         }
         self.next = end;
         end < through
+    }
+
+    /// Only examine unnamed fences which intersect a painted logical line.
+    pub fn prepare_row(&mut self, line: usize, text: &Rope) -> RowMode {
+        if self.mode == Mode::Markdown && line < self.next {
+            let event = self.states.partition_point(|state| state.0 <= line);
+            if let Some(opening) = event.checked_sub(1)
+                && let (start, Some(mut fence)) = self.states[opening]
+                && line
+                    < self
+                        .states
+                        .get(event)
+                        .map_or(self.next, |state| state.0 - 1)
+                && fence.language == FenceLanguage::Inferred(None)
+            {
+                let mode = detect::fence(text, start, fence);
+                fence.language = FenceLanguage::Inferred(Some(mode));
+                self.states[opening].1 = Some(fence);
+            }
+        }
+        self.row(line)
     }
 
     pub fn row(&self, line: usize) -> RowMode {
@@ -168,7 +242,7 @@ impl Syntax {
             }
             return RowMode::Fence;
         }
-        RowMode::Lex(fence.map_or(Mode::Markdown, |fence| fence.mode))
+        RowMode::Lex(fence.map_or(Mode::Markdown, Fence::mode))
     }
 
     pub fn fence_open(&self, line: usize) -> bool {
@@ -224,7 +298,8 @@ pub(super) fn highlights(mode: RowMode, text: &str) -> Vec<(Range<usize>, Tone)>
         RowMode::Fence => vec![(0..text.len(), Tone::Marker)],
         RowMode::Lex(Mode::Markdown) => markdown(text),
         RowMode::Lex(Mode::Plain) => Vec::new(),
-        RowMode::Lex(mode) => code(mode, text),
+        RowMode::Lex(Mode::Grammar(index)) => grammar::highlights(index, text),
+        RowMode::Lex(mode) => lex::code(mode, text),
     }
 }
 
@@ -247,7 +322,7 @@ fn markdown(text: &str) -> Vec<(Range<usize>, Tone)> {
             let params = &label[command_end..];
             let params_at = start + command_end;
             spans.extend(
-                code(Mode::Data, params)
+                lex::code(Mode::Data, params)
                     .into_iter()
                     .map(|(r, tone)| (params_at + r.start..params_at + r.end, tone)),
             );
@@ -332,136 +407,6 @@ fn markdown(text: &str) -> Vec<(Range<usize>, Tone)> {
     spans
 }
 
-fn code(mode: Mode, text: &str) -> Vec<(Range<usize>, Tone)> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    let mut tag = false;
-    while i < text.len() {
-        let tail = &text[i..];
-        let c = tail.chars().next().unwrap();
-        if (mode == Mode::HashCode && c == '#')
-            || (mode != Mode::Web && (tail.starts_with("//") || tail.starts_with("/*")))
-            || (mode == Mode::Web && tail.starts_with("<!--"))
-        {
-            spans.push((i..text.len(), Tone::Comment));
-            break;
-        }
-        let (length, tone) = match c {
-            '"' | '\'' | '`' => {
-                let mut length = 1;
-                let mut escaped = false;
-                for next in tail[1..].chars() {
-                    length += next.len_utf8();
-                    if next == c && !escaped {
-                        break;
-                    }
-                    escaped = next == '\\' && !escaped;
-                }
-                (length, Tone::String)
-            }
-            '<' | '>' if mode == Mode::Web => {
-                tag = c == '<';
-                (1, Tone::Marker)
-            }
-            '0'..='9' if mode != Mode::Web || tag => {
-                let length = tail
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
-                    .count();
-                (length, Tone::Number)
-            }
-            c if c.is_alphabetic() || c == '_' => {
-                let length: usize = tail
-                    .chars()
-                    .take_while(|&c| c.is_alphanumeric() || c == '_')
-                    .map(char::len_utf8)
-                    .sum();
-                let word = &tail[..length];
-                let tone = if (mode == Mode::Web && tag) || is_keyword(word) {
-                    Tone::Keyword
-                } else {
-                    Tone::Plain
-                };
-                (length, tone)
-            }
-            '{' | '}' | '[' | ']' | '(' | ')' | ':' | '=' => (1, Tone::Marker),
-            _ => (c.len_utf8(), Tone::Plain),
-        };
-        if tone != Tone::Plain {
-            spans.push((i..i + length, tone));
-        }
-        i += length;
-    }
-    spans
-}
-
-fn is_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "and"
-            | "as"
-            | "async"
-            | "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "def"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "fn"
-            | "for"
-            | "from"
-            | "func"
-            | "function"
-            | "if"
-            | "impl"
-            | "import"
-            | "in"
-            | "interface"
-            | "let"
-            | "match"
-            | "mod"
-            | "mut"
-            | "new"
-            | "nil"
-            | "None"
-            | "not"
-            | "null"
-            | "or"
-            | "package"
-            | "pass"
-            | "pub"
-            | "raise"
-            | "return"
-            | "self"
-            | "static"
-            | "struct"
-            | "switch"
-            | "this"
-            | "throw"
-            | "trait"
-            | "true"
-            | "try"
-            | "type"
-            | "use"
-            | "var"
-            | "void"
-            | "where"
-            | "while"
-            | "with"
-            | "yield"
-            | "True"
-            | "False"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use ropey::Rope;
@@ -475,7 +420,7 @@ mod tests {
         let mut syntax = Syntax::new();
         assert!(syntax.advance(&rope, rope.len_lines()));
         assert!(!syntax.advance(&rope, rope.len_lines()));
-        assert!(matches!(syntax.row(15_001), RowMode::Lex(Mode::HashCode)));
+        assert!(matches!(syntax.row(15_001), RowMode::Lex(Mode::Python)));
         assert!(matches!(syntax.row(15_002), RowMode::Fence));
         assert_eq!(
             highlights(syntax.row(15_001), "return 42"),
@@ -486,5 +431,177 @@ mod tests {
         syntax.invalidate_from(0);
         while syntax.advance(&rope, rope.len_lines()) {}
         assert!(matches!(syntax.row(15_001), RowMode::Lex(Mode::Markdown)));
+    }
+
+    #[test]
+    fn source_fence_inference_stays_local_and_respects_explicit_language() {
+        let mut rope = Rope::from_str(concat!(
+            "```\ndef run():\n    return 42\n```\n",
+            "```text\ndef run():\n```\n",
+            "~~~rust\nfn main() {}\n~~~\n",
+            "~~~\n<div class=\"panel\">标题</div>\n~~~\n",
+        ));
+        let mut syntax = Syntax::new();
+        syntax.advance(&rope, rope.len_lines());
+        assert!(matches!(syntax.row(1), RowMode::Lex(Mode::Plain)));
+        assert!(matches!(
+            syntax.prepare_row(1, &rope),
+            RowMode::Lex(Mode::Python)
+        ));
+        assert!(matches!(syntax.row(2), RowMode::Lex(Mode::Python)));
+        assert!(matches!(
+            syntax.prepare_row(5, &rope),
+            RowMode::Lex(Mode::Plain)
+        ));
+        assert!(matches!(
+            syntax.prepare_row(8, &rope),
+            RowMode::Lex(Mode::Grammar(_))
+        ));
+        assert!(matches!(syntax.row(11), RowMode::Lex(Mode::Plain)));
+        assert!(matches!(
+            syntax.prepare_row(11, &rope),
+            RowMode::Lex(Mode::Web)
+        ));
+
+        let start = rope.line_to_char(1);
+        rope.remove(start..rope.line_to_char(2));
+        rope.insert(start, "const run = 42;\n");
+        syntax.invalidate_from(1);
+        syntax.advance(&rope, rope.len_lines());
+        assert!(matches!(
+            syntax.prepare_row(1, &rope),
+            RowMode::Lex(Mode::JavaScript)
+        ));
+        assert!(matches!(syntax.row(3), RowMode::Fence));
+    }
+
+    #[test]
+    fn source_fence_inference_leaves_ambiguous_and_oversized_payloads_plain() {
+        let oversized = format!("def run():\n    print('{}')\n", "甲".repeat(100_000));
+        for sample in [
+            "普通文本\n",
+            "\n",
+            "[1]\n",
+            "{}\n",
+            "def run():\nfn run() { }\n",
+            &oversized,
+        ] {
+            let rope = Rope::from_str(&format!("```\n{sample}```\n"));
+            let mut syntax = Syntax::new();
+            syntax.advance(&rope, rope.len_lines());
+            assert!(matches!(
+                syntax.prepare_row(1, &rope),
+                RowMode::Lex(Mode::Plain)
+            ));
+        }
+    }
+
+    #[test]
+    fn source_language_roles_cover_programming_and_diagram_tokens() {
+        for (language, source, expected) in [
+            (
+                "infographic",
+                "fill-color: \"#7292a0\" # 值",
+                vec![
+                    ("fill-color", Tone::Property),
+                    ("\"#7292a0\"", Tone::String),
+                    ("# 值", Tone::Comment),
+                ],
+            ),
+            (
+                "infographic",
+                r#"{"title": "例子", "items": [1]}"#,
+                vec![
+                    ("\"title\"", Tone::Property),
+                    ("\"例子\"", Tone::String),
+                    ("1", Tone::Number),
+                ],
+            ),
+            (
+                "mermaid",
+                "flowchart LR; A --> B[\"末尾\"] %% 注释",
+                vec![
+                    ("flowchart", Tone::Keyword),
+                    ("LR", Tone::Keyword),
+                    ("-->", Tone::Keyword),
+                    ("%% 注释", Tone::Comment),
+                ],
+            ),
+            (
+                "plantuml",
+                "@startuml A --> B ' 注释",
+                vec![
+                    ("@startuml", Tone::Keyword),
+                    ("-->", Tone::Keyword),
+                    ("' 注释", Tone::Comment),
+                ],
+            ),
+            (
+                "html",
+                "<div class=\"panel\">if</div>",
+                vec![
+                    ("div", Tone::Keyword),
+                    ("class", Tone::Property),
+                    ("\"panel\"", Tone::String),
+                ],
+            ),
+            (
+                "css",
+                ".panel { --size: 4px; display: grid; }",
+                vec![
+                    (".panel", Tone::Selector),
+                    ("--size", Tone::Property),
+                    ("4px", Tone::Number),
+                    ("grid", Tone::String),
+                ],
+            ),
+            (
+                "javascript",
+                "const title = \"标题\";",
+                vec![("const", Tone::Keyword), ("\"标题\"", Tone::String)],
+            ),
+            (
+                "python",
+                "def run(): # 注释",
+                vec![("def", Tone::Keyword), ("# 注释", Tone::Comment)],
+            ),
+            (
+                "json",
+                "{\"active\": true}",
+                vec![("\"active\"", Tone::Property), ("true", Tone::Keyword)],
+            ),
+            ("rust", "fn main() {}", vec![("fn", Tone::Keyword)]),
+            ("kotlin", "fun run() = 3", vec![("fun", Tone::Keyword)]),
+            (
+                "toml",
+                "window-size = 4",
+                vec![("window-size", Tone::Property), ("4", Tone::Number)],
+            ),
+            (
+                "powershell",
+                "Write-Host $env:Path",
+                vec![
+                    ("Write-Host", Tone::Selector),
+                    ("$env:Path", Tone::Property),
+                ],
+            ),
+            (
+                "dockerfile",
+                "COPY --from=base src dest",
+                vec![("COPY", Tone::Keyword)],
+            ),
+        ] {
+            let spans = highlights(RowMode::Lex(Mode::from_label(language)), source);
+            let actual = spans
+                .iter()
+                .map(|(bytes, tone)| (&source[bytes.clone()], *tone))
+                .collect::<Vec<_>>();
+            for token in expected {
+                assert!(
+                    actual.contains(&token),
+                    "{language}: missing {token:?} in {actual:?}"
+                );
+            }
+        }
     }
 }

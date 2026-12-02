@@ -1,10 +1,11 @@
 use std::{borrow::Cow, sync::LazyLock};
 
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack};
 
 use super::{
     buffer::{Buffer, Edit},
     format::Indentation,
+    syntax::syntax_set,
 };
 
 const UNAVAILABLE: &str = "无法完整识别文件语法，缩进操作未执行。";
@@ -14,7 +15,6 @@ struct IndentSyntax {
     scopes: ScopeStack,
 }
 
-static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static LITERAL: LazyLock<[Scope; 4]> = LazyLock::new(|| {
     ["string", "comment", "markup.raw", "meta.tag.pre"].map(|name| Scope::new(name).unwrap())
 });
@@ -28,7 +28,7 @@ impl IndentSyntax {
             "shell" => "sh",
             _ => language,
         };
-        let definition = SYNTAX.find_syntax_by_token(token).ok_or(UNAVAILABLE)?;
+        let definition = syntax_set().find_syntax_by_token(token).ok_or(UNAVAILABLE)?;
         Ok(Some(Self {
             parser: ParseState::new(definition),
             scopes: ScopeStack::new(),
@@ -45,7 +45,7 @@ impl IndentSyntax {
         let mut inside = None;
         for (at, change) in self
             .parser
-            .parse_line(line, &SYNTAX)
+            .parse_line(line, syntax_set())
             .map_err(|_| UNAVAILABLE)?
         {
             if at >= indent && inside.is_none() {

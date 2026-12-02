@@ -509,6 +509,8 @@ fn tone_color(tone: Tone, p: Palette) -> Color {
         Tone::String => paired(0xA8CB9A, 0x39622D),
         Tone::Number => paired(0xEABB80, 0x975618),
         Tone::Comment => p.muted,
+        Tone::Property => paired(0xE4A7CD, 0x91456F),
+        Tone::Selector => p.accent,
     }
 }
 

@@ -1239,7 +1239,7 @@ impl SourceEditor {
             let start = self.buffer.line_start(number);
             let end = self.buffer.line_end(number);
             let line = self.lines.get(&self.buffer, number, p);
-            line.prepare(self.syntax.row(number));
+            line.prepare(self.syntax.prepare_row(number, self.buffer.rope()));
             let bytes = line.part_bytes(part);
             let origin = area.text_left - self.view.left - line.x(bytes.start);
             let active = number == caret_line && line.part_at(caret - start) == part;
@@ -1611,6 +1611,27 @@ mod tests {
             );
             ui.button("下一个");
         }
+    }
+
+    #[test]
+    fn native_source_canvas_detects_unlabelled_fences_after_an_edit() {
+        use super::{Mode, RowMode};
+
+        let mut pane = Pane {
+            editor: SourceEditor::new("```\ndef run():\n    return 42\n```\n"),
+            focus: true,
+        };
+        pane.editor.set_language("noteboard");
+        let mut context = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        context.frame(&mut target, &mut pane);
+        assert!(matches!(pane.editor.syntax.row(1), RowMode::Lex(Mode::Python)));
+
+        pane.editor.select_range(4.."```\ndef run():\n    return 42".len());
+        context.input.text.push_str("const result = 42;");
+        context.frame(&mut target, &mut pane);
+        assert!(matches!(pane.editor.syntax.row(1), RowMode::Lex(Mode::JavaScript)));
+        assert_eq!(pane.editor.text(), "```\nconst result = 42;\n```\n");
     }
 
     #[test]
