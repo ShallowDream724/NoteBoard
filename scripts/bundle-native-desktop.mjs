@@ -3,6 +3,7 @@
 import { copyFile, mkdir, readdir } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { stageNativeNotices } from './stage-native-notices.mjs';
 
 export async function bundleNative(root, desktop, companion, debug) {
   const runtime = dirname(desktop);
@@ -17,6 +18,8 @@ export async function bundleNative(root, desktop, companion, debug) {
   };
   resource(companion, 'noteboard-web.exe');
   resource(join(runtime,'pdfium.dll'), 'pdfium.dll');
+  await stageNativeNotices(root, runtime);
+  resource(join(runtime, 'licenses', 'native-components.txt'), 'licenses/native-components.txt');
   const licenseDir = join(runtime,'licenses','pdfium');
   for (const file of await readdir(licenseDir,{recursive:true,withFileTypes:true})) {
     if (!file.isFile()) continue;

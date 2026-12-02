@@ -1,145 +1,76 @@
 name: Release
 
 on:
-  # Verified local installers are uploaded directly. Cloud builds are an
-  # explicit fallback; dispatch this workflow against the matching version tag.
+  # Cloud builds are a manual fallback for the same installer built locally.
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     name: Build Windows EXE
     runs-on: windows-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          # 读取完整 tag 历史以对比上一 tag 生成更新日志
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - name: Validate tag and release notes
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw "Expected tag v$version." }
+          if (-not (Test-Path -LiteralPath "docs/releases/$version.md" -PathType Leaf)) {
+            throw "Missing release notes for $version."
+          }
+
+      - uses: pnpm/action-setup@v4
         with:
           version: 11
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Validate release version
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -cne "v$version") {
-            throw "Release tag '$env:GITHUB_REF_NAME' must match application version 'v$version', including the prerelease suffix."
-          }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:unit
+      - run: cargo test --workspace --locked --manifest-path native/Cargo.toml
+      - run: node scripts/build-native-desktop.mjs --bundle
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify frontend
-        run: pnpm test:unit
-
-      - name: Generate release notes
-        id: release_notes
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $notesPath = Join-Path 'docs/releases' "$version.md"
-          if (Test-Path -LiteralPath $notesPath) {
-            $body = Get-Content -LiteralPath $notesPath -Raw -Encoding utf8
-            'body<<__NOTEBOARD_RELEASE_BODY__' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            $body | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            '__NOTEBOARD_RELEASE_BODY__' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            exit 0
-          }
-          # 统计当前 tag 相对上一 tag 的提交生成分类更新日志
-          $previousTag = ''
-          $previousTagOutput = git describe --tags --abbrev=0 "HEAD^" 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            $previousTag = $previousTagOutput
-          }
-
-          $range = if ($previousTag) { "$previousTag..HEAD" } else { "HEAD" }
-          $subjects = git log --format=%s $range
-
-          $groups = [ordered]@{
-            '新增' = [System.Collections.Generic.List[string]]::new()
-            '修复' = [System.Collections.Generic.List[string]]::new()
-            '优化' = [System.Collections.Generic.List[string]]::new()
-          }
-
-          foreach ($subject in $subjects) {
-            # 过滤发布流程整理提交
-            if ($subject -match '^(docs|chore)\(release\):') {
-              continue
-            }
-
-            $text = $subject -replace '^(feat|fix|docs|refactor|perf|style|chore|test|build|ci)(\([^)]+\))?:\s*', ''
-            if ([string]::IsNullOrWhiteSpace($text)) {
-              $text = $subject
-            }
-
-            if ($subject -match '^feat(\([^)]+\))?:') {
-              $groups['新增'].Add($text)
-            } elseif ($subject -match '^fix(\([^)]+\))?:') {
-              $groups['修复'].Add($text)
-            } else {
-              $groups['优化'].Add($text)
-            }
-          }
-
-          $lines = [System.Collections.Generic.List[string]]::new()
-          foreach ($heading in $groups.Keys) {
-            $lines.Add("${heading}：")
-            if ($groups[$heading].Count -gt 0) {
-              foreach ($item in $groups[$heading]) {
-                $lines.Add("- $item")
-              }
-            } else {
-              $lines.Add("- 本次暂无${heading}项。")
-            }
-            $lines.Add('')
-          }
-
-          $body = ($lines -join [Environment]::NewLine).TrimEnd()
-          'body<<__NOTEBOARD_RELEASE_BODY__' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $body | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          '__NOTEBOARD_RELEASE_BODY__' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      # 使用 tauri-action 构建 Windows NSIS 安装包并发布到 Release
-      - name: Build and publish Tauri release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: NoteBoard ${{ github.ref_name }}
-          releaseBody: ${{ steps.release_notes.outputs.body }}
-          releaseDraft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          # Keep Tauri's filename consistent with in-app updates and download links.
-
-      - name: Publish installer checksum
+      - name: Verify packaged binaries and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $installer = Get-Item -LiteralPath "src-tauri/target/release/bundle/nsis/NoteBoard_${version}_x64-setup.exe"
+          $tag = "v$version"
+          $notes = "docs/releases/$version.md"
+          $targetDir = (cargo metadata --locked --no-deps --format-version 1 --manifest-path native/Cargo.toml | ConvertFrom-Json).target_directory
+          if ($LASTEXITCODE -ne 0) { throw 'Could not locate the native build.' }
+          $runtime = Join-Path $targetDir 'release'
+          $installer = Get-Item -LiteralPath (Join-Path $targetDir "installer/release/bundle/nsis/NoteBoard_${version}_x64-setup.exe")
+          node scripts/verify-native-installer.mjs $installer.FullName $runtime
+          if ($LASTEXITCODE -ne 0) { throw 'The installer payload does not match the native build.' }
           $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksumPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
-          [System.IO.File]::WriteAllText($checksumPath, "$hash  $($installer.Name)`n", [System.Text.UTF8Encoding]::new($false))
-          gh release upload "v$version" $checksumPath --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the installer checksum.' }
-          # Make the release public only after both installer and checksum exist.
-          gh release edit "v$version" --draft=false
+          $checksum = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($checksum, "$hash  $($installer.Name)`n", [Text.UTF8Encoding]::new($false))
+
+          $draft = gh release view $tag --json isDraft --jq '.isDraft' 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            $flags = @('--verify-tag', '--draft', '--title', "NoteBoard $tag", '--notes-file', $notes)
+            if ($version.Contains('-')) { $flags += '--prerelease' }
+            gh release create $tag @flags
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the release draft.' }
+          } elseif ($draft -ne 'true') {
+            throw "$tag is already published."
+          }
+          gh release upload $tag $installer.FullName $checksum --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Installer or checksum upload failed.' }
+          gh release edit $tag --notes-file $notes --draft=false
           if ($LASTEXITCODE -ne 0) { throw 'Could not publish the completed release.' }

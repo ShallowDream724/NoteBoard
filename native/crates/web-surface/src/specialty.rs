@@ -287,9 +287,17 @@ fn companion_executable(companion: Option<&Path>) -> Result<PathBuf, String> {
     let executable = match companion {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(_) => return Err("专用视图程序路径需要是绝对路径".into()),
-        None => std::env::current_exe()
-            .map_err(|error| error.to_string())?
-            .with_file_name("noteboard.exe"),
+        None => {
+            let host = std::env::current_exe().map_err(|error| error.to_string())?;
+            let installed = host
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("noteboard.exe"));
+            host.with_file_name(if installed {
+                "noteboard-web.exe"
+            } else {
+                "noteboard.exe"
+            })
+        }
     };
     if !executable.is_file() {
         return Err(format!("找不到专用视图程序：{}", executable.display()));
