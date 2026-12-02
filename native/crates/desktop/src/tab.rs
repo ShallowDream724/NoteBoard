@@ -58,6 +58,7 @@ pub(crate) struct LoadedTab {
     pub note: Option<Note>,
     pub block: Option<BlockDraft>,
     pub statistics: crate::shell::text_stats::Cache,
+    pub diagram: Option<Box<crate::diagram_editor::DiagramEditor>>,
     pub save_error: Option<String>,
     deferred_markdown: bool,
     requested_markdown: Option<u64>,
@@ -188,6 +189,7 @@ impl Tab {
                 note,
                 block: None,
                 statistics: Default::default(),
+                diagram: format.diagram().map(|_| Box::default()),
                 save_error: None,
                 deferred_markdown: false,
                 requested_markdown: None,
@@ -205,6 +207,8 @@ impl Tab {
 
     pub fn install(&mut self, opened: OpenedTab) {
         let previous = self.ready().map(|loaded| loaded.source.revision());
+        let diagram = self.format.diagram().map(|_| self.ready_mut()
+            .and_then(|loaded| loaded.diagram.take()).unwrap_or_default());
         self.delimited = self.format.delimiter.map(DelimitedPreview::new);
         let OpenedTab {
             file,
@@ -248,6 +252,7 @@ impl Tab {
             note,
             block: None,
             statistics: Default::default(),
+            diagram,
             save_error: restore_error,
             deferred_markdown,
             requested_markdown: None,
@@ -271,6 +276,7 @@ impl Tab {
         }
         if let Some(loaded) = self.ready_mut() {
             loaded.file = Some(file);
+            loaded.adapt_diagram(next);
             loaded.source.set_language(next.source_language());
             if previous != next.kind {
                 loaded.deferred_markdown = false;
@@ -300,6 +306,7 @@ impl Tab {
             self.view = default_view(format.kind);
             self.content = TabContent::Dormant;
         } else if let Some(loaded) = self.ready_mut() {
+            loaded.adapt_diagram(format);
             loaded.source.set_language(format.source_language());
             if let Some(file) = &mut loaded.file {
                 file.path = path;
@@ -478,6 +485,14 @@ impl OpenedTab {
 }
 
 impl LoadedTab {
+    fn adapt_diagram(&mut self, format: FileFormat) {
+        if format.diagram().is_some() {
+            self.diagram.get_or_insert_with(Box::default);
+        } else {
+            self.diagram = None;
+        }
+    }
+
     pub(crate) fn edited(&self) -> bool {
         !self.source.is_saved()
             || self.block.as_ref().is_some_and(|block| !block.source.is_saved())

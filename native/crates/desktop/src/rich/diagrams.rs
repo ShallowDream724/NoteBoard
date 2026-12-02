@@ -100,6 +100,13 @@ struct Standalone {
     actions: Actions,
 }
 
+/// Lightweight state retained by the tab when the raster surface is unmounted.
+#[derive(Default)]
+pub(crate) struct DiagramView {
+    online_plantuml: bool,
+    viewport: crate::file_preview::Viewport,
+}
+
 pub(crate) fn standalone_diagram(
     ui: &mut Ui<'_>,
     kind: &str,
@@ -107,7 +114,7 @@ pub(crate) fn standalone_diagram(
     palette: Palette,
     height: f32,
     document: Option<&Path>,
-    online_plantuml: &mut bool,
+    view: &mut DiagramView,
 ) {
     let state = ui.local("standalone-diagram-view", || {
         Rc::new(RefCell::new(Standalone::default()))
@@ -151,7 +158,7 @@ pub(crate) fn standalone_diagram(
         )
     };
     let preview = if plantuml {
-        plantuml_preview(ui, online_plantuml, render)
+        plantuml_preview(ui, &mut view.online_plantuml, render)
     } else {
         render(ui, true)
     };
@@ -169,8 +176,10 @@ pub(crate) fn standalone_diagram(
                 .or_else(|| key.diagram_stem())
                 .unwrap_or("图表");
             let viewer = viewer.get_or_insert_with(|| Viewer::new(image.clone(), title, stem));
+            viewer.viewport = view.viewport;
             viewer.set_image(image, title, stem);
             viewer.show(ui, palette, height, actions, document, false);
+            view.viewport = viewer.viewport;
         }
         Preview::Pending => placeholder(ui, title, "正在渲染…", palette),
         Preview::Error(error) => {

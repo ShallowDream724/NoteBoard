@@ -834,6 +834,9 @@ impl Desktop {
             if let Some(delimited) = &mut previous.delimited {
                 delimited.suspend();
             }
+            if let Some(diagram) = previous.ready_mut().and_then(|loaded| loaded.diagram.as_mut()) {
+                diagram.suspend();
+            }
         }
     }
 
@@ -1041,6 +1044,14 @@ impl Desktop {
     }
 
     pub fn toggle_view(&mut self) {
+        if let Some(id) = self.active
+            && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut)
+            && let Some(diagram) = &mut loaded.diagram
+        {
+            let mode = diagram.mode.next();
+            self.set_diagram_control(id, crate::diagram_editor::Control::Mode(mode));
+            return;
+        }
         if let Some(id) = self.active
             && let Some(preview) = self.tab_mut(id).and_then(|tab| tab.preview.as_mut())
             && preview.toggle_svg_source()
@@ -1493,6 +1504,10 @@ impl Desktop {
             .is_some_and(|tab| !tab.parked && tab.ready().is_some())
         {
             self.set_view(View::Source);
+            if let Some(diagram) = self.active.and_then(|id| self.tab_mut(id)).and_then(Tab::ready_mut)
+                .and_then(|loaded| loaded.diagram.as_deref_mut()) {
+                diagram.reveal_source();
+            }
             self.search.open = true;
             self.search.replace = replace;
             self.search.focus = true;
@@ -1513,8 +1528,19 @@ impl Desktop {
         if let Some(id) = self.active
             && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut)
         {
+            if let Some(diagram) = &mut loaded.diagram { diagram.reveal_source(); }
             loaded.source.goto_line(line.max(1));
             self.focus_editor = true;
+        }
+    }
+
+    pub(crate) fn set_diagram_control(&mut self, id: TabId, control: crate::diagram_editor::Control) {
+        if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut)
+            && let Some(diagram) = &mut loaded.diagram
+        {
+            diagram.apply(control, &mut loaded.source);
+            self.focus_editor = diagram.mode != crate::diagram_editor::Mode::Preview;
+            if !self.focus_editor { self.search.open = false; }
         }
     }
 

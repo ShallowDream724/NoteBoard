@@ -143,6 +143,7 @@ impl Desktop {
                     return;
                 }
                 let view = tab.view;
+                let diagram_kind = tab.format.diagram();
                 let path = tab.resource_path().map(ToOwned::to_owned);
                 let title = tab.title.clone();
                 let delimited = tab.delimited.as_mut();
@@ -208,13 +209,11 @@ impl Desktop {
                                     loaded.source.set_markdown_shortcuts(kind.is_some_and(|kind| kind.note().is_some()));
                                     #[cfg(windows)]
                                     loaded.source.allow_image_paste(!saving && kind.is_some_and(|kind| kind.note().is_some()));
-                                    loaded.source.show(
-                                        ui,
-                                        palette,
-                                        width,
-                                        height,
-                                        focus && !saving,
-                                    );
+                                    if let (Some(diagram), Some(language)) = (&mut loaded.diagram, diagram_kind) {
+                                        diagram.show(ui, &mut loaded.source, language, palette, width, height, focus && !saving, path.as_deref());
+                                    } else {
+                                        loaded.source.show(ui, palette, width, height, focus && !saving);
+                                    }
                                     #[cfg(windows)]
                                     if let Some(error) = loaded.source.take_image_paste_error() {
                                         issue = Some(error);

@@ -45,6 +45,13 @@ struct CatalogEntry {
 }
 
 impl FileFormat {
+    pub fn diagram(self) -> Option<&'static str> {
+        match (self.kind, self.language) {
+            (FileKind::Source, kind @ ("mermaid" | "plantuml" | "infographic")) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub fn is_code(self, language: &str) -> bool {
         match self.kind {
             FileKind::Source => !self.prose || language != "plaintext",

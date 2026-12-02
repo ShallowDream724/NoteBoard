@@ -15,7 +15,7 @@ pub(super) struct Viewer {
     image: Arc<Rendition>,
     title: String,
     stem: String,
-    viewport: Viewport,
+    pub(super) viewport: Viewport,
     drag: Option<(f32, f32)>,
 }
 
@@ -305,7 +305,9 @@ impl Actions {
         let work = std::thread::Builder::new()
             .name("NoteBoard rendered image".into())
             .spawn(move || {
-                let _ = send.send(output(&image, format, destination));
+                let result = super::assets::export_image(&image)
+                    .and_then(|image| output(&image, format, destination));
+                let _ = send.send(result);
                 wake.wake();
             });
         match work {

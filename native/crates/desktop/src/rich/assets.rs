@@ -14,7 +14,7 @@ const IMAGE_BYTES: usize = noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE
 const SVG_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_BYTES: usize = 96 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
-const PENDING_BYTES: usize = 48 * 1024 * 1024;
+pub(crate) const PENDING_BYTES: usize = 48 * 1024 * 1024;
 const MAX_EDGE: u32 = 1920;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -101,6 +101,7 @@ pub(super) struct Rendition {
     pub logical_size: (f32, f32),
     pub svg: Option<String>,
     pub svg_is_static: bool,
+    light_export: Option<Key>,
 }
 
 impl Rendition {
@@ -111,6 +112,7 @@ impl Rendition {
             logical_size: (w as f32, h as f32),
             svg: None,
             svg_is_static: false,
+            light_export: None,
         }
     }
 
@@ -123,6 +125,7 @@ impl Rendition {
             logical_size,
             svg: Some(rendered.svg),
             svg_is_static: false,
+            light_export: None,
         })
     }
 }
@@ -192,6 +195,18 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 static LOCAL: LazyLock<mpsc::SyncSender<Job>> = LazyLock::new(|| pool(2));
 static NETWORK: LazyLock<mpsc::SyncSender<Job>> = LazyLock::new(|| pool(2));
+
+/// Called from the copy/export worker. Viewing a dark diagram never pays for
+/// the separate light rendition until the user requests an exported image.
+pub(super) fn export_image(image: &Arc<Rendition>) -> Result<Arc<Rendition>, String> {
+    let Some(key) = &image.light_export else { return Ok(image.clone()); };
+    if let Some(Preview::Ready(light)) = CACHE.lock().unwrap().get(key) {
+        return Ok(light);
+    }
+    let light = Arc::new(Worker::default().load(key)?);
+    CACHE.lock().unwrap().insert(key.clone(), Preview::Ready(light.clone()));
+    Ok(light)
+}
 
 fn pool(size: usize) -> mpsc::SyncSender<Job> {
     let (send, recv) = mpsc::sync_channel::<Job>(16);
@@ -346,7 +361,11 @@ impl Worker {
                     Flavor::Mermaid => renderer.render_mermaid_at_scale(source, theme, density),
                 }
                 .map_err(|error| error.to_string())?;
-                Rendition::rendered(render)
+                let mut image = Rendition::rendered(render)?;
+                if *flavor == Flavor::Mermaid && *palette != 0 {
+                    image.light_export = Some(Key::Diagram(source.clone(), *flavor, *display, 0, *dpi));
+                }
+                Ok(image)
             }
             Key::PlantUml(source, dpi) => {
                 let client = client(&mut self.plantuml, Policy::none())?;
@@ -541,6 +560,20 @@ fn plantuml_url(source: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exporting_a_dark_mermaid_diagram_reuses_the_light_image_and_keeps_the_preview() {
+        let source: Arc<str> = "flowchart LR\n A[导出配色] --> B[验证]".into();
+        let key = |palette| Key::Diagram(source.clone(), Flavor::Mermaid, true, palette, 96);
+        let mut worker = Worker::default();
+        let dark = Arc::new(worker.load(&key(1)).unwrap());
+        let light = worker.load(&key(0)).unwrap();
+        let exported = export_image(&dark).unwrap();
+        assert_ne!(dark.bitmap.rgba(), light.bitmap.rgba());
+        assert_eq!(exported.bitmap.rgba(), light.bitmap.rgba());
+        assert!(Arc::ptr_eq(&exported, &export_image(&dark).unwrap()));
+        assert!(Arc::ptr_eq(&exported, &export_image(&exported).unwrap()));
+    }
 
     #[test]
     fn plantuml_can_use_a_cached_image_without_network_consent_at_a_new_dpi() {

@@ -1060,6 +1060,7 @@ impl Desktop {
         let mut open_line = false;
         let mut toggle_view = false;
         let mut source_action = None;
+        let mut diagram_action = None;
         let mut menu_open = false;
         let statistics = self.active.and_then(|id| self.tab_mut(id))
             .filter(|tab| !tab.parked && tab.preview.is_none())
@@ -1118,6 +1119,14 @@ impl Desktop {
                     ui.key("primary-file-controls", |ui| preview.status_controls(ui));
             } else if let Some(tab) = self.active_tab().filter(|tab| !tab.parked) {
                 if let Some(loaded) = tab.ready() {
+                    let busy = self.files.busy || self.saving.contains(&tab.id) || self.save_dialog.is_some();
+                    let source_visible = tab.view == View::Source && loaded.diagram.as_ref()
+                        .is_none_or(|d| d.mode != crate::diagram_editor::Mode::Preview);
+                    if let (Some(diagram), Some(language)) = (&loaded.diagram, tab.format.diagram()) {
+                        let (open, action) = diagram.controls(ui, language, busy);
+                        menu_open |= open;
+                        diagram_action = action.map(|action| (tab.id, action));
+                    }
                     let view_label = match (tab.format.kind, tab.view) {
                         (FileKind::Markdown, View::Note) => Some("Markdown · 正文"),
                         (FileKind::Markdown, _) => Some("Markdown · 源码"),
@@ -1146,7 +1155,7 @@ impl Desktop {
                     if let Some(statistics) = statistics {
                         text_stats::show(ui, statistics, compact);
                     }
-                    if tab.view == View::Source {
+                    if source_visible {
                         let (row, column) = loaded.source.position();
                         open_line = ui
                             .button(format!("{row} 行，{column} 列"))
@@ -1155,10 +1164,7 @@ impl Desktop {
                             .tooltip("转到行  Ctrl+Alt+G")
                             .clicked();
                     }
-                    let busy = self.files.busy
-                        || self.saving.contains(&tab.id)
-                        || self.save_dialog.is_some();
-                    let (open, action) = source_status::status(ui, tab, busy, tab.view == View::Source);
+                    let (open, action) = source_status::status(ui, tab, busy, source_visible);
                     menu_open |= open;
                     source_action = action.map(|action| (tab.id, action));
                 }
@@ -1187,6 +1193,10 @@ impl Desktop {
         });
         if toggle_view {
             self.toggle_view();
+            ui.request_repaint();
+        }
+        if let Some((id, control)) = diagram_action {
+            self.set_diagram_control(id, control);
             ui.request_repaint();
         }
         if open_line {
