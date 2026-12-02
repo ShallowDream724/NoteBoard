@@ -25,6 +25,7 @@ use std::{
 mod closing;
 pub(crate) mod document_images;
 mod files;
+pub(crate) mod file_drop;
 pub(crate) mod home;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
@@ -67,6 +68,7 @@ pub(crate) struct Desktop {
     pub active: Option<TabId>,
     pub tree: Tree,
     pub files: files::Files,
+    pub drops: file_drop::Drops,
     pub sidebar_hidden: bool,
     pub sidebar_width: f32,
     pub status: Option<(String, bool)>,
@@ -133,6 +135,7 @@ enum Work {
     ),
     Files(files::FileTask),
     CreateSpecialty(PathBuf, home::NewDocument),
+    ReadDropImages(file_drop::ImageDrop, Vec<PathBuf>, PathBuf),
 }
 
 struct ReadRequest {
@@ -156,6 +159,7 @@ enum Completed {
     SaveAs(TabId, Option<Encoding>, io::Result<(TextFile, Option<LinkedSaved>)>),
     Files(files::FileResult),
     CreateSpecialty(io::Result<PathBuf>),
+    DropImages(file_drop::ImageDrop, Result<Vec<serde_json::Value>, String>),
 }
 
 impl Work {
@@ -267,6 +271,8 @@ impl Work {
                 Completed::Files(result)
             }
             Self::CreateSpecialty(path, entry) => Completed::CreateSpecialty(home::create_specialty(path, entry)),
+            Self::ReadDropImages(target, paths, directory) =>
+                Completed::DropImages(target, file_drop::read_images(paths, &directory)),
         };
         if output.send(result).is_ok() {
             waker.wake();
@@ -364,6 +370,7 @@ impl Desktop {
             active,
             tree: Tree::new(session.root, session.expanded),
             files: files::Files::default(),
+            drops: file_drop::Drops::default(),
             sidebar_hidden: session.sidebar_hidden,
             sidebar_width: session
                 .sidebar_width
@@ -519,6 +526,7 @@ impl Desktop {
                 },
                 Completed::Files(result) => self.finish_file_task(result, ui),
                 Completed::CreateSpecialty(result) => self.finish_create_specialty(result, ui),
+                Completed::DropImages(target, images) => self.finish_image_drop(target, images, ui),
             }
         }
         if let Some(id) = self.active
@@ -552,10 +560,6 @@ impl Desktop {
             } else {
                 self.cancel_close_save();
             }
-        }
-        let dropped = ui.dropped_files().to_vec();
-        if !dropped.is_empty() {
-            self.open_paths(dropped, ui);
         }
         #[cfg(all(test, windows))]
         self.receive_file_launches(ui);

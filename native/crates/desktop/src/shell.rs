@@ -1,6 +1,7 @@
 use crate::{
     Palette,
     app::{CLOSE_DIALOG, CloseTarget, Desktop, RenameInput, display_path},
+    app::file_drop::{Explorer as DropExplorer, Layout as DropLayout, Row as DropRow},
     format::{FileFormat, FileKind},
     session::View,
     tab::{Tab, TabId},
@@ -124,6 +125,11 @@ impl App for Desktop {
         let palette = self.theme.palette();
         let (width, height) = ui.window_size();
         let body_height = (height - HEADER - FOOTER - 1.0).max(1.0);
+        let mut drop_layout = DropLayout {
+            titlebar: Some(Rect::new(0.0, 0.0, width, HEADER)),
+            ..Default::default()
+        };
+        let mut editor_rect = Rect::new(0.0, HEADER, self.drop_editor_width(width), body_height);
         let mut embedded = None;
         let mut menu_open = false;
         ui.container(
@@ -143,6 +149,7 @@ impl App for Desktop {
                 let max_sidebar = (width - 420.0).clamp(168.0, 420.0);
                 let side_width = split.clamp(168.0, max_sidebar);
                 let main_width = (width - side_width - 5.0).max(1.0);
+                editor_rect = Rect::new(side_width + 5.0, HEADER, self.drop_editor_width(main_width), body_height);
                 ui.container(
                     Style::column()
                         .size(width, body_height)
@@ -155,7 +162,7 @@ impl App for Desktop {
                         .max(max_sidebar)
                         .first(|ui| {
                             let (action, focused, covered) =
-                                self.sidebar(ui, side_width, body_height, palette);
+                                self.sidebar(ui, side_width, body_height, palette, &mut drop_layout);
                             tree_action = action;
                             self.files.focused = focused;
                             menu_open |= covered;
@@ -227,6 +234,16 @@ impl App for Desktop {
         let rich_dialog = self.active_tab().filter(|tab| tab.view == View::Note)
             .and_then(Tab::ready).and_then(|loaded| loaded.note.as_ref())
             .is_some_and(|note| note.view.dialog_open(ui));
+        match self.active_tab() {
+            None => drop_layout.home = Some(editor_rect),
+            Some(tab) if tab.view == View::Note && tab.ready().is_some() && !tab.parked => {
+                drop_layout.note = Some((tab.id, editor_rect));
+            }
+            _ => {}
+        }
+        drop_layout.blocked = closing || menu_open || rich_dialog || self.quitting
+            || self.save_dialog.is_some() || self.move_dialog_open() || self.home.busy();
+        self.route_file_drops(ui, drop_layout);
         if !closing && !menu_open && !rich_dialog {
             self.shortcuts(ui);
         }
@@ -570,6 +587,7 @@ impl Desktop {
         width: f32,
         height: f32,
         palette: Palette,
+        drop_layout: &mut DropLayout,
     ) -> (Option<TreeAction>, bool, bool) {
         let mut action = None;
         let mut focused = false;
@@ -580,6 +598,8 @@ impl Desktop {
             FontKind::Custom(1),
             typography.explorer_font_size.clamp(10, 22) as f32,
         );
+        let drop_hover = self.drops.folder_hover();
+        let suppress_click = self.drops.dragging(ui.pointer());
         ui.container(
             Style::column()
                 .size(width, height)
@@ -620,19 +640,31 @@ impl Desktop {
                 });
             ui.separator();
             if let Some(root) = &self.tree.root {
+                let root = root.clone();
+                let list_y = HEADER + TREE_HEADER + TREE_ROOT;
+                let list_height = (height - TREE_HEADER - TREE_ROOT).max(1.0);
+                let scrolls = self.tree.rows.len() as f32 * row_height > list_height;
+                let mut explorer = DropExplorer {
+                    root: root.clone(),
+                    rect: Rect::new(0.0, HEADER + TREE_HEADER, width, (height - TREE_HEADER).max(0.0)),
+                    rows: Vec::new(),
+                    scrollbar: scrolls.then(|| Rect::new(width - 8.0, list_y, 8.0, list_height)),
+                };
+                let mut start_move = None;
                 let name = root.file_name().map_or_else(
-                    || display_path(root),
+                    || display_path(&root),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                let selected_root = self.files.selected.as_ref() == Some(root);
+                let selected_root = self.files.selected.as_ref() == Some(&root);
+                let drop_root = drop_hover.as_ref() == Some(&root);
                 let response = ui.canvas(width, TREE_ROOT - 1.0)
                     .focusable()
                     .keys(&[Key::Enter, Key::Space])
                     .aria_role(cpui::accesskit::Role::Button)
                     .aria_label(&name)
                     .paint(|painter| {
-                        if selected_root || painter.response().hovered() {
-                            let color = if selected_root { palette.tree_selected } else { palette.tree_hover };
+                        if drop_root || selected_root || painter.response().hovered() {
+                            let color = if drop_root { palette.accent.alpha(0.18) } else if selected_root { palette.tree_selected } else { palette.tree_hover };
                             painter.rounded(Rect::new(0.0, 0.0, width, TREE_ROOT - 1.0), 0.0, color);
                         }
                         painter.icon(IconName::FolderOpen, Rect::new(7.0, 5.0, 13.0, 13.0), folder_color(palette));
@@ -641,19 +673,19 @@ impl Desktop {
                     });
                 if response.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
-                    ui.tooltip(&response, display_path(root));
+                    ui.tooltip(&response, display_path(&root));
                 }
                 ui.separator();
-                if response.clicked() || response.secondary_clicked()
-                    || ui.key_pressed_on(&response, Key::Enter) || ui.key_pressed_on(&response, Key::Space)
+                if !suppress_click && (response.clicked() || response.secondary_clicked()
+                    || ui.key_pressed_on(&response, Key::Enter) || ui.key_pressed_on(&response, Key::Space))
                 {
                     action = Some(TreeAction::Select(root.clone()));
                 }
                 focused |= response.focused();
-                menu_open |= self.tree_menu(ui, &response, root, true, &mut action);
+                menu_open |= self.tree_menu(ui, &response, &root, true, &mut action);
                 let viewport = explorer_scroll::ExplorerScroll::new(
                     &mut self.tree,
-                    (height - TREE_HEADER - TREE_ROOT).max(1.0),
+                    list_height,
                     row_height,
                 );
                 let active = self.active_tab().and_then(|tab| tab.path.as_deref());
@@ -662,12 +694,18 @@ impl Desktop {
                     viewport.show(ui, width, palette, |ui, index| {
                             let row = &self.tree.rows[index];
                             let response = tree_item(
-                                ui, row, selected == Some(&row.path), palette, row_height, row_font,
+                                ui, row, selected == Some(&row.path), drop_hover.as_ref() == Some(&row.path), palette, row_height, row_font,
                             );
+                            explorer.rows.push(DropRow { path: row.path.clone(), folder: row.is_dir, rect: viewport.row_rect(index, width, list_y) });
+                            if !self.files.busy && response.pressed() && ui.input().pressed
+                                && let Some(point) = ui.pointer()
+                            {
+                                start_move = Some((row.path.clone(), point));
+                            }
                             focused |= response.focused();
-                            if response.clicked()
+                            if !suppress_click && (response.clicked()
                                 || ui.key_pressed_on(&response, Key::Enter)
-                                || ui.key_pressed_on(&response, Key::Space)
+                                || ui.key_pressed_on(&response, Key::Space))
                             {
                                 action = Some(if row.is_dir {
                                     TreeAction::Expand(row.path.clone())
@@ -683,6 +721,10 @@ impl Desktop {
                                 self.tree_menu(ui, &response, &row.path, false, &mut action);
                         })
                 });
+                if let Some((path, from)) = start_move {
+                    self.drops.start_move(&root, &path, from);
+                }
+                drop_layout.explorer = Some(explorer);
                 if !menu_open && let Some(scroll) = next_scroll {
                     self.tree.scroll = scroll;
                     ui.request_repaint();
@@ -919,7 +961,7 @@ impl Desktop {
         let available = (width - divider).max(2.0);
         let minimum = (available / 3.0).min(205.0);
         let maximum = available - minimum;
-        let mut split = (available - self.reference.width()).clamp(minimum, maximum);
+        let mut split = self.drop_editor_width(width);
         let initial = split;
         let mut embed = None;
         let mut closed = false;
@@ -952,6 +994,15 @@ impl Desktop {
         embed
     }
 
+    fn drop_editor_width(&self, width: f32) -> f32 {
+        if self.reference.active().is_none() {
+            return width;
+        }
+        let available = (width - 5.0).max(2.0);
+        let minimum = (available / 3.0).min(205.0);
+        (available - self.reference.width()).clamp(minimum, available - minimum)
+    }
+
     fn footer(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
         let mut zoom = None;
         let mut open_line = false;
@@ -970,7 +1021,8 @@ impl Desktop {
         .children(|ui| {
             let path_width = (width * 0.24).clamp(122.0, 340.0);
             menu_open |= self.footer_path(ui, path_width);
-            if let Some((status, error)) = &self.status {
+            let drop_hint = self.drops.hover_path_hint();
+            if let Some((status, error)) = drop_hint.as_ref().or(self.status.as_ref()) {
                 let color = if *error {
                     ui.theme().danger
                 } else {
@@ -1509,6 +1561,7 @@ fn tree_item(
     ui: &mut Ui<'_>,
     row: &TreeRow,
     selected: bool,
+    drop_hover: bool,
     palette: Palette,
     row_height: f32,
     font: Font,
@@ -1523,8 +1576,10 @@ fn tree_item(
                 let (width, height) = painter.size();
                 let center = height * 0.5;
                 let response = painter.response();
-                if selected || response.hovered() {
-                    let color = if selected {
+                if drop_hover || selected || response.hovered() {
+                    let color = if drop_hover {
+                        palette.accent.alpha(0.18)
+                    } else if selected {
                         palette.tree_selected
                     } else {
                         palette.tree_hover

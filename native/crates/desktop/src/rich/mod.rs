@@ -91,6 +91,13 @@ struct Draw<'a, 'view> {
 }
 
 impl RichView {
+    pub(crate) fn image_drop_anchor(&self, point: (f32, f32), ui: &Ui<'_>) -> Option<SemanticAnchor> {
+        if self.read_only || self.dialog_open(ui) || self.viewer.is_some() {
+            return None;
+        }
+        self.editor.anchor_on_canvas(point)
+    }
+
     pub fn new() -> Self {
         Self {
             presentation: Presentation::default(),

@@ -1,0 +1,553 @@
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use cpui::{Rect, Ui};
+use serde_json::{Value, json};
+
+use crate::{session::View, tab::TabId};
+use noteboard_document::SemanticAnchor;
+
+use super::{Desktop, Work};
+
+#[cfg(windows)]
+mod windows;
+
+const MAX_PATHS: usize = 256;
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) type Point = (f32, f32);
+
+#[derive(Default)]
+pub(crate) struct Layout {
+    pub titlebar: Option<Rect>,
+    pub home: Option<Rect>,
+    pub note: Option<(TabId, Rect)>,
+    pub explorer: Option<Explorer>,
+    pub blocked: bool,
+}
+
+pub(crate) struct Explorer {
+    pub root: PathBuf,
+    pub rect: Rect,
+    pub rows: Vec<Row>,
+    pub scrollbar: Option<Rect>,
+}
+
+pub(crate) struct Row {
+    pub path: PathBuf,
+    pub folder: bool,
+    pub rect: Rect,
+}
+
+#[derive(Clone)]
+pub(crate) enum Destination {
+    Open,
+    Folder { root: PathBuf, directory: PathBuf },
+    Note(TabId),
+    Unavailable,
+}
+
+impl Layout {
+    pub fn destination(&self, at: Point) -> Destination {
+        if self.blocked {
+            return Destination::Unavailable;
+        }
+        if let Some(tree) = &self.explorer
+            && contains(tree.rect, at)
+        {
+            if tree
+                .scrollbar
+                .is_some_and(|scrollbar| contains(scrollbar, at))
+            {
+                return Destination::Unavailable;
+            }
+            let directory = tree
+                .rows
+                .iter()
+                .find(|row| contains(row.rect, at))
+                .and_then(|row| {
+                    if row.folder {
+                        Some(row.path.as_path())
+                    } else {
+                        row.path.parent()
+                    }
+                })
+                .unwrap_or(&tree.root);
+            return Destination::Folder {
+                root: tree.root.clone(),
+                directory: directory.to_path_buf(),
+            };
+        }
+        if [self.titlebar, self.home]
+            .into_iter()
+            .flatten()
+            .any(|rect| contains(rect, at))
+        {
+            return Destination::Open;
+        }
+        if let Some((id, rect)) = self.note
+            && contains(rect, at)
+        {
+            return Destination::Note(id);
+        }
+        Destination::Unavailable
+    }
+}
+
+fn contains(rect: Rect, (x, y): Point) -> bool {
+    rect.x <= x && x < rect.right() && rect.y <= y && y < rect.bottom()
+}
+
+pub(crate) struct Event {
+    pub at: Point,
+    pub paths: Vec<PathBuf>,
+    pub destination: Destination,
+}
+
+#[derive(Default)]
+pub(crate) struct Drops {
+    #[cfg(windows)]
+    native: Option<windows::Registration>,
+    #[cfg(windows)]
+    attempted: Option<isize>,
+    gesture: Option<Gesture>,
+    internal_hover: Option<PathBuf>,
+    spring: Option<(PathBuf, Instant)>,
+    temporary_folders: Vec<PathBuf>,
+    pending_folder: Option<PathBuf>,
+    #[cfg(test)]
+    pub image_staging: Option<PathBuf>,
+}
+
+struct Gesture {
+    root: PathBuf,
+    source: PathBuf,
+    start: Point,
+    moved: bool,
+}
+
+impl Drops {
+    fn use_framework_fallback(&self) -> bool {
+        #[cfg(windows)]
+        return self.native.is_none();
+        #[cfg(not(windows))]
+        true
+    }
+
+    fn image_staging(&self) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Some(directory) = &self.image_staging {
+            return Ok(directory.clone());
+        }
+        noteboard_workspace::state_directory()
+            .map(|directory| directory.join("crash-drafts"))
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn start_move(&mut self, root: &Path, source: &Path, at: Point) {
+        self.gesture = Some(Gesture {
+            root: root.to_owned(),
+            source: source.to_owned(),
+            start: at,
+            moved: false,
+        });
+    }
+
+    pub fn dragging(&self, pointer: Option<Point>) -> bool {
+        self.gesture
+            .as_ref()
+            .is_some_and(|drag| drag.moved || pointer.is_some_and(|at| distant(drag.start, at)))
+    }
+
+    pub fn folder_hover(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if let Some(native) = &self.native
+            && let Some(path) = native.folder_hover()
+        {
+            return Some(path);
+        }
+        self.internal_hover.clone()
+    }
+
+    pub fn hover_path_hint(&self) -> Option<(String, bool)> {
+        let path = self.folder_hover()?;
+        let verb = if self.internal_hover.is_some() {
+            "移动到"
+        } else {
+            "复制到"
+        };
+        Some((format!("{verb} {}", super::display_path(&path)), false))
+    }
+
+    fn hover_point(&self, pointer: Option<Point>) -> Option<Point> {
+        #[cfg(windows)]
+        if let Some(native) = &self.native
+            && let Some(at) = native.hover_point()
+        {
+            return Some(at);
+        }
+        if self.dragging(pointer) {
+            pointer
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self, ui: &Ui<'_>) {
+        let Some(hwnd) = crate::platform::window_handle() else {
+            return;
+        };
+        if self.attempted == Some(hwnd) {
+            return;
+        }
+        self.native = None;
+        self.attempted = Some(hwnd);
+        match windows::Registration::open(hwnd, ui.waker()) {
+            Ok(native) => self.native = Some(native),
+            Err(error) => eprintln!("无法登记 Windows 文件拖放：{error}"),
+        }
+    }
+}
+
+fn distant(a: Point, b: Point) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) >= 5.0
+}
+
+pub(super) struct ImageDrop {
+    id: TabId,
+    revision: u64,
+    anchor: SemanticAnchor,
+}
+
+impl Desktop {
+    pub(crate) fn route_file_drops(&mut self, ui: &mut Ui<'_>, layout: Layout) {
+        #[cfg(windows)]
+        self.drops.attach(ui);
+        let mut pending = Vec::new();
+        #[cfg(windows)]
+        if let Some(native) = &self.drops.native {
+            pending = native.take();
+        }
+        let dropped = ui.dropped_files();
+        if self.drops.use_framework_fallback() && !dropped.is_empty() {
+            if let Some(at) = ui.pointer() {
+                pending.push(Event {
+                    at,
+                    paths: dropped.to_vec(),
+                    destination: layout.destination(at),
+                });
+            } else {
+                self.report("请将文件拖到顶部标签栏或主页打开。", false);
+            }
+        }
+
+        let blocked = layout.blocked;
+        self.route_internal_move(ui, &layout);
+        self.scroll_drop_tree(ui, &layout);
+        #[cfg(windows)]
+        if let Some(native) = &self.drops.native {
+            native.set_layout(layout);
+        }
+        if !blocked {
+            for event in pending {
+                self.finish_file_drop(event, ui);
+            }
+        }
+        self.advance_drop_folders(ui, blocked);
+    }
+
+    fn route_internal_move(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
+        if layout.blocked || ui.key_pressed(cpui::Key::Escape) || self.files.busy {
+            self.drops.gesture = None;
+            self.drops.internal_hover = None;
+            return;
+        }
+        let Some(drag) = &mut self.drops.gesture else {
+            return;
+        };
+        let pointer = ui.pointer();
+        if let Some(at) = pointer {
+            drag.moved |= distant(drag.start, at);
+        }
+        let hover = pointer
+            .filter(|_| drag.moved && ui.input().down)
+            .and_then(|at| match layout.destination(at) {
+                Destination::Folder { root, directory } if root == drag.root => Some(directory),
+                _ => None,
+            });
+        if self.drops.internal_hover != hover {
+            self.drops.internal_hover = hover;
+            ui.request_repaint();
+        }
+        if ui.input().released || !ui.input().down {
+            let drag = self.drops.gesture.take().unwrap();
+            if drag.moved
+                && ui.input().released
+                && let Some(at) = pointer
+                && let Destination::Folder { root, directory } = layout.destination(at)
+                && root == drag.root
+                && self.tree.root.as_ref() == Some(&root)
+                && drag.source.parent() != Some(directory.as_path())
+            {
+                if let Err(error) = self.move_files(vec![drag.source], &directory, None, ui) {
+                    self.report(error, true);
+                } else {
+                    self.drops.pending_folder = Some(directory);
+                }
+            }
+        }
+    }
+
+    fn finish_file_drop(&mut self, event: Event, ui: &mut Ui<'_>) {
+        if event.paths.is_empty() {
+            return;
+        }
+        if event.paths.len() > MAX_PATHS {
+            self.report("一次最多拖入 256 项，请分批拖入。", true);
+            return;
+        }
+        match event.destination {
+            Destination::Open => self.open_paths(event.paths, ui),
+            Destination::Folder { root, directory } if self.tree.root.as_ref() == Some(&root) => {
+                if let Err(error) = self.copy_files(event.paths, &directory, ui) {
+                    self.report(error, true);
+                } else {
+                    self.drops.pending_folder = Some(directory);
+                }
+            }
+            Destination::Note(id) => self.begin_image_drop(id, event.at, event.paths, ui),
+            _ => self.report("请将文件拖到顶部标签栏或主页打开。", false),
+        }
+    }
+
+    fn advance_drop_folders(&mut self, ui: &mut Ui<'_>, blocked: bool) {
+        let hovered = (!blocked && !self.files.busy)
+            .then(|| self.drops.folder_hover())
+            .flatten();
+        let keep = self
+            .drops
+            .pending_folder
+            .clone()
+            .or_else(|| hovered.clone());
+        if self.prune_drop_folders(keep.as_deref()) {
+            ui.request_repaint();
+        }
+        let Some(folder) = hovered else {
+            self.drops.spring = None;
+            return;
+        };
+        if self.tree.is_expanded(&folder)
+            || !self
+                .tree
+                .rows
+                .iter()
+                .any(|row| row.is_dir && row.path == folder)
+        {
+            self.drops.spring = None;
+            return;
+        }
+        if self
+            .drops
+            .spring
+            .as_ref()
+            .is_none_or(|(tracked, _)| tracked != &folder)
+        {
+            self.drops.spring = Some((folder.clone(), Instant::now()));
+        }
+        if self
+            .drops
+            .spring
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(500))
+        {
+            self.toggle_folder(folder.clone(), ui);
+            self.drops.temporary_folders.push(folder);
+            self.drops.spring = None;
+        }
+        ui.request_repaint();
+    }
+
+    fn prune_drop_folders(&mut self, keep: Option<&Path>) -> bool {
+        let paths = &mut self.drops.temporary_folders;
+        let removed: Vec<_> = paths
+            .extract_if(.., |folder| {
+                keep.is_none_or(|keep| !keep.starts_with(folder))
+            })
+            .collect();
+        let changed = !removed.is_empty();
+        for folder in removed.into_iter().rev() {
+            if self.tree.is_expanded(&folder) {
+                self.tree.toggle(&folder);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn finish_drop_folders(&mut self, success: bool) {
+        if let Some(destination) = self.drops.pending_folder.take() {
+            self.prune_drop_folders(success.then_some(destination.as_path()));
+            self.drops.temporary_folders.clear();
+            if success {
+                self.tree.reveal(&destination);
+            }
+        }
+    }
+
+    fn scroll_drop_tree(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
+        if layout.blocked || self.files.busy {
+            return;
+        }
+        let Some(tree) = &layout.explorer else { return };
+        let Some(view) = tree.scrollbar else { return };
+        let Some(at) = self
+            .drops
+            .hover_point(ui.pointer())
+            .filter(|&at| contains(tree.rect, at))
+        else {
+            return;
+        };
+        if at.1 < view.y || at.1 > view.bottom() {
+            return;
+        }
+        let delta = if at.1 < view.y + 22.0 {
+            -7.0
+        } else if at.1 > view.bottom() - 22.0 {
+            7.0
+        } else {
+            return;
+        };
+        let row = self
+            .preferences
+            .values()
+            .typography
+            .explorer_line_height
+            .clamp(18, 42) as f32;
+        let maximum = (self.tree.rows.len() as f32 * row - view.h).max(0.0);
+        let next = (self.tree.scroll + delta).clamp(0.0, maximum);
+        if self.tree.scroll != next {
+            self.tree.scroll = next;
+            ui.request_repaint();
+        }
+    }
+
+    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &Ui<'_>) {
+        if paths.iter().any(|path| image_extension(path).is_none()) {
+            self.report("正文支持拖入图片，其他文件请拖到顶部标签栏打开。", false);
+            return;
+        }
+        let target = self
+            .active_tab()
+            .filter(|tab| {
+                tab.id == id && tab.view == View::Note && !tab.parked && !self.saving.contains(&id)
+            })
+            .and_then(|tab| tab.ready())
+            .filter(|loaded| loaded.block.is_none())
+            .and_then(|loaded| {
+                let anchor = loaded.note.as_ref()?.view.image_drop_anchor(at, ui)?;
+                Some(ImageDrop {
+                    id,
+                    revision: loaded.source.revision(),
+                    anchor,
+                })
+            });
+        if let Some(target) = target {
+            match self.drops.image_staging() {
+                Ok(directory) => self.queue(Work::ReadDropImages(target, paths, directory), ui),
+                Err(error) => self.report(format!("无法暂存图片：{error}"), true),
+            }
+        } else {
+            self.report("请把图片拖到当前可编辑的正文中。", false);
+        }
+    }
+
+    pub(super) fn finish_image_drop(
+        &mut self,
+        target: ImageDrop,
+        result: Result<Vec<Value>, String>,
+        ui: &mut Ui<'_>,
+    ) {
+        let nodes = match result {
+            Ok(nodes) => nodes,
+            Err(error) => {
+                self.report(format!("无法插入图片：{error}"), true);
+                return;
+            }
+        };
+        if self.active != Some(target.id)
+            || self.saving.contains(&target.id)
+            || self.pending_close.is_some()
+            || self.quitting
+            || self.preferences.is_open(ui)
+        {
+            self.report("图片插入已取消，目标文档发生变化。", false);
+            return;
+        }
+        let loaded = self
+            .tab_mut(target.id)
+            .filter(|tab| tab.view == View::Note && !tab.parked)
+            .and_then(|tab| tab.ready_mut())
+            .filter(|loaded| {
+                loaded.block.is_none()
+                    && loaded.source.revision() == target.revision
+                    && loaded
+                        .note
+                        .as_ref()
+                        .is_some_and(|note| !note.view.dialog_open(ui))
+            });
+        let Some(loaded) = loaded else {
+            self.report("图片插入已取消，目标文档发生变化。", false);
+            return;
+        };
+        let action = crate::rich::RichAction::PasteSelection {
+            from: target.anchor.clone(),
+            to: target.anchor,
+            nodes,
+            fallback: String::new(),
+        };
+        if let Err(error) = crate::rich::handle_rich_action(loaded, action) {
+            self.report(format!("无法插入图片：{error}"), true);
+        }
+        ui.request_repaint();
+    }
+}
+
+fn image_extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico"
+    )
+    .then_some(extension)
+}
+
+pub(super) fn read_images(paths: Vec<PathBuf>, root: &Path) -> Result<Vec<Value>, String> {
+    let mut remaining = MAX_IMAGE_BYTES;
+    paths
+        .into_iter()
+        .map(|path| {
+            let extension = image_extension(&path).ok_or("不支持的图片格式。")?;
+            let file = File::open(&path).map_err(|e| e.to_string())?;
+            if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                return Err("需要可读取的图片文件。".into());
+            }
+            let mut data = Vec::new();
+            file.take(remaining as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            if data.is_empty() || data.len() > remaining {
+                return Err("拖入图片为空，或总大小超过 32 MiB。".into());
+            }
+            remaining -= data.len();
+            let src = noteboard_workspace::image_assets::stage_bytes(root, &extension, &data)?;
+            let name = path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok(json!({"type":"image","attrs":{"src":src,"alt":name}}))
+        })
+        .collect()
+}

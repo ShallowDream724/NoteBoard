@@ -7,6 +7,8 @@ use std::{
 
 #[path = "shell/home_tests.rs"]
 mod home_tests;
+#[path = "shell/file_drop_tests.rs"]
+mod file_drop_tests;
 
 struct Harness {
     app: Desktop,

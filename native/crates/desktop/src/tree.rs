@@ -96,6 +96,10 @@ impl Tree {
         true
     }
 
+    pub fn is_expanded(&self, path: &Path) -> bool {
+        self.directories.contains_key(path)
+    }
+
     pub fn reveal(&mut self, path: &Path) {
         if let Some(root) = &self.root {
             let start = if path.is_dir() {

@@ -321,7 +321,7 @@ impl Desktop {
         }
     }
 
-    fn move_files(
+    pub(super) fn move_files(
         &mut self,
         paths: Vec<PathBuf>,
         directory: &Path,
@@ -340,7 +340,7 @@ impl Desktop {
         self.submit_file_task(Action::Move, plans, cut, ui)
     }
 
-    fn copy_files(
+    pub(super) fn copy_files(
         &mut self,
         paths: Vec<PathBuf>,
         directory: &Path,
@@ -562,6 +562,7 @@ impl Desktop {
         } = result;
         self.files.busy = false;
         let total = changes.done.len();
+        self.finish_drop_folders(total > 0);
         let untracked = changes
             .done
             .iter()

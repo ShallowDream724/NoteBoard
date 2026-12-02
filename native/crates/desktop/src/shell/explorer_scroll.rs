@@ -13,6 +13,13 @@ pub(super) struct ExplorerScroll {
 }
 
 impl ExplorerScroll {
+    pub fn row_rect(&self, index: usize, width: f32, top: f32) -> Rect {
+        let row_top = top + index as f32 * self.row_height - self.scroll;
+        let start = row_top.max(top);
+        let end = (row_top + self.row_height).min(top + self.height);
+        Rect::new(0.0, start, width, (end - start).max(0.0))
+    }
+
     pub fn new(tree: &mut Tree, height: f32, row_height: f32) -> Self {
         let count = tree.rows.len();
         let total = count as f32 * row_height;

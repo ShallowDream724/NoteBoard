@@ -1,0 +1,156 @@
+use super::*;
+
+fn pointer_target(harness: &Harness, label: &str) -> (f32, f32) {
+    let bounds = harness
+        .context
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+        .and_then(|(_, node)| node.bounds())
+        .unwrap_or_else(|| panic!("missing drop target {label}"));
+    (
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    )
+}
+
+fn drop_files(harness: &mut Harness, point: (f32, f32), paths: Vec<std::path::PathBuf>) {
+    harness.context.input.pointer = Some(point);
+    harness.context.input.dropped = paths;
+    harness.frame();
+    harness.frame();
+}
+
+fn open_fixture(paths: Vec<std::path::PathBuf>) -> Harness {
+    let mut app = Harness {
+        app: Desktop::new(paths, false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1200.0, 790.0, 1.0).unwrap(),
+    };
+    app.frame();
+    app.frame();
+    app
+}
+
+#[test]
+fn external_drop_targets_real_workspace_folder_and_travels_through_file_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("Workspace");
+    let folder = workspace.join("归档");
+    fs::create_dir_all(&folder).unwrap();
+    let external = tmp.path().join("导入.txt");
+    fs::write(&external, "external file").unwrap();
+    let copy = folder.join("导入.txt");
+    let mut harness = open_fixture(vec![workspace]);
+    harness.wait_until(|app| !app.tree.rows.is_empty());
+    harness.frame();
+    let point = pointer_target(&harness, "归档");
+    drop_files(&mut harness, point, vec![external.clone()]);
+    harness.wait_until(|app| !app.files.busy && copy.exists());
+    assert!(harness.app.tabs.is_empty());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "external file");
+    harness.shortcut('z');
+    harness.wait_until(|app| !app.files.busy && !copy.exists());
+    harness.shortcut('y');
+    harness.wait_until(|app| !app.files.busy && copy.exists());
+    assert_eq!(fs::read_to_string(&external).unwrap(), "external file");
+
+    drop_files(&mut harness, (600.0, 20.0), vec![external]);
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    assert_eq!(harness.app.active_tab().unwrap().title, "导入.txt");
+    let unexpected = tmp.path().join("不要打开.txt");
+    fs::write(&unexpected, "other").unwrap();
+    drop_files(&mut harness, (600.0, 300.0), vec![unexpected]);
+    assert_eq!(harness.app.tabs.len(), 1);
+}
+
+#[test]
+fn pointer_drag_inside_explorer_moves_the_entry_and_keeps_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let source = root.join("source.txt");
+    let folder = root.join("目标文件夹");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&source, "move me").unwrap();
+    let nested = folder.join("内层文件夹");
+    fs::create_dir(&nested).unwrap();
+    let dest = nested.join("source.txt");
+    let mut harness = open_fixture(vec![root]);
+    harness.wait_until(|app| app.tree.rows.len() == 2);
+    harness.frame();
+    let from = pointer_target(&harness, "source.txt");
+    let to = pointer_target(&harness, "目标文件夹");
+    harness.context.input.pointer = Some(from);
+    harness.context.input.pressed = true;
+    harness.context.input.down = true;
+    harness.frame();
+    harness.context.input.pointer = Some(to);
+    harness.frame();
+    thread::sleep(Duration::from_millis(510));
+    harness.wait_until(|app| {
+        app.tree
+            .rows
+            .iter()
+            .any(|row| row.path.ends_with("内层文件夹"))
+    });
+    harness.frame();
+    let inner = pointer_target(&harness, "内层文件夹");
+    harness.context.input.pointer = Some(inner);
+    harness.frame();
+    harness.context.input.down = false;
+    harness.context.input.released = true;
+    harness.frame();
+    harness.wait_until(|app| !app.files.busy && dest.exists());
+    assert!(
+        harness
+            .app
+            .tree
+            .paths()
+            .iter()
+            .any(|path| path.ends_with("内层文件夹"))
+    );
+    assert!(!source.exists());
+    assert!(harness.app.tabs.is_empty());
+    harness.shortcut('z');
+    harness.wait_until(|app| !app.files.busy && source.exists());
+    assert!(!dest.exists());
+}
+
+#[test]
+fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
+    let temporary = tempfile::tempdir().unwrap();
+    let body = "可以插入图片的正文";
+    let source = temporary.path().join("note.md");
+    let picture = temporary.path().join("Photo.png");
+    let foreign = temporary.path().join("other.txt");
+    fs::write(&source, body).unwrap();
+    fs::write(&foreign, "drop this only on the title bar").unwrap();
+    fs::write(&picture, test_image_png()).unwrap();
+    let mut harness = open_fixture(vec![source]);
+    harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    harness.frame();
+    harness.frame();
+    let point = pointer_target(&harness, "正文段落");
+    drop_files(&mut harness, point, vec![picture.clone(), foreign]);
+    assert_eq!(harness.app.tabs.len(), 1);
+    assert!(!harness.app.active_tab().unwrap().dirty());
+    drop_files(&mut harness, point, vec![picture]);
+    harness.wait_until(|app| {
+        app.active_tab()
+            .and_then(Tab::ready)
+            .is_some_and(|loaded| loaded.source.text().contains(".noteboard-assets"))
+    });
+    harness.shortcut('z');
+    assert_eq!(
+        harness
+            .app
+            .active_tab()
+            .and_then(Tab::ready)
+            .unwrap()
+            .source
+            .text(),
+        body
+    );
+}

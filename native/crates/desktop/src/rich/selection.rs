@@ -119,6 +119,10 @@ struct Formula {
 }
 
 impl Editor {
+    pub(super) fn anchor_on_canvas(&self, (x, y): (f32, f32)) -> Option<SemanticAnchor> {
+        self.regions.iter().find(|region| region.rect.contains(x, y)).map(|region| region.hit(x, y))
+    }
+
     pub(super) fn transfer_blocked(&self) -> bool {
         self.pending_paste.is_some() || self.input.as_ref().is_some_and(|input| input.composing)
     }
