@@ -1,0 +1,238 @@
+use crate::{Encoding, read, text_codec};
+use same_file::Handle;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Holds the version actually opened. Text and undo history belong to the editor.
+#[derive(Debug)]
+pub struct TextFile {
+    pub path: PathBuf,
+    encoding: Encoding,
+    expected: DiskVersion,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiskVersion {
+    size: u64,
+    sha256: [u8; 32],
+}
+
+impl DiskVersion {
+    fn of(bom: &[u8], body: &[u8]) -> Self {
+        let digest = Sha256::new().chain_update(bom).chain_update(body);
+        Self {
+            size: (bom.len() + body.len()) as u64,
+            sha256: digest.finalize().into(),
+        }
+    }
+
+    fn matches(&self, mut file: &File) -> io::Result<bool> {
+        if file.metadata()?.len() != self.size {
+            return Ok(false);
+        }
+        let mut digest = Sha256::new();
+        let bytes = io::copy(
+            &mut Read::take(&mut file, self.size.saturating_add(1)),
+            &mut digest,
+        )?;
+        let sha256: [u8; 32] = digest.finalize().into();
+        Ok(bytes == self.size && sha256 == self.sha256)
+    }
+}
+
+pub fn file_key(path: &Path) -> io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
+fn target_key(path: &Path) -> io::Result<PathBuf> {
+    match file_key(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let path = std::path::absolute(path)?;
+            let parent = path.parent().ok_or(e)?;
+            let name = path.file_name().ok_or_else(|| io::Error::other("文件名为空。"))?;
+            Ok(file_key(parent)?.join(name))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn open_text(path: &Path) -> io::Result<(TextFile, String)> {
+    open(path, None)
+}
+
+pub fn open_text_with_encoding(path: &Path, encoding: Encoding) -> io::Result<(TextFile, String)> {
+    open(path, Some(encoding))
+}
+
+fn open(path: &Path, encoding: Option<Encoding>) -> io::Result<(TextFile, String)> {
+    let path = file_key(path)?;
+    let (file, expected) =
+        read::read_with_inspection(&path, None, encoding, |raw| DiskVersion::of(&[], raw))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok((
+        TextFile {
+            path,
+            encoding: file.encoding,
+            expected,
+        },
+        file.content,
+    ))
+}
+
+impl TextFile {
+    pub fn encoding_label(&self) -> &'static str {
+        self.encoding.label()
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Publishes a new UTF-8 document once; never overwrites an existing file.
+    pub fn create_new(path: &Path, text: &str) -> io::Result<Self> {
+        let absolute = target_key(path)?;
+        let tmp = prepare(&absolute, &[], text.as_bytes())?;
+        tmp.persist_noclobber(&absolute).map_err(|e| e.error)?;
+        Ok(Self {
+            path: absolute,
+            expected: DiskVersion::of(&[], text.as_bytes()),
+            encoding: Encoding::Utf8,
+        })
+    }
+
+    /// Keep all line endings as supplied. A format conversion is a separate edit.
+    pub fn save(&mut self, text: &str) -> io::Result<()> {
+        self.save_as_encoding(text, self.encoding)
+    }
+
+    pub fn save_as_encoding(&mut self, text: &str, encoding: Encoding) -> io::Result<()> {
+        let body = text_codec::encode_body(text, encoding).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} 无法无损保存部分字符。", encoding.label()),
+            )
+        })?;
+        let bom = encoding.bom();
+        let next = DiskVersion::of(bom, &body);
+        let staged = if next == self.expected {
+            None
+        } else {
+            Some(prepare(&self.path, bom, &body)?)
+        };
+        #[cfg(windows)]
+        let _writer = writer_lock::WriterGuard::acquire(&self.path)?;
+        let current = Handle::from_file(File::open(&self.path)?)?;
+        let fd = current.as_file();
+        fd.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "文件正在被其他程序写入。")
+            }
+            TryLockError::Error(error) => error,
+        })?;
+        if !self.expected.matches(fd)? || current != Handle::from_path(&self.path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "文件已在磁盘上发生变化，请检查磁盘版本。",
+            ));
+        }
+        if let Some(tmp) = staged {
+            let permissions = fd.metadata()?.permissions();
+            if permissions.readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "文件是只读的。",
+                ));
+            }
+            tmp.as_file()
+                .set_permissions(permissions)
+                .map_err(|e| io::Error::new(e.kind(), format!("无法保留文件权限：{e}")))?;
+            // Windows prohibits replacing the destination while our own data handle is open.
+            // The path mutex spans both validation and rename, including in another NoteBoard process.
+            #[cfg(windows)]
+            drop(current);
+            tmp.persist(&self.path).map_err(|e| {
+                io::Error::new(e.error.kind(), format!("无法原子替换文件：{}", e.error))
+            })?;
+        }
+        self.expected = next;
+        self.encoding = encoding;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod writer_lock {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
+    };
+
+    pub struct WriterGuard(HANDLE);
+
+    impl WriterGuard {
+        pub fn acquire(path: &Path) -> io::Result<Self> {
+            let path = target_key(path)?;
+            let key = Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes());
+            let name: Vec<u16> = format!("Local\\NoteBoard-FileWrite-{key:x}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let status = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if matches!(status, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                return Ok(Self(handle));
+            }
+            let error = io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            Err(error)
+        }
+    }
+
+    impl Drop for WriterGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn prepare(path: &Path, prefix: &[u8], bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".nb-tmp-")
+        .tempfile_in(dir)?;
+    tmp.write_all(prefix)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+pub fn state_directory() -> io::Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位本机状态目录。"))?;
+    let path = base.join("NoteBoard").join("CPUI");
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+pub fn write_state(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    prepare(path, &[], bytes)?
+        .persist(path)
+        .map(|_| ())
+        .map_err(|e| e.error)
+}

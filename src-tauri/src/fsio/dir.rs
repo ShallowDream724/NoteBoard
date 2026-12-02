@@ -5,6 +5,7 @@ use crate::dto::{FileTreeNode, LanguageId};
 use crate::dto::{ext_from_path, kind_by_ext};
 use std::fs;
 use std::path::Path;
+use noteboard_workspace::natural_compare;
 
 /// 读取目录
 pub fn read_directory(path: &Path, show_hidden: bool) -> Result<Vec<FileTreeNode>, String> {
@@ -73,57 +74,6 @@ pub fn read_directory(path: &Path, show_hidden: bool) -> Result<Vec<FileTreeNode
     });
 
     Ok(nodes)
-}
-
-/// 自然排序比较：数字按数值比较
-/// file2.md < file10.md
-fn natural_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let mut i = 0;
-    let mut j = 0;
-
-    while i < a_bytes.len() && j < b_bytes.len() {
-        let ac = a_bytes[i] as char;
-        let bc = b_bytes[j] as char;
-
-        // 如果两边都是数字，提取数字段比较
-        if ac.is_ascii_digit() && bc.is_ascii_digit() {
-            let (a_num, a_end) = extract_number(a_bytes, i);
-            let (b_num, b_end) = extract_number(b_bytes, j);
-
-            match a_num.cmp(&b_num) {
-                std::cmp::Ordering::Equal => {
-                    i = a_end;
-                    j = b_end;
-                }
-                ord => return ord,
-            }
-        } else {
-            // 大小写不敏感比较
-            match ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase()) {
-                std::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                }
-                ord => return ord,
-            }
-        }
-    }
-
-    // 短的在前
-    (a_bytes.len() - i).cmp(&(b_bytes.len() - j))
-}
-
-/// 从字节数组的指定位置提取数字
-fn extract_number(bytes: &[u8], start: usize) -> (u64, usize) {
-    let mut num: u64 = 0;
-    let mut i = start;
-    while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
-        num = num * 10 + (bytes[i] - b'0') as u64;
-        i += 1;
-    }
-    (num, i)
 }
 
 /// Windows 隐藏属性检测

@@ -1,5 +1,5 @@
-pub mod read;
-mod text_codec;
+pub use noteboard_workspace::read;
+use noteboard_workspace::text_codec;
 pub mod write;
 pub mod dir;
 pub mod browse;

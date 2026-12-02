@@ -1,8 +1,54 @@
-use crate::dto::Encoding;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Encoding {
+    Utf8,
+    Utf8Bom,
+    #[serde(rename = "utf16-le")]
+    Utf16Le,
+    #[serde(rename = "utf16-be")]
+    Utf16Be,
+    Gb18030,
+    Gbk,
+    Big5,
+    ShiftJis,
+    EucJp,
+    EucKr,
+    #[serde(rename = "windows-1250")]
+    Windows1250,
+    #[serde(rename = "windows-1251")]
+    Windows1251,
+    #[serde(rename = "windows-1252")]
+    Windows1252,
+    #[serde(rename = "windows-1253")]
+    Windows1253,
+    #[serde(rename = "windows-1254")]
+    Windows1254,
+    #[serde(rename = "windows-1255")]
+    Windows1255,
+    #[serde(rename = "windows-1256")]
+    Windows1256,
+    #[serde(rename = "windows-1257")]
+    Windows1257,
+    #[serde(rename = "windows-1258")]
+    Windows1258,
+    #[serde(rename = "windows-874")]
+    Windows874,
+    Koi8R,
+    MacRoman,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Eol {
+    Crlf,
+    Lf,
+}
+
 impl Encoding {
-    pub(super) fn codec(self) -> &'static encoding_rs::Encoding {
+    pub fn codec(self) -> &'static encoding_rs::Encoding {
         match self {
             Self::Utf8 | Self::Utf8Bom => encoding_rs::UTF_8,
             Self::Utf16Le => encoding_rs::UTF_16LE,
@@ -28,7 +74,7 @@ impl Encoding {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Utf8Bom => "UTF-8 BOM",
             Self::Utf16Le => "UTF-16 LE",
@@ -38,7 +84,7 @@ impl Encoding {
         }
     }
 
-    pub(super) fn bom(self) -> &'static [u8] {
+    pub fn bom(self) -> &'static [u8] {
         match self {
             Self::Utf8Bom => b"\xef\xbb\xbf",
             Self::Utf16Le => b"\xff\xfe",
@@ -48,7 +94,7 @@ impl Encoding {
     }
 }
 
-pub(super) fn detect_bom(bytes: &[u8]) -> Option<Encoding> {
+pub fn detect_bom(bytes: &[u8]) -> Option<Encoding> {
     [Encoding::Utf8Bom, Encoding::Utf16Le, Encoding::Utf16Be]
         .into_iter()
         .find(|encoding| bytes.starts_with(encoding.bom()))
@@ -81,7 +127,7 @@ pub(super) fn decode(bytes: &[u8], encoding: Encoding) -> Option<Cow<'_, str>> {
         .decode_without_bom_handling_and_without_replacement(bytes)
 }
 
-pub(super) fn encode_body(content: &str, encoding: Encoding) -> Option<Cow<'_, [u8]>> {
+pub fn encode_body(content: &str, encoding: Encoding) -> Option<Cow<'_, [u8]>> {
     match encoding {
         Encoding::Utf8 | Encoding::Utf8Bom => Some(Cow::Borrowed(content.as_bytes())),
         Encoding::Utf16Le => Some(Cow::Owned(

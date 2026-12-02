@@ -10,6 +10,7 @@ build/
 
 # ---------- Tauri / Rust ----------
 src-tauri/target/
+native/target/
 src-tauri/gen/schemas/
 # 注意：src-tauri/icons/ 需要提交（由 logo.ico 生成）
 # 性能对照最小宿主的构建产物

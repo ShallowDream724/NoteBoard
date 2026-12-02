@@ -78,51 +78,7 @@ pub enum ViewMode {
     Source,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
-#[serde(rename_all = "kebab-case")]
-pub enum Encoding {
-    Utf8,
-    Utf8Bom,
-    #[serde(rename = "utf16-le")]
-    Utf16Le,
-    #[serde(rename = "utf16-be")]
-    Utf16Be,
-    Gb18030,
-    Gbk,
-    Big5,
-    ShiftJis,
-    EucJp,
-    EucKr,
-    #[serde(rename = "windows-1250")]
-    Windows1250,
-    #[serde(rename = "windows-1251")]
-    Windows1251,
-    #[serde(rename = "windows-1252")]
-    Windows1252,
-    #[serde(rename = "windows-1253")]
-    Windows1253,
-    #[serde(rename = "windows-1254")]
-    Windows1254,
-    #[serde(rename = "windows-1255")]
-    Windows1255,
-    #[serde(rename = "windows-1256")]
-    Windows1256,
-    #[serde(rename = "windows-1257")]
-    Windows1257,
-    #[serde(rename = "windows-1258")]
-    Windows1258,
-    #[serde(rename = "windows-874")]
-    Windows874,
-    Koi8R,
-    MacRoman,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
-#[serde(rename_all = "kebab-case")]
-pub enum Eol {
-    Crlf,
-    Lf,
-}
+pub use noteboard_workspace::{Encoding, Eol};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[serde(rename_all = "kebab-case")]

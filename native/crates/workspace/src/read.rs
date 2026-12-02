@@ -3,7 +3,7 @@
 // FR-211: CRLF / LF 自动识别
 
 use super::text_codec;
-use crate::dto::{Encoding, Eol};
+use crate::{Encoding, Eol};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -58,6 +58,15 @@ pub fn read_file_with_limit(
     max_read_bytes: Option<u64>,
     encoding: Option<Encoding>,
 ) -> Result<FileReadResult, FileReadError> {
+    read_with_inspection(path, max_read_bytes, encoding, |_| ()).map(|(file, ())| file)
+}
+
+pub(crate) fn read_with_inspection<T>(
+    path: &Path,
+    max_read_bytes: Option<u64>,
+    encoding: Option<Encoding>,
+    inspect: impl FnOnce(&[u8]) -> T,
+) -> Result<(FileReadResult, T), FileReadError> {
     let mut file =
         fs::File::open(path).map_err(|e| FileReadError::Io(format!("无法打开文件: {e}")))?;
     let metadata = file
@@ -93,6 +102,7 @@ pub fn read_file_with_limit(
 
     // UTF-8 can retain the read allocation rather than copying the whole body.
     let size = bytes.len() as u64;
+    let inspection = inspect(&bytes);
     let (content, encoding) = decode_owned_bytes(bytes, encoding)?;
     if content.chars().any(is_nontext_control) {
         return Err(FileReadError::UnsupportedText);
@@ -101,17 +111,20 @@ pub fn read_file_with_limit(
     // 探测行尾符
     let eol = detect_eol(&content);
 
-    Ok(FileReadResult {
-        content,
-        encoding,
-        eol,
-        size,
-        mtime,
-        readonly,
-    })
+    Ok((
+        FileReadResult {
+            content,
+            encoding,
+            eol,
+            size,
+            mtime,
+            readonly,
+        },
+        inspection,
+    ))
 }
 
-pub(super) fn metadata_mtime(metadata: &fs::Metadata) -> i64 {
+pub fn metadata_mtime(metadata: &fs::Metadata) -> i64 {
     metadata
         .modified()
         .map(|time| {
@@ -376,10 +389,12 @@ mod tests {
             assert_eq!(content.as_ptr(), allocation);
             assert_eq!(content.capacity(), capacity);
             assert_eq!(content.len(), body_size);
-            assert!(content
-                .as_bytes()
-                .chunks_exact(pattern.len())
-                .all(|chunk| chunk == pattern));
+            assert!(
+                content
+                    .as_bytes()
+                    .chunks_exact(pattern.len())
+                    .all(|chunk| chunk == pattern)
+            );
         }
     }
 

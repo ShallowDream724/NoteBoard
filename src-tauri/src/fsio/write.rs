@@ -65,6 +65,9 @@ fn atomic_write_mode(
         });
     }
 
+    #[cfg(windows)]
+    let _writer = noteboard_workspace::WriterGuard::acquire(path)
+        .map_err(|e| WriteError::Io { message: e.to_string() })?;
     if let Some(expected) = expected_disk {
         check_expected_disk(path, expected)?;
     }
