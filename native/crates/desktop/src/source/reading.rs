@@ -86,7 +86,7 @@ impl Reading {
         self.next = self.next.min(first);
         if self
             .first_long
-            .is_some_and(|line| line >= first && !text.get_line(line).is_some_and(eligible))
+            .is_some_and(|line| line > first || (line == first && !text.get_line(line).is_some_and(eligible)))
         {
             self.first_long = None;
         }
@@ -472,6 +472,20 @@ fn interpolation(bytes: &[u8], mut at: usize, nested: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_edits_reindex_the_first_long_line_even_when_the_old_index_is_still_long() {
+        let long = "x".repeat(LONG_LINE);
+        let original = Rope::from_str(&format!("a\nb\n{long}\n{long}"));
+        let mut reading = Reading::default();
+        reading.scan(&original);
+        assert_eq!(reading.first_long, Some(2));
+        let mut changed = original;
+        changed.remove(0..2);
+        reading.invalidate(0, &changed);
+        reading.scan(&changed);
+        assert_eq!(reading.first_long, Some(1));
+    }
 
     #[test]
     fn long_line_reading_respects_token_boundaries_in_scripts_data_and_styles() {
