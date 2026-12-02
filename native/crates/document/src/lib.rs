@@ -120,13 +120,20 @@ impl Document {
     }
 
     pub fn open(format: Format, disk: &str) -> Self {
-        let (source, native) = match format {
-            Format::Markdown => (disk.to_owned(), None),
+        match format {
+            Format::Markdown => Self::from_markdown_source(disk.to_owned()),
             Format::NoteBoard => {
                 let (file, source) = native::NativeFile::open(disk);
-                (source, Some(file))
+                Self::from_source(source, Some(file))
             }
-        };
+        }
+    }
+
+    pub fn from_markdown_source(source: String) -> Self {
+        Self::from_source(source, None)
+    }
+
+    fn from_source(source: String, native: Option<native::NativeFile>) -> Self {
         Self {
             source,
             native,
