@@ -1,0 +1,293 @@
+//! Image sessions are authorized by the native preview's source path. Asset
+//! bytes and edits stay within this child, and only recipes survive suspension.
+use super::{allow_export, require_editor, same_path, Input, Session};
+use crate::{dto::WriteResult, fsio::image_edit};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tauri::{
+    ipc::{Request, Response},
+    State, WebviewWindow,
+};
+
+const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_DRAFT_BYTES: u64 = 32 * 1024 * 1024;
+const DRAFT_HEADER: &str = "noteboard-image-draft 1";
+
+#[derive(Clone)]
+pub(super) struct ImageInput {
+    path: Arc<PathBuf>,
+    original: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ImageSource {
+    path: String,
+    name: String,
+    mime_type: &'static str,
+}
+
+impl ImageInput {
+    pub(super) fn new(path: OsString) -> Result<Self, String> {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err("请使用图片文件的绝对路径".into());
+        }
+        let path = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
+        if path.to_str().is_none() || !path.is_file() || mime_type(&path).is_none() {
+            return Err("请选择可供图片画板打开的本地图片".into());
+        }
+        Ok(Self {
+            path: Arc::new(path),
+            original: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(super) fn source(&self) -> ImageSource {
+        ImageSource {
+            path: self.path.to_string_lossy().into_owned(),
+            name: self
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            mime_type: mime_type(&self.path).expect("authorized image extension"),
+        }
+    }
+
+    fn read(&self) -> Result<Vec<u8>, String> {
+        let data = read_bounded(&self.path, MAX_SOURCE_BYTES)
+            .map_err(|error| format!("无法读取原图：{error}"))?;
+        let mut original = self.original.lock().map_err(|_| "无法记录原图版本")?;
+        *original = Some(hash(&data));
+        Ok(data)
+    }
+
+    fn version(&self) -> Result<String, String> {
+        self.original
+            .lock()
+            .map_err(|_| "无法读取原图版本")?
+            .clone()
+            .ok_or_else(|| "原图尚未载入".into())
+    }
+
+    fn draft_path(&self) -> Result<PathBuf, String> {
+        let directory = noteboard_workspace::state_directory()
+            .map_err(|error| error.to_string())?
+            .join("image-canvas-drafts");
+        let key = self.path.to_string_lossy();
+        Ok(directory.join(format!("{}.recipe", hash(key.to_lowercase().as_bytes()))))
+    }
+
+    fn read_draft(&self) -> Result<Option<String>, String> {
+        self.read_draft_at(&self.draft_path()?)
+    }
+
+    fn read_draft_at(&self, path: &Path) -> Result<Option<String>, String> {
+        let version = self.version()?;
+        let encoded = match read_bounded(path, MAX_DRAFT_BYTES + 128) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("无法读取图片暂存：{error}")),
+        };
+        let draft = String::from_utf8(encoded).map_err(|_| "图片暂存格式无效")?;
+        let prefix = format!("{DRAFT_HEADER}\n{version}\n");
+        Ok(draft.strip_prefix(&prefix).map(str::to_owned))
+    }
+
+    fn store_draft(&self, data: Option<&str>) -> Result<(), String> {
+        self.store_draft_at(&self.draft_path()?, data)
+    }
+
+    fn store_draft_at(&self, path: &Path, data: Option<&str>) -> Result<(), String> {
+        let Some(data) = data else {
+            if self.read_draft_at(path)?.is_none() {
+                return Ok(());
+            }
+            return match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("无法删除图片暂存：{error}")),
+            };
+        };
+        if data.len() as u64 > MAX_DRAFT_BYTES {
+            return Err("图片编辑进度过大，无法暂存。".into());
+        }
+        let saved = format!("{DRAFT_HEADER}\n{}\n{data}", self.version()?);
+        fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
+        noteboard_workspace::write_state(path, saved.as_bytes())
+            .map_err(|error| format!("无法暂存图片编辑：{error}"))
+    }
+
+    fn write(&self, destination: &Path, data: &[u8]) -> Result<WriteResult, String> {
+        let canonical = dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_owned());
+        if same_path(&canonical.to_string_lossy(), &self.path.to_string_lossy()) {
+            let version = self.version()?;
+            let _writer = noteboard_workspace::WriterGuard::acquire(&canonical)
+                .map_err(|error| error.to_string())?;
+            let current = hash_file(&canonical, MAX_SOURCE_BYTES)
+                .map_err(|error| format!("无法核验原图：{error}"))?;
+            if current != version {
+                return Err("原图已在磁盘上修改，请另存为新文件。".into());
+            }
+            return image_edit::write_export(&canonical, data);
+        }
+        image_edit::write_export(destination, data)
+    }
+}
+
+fn mime_type(path: &Path) -> Option<&'static str> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "png" | "apng" => "image/png",
+            "jpeg" | "jpg" | "jpe" | "jfif" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" | "dib" => "image/bmp",
+            "ico" | "cur" => "image/x-icon",
+            "avif" => "image/avif",
+            "tif" | "tiff" => "image/tiff",
+            "svg" => "image/svg+xml",
+            _ => return None,
+        },
+    )
+}
+
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(io::Error::other("文件超出大小限制"));
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(io::Error::other("文件超出大小限制"));
+    }
+    Ok(data)
+}
+
+fn hash(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn hash_file(path: &Path, limit: u64) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    if io::copy(&mut File::open(path)?.take(limit + 1), &mut digest)? > limit {
+        return Err(io::Error::other("文件超出大小限制"));
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn image_input(window: &WebviewWindow, session: &Session) -> Result<ImageInput, String> {
+    require_editor(window)?;
+    match &session.input {
+        Input::Image(input) => Ok(input.clone()),
+        _ => Err("图片编辑未打开".into()),
+    }
+}
+
+#[tauri::command]
+pub(super) async fn native_specialty_image_read(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<Response, String> {
+    let input = image_input(&window, &session)?;
+    tauri::async_runtime::spawn_blocking(move || input.read().map(Response::new))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(super) async fn native_specialty_image_draft(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<Option<String>, String> {
+    let input = image_input(&window, &session)?;
+    tauri::async_runtime::spawn_blocking(move || input.read_draft())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(super) async fn native_specialty_store_image_draft(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    draft: Option<String>,
+) -> Result<(), String> {
+    let input = image_input(&window, &session)?;
+    tauri::async_runtime::spawn_blocking(move || input.store_draft(draft.as_deref()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename = "write_image_edit")]
+pub(super) async fn native_specialty_write_image(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    request: Request<'_>,
+) -> Result<WriteResult, String> {
+    let input = image_input(&window, &session)?;
+    let (destination, data) = image_edit::export_request(&request)?;
+    allow_export(&window, &session, &destination)?;
+    tauri::async_runtime::spawn_blocking(move || input.write(Path::new(&destination), &data))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_output_keeps_the_source_and_refuses_a_stale_explicit_overwrite() {
+        let scratch = tempfile::tempdir().unwrap();
+        let original = scratch.path().join("original.png");
+        let exported = scratch.path().join("edited.png");
+        fs::write(&original, b"\x89PNG\r\n\x1a\noriginal").unwrap();
+        let image = ImageInput::new(original.clone().into_os_string()).unwrap();
+        assert_eq!(image.source().mime_type, "image/png");
+        assert_eq!(image.read().unwrap(), b"\x89PNG\r\n\x1a\noriginal");
+        let output = b"\x89PNG\r\n\x1a\nexported";
+        image.write(&exported, output).unwrap();
+        assert_eq!(fs::read(exported).unwrap(), output);
+        assert_eq!(fs::read(&original).unwrap(), b"\x89PNG\r\n\x1a\noriginal");
+        fs::write(&original, b"\x89PNG\r\n\x1a\nexternal").unwrap();
+        assert!(image.write(&original, output).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"\x89PNG\r\n\x1a\nexternal");
+    }
+
+    #[test]
+    fn reopens_a_suspended_draft_only_for_its_exact_original() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("source.png");
+        let draft = scratch.path().join("file.recipe");
+        fs::write(&source, b"picture").unwrap();
+        let first = ImageInput::new(source.clone().into_os_string()).unwrap();
+        first.read().unwrap();
+        first
+            .store_draft_at(&draft, Some(r#"{ "version": 1 }"#))
+            .unwrap();
+        let reopened = ImageInput::new(source.clone().into_os_string()).unwrap();
+        reopened.read().unwrap();
+        assert_eq!(
+            reopened.read_draft_at(&draft).unwrap().as_deref(),
+            Some(r#"{ "version": 1 }"#)
+        );
+        fs::write(&source, b"changed").unwrap();
+        reopened.read().unwrap();
+        assert!(reopened.read_draft_at(&draft).unwrap().is_none());
+        reopened.store_draft_at(&draft, None).unwrap();
+        assert!(draft.exists());
+        first.store_draft_at(&draft, None).unwrap();
+        assert!(!draft.exists());
+    }
+}

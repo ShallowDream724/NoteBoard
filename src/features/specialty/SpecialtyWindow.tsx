@@ -20,6 +20,7 @@ import {
   writeDocumentWithBarrier,
 } from '../session/documentSession';
 import { hasUnsavedWork } from '../staging/stagingPolicy';
+import type { ImageCanvasSource } from './ImageCanvasWindow';
 import './specialty.css';
 
 const editors = {
@@ -31,9 +32,10 @@ const editors = {
 type SpecialtyKind = keyof typeof editors;
 type SpecialtyDocument = DocumentPayload & { kind: SpecialtyKind };
 const ExportModal = lazy(async () => ({ default: (await import('../export/ExportModal')).ExportModal }));
+const ImageCanvasWindow = lazy(() => import('./ImageCanvasWindow'));
 
 type PrintSource = { title: string; path: string | null; kind: 'markdown' | 'noteboard'; source: string };
-type Payload = { mode: 'file'; document: SpecialtyDocument } | { mode: 'print'; snapshot: PrintSource };
+type Payload = { mode: 'file'; document: SpecialtyDocument } | { mode: 'print'; snapshot: PrintSource } | { mode: 'image'; image: ImageCanvasSource };
 
 export default function SpecialtyWindow() {
   const [payload, setPayload] = useState<Payload>();
@@ -72,6 +74,9 @@ export default function SpecialtyWindow() {
   return <TooltipProvider>
     {payload?.mode === 'file' ? <FileEditor doc={payload.document} />
       : payload?.mode === 'print' ? <PrintPreview snapshot={payload.snapshot} />
+      : payload?.mode === 'image' ? <Suspense fallback={<div className="specialty-status" role="status">正在打开图片…</div>}>
+        <ImageCanvasWindow image={payload.image} />
+      </Suspense>
       : error ? <div className="specialty-status" role="alert">{error}</div>
       : <div className="specialty-status" role="status">正在打开文档…</div>}
     <ToastContainer />

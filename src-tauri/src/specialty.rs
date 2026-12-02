@@ -1,5 +1,6 @@
 //! The web editor is a separate child process with a single authorized document.
 
+mod image;
 mod window_host;
 
 use std::{ffi::OsString, io::Read, path::Path};
@@ -29,6 +30,7 @@ pub(super) struct Request {
 enum Input {
     File(String),
     Print(PrintSource),
+    Image(image::ImageInput),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -52,6 +54,7 @@ enum PrintKind {
 enum Payload {
     File { document: DocumentPayload },
     Print { snapshot: PrintSource },
+    Image { image: image::ImageSource },
 }
 
 struct Session {
@@ -85,11 +88,19 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
         }
         let host = Host::authenticate(parent)?;
         let input = match path {
-            Some(path) => Input::File(authorize_document_path(path)?),
+            Some(path) => authorize_input(path)?,
             None => Input::Print(read_print_source(std::io::stdin().lock())?),
         };
         Ok(Request { host, input })
     })())
+}
+
+fn authorize_input(path: OsString) -> Result<Input, String> {
+    let kind = path.to_str().map(|value| crate::dto::kind_from_path(value).0);
+    if kind == Some(DocumentKind::Image) {
+        return image::ImageInput::new(path).map(Input::Image);
+    }
+    authorize_document_path(path).map(Input::File)
 }
 
 fn authorize_document_path(path: OsString) -> Result<String, String> {
@@ -179,6 +190,10 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             native_specialty_payload,
             native_specialty_cancel_close,
             native_specialty_print_preview,
+            image::native_specialty_image_read,
+            image::native_specialty_image_draft,
+            image::native_specialty_store_image_draft,
+            image::native_specialty_write_image,
             write_document,
             save_binary_file,
             save_pdf,
@@ -218,6 +233,7 @@ async fn native_specialty_payload(
         Input::Print(snapshot) => Ok(Payload::Print {
             snapshot: snapshot.clone(),
         }),
+        Input::Image(input) => Ok(Payload::Image { image: input.source() }),
         Input::File(path) => {
             let mut baseline = session.baseline.lock().await;
             if baseline.is_none() {

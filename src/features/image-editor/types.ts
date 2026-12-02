@@ -6,9 +6,11 @@ export interface ImageEditorSaveMetadata {
 }
 export interface ImageEditorOptions {
   key: string;
-  src: string;
+  src: string | Blob;
   name?: string;
   saveLabel?: string;
   onSave(blob: Blob, metadata: ImageEditorSaveMetadata, signal?: AbortSignal): Promise<boolean | void>;
+  onCloseCancelled?(): void;
 }
-export interface ImageEditorController { suspend(): void }
+export type ImageEditorClose = 'discard' | 'suspend' | 'saved';
+export interface ImageEditorController { suspend(): void; requestClose(): void }

@@ -2,7 +2,7 @@
 use std::path::Path;
 use crate::dto::WriteResult;
 
-fn write_export(path: &Path, data: &[u8]) -> Result<WriteResult, String> {
+pub(crate) fn write_export(path: &Path, data: &[u8]) -> Result<WriteResult, String> {
     if !path.is_absolute() { return Err("图片保存路径必须是绝对路径".into()); }
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
     let matches = match extension.as_str() {
@@ -20,11 +20,16 @@ fn write_export(path: &Path, data: &[u8]) -> Result<WriteResult, String> {
 
 #[tauri::command]
 pub async fn write_image_edit(request: tauri::ipc::Request<'_>) -> Result<WriteResult, String> {
+    let (path, data) = export_request(&request)?;
+    tauri::async_runtime::spawn_blocking(move || write_export(Path::new(&path), &data)).await.map_err(|error| error.to_string())?
+}
+
+pub(crate) fn export_request(request: &tauri::ipc::Request<'_>) -> Result<(String, Vec<u8>), String> {
     let metadata = request.headers().get("x-noteboard-image-edit").and_then(|value| value.to_str().ok()).ok_or("缺少图片保存路径")?;
     let parameters: std::collections::HashMap<_, _> = url::form_urlencoded::parse(metadata.as_bytes()).into_owned().collect();
     let path = parameters.get("path").filter(|value| !value.is_empty()).ok_or("图片保存路径无效")?.clone();
     let data = match request.body() { tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(), _ => return Err("图片需要二进制载荷".into()) };
-    tauri::async_runtime::spawn_blocking(move || write_export(Path::new(&path), &data)).await.map_err(|error| error.to_string())?
+    Ok((path, data))
 }
 
 #[cfg(test)]

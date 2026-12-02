@@ -8,7 +8,7 @@ import { loadImageResource, type ImageResource } from './resources';
 import { acquireImageEditorDraft, discardImageEditorDraft, hasImageEditorDraft, updateImageEditorDraft } from './sessions';
 import { DEFAULT_TOOL_STYLE, type ToolStyle } from './toolDefaults';
 import { ImageToolProperties } from './ImageToolProperties';
-import type { ImageEditorController, ImageEditorOptions } from './types';
+import type { ImageEditorClose, ImageEditorController, ImageEditorOptions } from './types';
 import { ImageCanvasInteraction, type CanvasInteractionAdapter } from './canvasInteraction';
 import { ImageCanvasStage } from './ImageCanvasStage';
 import { applyImageTransform, type ImageTransformAction } from '../image/sharedTransform';
@@ -28,7 +28,7 @@ const TOOLS = [
 ] as const;
 const isTyping = (target: EventTarget | null) => target instanceof HTMLElement && (!!target.closest('input,textarea,select,[contenteditable=true]'));
 
-export function ImageEditDialog({ options, register, close }: { options: ImageEditorOptions; register(controller: ImageEditorController): void; close(): void }) {
+export function ImageEditDialog({ options, register, close }: { options: ImageEditorOptions; register(controller: ImageEditorController): void; close(reason: ImageEditorClose): void }) {
   const [preferences] = useState(() => new ImagePreferenceSession(
     () => useSettingsStore.getState().settings.imageEditor ?? {},
     patch => useSettingsStore.getState().setImageEditor(patch),
@@ -46,6 +46,8 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [large, setLarge] = useState('');
   const [writing, setWriting] = useState(false);
   const alive = useRef(true), exportAbort = useRef<AbortController | null>(null), saving = useRef(false);
+  const closeRequest = useRef(requestClose);
+  closeRequest.current = requestClose;
   const [, refreshControls] = useState(0);
   const empty = useRef(createImageEditRecipe(1, 1));
   const apply = (value: ImageEditHistory) => { historyRef.current = value; updateImageEditorDraft(options.key, value); setHistory(value); };
@@ -79,7 +81,10 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
   useEffect(() => () => preferences.end(), [preferences]);
   useEffect(() => {
     const abort = new AbortController(); alive.current = true;
-    register({ suspend() { canvas.finish(); exportAbort.current?.abort(); abort.abort(); } });
+    register({
+      suspend() { canvas.finish(); exportAbort.current?.abort(); abort.abort(); },
+      requestClose() { closeRequest.current(); },
+    });
     void loadImageResource(options.src, abort.signal).then(image => {
       if (abort.signal.aborted) { image.dispose(); return; }
       try { const initial = acquireImageEditorDraft(options.key, image.width, image.height); resource.current = image; historyRef.current = initial; setHistory(initial); canvas.refresh(); }
@@ -124,10 +129,24 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
     finishGesture();
     if (historyRef.current) commit(applyImageTransform(historyRef.current.present.recipe, action));
   }
-  function requestClose() { if (saving.current) return; canvas.finish(); if (busy) { exportAbort.current?.abort(); setBusy(false); return; } if (hasImageEditorDraft(options.key)) setClosing(true); else { discardImageEditorDraft(options.key); close(); } }
-  async function save(allowLargeExport = false) {
-    finishGesture(); const current = historyRef.current?.present.recipe, image = resource.current; if (!current || !image || busy) return;
+  function resume() { setClosing(false); options.onCloseCancelled?.(); }
+  function requestClose() {
+    if (saving.current) { options.onCloseCancelled?.(); return; }
+    canvas.finish();
+    if (busy) {
+      exportAbort.current?.abort();
+      setBusy(false);
+      options.onCloseCancelled?.();
+      return;
+    }
+    if (hasImageEditorDraft(options.key)) setClosing(true);
+    else { discardImageEditorDraft(options.key); close('discard'); }
+  }
+  async function save(allowLargeExport = false, afterClose = false) {
+    finishGesture(); const current = historyRef.current?.present.recipe, image = resource.current;
+    if (!current || !image || busy) { if (afterClose) options.onCloseCancelled?.(); return; }
     const abort = new AbortController(); exportAbort.current = abort; setBusy(true); setError(''); setLarge('');
+    let accepted = false;
     try {
       const output = getOutputSize(current), width = Math.max(1, Math.round(output.width * scale / 100));
       const settings = { mimeType: mime, quality: quality / 100, width, signal: abort.signal, allowLargeExport };
@@ -137,17 +156,27 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
       // still cancels its pending reference replacement through this signal.
       saving.current = true;
       setWriting(true);
-      const accepted = await options.onSave(blob, { ...getImageExportSize(current, settings), mimeType: mime, extension: mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp' }, abort.signal);
-      if (!alive.current || abort.signal.aborted || accepted === false) return;
-      discardImageEditorDraft(options.key); close();
+      const result = await options.onSave(blob, { ...getImageExportSize(current, settings), mimeType: mime, extension: mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp' }, abort.signal);
+      if (!alive.current || abort.signal.aborted || result === false) return;
+      accepted = true;
+      discardImageEditorDraft(options.key); close('saved');
     } catch (failure) {
       if (alive.current && !abort.signal.aborted) {
         if (failure instanceof LargeImageExportConfirmationError) setLarge(failure.message);
         else setError(failure instanceof Error ? failure.message : String(failure));
       }
-    } finally { saving.current = false; if (alive.current) { setBusy(false); setWriting(false); } }
+    } finally {
+      saving.current = false;
+      if (afterClose && !accepted && alive.current) options.onCloseCancelled?.();
+      if (alive.current) { setBusy(false); setWriting(false); }
+    }
   }
   const shortcuts = (event: React.KeyboardEvent) => {
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 's') {
+      event.preventDefault(); event.stopPropagation();
+      if (!closing && !busy) void save();
+      return;
+    }
     if (isTyping(event.target)) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (!busy) { if (event.shiftKey) redo(); else undo(); } }
     else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') { event.preventDefault(); if (!busy) redo(); }
@@ -158,7 +187,7 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
     <Dialog.Portal><Dialog.Overlay className="nb-ie-backdrop" /><Dialog.Content className="nb-ie-dialog" data-shortcuts-suspended onKeyDown={shortcuts} onCloseAutoFocus={event => event.preventDefault()}
       onPointerDownCapture={event => { if (!(event.target instanceof Element) || event.target.closest('.nb-ie-canvas-wrap')) return; canvas.finishPolyline(); if (!event.target.closest('.nb-ie-properties')) canvas.outside(); }}
       onPointerDownOutside={event => { event.preventDefault(); canvas.outside(); }}
-      onEscapeKeyDown={event => { event.preventDefault(); if (busy) return; const cropping = !!canvas.crop; if (canvas.escape()) { if (cropping) setTool('select'); } else if (closing) setClosing(false); else requestClose(); }}>
+      onEscapeKeyDown={event => { event.preventDefault(); if (busy) return; const cropping = !!canvas.crop; if (canvas.escape()) { if (cropping) setTool('select'); } else if (closing) resume(); else requestClose(); }}>
       <header className="nb-ie-header"><div><Dialog.Title>编辑图片</Dialog.Title><Dialog.Description>{options.name || '图片'}</Dialog.Description></div>
         <div className="nb-ie-actions"><button title="撤销 Ctrl+Z" aria-label="撤销图片编辑" disabled={!history?.past.length || busy} onClick={undo}><Undo2 size={18}/></button><button title="重做 Ctrl+Shift+Z" aria-label="重做图片编辑" disabled={!history?.future.length || busy} onClick={redo}><Redo2 size={18}/></button><span className="nb-ie-divider"/><button title="顺时针旋转" aria-label="顺时针旋转" disabled={!recipe || busy} onClick={() => transformImage('rotate-cw')}><RotateCw size={18}/></button><button title="水平镜像" aria-label="水平镜像" disabled={!recipe || busy} onClick={() => transformImage('flip-horizontal')}><FlipHorizontal2 size={18}/></button><button title="垂直镜像" aria-label="垂直镜像" disabled={!recipe || busy} onClick={() => transformImage('flip-vertical')}><FlipVertical2 size={18}/></button><span className="nb-ie-divider"/><button aria-label="关闭图片编辑" disabled={writing} title={busy && !writing ? '取消导出' : '关闭'} onClick={requestClose}><X size={20}/></button></div>
       </header>
@@ -187,7 +216,7 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
       {large && <div className="nb-ie-message" role="alert"><span>{large}</span><button onClick={() => void save(true)}>继续导出</button><button onClick={() => setLarge('')}>取消</button></div>}
       <footer className="nb-ie-footer"><div className="nb-ie-actions"><button aria-label="缩小预览" onClick={() => setZoom(value => Math.max(.25, value / 1.25))}><Minus size={16}/></button><span>{Math.round(displayScale * 100)}%</span><button aria-label="放大预览" onClick={() => setZoom(value => Math.min(8, value * 1.25))}><Plus size={16}/></button><button aria-label="适合窗口" title="适合窗口" onClick={() => setZoom(1)}><Maximize size={16}/></button></div><span className="nb-ie-hint">{interactionHint}</span>
         <button className="nb-ie-save" disabled={loading || !recipe || busy} onClick={() => void save()}><Save size={16}/>{busy ? '正在保存…' : options.saveLabel || '保存图片'}</button></footer>
-      {closing && <div className="nb-ie-confirm"><div role="alertdialog" aria-label="保留图片编辑"><h3>保留这次编辑？</h3><p>稍后继续会保留编辑进度，原图保持不变。</p><div><button onClick={() => setClosing(false)}>继续编辑</button><button className="nb-ie-discard" onClick={() => { discardImageEditorDraft(options.key); close(); }}>放弃改动</button><button onClick={close}>稍后继续</button><button className="nb-ie-save" onClick={() => { setClosing(false); void save(); }}>保存</button></div></div></div>}
+      {closing && <div className="nb-ie-confirm"><div role="alertdialog" aria-label="保留图片编辑"><h3>保留这次编辑？</h3><p>稍后继续会保留编辑进度，原图保持不变。</p><div><button onClick={resume}>继续编辑</button><button className="nb-ie-discard" onClick={() => { discardImageEditorDraft(options.key); close('discard'); }}>放弃改动</button><button onClick={() => close('suspend')}>稍后继续</button><button className="nb-ie-save" onClick={() => { setClosing(false); void save(false, true); }}>保存</button></div></div></div>}
     </Dialog.Content></Dialog.Portal>
   </Dialog.Root>;
 }
