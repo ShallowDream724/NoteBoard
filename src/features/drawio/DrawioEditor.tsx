@@ -114,6 +114,8 @@ function DrawioSession({ docKey }: DrawioEditorProps) {
           resolve(xml);
         },
       };
+      // 导出从图模型读取数据。先提交仍在就地编辑的单元格，再捕获文件正文。
+      win.postMessage(JSON.stringify({ action: 'resetEditor' }), DRAWIO_ORIGIN);
       // 官方 XML 导出在 msg.message 回传该对象，在 msg.xml 回传正文；不能假定响应按序到达。
       win.postMessage(JSON.stringify({ action: 'export', format: 'xml', requestId }), DRAWIO_ORIGIN);
     });

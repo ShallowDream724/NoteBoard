@@ -41,8 +41,9 @@ it.each([false, true])('XML 回包无需 data；旧请求超时=%s 时新请求�
       await act(async () => vi.advanceTimersByTimeAsync(3001));
       expect(await oldWork).toBeNull();
     }
-    const currentWork = getEditorCapabilities(key)!.flush('evict');
+    const currentWork = getEditorCapabilities(key)!.flush('save');
     const currentRequest = exportRequest();
+    expect(JSON.parse(String(post.mock.calls.at(-2)![0]))).toEqual({ action: 'resetEditor' });
     // B 可先于 A 到达，甚至 A 永远不回；不能让丢弃名额吞掉 B。
     await act(async () => send({ event: 'export', format: 'xml', xml: '<mxfile>latest</mxfile>', message: currentRequest }));
     await act(async () => vi.advanceTimersByTimeAsync(3001));
