@@ -1,6 +1,6 @@
 use crate::palette::ThemeName;
 use cpui::{Appearance, FontSet, FontSpec, FontStack, Ui};
-use noteboard_settings::Settings;
+use noteboard_settings::{Settings, TypographySettings};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -93,7 +93,8 @@ impl Preferences {
         &self.values
     }
 
-    pub(crate) fn accept_window_settings(&mut self, values: Settings) {
+    pub(crate) fn accept_window_settings(&mut self, values: Settings, ui: &mut Ui<'_>) {
+        apply_typefaces(&self.values.typography, &values.typography, ui);
         self.bindings = Bindings::new(&values.shortcuts);
         self.values = values;
     }
@@ -104,20 +105,7 @@ impl Preferences {
     }
 
     pub(crate) fn fonts(&self) -> FontSet {
-        let config = &self.values.typography;
-        let mut fonts = FontSet::default();
-        fonts.ui = font_names(&config.ui_font_family, &config.ui_font_family_zh);
-        fonts.mono = font_names(&config.mono_font_family, &config.mono_font_family_zh);
-        // Custom(0) paints note content, Custom(1) paints explorer rows.
-        fonts.add(FontStack::proportional(font_names(
-            &config.content_font_family,
-            &config.content_font_family_zh,
-        )));
-        fonts.add(FontStack::proportional(font_names(
-            &config.explorer_font_family,
-            &config.explorer_font_family_zh,
-        )));
-        fonts
+        font_set(&self.values.typography)
     }
 
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>) {
@@ -320,7 +308,10 @@ impl Preferences {
         });
         if let Some(version) = ignore {
             match noteboard_settings::patch(json!({ "updates": { "ignoredVersion": version } })) {
-                Ok(values) => self.values = values,
+                Ok(values) => {
+                    apply_typefaces(&self.values.typography, &values.typography, ui);
+                    self.values = values;
+                }
                 Err(error) => draft.error = Some(error),
             }
         }
@@ -330,6 +321,7 @@ impl Preferences {
             if !already_reported {
                 match draft.commit(&patch) {
                     Ok(values) => {
+                        apply_typefaces(&self.values.typography, &values.typography, ui);
                         self.values = values.clone();
                         draft.baseline = values.clone();
                         draft.values = values;
@@ -457,6 +449,40 @@ fn theme_from_id(theme: &str) -> Option<ThemeName> {
     }
 }
 
+fn apply_typefaces(before: &TypographySettings, after: &TypographySettings, ui: &mut Ui<'_>) {
+    fn families(value: &TypographySettings) -> [&str; 8] {
+        [
+            value.ui_font_family.trim(),
+            value.ui_font_family_zh.trim(),
+            value.mono_font_family.trim(),
+            value.mono_font_family_zh.trim(),
+            value.content_font_family.trim(),
+            value.content_font_family_zh.trim(),
+            value.explorer_font_family.trim(),
+            value.explorer_font_family_zh.trim(),
+        ]
+    }
+    if families(before) != families(after) {
+        ui.set_fonts(font_set(after));
+    }
+}
+
+fn font_set(config: &TypographySettings) -> FontSet {
+    let mut fonts = FontSet::default();
+    fonts.ui = font_names(&config.ui_font_family, &config.ui_font_family_zh);
+    fonts.mono = font_names(&config.mono_font_family, &config.mono_font_family_zh);
+    // Custom(0) paints note content, Custom(1) paints explorer rows.
+    fonts.add(FontStack::proportional(font_names(
+        &config.content_font_family,
+        &config.content_font_family_zh,
+    )));
+    fonts.add(FontStack::proportional(font_names(
+        &config.explorer_font_family,
+        &config.explorer_font_family_zh,
+    )));
+    fonts
+}
+
 fn font_names(primary: &str, fallback: &str) -> Vec<FontSpec> {
     [primary, fallback]
         .into_iter()
@@ -501,6 +527,48 @@ mod tests {
             }
             self.preferences.ui(ui, self.title_theme);
         }
+    }
+
+    #[test]
+    fn window_setting_changes_reload_fonts_only_when_a_family_changes() {
+        struct Receiver {
+            existing: Preferences,
+            incoming: Option<Settings>,
+            font_revision: u64,
+        }
+
+        impl App for Receiver {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.font_revision = ui.font_revision();
+                if let Some(settings) = self.incoming.take() {
+                    self.existing.accept_window_settings(settings, ui);
+                }
+            }
+        }
+
+        let mut values = Settings::default();
+        let mut app = Receiver {
+            existing: Preferences::with_values(values.clone()),
+            incoming: None,
+            font_revision: 0,
+        };
+        let mut context = Context::new(Theme::light());
+        let mut target = Offscreen::with_fonts(320., 180., 1., &app.existing.fonts()).unwrap();
+        context.frame(&mut target, &mut app);
+        let initial = app.font_revision;
+        values.typography.content_font_size += 2;
+        values.revision += 1;
+        app.incoming = Some(values.clone());
+        context.frame(&mut target, &mut app);
+        context.frame(&mut target, &mut app);
+        assert_eq!(app.font_revision, initial);
+
+        values.typography.content_font_family = "Times New Roman".into();
+        values.revision += 1;
+        app.incoming = Some(values);
+        assert!(context.frame(&mut target, &mut app).repaint);
+        context.frame(&mut target, &mut app);
+        assert_ne!(app.font_revision, initial);
     }
 
     #[test]

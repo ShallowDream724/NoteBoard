@@ -150,7 +150,10 @@ impl<A: App> Runner<A> {
     /// Draws a frame, then handles its requests that affect other windows or the app.
     fn frame(&mut self, event_loop: &ActiveEventLoop, index: usize) {
         let view = &mut self.views[index];
-        let Some(output) = view.frame(&mut self.app, &self.shared) else {
+        if view.ctx.pending_fonts.as_ref() == Some(&self.fonts) {
+            view.ctx.pending_fonts = None;
+        }
+        let Some(mut output) = view.frame(&mut self.app, &self.shared) else {
             return;
         };
         let style = (
@@ -175,6 +178,10 @@ impl<A: App> Runner<A> {
                 other.ctx.set_appearance(style.2);
                 other.ctx.set_locale(style.3);
             }
+            self.redraw_all();
+        }
+        if let Some(fonts) = output.applied_fonts.take() {
+            self.fonts = fonts;
             self.redraw_all();
         }
         // Input may have changed app state that other windows show.

@@ -625,6 +625,17 @@ impl<'a> Ui<'a> {
         self.ctx.repaint = true;
     }
 
+    /// Replaces the application's shared fonts on the next frame.
+    /// A failed load preserves the current fonts.
+    pub fn set_fonts(&mut self, fonts: cpui_render::FontSet) {
+        self.ctx.set_fonts(fonts);
+    }
+
+    /// Revision of the fonts used to measure and draw this frame. Include it when caching geometry.
+    pub fn font_revision(&self) -> u64 {
+        self.renderer.font_system().revision()
+    }
+
     /// Identifies the widgets in `f` by `key`.
     ///
     /// Keeps focus, caret and scroll with list items. Keys are unique per parent (debug-checked).

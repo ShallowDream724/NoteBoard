@@ -53,7 +53,7 @@ impl Presentation {
         Self {
             size: typography.content_font_size.clamp(10, 48) as f32,
             line_height: (typography.content_line_height as f32).clamp(1.0, 3.0),
-            font_revision: settings.revision,
+            font_revision: 0,
             width,
             math: editor.enable_math,
             mermaid: editor.enable_mermaid,

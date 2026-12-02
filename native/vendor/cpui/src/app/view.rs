@@ -227,25 +227,23 @@ impl View {
         attributes
     }
 
-    /// Chosen paths are read next frame by `Ui::file_dialog_result`.
+    /// Paths or an empty list on cancellation are read by `Ui::file_dialog_result`.
     pub(super) fn file_dialog_closed(
         &mut self,
         request: &Arc<Id>,
         paths: Option<Vec<PathBuf>>,
         trace: bool,
     ) {
-        let Some(id) = finish_file_dialog(&mut self.dialog_open, request) else {
+        let Some(result) = finish_file_dialog(&mut self.dialog_open, request, paths) else {
             return;
         };
         if trace {
-            let count = paths.as_ref().map_or(0, Vec::len);
+            let count = result.1.len();
             eprintln!("cpui: file dialog closed, {count} paths");
         }
-        if let Some(paths) = paths {
-            self.ctx.input.file_dialog = Some((id, paths));
-            self.touched = true;
-            self.redraw();
-        }
+        self.ctx.input.file_dialog = Some(result);
+        self.touched = true;
+        self.redraw();
     }
 
     /// Draws and presents a frame and syncs the window. `None` without a window.
@@ -777,8 +775,14 @@ impl View {
 }
 
 /// A late answer can arrive after another window took the same name and opened the same dialog.
-fn finish_file_dialog(pending: &mut Option<Arc<Id>>, request: &Arc<Id>) -> Option<Id> {
-    pending.take_if(|current| Arc::ptr_eq(current, request)).map(|id| *id)
+fn finish_file_dialog(
+    pending: &mut Option<Arc<Id>>,
+    request: &Arc<Id>,
+    paths: Option<Vec<PathBuf>>,
+) -> Option<(Id, Vec<PathBuf>)> {
+    pending
+        .take_if(|current| Arc::ptr_eq(current, request))
+        .map(|id| (*id, paths.unwrap_or_default()))
 }
 
 /// Time between frames at a refresh rate in millihertz. Windows reports 0 or 1 Hz for the
@@ -830,9 +834,25 @@ mod tests {
         let old = Arc::new(id);
         let current = Arc::new(id);
         let mut pending = Some(Arc::clone(&current));
-        assert_eq!(finish_file_dialog(&mut pending, &old), None);
-        assert_eq!(finish_file_dialog(&mut pending, &current), Some(id));
-        assert_eq!(finish_file_dialog(&mut pending, &current), None);
+        assert_eq!(finish_file_dialog(&mut pending, &old, None), None);
+        let selected = vec![PathBuf::from("notebook.md")];
+        assert_eq!(
+            finish_file_dialog(&mut pending, &current, Some(selected.clone())),
+            Some((id, selected))
+        );
+        assert_eq!(finish_file_dialog(&mut pending, &current, None), None);
+    }
+
+    #[test]
+    fn cancellation_completes_the_dialog_with_no_paths() {
+        let id = Id::ROOT.with("save");
+        let current = Arc::new(id);
+        let mut pending = Some(Arc::clone(&current));
+        assert_eq!(
+            finish_file_dialog(&mut pending, &current, None),
+            Some((id, vec![]))
+        );
+        assert!(pending.is_none());
     }
 
     #[test]

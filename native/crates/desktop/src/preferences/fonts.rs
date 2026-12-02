@@ -51,7 +51,6 @@ pub(super) struct Picker {
 impl Picker {
     pub(super) fn ui(&mut self, ui: &mut Ui<'_>, typography: &mut TypographySettings) {
         self.load(ui);
-        ui.text("字体在下次启动时生效。").muted();
         for (label, default, value, source) in [
             (
                 "界面西文字体",

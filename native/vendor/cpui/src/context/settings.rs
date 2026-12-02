@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use cpui_render::FontSet;
+
 use super::Context;
 use crate::action::Keymap;
 use crate::app::{Appearance, Waker};
@@ -10,6 +12,11 @@ use crate::theme::Theme;
 use crate::window::Window;
 
 impl Context {
+    /// Replaces the fonts on the next frame. A failed load keeps the current fonts.
+    pub fn set_fonts(&mut self, fonts: FontSet) {
+        self.pending_fonts = Some(fonts);
+    }
+
     /// Returns the current theme.
     ///
     /// # Examples

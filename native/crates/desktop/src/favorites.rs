@@ -52,10 +52,10 @@ impl Manager {
     }
 
     pub(crate) fn show(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<PathBuf> {
-        if let Some(paths) = ui.file_dialog_result(ADD_FILES).map(|paths| paths.to_vec()) {
+        if let Some(paths) = ui.file_dialog_result(ADD_FILES).filter(|paths| !paths.is_empty()) {
             self.apply(Change::Add {
                 folder: self.folder.clone(),
-                paths,
+                paths: paths.to_vec(),
             });
         }
         let available = self.data.is_some();

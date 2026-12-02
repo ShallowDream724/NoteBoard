@@ -10,7 +10,7 @@ pub(crate) mod touch;
 use crate::platform::Instant;
 use std::sync::Arc;
 
-use cpui_render::{Color, Rect, Renderer};
+use cpui_render::{Color, FontSet, Rect, Renderer};
 
 use crate::access::Access;
 use crate::action::{ActionKey, Keymap};
@@ -118,6 +118,7 @@ pub struct FrameOutput {
     pub open_windows: Vec<(Window, Options)>,
     /// Close this window.
     pub close_window: bool,
+    pub(crate) applied_fonts: Option<FontSet>,
 }
 
 /// Interface state kept between frames.
@@ -321,6 +322,8 @@ pub struct Context {
     painted: Vec<(Rect, u64)>,
     /// A change of theme or window size redraws everything.
     painted_with: Option<(Theme, (f32, f32))>,
+    font_revision: Option<u64>,
+    pub(crate) pending_fonts: Option<FontSet>,
     /// Window edge insets (such as the iOS safe area), used as root padding.
     pub(crate) insets: crate::style::Edges,
     pub(crate) toasts: Vec<crate::ui::toast::Entry>,
@@ -469,6 +472,8 @@ impl Context {
             paints: Vec::new(),
             painted: Vec::new(),
             painted_with: None,
+            font_revision: None,
+            pending_fonts: None,
             insets: crate::style::Edges::default(),
             toasts: Vec::new(),
             toast_position: Default::default(),
@@ -534,6 +539,22 @@ impl Context {
     }
 
     pub(crate) fn draw<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> FrameOutput {
+        let applied_fonts = self.pending_fonts.take().and_then(|fonts| {
+            match renderer.set_fonts(&fonts) {
+                Ok(()) => Some(fonts),
+                Err(error) => {
+                    eprintln!("cpui: cannot replace fonts: {error}");
+                    None
+                }
+            }
+        });
+        let revision = renderer.font_system().revision();
+        if self.font_revision != Some(revision) {
+            // Another window may have changed the shared font system since we drew.
+            renderer.set_font_system(renderer.font_system().clone());
+            self.font_revision = Some(revision);
+            self.painted_with = None;
+        }
         self.scale = renderer.scale();
         self.begin();
         let mut ime_area = self.pass(renderer, app);
@@ -561,7 +582,7 @@ impl Context {
         let ime = self.ime.is_some();
         let output = FrameOutput {
             drawn,
-            repaint: self.repaint,
+            repaint: self.repaint || self.pending_fonts.is_some(),
             ime,
             ime_area,
             damaged,
@@ -574,6 +595,7 @@ impl Context {
             file_dialog: self.file_dialog.take(),
             open_windows: std::mem::take(&mut self.open_windows),
             close_window: std::mem::take(&mut self.close_window),
+            applied_fonts,
         };
         self.input.end_frame();
         output
@@ -1026,6 +1048,56 @@ impl Transition {
             false => self.from + (self.to - self.from) * eased,
         };
         self.shown
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Probe {
+        fonts: Option<FontSet>,
+        revision: u64,
+    }
+
+    impl App for Probe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.revision = ui.font_revision();
+            if let Some(fonts) = self.fonts.take() {
+                ui.set_fonts(fonts);
+            }
+            ui.text("Font probe");
+        }
+    }
+
+    #[test]
+    fn font_update_reflows_and_repaints_renderers_sharing_the_font_system() {
+        let mut first = Context::new(Theme::light());
+        let mut second = Context::new(Theme::light());
+        let mut primary = Offscreen::new(200., 100., 1.).unwrap();
+        let mut peer = Offscreen::new(200., 100., 1.).unwrap();
+        peer.renderer.set_font_system(primary.renderer.font_system().clone());
+        let mut probe = Probe::default();
+        first.frame(&mut primary, &mut probe);
+        second.frame(&mut peer, &mut probe);
+        let initial = probe.revision;
+
+        let mut fonts = FontSet::default();
+        fonts.add(cpui_render::FontStack::monospaced(Vec::new()));
+        probe.fonts = Some(fonts.clone());
+        assert!(first.frame(&mut primary, &mut probe).repaint);
+        assert_eq!(probe.revision, initial);
+        let changed = first.frame(&mut primary, &mut probe);
+        assert_eq!(changed.applied_fonts, Some(fonts));
+        assert_ne!(probe.revision, initial);
+        let applied = probe.revision;
+        assert_eq!(changed.damaged, 20_000.);
+
+        let changed = second.frame(&mut peer, &mut probe);
+        assert_eq!(probe.revision, applied);
+        assert_eq!(changed.damaged, 20_000.);
+        assert_eq!(second.frame(&mut peer, &mut probe).damaged, 0.);
     }
 }
 

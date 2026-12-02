@@ -17,16 +17,24 @@ pub(super) struct Lines {
     widths: HashMap<String, f32>,
     pub cell: f32,
     font_size: f32,
+    font_revision: Option<u64>,
 }
 
 impl Lines {
-    pub fn set_metrics(&mut self, font_size: f32, cell: f32) {
-        if self.cell != cell || self.font_size != font_size {
+    pub fn set_metrics(&mut self, font_size: f32, cell: f32, font_revision: u64) -> bool {
+        if self.cell != cell
+            || self.font_size != font_size
+            || self.font_revision != Some(font_revision)
+        {
+            let reflow = self.font_revision.is_some();
             self.cell = cell;
             self.font_size = font_size;
+            self.font_revision = Some(font_revision);
             self.rows.clear();
             self.widths.clear();
+            return reflow;
         }
+        false
     }
 
     pub fn invalidate_from(&mut self, line: usize) {

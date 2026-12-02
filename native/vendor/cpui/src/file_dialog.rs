@@ -277,7 +277,8 @@ impl Ui<'_> {
 
     /// Returns this frame's result of the file dialog opened with `key`.
     ///
-    /// Returns the chosen paths (one when saving), and none on cancel.
+    /// Returns the chosen paths (one when saving), an empty slice on cancellation, or `None`
+    /// when this frame has no result for `key`.
     ///
     /// # Examples
     ///

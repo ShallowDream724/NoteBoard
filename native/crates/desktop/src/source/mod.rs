@@ -496,6 +496,7 @@ impl SourceEditor {
         let mut repaint = false;
         let mut text_cursor = false;
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
+        let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
         let canvas = if self.completion.is_some() {
             canvas.keys(&[Key::Escape])
@@ -517,7 +518,10 @@ impl SourceEditor {
                 };
                 let font = Font::mono(self.presentation.font_size);
                 let cell = p.measure(font, "0").max(1.0);
-                self.lines.set_metrics(self.presentation.font_size, cell);
+                if self.lines.set_metrics(self.presentation.font_size, cell, font_revision) {
+                    self.display.reset_rows();
+                    self.view.reveal = true;
+                }
                 self.invalidate_lines();
                 let mut area = self.configure_area(p, size);
                 let pointer = input

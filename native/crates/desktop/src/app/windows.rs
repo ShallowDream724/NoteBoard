@@ -396,7 +396,7 @@ impl App for Windows {
             if desktop.preferences.values().revision < self.settings.revision {
                 desktop
                     .preferences
-                    .accept_window_settings(self.settings.clone());
+                    .accept_window_settings(self.settings.clone(), ui);
             }
             std::mem::swap(&mut desktop.navigation.recent, &mut self.recent);
             self.dispatch(id, ui);
