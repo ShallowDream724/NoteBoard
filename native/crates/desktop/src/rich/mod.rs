@@ -1,0 +1,1419 @@
+mod assets;
+mod editing;
+mod infographic;
+mod inline;
+mod numbering;
+mod selection;
+mod table;
+
+use crate::palette::Palette;
+use assets::{Flavor, Key as MediaKey, Preview};
+use cpui::{Bitmap, Color, CursorIcon, Font, IconName, Key, Sizing, Ui};
+pub(crate) use editing::RichAction;
+use editing::{FORM_DIALOG, Form};
+use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
+use serde_json::Value;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+    sync::{Arc, LazyLock},
+};
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+
+const BLOCKS_PER_PAGE: usize = 56;
+const ITEMS_PER_PAGE: usize = 80;
+
+pub(crate) struct RichView {
+    version: Option<u64>,
+    visible_blocks: Vec<usize>,
+    three_line_tables: bool,
+    page: usize,
+    viewer: Option<ImageViewer>,
+    form: Option<Form>,
+    scroll_target: Option<usize>,
+    editor: selection::Editor,
+}
+
+struct ImageViewer {
+    bitmap: Arc<Bitmap>,
+    title: String,
+    zoom: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Content<'a> {
+    palette: Palette,
+    path: Option<&'a Path>,
+    three_line_tables: bool,
+}
+
+struct Draw<'a, 'view> {
+    content: Content<'a>,
+    version: u64,
+    index: usize,
+    block: &'a Block,
+    raw: &'a str,
+    path: Vec<usize>,
+    ordered_level: usize,
+    viewer: &'view mut Option<ImageViewer>,
+    form: &'view mut Option<Form>,
+    action: &'view mut Option<RichAction>,
+    editor: &'view mut selection::Editor,
+}
+
+impl RichView {
+    pub fn new() -> Self {
+        Self {
+            version: None,
+            visible_blocks: Vec::new(),
+            three_line_tables: false,
+            page: 0,
+            viewer: None,
+            form: None,
+            scroll_target: None,
+            editor: selection::Editor::default(),
+        }
+    }
+
+    pub(crate) fn dialog_open(&self, ui: &Ui<'_>) -> bool {
+        self.form.is_some() && ui.is_dialog_open(FORM_DIALOG)
+    }
+
+    pub(crate) fn scroll_to_source(&mut self, byte: usize) {
+        self.scroll_target = Some(byte);
+        self.viewer = None;
+    }
+
+    pub(crate) fn restore_caret(&mut self, version: u64, caret: SemanticAnchor) {
+        self.editor.restore_caret(version, caret);
+    }
+
+    pub(crate) fn focus_at_source(&mut self, document: &Document, byte: usize) {
+        self.editor.focus_at_source(document, byte);
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        source_version: u64,
+        source_caret: usize,
+        source_anchor: usize,
+        palette: Palette,
+        area_height: f32,
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
+        let blocks = document.block_slice();
+        let changed = self.version != Some(source_version);
+        self.editor.begin(
+            changed,
+            document,
+            source_version,
+            source_caret,
+            source_anchor,
+        );
+        if changed {
+            self.visible_blocks.clear();
+            self.three_line_tables = false;
+            for (index, block) in blocks.iter().enumerate() {
+                if let Some(node) = block
+                    .node
+                    .as_ref()
+                    .filter(|node| kind(node) == "documentPresentation")
+                {
+                    self.three_line_tables = attr(node, "tableStyle") == "three-line";
+                } else {
+                    self.visible_blocks.push(index);
+                }
+            }
+            self.version = Some(source_version);
+            self.page = self
+                .page
+                .min(self.visible_blocks.len().saturating_sub(1) / BLOCKS_PER_PAGE);
+            self.viewer = None;
+            if self.form.take().is_some() {
+                ui.close_dialog(FORM_DIALOG);
+            }
+        }
+        if self.viewer.is_some() {
+            self.show_viewer(ui, palette, area_height);
+            return None;
+        }
+        let mut action = None;
+        let content = Content {
+            palette,
+            path: document_path,
+            three_line_tables: self.three_line_tables,
+        };
+        let shown = &self.visible_blocks;
+        if let Some(block) = self.editor.focus_block()
+            && let Ok(position) = shown.binary_search(&block)
+        {
+            self.page = position / BLOCKS_PER_PAGE;
+        }
+        let focused_block = self.scroll_target.take().and_then(|target| {
+            if let Some(caret) = document.semantic_anchor_at(target) {
+                self.editor.set_caret(caret);
+            }
+            if shown.is_empty() {
+                return None;
+            }
+            let position = shown
+                .partition_point(|index| blocks[*index].range.end < target)
+                .min(shown.len() - 1);
+            self.page = position / BLOCKS_PER_PAGE;
+            Some(shown[position])
+        });
+        let page = self
+            .page
+            .min(shown.len().saturating_sub(1) / BLOCKS_PER_PAGE);
+        let page_height = if shown.len() > BLOCKS_PER_PAGE {
+            42.0
+        } else {
+            0.0
+        };
+        ui.column()
+            .w_fill()
+            .h(area_height.max(0.0))
+            .bg(palette.paper)
+            .children(|ui| {
+                if shown.len() > BLOCKS_PER_PAGE {
+                    self.page =
+                        page_controls(ui, page, shown.len(), BLOCKS_PER_PAGE, "块", palette);
+                }
+                ui.key(("rich-scroll", page), |ui| {
+                    ui.scroll()
+                        .w_fill()
+                        .h((area_height - page_height).max(1.0))
+                        .children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .max_w(890.0)
+                                .self_center()
+                                .px(24)
+                                .pt(38)
+                                .pb(72)
+                                .gap(12)
+                                .text_color(palette.ink)
+                                .children(|ui| {
+                                    if blocks.is_empty() {
+                                        self.editor.draw(
+                                            ui,
+                                            source_version,
+                                            0,
+                                            &[],
+                                            &[],
+                                            selection::TextStyle {
+                                                base: inline::Style::base(16.0, false, palette.ink),
+                                                alignment: "",
+                                            },
+                                            palette,
+                                        );
+                                    } else if shown.is_empty()
+                                        && ui.button("开始写作").outline().clicked()
+                                    {
+                                        let end = document.source().len();
+                                        action = Some(RichAction::Edit(end..end));
+                                    }
+                                    for &index in shown
+                                        .iter()
+                                        .skip(page * BLOCKS_PER_PAGE)
+                                        .take(BLOCKS_PER_PAGE)
+                                    {
+                                        ui.key(("document-block", index), |ui| {
+                                            let block = &blocks[index];
+                                            let mut draw = Draw {
+                                                content,
+                                                version: source_version,
+                                                index,
+                                                block,
+                                                raw: document
+                                                    .source()
+                                                    .get(block.range.clone())
+                                                    .unwrap_or_default(),
+                                                path: Vec::new(),
+                                                ordered_level: 0,
+                                                viewer: &mut self.viewer,
+                                                form: &mut self.form,
+                                                action: &mut action,
+                                                editor: &mut self.editor,
+                                            };
+                                            draw.block(ui, focused_block == Some(index));
+                                        });
+                                    }
+                                });
+                        });
+                });
+            });
+        if let Some(form) = &mut self.form {
+            if let Some(patch) = form.show(ui, palette, document_path) {
+                action = Some(patch);
+            }
+            if !ui.is_dialog_open(FORM_DIALOG) {
+                self.form = None;
+            }
+        } else if action.is_none() && self.viewer.is_none() {
+            action = self.editor.finish(ui, document);
+        }
+        action
+    }
+
+    fn show_viewer(&mut self, ui: &mut Ui<'_>, palette: Palette, area_height: f32) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let mut close = ui.key_pressed(Key::Escape);
+        ui.column()
+            .w_fill()
+            .h(area_height.max(0.0))
+            .bg(palette.bg)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(48)
+                    .px(14)
+                    .gap(6)
+                    .items_center()
+                    .bg(palette.bar)
+                    .children(|ui| {
+                        if ui.button("返回文档").ghost().clicked() {
+                            close = true;
+                        }
+                        ui.text(&viewer.title)
+                            .text_color(palette.ink)
+                            .w_fill()
+                            .truncate();
+                        if ui.button("－").ghost().tooltip("缩小").clicked() {
+                            viewer.zoom = (viewer.zoom * 0.8).max(0.25);
+                        }
+                        if ui
+                            .button(format!("{}%", (viewer.zoom * 100.0).round() as u32))
+                            .ghost()
+                            .tooltip("适合窗口")
+                            .clicked()
+                        {
+                            viewer.zoom = 1.0;
+                        }
+                        if ui.button("＋").ghost().tooltip("放大").clicked() {
+                            viewer.zoom = (viewer.zoom * 1.25).min(4.0);
+                        }
+                    });
+                ui.scroll()
+                    .w_fill()
+                    .h((area_height - 48.0).max(1.0))
+                    .children(|ui| {
+                        let width = (ui.available_width() - 32.0).max(1.0);
+                        let (w, h) = viewer.bitmap.size();
+                        let fit =
+                            (width / w as f32).min(((area_height - 80.0).max(1.0)) / h as f32);
+                        let scale = fit * viewer.zoom;
+                        ui.column().w_fill().p(16).items_center().children(|ui| {
+                            let (width_at_zoom, height_at_zoom) =
+                                (w as f32 * scale, h as f32 * scale);
+                            if width_at_zoom > width {
+                                ui.scroll()
+                                    .flex_row()
+                                    .w_fill()
+                                    .h(height_at_zoom + 10.0)
+                                    .children(|ui| {
+                                        ui.image(&viewer.bitmap)
+                                            .size(width_at_zoom, height_at_zoom)
+                                            .alt(&viewer.title);
+                                    });
+                            } else {
+                                ui.image(&viewer.bitmap)
+                                    .size(width_at_zoom, height_at_zoom)
+                                    .alt(&viewer.title);
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.viewer = None;
+        }
+    }
+}
+
+impl Draw<'_, '_> {
+    fn block(&mut self, ui: &mut Ui<'_>, focus: bool) {
+        let block = self.block;
+        ui.row().w_fill().gap(5).items_start().children(|ui| {
+            ui.column().w_fill().children(|ui| {
+                if let Some(node) = block.node.as_ref() {
+                    self.node(ui, node, 0);
+                } else {
+                    self.fallback(ui, block);
+                }
+            });
+            let edit = ui
+                .button("")
+                .icon(IconName::Edit)
+                .icon_only()
+                .ghost()
+                .small()
+                .tooltip("编辑此块")
+                .response();
+            if focus
+                && block.node.as_ref().is_none_or(|node| {
+                    !matches!(
+                        kind(node),
+                        "paragraph"
+                            | "heading"
+                            | "orderedList"
+                            | "bulletList"
+                            | "taskList"
+                            | "table"
+                            | "blockquote"
+                    )
+                })
+            {
+                ui.focus(&edit);
+            }
+            if edit.clicked() {
+                self.open_form(ui, Form::for_block(block, self.raw));
+            }
+        });
+    }
+
+    fn open_form(&mut self, ui: &mut Ui<'_>, form: Option<Form>) {
+        if let Some(form) = form {
+            *self.form = Some(form);
+            ui.open_dialog(FORM_DIALOG);
+        } else {
+            *self.action = Some(RichAction::Edit(self.block.range.clone()));
+        }
+    }
+
+    fn at_child(&mut self, index: usize, draw: impl FnOnce(&mut Self)) {
+        self.path.push(index);
+        draw(self);
+        self.path.pop();
+    }
+
+    fn fallback(&mut self, ui: &mut Ui<'_>, block: &Block) {
+        let palette = self.content.palette;
+        match &block.kind {
+            BlockKind::Heading(level) => {
+                ui.text(&block.text)
+                    .text_size(heading_size(u64::from(*level)))
+                    .font_bold()
+                    .text_color(palette.ink)
+                    .selectable();
+            }
+            BlockKind::Code(language) => code_panel(ui, &block.text, language, palette),
+            BlockKind::Math => self.math(ui, &block.text, true, "center"),
+            BlockKind::Diagram(language) => self.diagram(ui, &block.text, language),
+            BlockKind::Rule => rule(ui, palette),
+            BlockKind::Error => {
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(5)
+                    .bg(palette.bar)
+                    .border(1, palette.border)
+                    .rounded(7)
+                    .children(|ui| {
+                        ui.text("文档记录有误")
+                            .font_semibold()
+                            .text_color(palette.ink);
+                        ui.text(&block.text)
+                            .mono()
+                            .text_sm()
+                            .selectable()
+                            .text_color(palette.muted);
+                    });
+            }
+            _ => {
+                ui.text(&block.text)
+                    .w_fill()
+                    .text_size(15)
+                    .text_color(palette.ink)
+                    .selectable();
+            }
+        }
+    }
+
+    fn node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        if depth > 72 {
+            ui.text("此块嵌套较深，可打开块编辑查看内容")
+                .text_color(self.content.palette.muted)
+                .text_sm();
+            return;
+        }
+        let palette = self.content.palette;
+        let name = kind(node);
+        if node["attrs"]["concealed"].as_bool() == Some(true) {
+            let revealed = ui.local("revealed-block", || false);
+            if ui
+                .button(if revealed {
+                    "隐藏内容"
+                } else {
+                    "显示隐藏内容"
+                })
+                .ghost()
+                .small()
+                .clicked()
+            {
+                ui.local_mut("revealed-block", || false, |value| *value = !revealed);
+                ui.request_repaint();
+            }
+            if !revealed {
+                return;
+            }
+        }
+        match name {
+            "paragraph" | "heading" => {
+                let heading = name == "heading";
+                let size = if heading {
+                    heading_size(node["attrs"]["level"].as_u64().unwrap_or(1))
+                } else {
+                    16.0
+                };
+                let indent =
+                    node["attrs"]["indent"].as_u64().unwrap_or_default().min(8) as f32 * 14.0;
+                ui.column()
+                    .w_fill()
+                    .pl(indent)
+                    .pt(if heading { 6 } else { 0 })
+                    .children(|ui| {
+                        self.paragraph(ui, children(node), size, heading, attr(node, "textAlign"));
+                    });
+            }
+            "blockquote" | "githubAlert" => self.quote(ui, node, depth),
+            "bulletList" | "orderedList" | "taskList" => self.list(ui, node, depth),
+            "table" => self.table(ui, node, depth),
+            "image" => self.photo(ui, node, false),
+            "imageCollection" => self.collection(ui, node, depth),
+            "disclosure" => self.disclosure(ui, node, depth),
+            "codeBlock" => code_panel(ui, &text_of(node), attr(node, "language"), palette),
+            "mathBlock" => self.math(ui, attr(node, "latex"), true, attr(node, "textAlign")),
+            "mermaidBlock" => self.diagram(ui, attr(node, "code"), "mermaid"),
+            "plantumlBlock" => self.diagram(ui, attr(node, "code"), "plantuml"),
+            "infographicBlock" => self.diagram(ui, attr(node, "code"), "infographic"),
+            "horizontalRule" => rule(ui, palette),
+            "annotationStore" => self.annotation_store(ui, node, depth),
+            "annotationBody" => self.disclosure(ui, node, depth),
+            "authoringRaw" => {
+                ui.text(&self.block.text)
+                    .w_fill()
+                    .mono()
+                    .text_size(13)
+                    .text_color(palette.muted)
+                    .selectable();
+            }
+            "nativeError" => {
+                placeholder(ui, "文档记录有误", attr(node, "message"), palette);
+            }
+            "text" => {
+                ui.text(node["text"].as_str().unwrap_or_default())
+                    .text_size(15)
+                    .selectable();
+            }
+            _ => {
+                ui.column()
+                    .w_fill()
+                    .gap(6)
+                    .p(8)
+                    .bg(palette.bar)
+                    .rounded(6)
+                    .children(|ui| {
+                        ui.text(format!("未识别的块 · {name}"))
+                            .text_sm()
+                            .text_color(palette.muted);
+                        self.nested(ui, node, depth);
+                    });
+            }
+        }
+    }
+
+    fn nested(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        for (i, child) in children(node).iter().enumerate() {
+            ui.key(i, |ui| {
+                self.at_child(i, |view| view.node(ui, child, depth + 1))
+            });
+        }
+    }
+
+    fn quote(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let alert = kind(node) == "githubAlert";
+        let (title, stripe) = match attr(node, "kind") {
+            "tip" => ("提示", Color::hex(0x279b74)),
+            "warning" => ("警告", Color::hex(0xaf731a)),
+            "caution" => ("注意", Color::hex(0xc75d58)),
+            "important" => ("重要", Color::hex(0x8566c7)),
+            _ => ("备注", palette.accent),
+        };
+        let stripe = parse_color(attr(node, "borderColor")).unwrap_or(if alert {
+            stripe
+        } else {
+            palette.border
+        });
+        let paper = parse_color(attr(node, "backgroundColor")).unwrap_or(palette.bar);
+        let title = node["attrs"]["title"].as_str().unwrap_or(title);
+        ui.row().w_fill().items_stretch().children(|ui| {
+            ui.column().w(3).bg(stripe).rounded(2).children(|_| {});
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(8)
+                .bg(paper)
+                .rounded(6)
+                .children(|ui| {
+                    if alert && !title.is_empty() {
+                        let icon = attr(node, "icon");
+                        ui.text(if icon.is_empty() || icon.is_ascii() {
+                            title.to_owned()
+                        } else {
+                            format!("{icon}  {title}")
+                        })
+                        .font_semibold()
+                        .text_size(14)
+                        .text_color(parse_color(attr(node, "textColor")).unwrap_or(stripe));
+                    }
+                    self.nested(ui, node, depth);
+                });
+        });
+    }
+
+    fn disclosure(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let initial = node["attrs"]["open"].as_bool().unwrap_or(true);
+        let label = if kind(node) == "annotationBody" {
+            attr(node, "id")
+        } else {
+            node["attrs"]["title"].as_str().unwrap_or("更多内容")
+        };
+        let open = ui.local("disclosure-open", || initial);
+        ui.column()
+            .w_fill()
+            .bg(palette.bar)
+            .border(1, palette.border)
+            .rounded(7)
+            .children(|ui| {
+                let icon = if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                if ui.button(label).icon(icon).ghost().clicked() {
+                    ui.local_mut("disclosure-open", || initial, |value| *value = !open);
+                    ui.request_repaint();
+                }
+                if open {
+                    ui.column()
+                        .w_fill()
+                        .px(12)
+                        .pb(12)
+                        .gap(8)
+                        .children(|ui| self.nested(ui, node, depth));
+                }
+            });
+    }
+
+    fn annotation_store(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let open = ui.local("annotations-open", || false);
+        if ui
+            .button("补充说明")
+            .icon(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .ghost()
+            .clicked()
+        {
+            ui.local_mut("annotations-open", || false, |value| *value = !open);
+            ui.request_repaint();
+        }
+        if open {
+            self.nested(ui, node, depth);
+        }
+    }
+
+    fn list(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let items = children(node);
+        let start = node["attrs"]["start"].as_u64().unwrap_or(1);
+        let ordered = kind(node) == "orderedList";
+        self.ordered_level += usize::from(ordered);
+        let number_style = noteboard_document::NumberingStyle::for_level(
+            attr(node, "numberStyle"),
+            self.ordered_level,
+        );
+        let page = paginated(ui, "list-page", items.len(), ITEMS_PER_PAGE, "项", palette);
+        let marker_width = if ordered {
+            let first = page * ITEMS_PER_PAGE;
+            (first..(first + ITEMS_PER_PAGE).min(items.len()))
+                .map(|i| numbering::marker_width(number_style, start.saturating_add(i as u64)))
+                .fold(22.0, f32::max)
+        } else {
+            20.0
+        };
+        ui.column().w_fill().pl(10).gap(4).children(|ui| {
+            for (i, item) in items
+                .iter()
+                .enumerate()
+                .skip(page * ITEMS_PER_PAGE)
+                .take(ITEMS_PER_PAGE)
+            {
+                ui.key(i, |ui| {
+                    ui.row().w_fill().items_start().gap(5).children(|ui| {
+                        if let Some(mut checked) = item["attrs"]["checked"].as_bool() {
+                            if ui
+                                .checkbox(&mut checked, "")
+                                .tooltip("切换完成状态")
+                                .changed()
+                            {
+                                let mut path = self.path.clone();
+                                path.push(i);
+                                *self.action = editing::task(self.block, self.raw, &path, checked);
+                            }
+                        } else if ordered {
+                            numbering::marker(
+                                ui,
+                                number_style,
+                                start.saturating_add(i as u64),
+                                marker_width,
+                                palette,
+                            );
+                        } else {
+                            ui.text("•")
+                                .w(marker_width)
+                                .text_size(16)
+                                .text_color(palette.muted);
+                        }
+                        ui.column()
+                            .w_fill()
+                            .gap(4)
+                            .children(|ui| self.at_child(i, |view| view.nested(ui, item, depth)));
+                        if children(item)
+                            .first()
+                            .is_some_and(|node| kind(node) == "paragraph")
+                            && ui
+                                .button("")
+                                .icon(IconName::Edit)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("编辑列表项")
+                                .clicked()
+                        {
+                            let mut path = self.path.clone();
+                            path.extend([i, 0]);
+                            self.open_form(
+                                ui,
+                                Form::text(self.block, self.raw, path, "编辑列表项"),
+                            );
+                        }
+                    });
+                });
+            }
+        });
+        self.ordered_level -= usize::from(ordered);
+    }
+
+    fn caption(&mut self, ui: &mut Ui<'_>, node: &Value) {
+        let palette = self.content.palette;
+        if let Some(children) = node["attrs"]["captionContent"]
+            .as_array()
+            .filter(|children| !children.is_empty())
+        {
+            self.inlines(ui, children, 13.0, false, "center", palette.muted);
+        } else if let Some(text) = node["attrs"]["caption"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
+            ui.text(text)
+                .w_fill()
+                .text_size(13)
+                .text_align(cpui::Align::Center)
+                .selectable()
+                .text_color(palette.muted);
+        }
+    }
+
+    fn photo(&mut self, ui: &mut Ui<'_>, node: &Value, in_grid: bool) {
+        let palette = self.content.palette;
+        let src = attr(node, "src");
+        let alt = attr(node, "alt");
+        let available = ui.available_width().max(1.0);
+        let width = if in_grid {
+            available
+        } else if let Some(width) = node["attrs"]["width"].as_f64() {
+            (width as f32).clamp(1.0, available)
+        } else {
+            authored_width(attr(node, "width"), available)
+        };
+        let label = if alt.is_empty() { "图片" } else { alt };
+        let preview = MediaKey::photo(src, self.content.path);
+        let format = aligned(
+            ui.column().w(width).max_w(available).gap(5),
+            attr(node, "align"),
+        );
+        format.children(|ui| {
+            match preview {
+                Ok(key) => {
+                    let result = assets::request(ui, key.clone(), true);
+                    self.preview(
+                        ui,
+                        result,
+                        &key,
+                        label,
+                        width,
+                        if in_grid { 250.0 } else { 520.0 },
+                        None,
+                    );
+                }
+                Err(message) => placeholder(ui, label, message, palette),
+            }
+            self.caption(ui, node);
+        });
+    }
+
+    fn collection(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let slots = children(node);
+        if slots.is_empty() {
+            return;
+        }
+        let available = ui.available_width().max(1.0);
+        let width = authored_width(attr(node, "width"), available);
+        aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
+            if attr(node, "layout") == "carousel" {
+                let i = paginated(ui, "carousel-slide", slots.len(), 1, "张", palette);
+                ui.key(i, |ui| {
+                    self.at_child(i, |view| view.slot(ui, &slots[i], false, depth))
+                });
+            } else {
+                let requested =
+                    node["attrs"]["columns"].as_u64().unwrap_or(2).clamp(1, 32) as usize;
+                let columns = requested
+                    .min(slots.len())
+                    .min(((width + 6.0) / 70.0).floor().max(1.0) as usize);
+                let per_page = columns * 8;
+                let page = paginated(ui, "collection-page", slots.len(), per_page, "格", palette);
+                ui.grid_cols(columns as u32).w_fill().gap(6).children(|ui| {
+                    for (i, slot) in slots
+                        .iter()
+                        .enumerate()
+                        .skip(page * per_page)
+                        .take(per_page)
+                    {
+                        ui.key(i, |ui| {
+                            self.at_child(i, |view| view.slot(ui, slot, true, depth))
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    fn slot(&mut self, ui: &mut Ui<'_>, slot: &Value, in_grid: bool, depth: usize) {
+        let palette = self.content.palette;
+        ui.column()
+            .w_fill()
+            .min_h(65)
+            .gap(4)
+            .p(4)
+            .rounded(7)
+            .border(1, palette.border)
+            .children(|ui| {
+                if !children(slot).iter().any(|node| kind(node) == "image") {
+                    ui.column().w_fill().h(62).center().children(|ui| {
+                        if ui
+                            .button("")
+                            .icon(IconName::Image)
+                            .icon_only()
+                            .ghost()
+                            .tooltip("添加图片")
+                            .clicked()
+                        {
+                            self.open_form(
+                                ui,
+                                Form::image(self.block, self.raw, self.path.clone(), true),
+                            );
+                        }
+                    });
+                }
+                for (i, node) in children(slot).iter().enumerate() {
+                    ui.key(i, |ui| {
+                        self.at_child(i, |view| match kind(node) {
+                            "image" => {
+                                view.photo(ui, node, in_grid);
+                                if ui
+                                    .button("")
+                                    .icon(IconName::Edit)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("编辑槽位图片")
+                                    .clicked()
+                                {
+                                    view.open_form(
+                                        ui,
+                                        Form::image(view.block, view.raw, view.path.clone(), false),
+                                    );
+                                }
+                            }
+                            "paragraph" => {
+                                view.inlines(
+                                    ui,
+                                    children(node),
+                                    13.0,
+                                    false,
+                                    "center",
+                                    palette.muted,
+                                );
+                                if ui.button("编辑槽位图注").ghost().small().clicked() {
+                                    view.open_form(
+                                        ui,
+                                        Form::text(
+                                            view.block,
+                                            view.raw,
+                                            view.path.clone(),
+                                            "编辑槽位图注",
+                                        ),
+                                    );
+                                }
+                            }
+                            _ => view.node(ui, node, depth + 1),
+                        })
+                    });
+                }
+            });
+    }
+
+    fn preview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        preview: Preview,
+        key: &MediaKey,
+        label: &str,
+        width: f32,
+        height: f32,
+        alignment: Option<&str>,
+    ) {
+        let palette = self.content.palette;
+        match preview {
+            Preview::Ready(bitmap) => {
+                let (w, h) = bitmap.size();
+                let scale = (width / w as f32).min(height / h as f32);
+                let scale = if alignment.is_some() {
+                    scale.min(0.75)
+                } else {
+                    scale.min(1.0)
+                };
+                let host = ui.column().w_fill();
+                let host = match alignment.unwrap_or("center") {
+                    "left" => host.items_start(),
+                    "right" => host.items_end(),
+                    _ => host.items_center(),
+                };
+                host.children(|ui| {
+                    let image = ui
+                        .image(&bitmap)
+                        .size(w as f32 * scale, h as f32 * scale)
+                        .alt(label)
+                        .response();
+                    if image.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                        ui.tooltip(&image, "点击查看大图");
+                    }
+                    if image.clicked() {
+                        *self.viewer = Some(ImageViewer {
+                            bitmap,
+                            title: label.into(),
+                            zoom: 1.0,
+                        });
+                        ui.request_repaint();
+                    }
+                });
+            }
+            Preview::Pending => placeholder(ui, label, "正在加载…", palette),
+            Preview::Error(message) => {
+                placeholder(ui, label, &message, palette);
+                if ui.button("重试").ghost().small().clicked() {
+                    assets::retry(key);
+                    ui.request_repaint();
+                }
+            }
+            Preview::Disabled => {}
+        }
+    }
+
+    fn math(&mut self, ui: &mut Ui<'_>, formula: &str, display: bool, alignment: &str) {
+        let key = MediaKey::Diagram(
+            formula.into(),
+            Flavor::Math,
+            display,
+            theme(self.content.palette),
+        );
+        let bitmap = assets::request(ui, key.clone(), true);
+        let width = ui.available_width().max(1.0);
+        if matches!(bitmap, Preview::Error(_)) {
+            ui.text(formula)
+                .text_color(self.content.palette.muted)
+                .mono()
+                .selectable();
+        }
+        self.preview(ui, bitmap, &key, "公式", width, 420.0, Some(alignment));
+    }
+
+    fn diagram(&mut self, ui: &mut Ui<'_>, source: &str, language: &str) {
+        let palette = self.content.palette;
+        let language = language.to_ascii_lowercase();
+        let key = match language.as_str() {
+            "mermaid" | "mmd" => {
+                MediaKey::Diagram(source.into(), Flavor::Mermaid, true, theme(palette))
+            }
+            "plantuml" | "puml" => MediaKey::PlantUml(source.trim().into()),
+            "infographic" | "ig" => {
+                infographic::show(ui, source, palette);
+                return;
+            }
+            _ => {
+                code_panel(ui, source, &language, palette);
+                return;
+            }
+        };
+        let plant = matches!(key, MediaKey::PlantUml(_));
+        let label = if plant { "PlantUML" } else { "Mermaid" };
+        let mut source_hash = DefaultHasher::new();
+        source.hash(&mut source_hash);
+        let choice = ("plantuml-online", source_hash.finish());
+        let allowed = !plant || ui.local(choice, || false);
+        let result = assets::request(ui, key.clone(), allowed);
+        if matches!(result, Preview::Disabled) {
+            code_panel(ui, source, label, palette);
+            if ui
+                .button("启用在线预览")
+                .outline()
+                .small()
+                .tooltip("将此图源码发送至 plantuml.com 渲染")
+                .clicked()
+            {
+                ui.local_mut(choice, || false, |value| *value = true);
+                ui.request_repaint();
+            }
+            return;
+        }
+        if plant && allowed && ui.button("关闭在线预览").ghost().small().clicked() {
+            ui.local_mut(choice, || false, |value| *value = false);
+            ui.request_repaint();
+        }
+        if matches!(result, Preview::Error(_)) {
+            code_panel(ui, source, label, palette);
+        }
+        let available = ui.available_width().max(1.0);
+        self.preview(ui, result, &key, label, available, 520.0, Some("center"));
+    }
+}
+
+fn kind(node: &Value) -> &str {
+    node["type"].as_str().unwrap_or_default()
+}
+fn attr<'a>(node: &'a Value, name: &str) -> &'a str {
+    node["attrs"][name].as_str().unwrap_or_default()
+}
+fn children(node: &Value) -> &[Value] {
+    node["content"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn text_of(node: &Value) -> String {
+    fn collect(node: &Value, text: &mut String) {
+        if kind(node) == "hardBreak" {
+            text.push('\n');
+        }
+        if let Some(value) = node["text"].as_str() {
+            text.push_str(value);
+        }
+        for child in children(node) {
+            collect(child, text);
+        }
+    }
+    let mut text = String::new();
+    collect(node, &mut text);
+    text
+}
+
+fn heading_size(level: u64) -> f32 {
+    match level {
+        1 => 34.0,
+        2 => 27.0,
+        3 => 22.0,
+        4 => 18.0,
+        _ => 16.0,
+    }
+}
+
+fn authored_width(width: &str, available: f32) -> f32 {
+    let width = width.trim();
+    let resolved = if let Some(value) = width.strip_suffix('%') {
+        value
+            .parse::<f32>()
+            .ok()
+            .map(|percent| percent * available / 100.0)
+    } else {
+        width
+            .strip_suffix("px")
+            .unwrap_or(width)
+            .parse::<f32>()
+            .ok()
+    };
+    resolved
+        .filter(|value| value.is_finite())
+        .unwrap_or(available)
+        .clamp(1.0, available)
+}
+
+fn aligned<'u, 'a>(container: cpui::Container<'u, 'a>, alignment: &str) -> cpui::Container<'u, 'a> {
+    match alignment {
+        "left" => container.self_start(),
+        "right" => container.self_end(),
+        _ => container.self_center(),
+    }
+}
+
+fn theme(palette: Palette) -> u8 {
+    if palette.dark {
+        1
+    } else if palette.amber {
+        2
+    } else {
+        0
+    }
+}
+
+fn parse_color(input: &str) -> Option<Color> {
+    let hex = input.strip_prefix('#')?;
+    match hex.len() {
+        6 => Some(Color::hex(u32::from_str_radix(hex, 16).ok()?)),
+        8 => {
+            let color = u32::from_str_radix(hex, 16).ok()?;
+            Some(Color::hex(color >> 8).alpha((color & 255) as f32 / 255.0))
+        }
+        _ => None,
+    }
+}
+
+fn rule(ui: &mut Ui<'_>, palette: Palette) {
+    ui.column().w_fill().py(4).children(|ui| {
+        ui.column()
+            .w_fill()
+            .h(1)
+            .bg(palette.border)
+            .children(|_| {});
+    });
+}
+
+fn placeholder(ui: &mut Ui<'_>, title: &str, message: &str, palette: Palette) {
+    ui.column()
+        .w_fill()
+        .gap(4)
+        .p(10)
+        .bg(palette.bar)
+        .border(1, palette.border)
+        .rounded(6)
+        .children(|ui| {
+            ui.text(title)
+                .text_size(13)
+                .font_semibold()
+                .text_color(palette.ink);
+            ui.text(message)
+                .text_size(12)
+                .text_color(palette.muted)
+                .selectable();
+        });
+}
+
+fn page_controls(
+    ui: &mut Ui<'_>,
+    page: usize,
+    len: usize,
+    size: usize,
+    unit: &str,
+    palette: Palette,
+) -> usize {
+    let pages = len.div_ceil(size).max(1);
+    let page = page.min(pages - 1);
+    ui.row()
+        .w_fill()
+        .h(42)
+        .px(4)
+        .gap(6)
+        .items_center()
+        .justify_end()
+        .children(|ui| {
+            let from = page * size;
+            let end = (from + size).min(len);
+            ui.text(if size == 1 {
+                format!("{} / {len}", from + 1)
+            } else {
+                format!("{}–{end} / {len} {unit}", from + 1)
+            })
+            .text_size(12)
+            .text_color(palette.muted);
+            let previous = ui
+                .button("")
+                .icon(IconName::ChevronLeft)
+                .ghost()
+                .small()
+                .tooltip("上一页")
+                .disabled(page == 0)
+                .clicked();
+            let next = ui
+                .button("")
+                .icon(IconName::ChevronRight)
+                .ghost()
+                .small()
+                .tooltip("下一页")
+                .disabled(page + 1 == pages)
+                .clicked();
+            let selected = if previous {
+                page.saturating_sub(1)
+            } else if next {
+                (page + 1).min(pages - 1)
+            } else {
+                page
+            };
+            if selected != page {
+                ui.request_repaint();
+            }
+            selected
+        })
+}
+
+fn paginated(
+    ui: &mut Ui<'_>,
+    id: &'static str,
+    count: usize,
+    size: usize,
+    unit: &str,
+    palette: Palette,
+) -> usize {
+    if count <= size {
+        return 0;
+    }
+    let page = ui.local(id, || 0usize);
+    let selected = page_controls(ui, page, count, size, unit, palette);
+    ui.local_mut(id, || 0usize, |page| *page = selected);
+    selected
+}
+
+type CodeLine = Vec<(Color, String)>;
+fn code_panel(ui: &mut Ui<'_>, code: &str, language: &str, palette: Palette) {
+    let mut hasher = DefaultHasher::new();
+    (code, language, palette.dark).hash(&mut hasher);
+    let hash = hasher.finish();
+    ui.column()
+        .w_fill()
+        .bg(palette.bar)
+        .border(1, palette.border)
+        .rounded(7)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .px(9)
+                .gap(6)
+                .children(|ui| {
+                    if !language.is_empty() {
+                        ui.text(language).mono().text_sm().text_color(palette.muted);
+                    }
+                    ui.spacer();
+                    if ui.button("复制代码").ghost().small().clicked() {
+                        ui.copy_text(code);
+                    }
+                });
+            let count = code.lines().count().max(1);
+            let page = paginated(ui, "code-page", count, 60, "行", palette);
+            let lines = ui.local(("code-style", hash, page), || {
+                Arc::new(highlight(code, language, palette, page))
+            });
+            let available = (ui.available_width() - 26.0).max(1.0);
+            ui.column().w_fill().px(12).pb(10).gap(1).children(|ui| {
+                for line in lines.iter() {
+                    let estimated =
+                        line.iter().map(|(_, s)| s.chars().count()).sum::<usize>() as f32 * 8.0;
+                    if estimated > available {
+                        let content: String =
+                            line.iter().map(|(_, token)| token.as_str()).collect();
+                        ui.text(content)
+                            .text_size(13)
+                            .mono()
+                            .text_color(palette.ink)
+                            .selectable()
+                            .w_fill();
+                    } else {
+                        ui.canvas(Sizing::FILL, 19).paint(|painter| {
+                            let font = Font::mono(13.0);
+                            let mut x = 0.0;
+                            for (color, text) in line {
+                                painter.text(font, (x, 0.0), text, *color);
+                                x += painter.measure(font, text);
+                            }
+                        });
+                    }
+                }
+            });
+        });
+}
+
+fn highlight(code: &str, language: &str, palette: Palette, page: usize) -> Vec<CodeLine> {
+    static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+    static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+    let (start, end) = (page * 60, (page + 1) * 60);
+    let plain = || {
+        code.lines()
+            .skip(start)
+            .take(60)
+            .map(|s| vec![(palette.ink, s.replace('\t', "    "))])
+            .collect()
+    };
+    if language.is_empty() || code.len() > 384 * 1024 {
+        return plain();
+    }
+    let Some(syntax) = SYNTAX.find_syntax_by_token(language) else {
+        return plain();
+    };
+    let theme = if palette.dark {
+        "base16-ocean.dark"
+    } else {
+        "InspiredGitHub"
+    };
+    let Some(theme) = THEMES.themes.get(theme) else {
+        return plain();
+    };
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    code.split_inclusive('\n')
+        .take(end)
+        .enumerate()
+        .filter_map(|(i, line)| {
+            if line.len() > 4096 {
+                return (i >= start).then(|| {
+                    vec![(
+                        palette.ink,
+                        line.trim_end_matches(['\n', '\r']).replace('\t', "    "),
+                    )]
+                });
+            }
+            let spans = highlighter.highlight_line(line, &SYNTAX);
+            (i >= start).then(|| match spans {
+                Ok(spans) => spans
+                    .into_iter()
+                    .filter_map(|(style, text)| {
+                        let text = text.trim_end_matches(['\n', '\r']);
+                        (!text.is_empty()).then(|| {
+                            let c = style.foreground;
+                            let color = Color::hex(
+                                (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
+                            );
+                            (color, text.replace('\t', "    "))
+                        })
+                    })
+                    .collect(),
+                Err(_) => vec![(
+                    palette.ink,
+                    line.trim_end_matches(['\n', '\r']).replace('\t', "    "),
+                )],
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::ThemeName;
+    use cpui::{App, Context, Offscreen};
+    use noteboard_document::Format;
+
+    struct Example {
+        view: RichView,
+        document: Document,
+    }
+
+    impl App for Example {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.view.show(
+                ui,
+                &self.document,
+                0,
+                0,
+                0,
+                ThemeName::ChenGuang.palette(),
+                950.0,
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn rich_page_draws_native_widgets_and_canvas_together() {
+        let source = r#"# 记录
+
+中文与 **粗体**、*斜体*、$x^2$。
+
+- [ ] 第一项
+- [x] 第二项
+
+| 指标 | 状态 |
+| --- | --- |
+| 延时 | **正常** |
+
+::: fold title="细节"
+
+这里是折叠内容。
+
+:::
+
+```infographic
+ type: chart
+ title: 使用频次
+ chart:
+   chartType: bar
+   categories: [A, B]
+   series:
+     - name: 访问量
+       data: [84, 35]
+       color: emerald
+```
+
+```rust
+fn main() { println!("hello"); }
+```
+"#;
+        let document = Document::open(Format::Markdown, source);
+        let mut app = Example {
+            view: RichView::new(),
+            document,
+        };
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(740.0, 950.0, 1.0).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let snapshot = target.snapshot();
+        assert_eq!((snapshot.width, snapshot.height), (740, 950));
+        let green = snapshot
+            .pixels
+            .iter()
+            .filter(|pixel| (**pixel & 0x00ff_ffff) == 0x002b_9d75)
+            .count();
+        assert!(green > 100, "the native chart bars must paint {green}");
+        if let Some(path) = std::env::var_os("NOTEBOARD_RICH_TEST_IMAGE") {
+            let bytes: Vec<_> = snapshot
+                .pixels
+                .iter()
+                .flat_map(|pixel| {
+                    let [a, r, g, b] = pixel.to_be_bytes();
+                    [r, g, b, a]
+                })
+                .collect();
+            let width = snapshot.width as u32;
+            let height = snapshot.height as u32;
+            image::save_buffer(path, &bytes, width, height, image::ColorType::Rgba8).unwrap();
+        }
+    }
+}

@@ -1,0 +1,345 @@
+use super::assets::{self, Flavor, Key, Preview};
+use super::{Draw, attr, children, kind, parse_color, theme};
+use cpui::{Align, Color, CursorIcon, Ui};
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+pub(super) struct Style<'a> {
+    pub size: f32,
+    pub color: Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub concealed: bool,
+    pub background: Option<Color>,
+    pub link: Option<&'a str>,
+}
+
+impl<'a> Style<'a> {
+    pub(super) fn base(size: f32, bold: bool, color: Color) -> Self {
+        Self {
+            size,
+            color,
+            bold,
+            italic: false,
+            mono: false,
+            underline: false,
+            strike: false,
+            concealed: false,
+            background: None,
+            link: None,
+        }
+    }
+
+    pub(super) fn with_marks(mut self, node: &'a Value, palette: crate::Palette) -> Self {
+        for mark in node["marks"].as_array().into_iter().flatten() {
+            match kind(mark) {
+                "bold" => self.bold = true,
+                "italic" => self.italic = true,
+                "code" => {
+                    self.mono = true;
+                    self.background = Some(palette.bar);
+                }
+                "underline" => self.underline = true,
+                "strike" => self.strike = true,
+                "conceal" => self.concealed = true,
+                "link" => {
+                    self.link = Some(attr(mark, "href"));
+                    self.underline = true;
+                    self.color = palette.accent;
+                }
+                "textColor" => {
+                    self.color = parse_color(attr(mark, "color")).unwrap_or(self.color);
+                }
+                "highlight" => {
+                    self.background = Some(
+                        parse_color(attr(mark, "color")).unwrap_or(palette.accent.alpha(0.25)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
+impl Draw<'_, '_> {
+    pub(super) fn paragraph(
+        &mut self,
+        ui: &mut Ui<'_>,
+        nodes: &[Value],
+        size: f32,
+        bold: bool,
+        alignment: &str,
+    ) {
+        let palette = self.content.palette;
+        if super::selection::supported(nodes) {
+            ui.column().w_fill().children(|ui| {
+                self.editor.draw(
+                    ui,
+                    self.version,
+                    self.index,
+                    &self.path,
+                    nodes,
+                    super::selection::TextStyle {
+                        base: Style::base(size, bold, palette.ink),
+                        alignment,
+                    },
+                    palette,
+                );
+            });
+        } else {
+            self.inlines(ui, nodes, size, bold, alignment, palette.ink);
+        }
+    }
+
+    pub(super) fn inlines(
+        &mut self,
+        ui: &mut Ui<'_>,
+        nodes: &[Value],
+        size: f32,
+        bold: bool,
+        alignment: &str,
+        color: Color,
+    ) {
+        let palette = self.content.palette;
+        let default = Style::base(size, bold, color);
+        if let [node] = nodes {
+            match kind(node) {
+                "text" if node["marks"].as_array().is_none_or(Vec::is_empty) => {
+                    let widget = ui
+                        .text(node["text"].as_str().unwrap_or_default())
+                        .w_fill()
+                        .selectable()
+                        .text_size(size)
+                        .text_color(color)
+                        .text_align(alignment_value(alignment));
+                    if bold {
+                        widget.font_bold();
+                    }
+                    return;
+                }
+                "image" => {
+                    self.photo(ui, node, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if nodes.is_empty() {
+            ui.column().h(size * 1.34).children(|_| {});
+            return;
+        }
+        let mut line = Vec::new();
+        let mut segments = Vec::new();
+        for node in nodes {
+            match kind(node) {
+                "hardBreak" => segments.push(Segment::Line(std::mem::take(&mut line))),
+                "image" => {
+                    if !line.is_empty() {
+                        segments.push(Segment::Line(std::mem::take(&mut line)));
+                    }
+                    segments.push(Segment::Image(node));
+                }
+                _ => line.push(node),
+            }
+        }
+        if !line.is_empty() {
+            segments.push(Segment::Line(line));
+        }
+        ui.column().w_fill().gap(2).children(|ui| {
+            for (index, segment) in segments.into_iter().enumerate() {
+                ui.key(index, |ui| match segment {
+                    Segment::Image(node) => self.photo(ui, node, false),
+                    Segment::Line(line) => {
+                        let width = ui.available_width().max(1.0);
+                        let row = ui
+                            .row()
+                            .min_h(size * 1.28)
+                            .w_fill()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(0)
+                            .gap_y(2);
+                        let row = match alignment {
+                            "center" => row.justify_center(),
+                            "right" => row.justify_end(),
+                            _ => row.justify_start(),
+                        };
+                        row.children(|ui| {
+                            for (index, node) in line.into_iter().enumerate() {
+                                ui.key(index, |ui| {
+                                    let render_style = default.with_marks(node, palette);
+                                    let revealed = render_style.concealed
+                                        && ui.local("show-concealed-text", || false);
+                                    if render_style.concealed && !revealed {
+                                        if ui.button("显示隐藏文字").ghost().small().clicked()
+                                        {
+                                            ui.local_mut(
+                                                "show-concealed-text",
+                                                || false,
+                                                |value| *value = true,
+                                            );
+                                            ui.request_repaint();
+                                        }
+                                        return;
+                                    }
+                                    match kind(node) {
+                                        "text" => {
+                                            let text = node["text"].as_str().unwrap_or_default();
+                                            if render_style.link.is_some() {
+                                                inline_text(ui, text, render_style);
+                                            } else {
+                                                for part in
+                                                    text.split_inclusive(char::is_whitespace)
+                                                {
+                                                    inline_text(ui, part, render_style);
+                                                }
+                                            }
+                                        }
+                                        "mathInline" => {
+                                            let latex = attr(node, "latex");
+                                            let key = Key::Diagram(
+                                                latex.into(),
+                                                Flavor::Math,
+                                                false,
+                                                theme(palette),
+                                            );
+                                            match assets::request(ui, key, true) {
+                                                Preview::Ready(bitmap) => {
+                                                    let (w, h) = bitmap.size();
+                                                    let scale = (size * 1.65 / h as f32)
+                                                        .min(width / w as f32)
+                                                        .min(1.0);
+                                                    ui.image(&bitmap)
+                                                        .size(w as f32 * scale, h as f32 * scale)
+                                                        .alt(latex)
+                                                        .tooltip(latex);
+                                                }
+                                                Preview::Error(error) => {
+                                                    ui.text(latex)
+                                                        .mono()
+                                                        .text_size(size)
+                                                        .text_color(palette.muted)
+                                                        .tooltip(&*error);
+                                                }
+                                                _ => {
+                                                    ui.text(latex)
+                                                        .mono()
+                                                        .text_size(size)
+                                                        .text_color(palette.muted);
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            let content = node["text"].as_str().unwrap_or_default();
+                                            if !content.is_empty() {
+                                                inline_text(ui, content, render_style);
+                                            }
+                                            self.inlines(
+                                                ui,
+                                                children(node),
+                                                size,
+                                                bold,
+                                                alignment,
+                                                color,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+enum Segment<'a> {
+    Line(Vec<&'a Value>),
+    Image(&'a Value),
+}
+
+fn alignment_value(alignment: &str) -> Align {
+    match alignment {
+        "center" => Align::Center,
+        "right" => Align::End,
+        _ => Align::Start,
+    }
+}
+
+fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) {
+    if text.is_empty() {
+        return;
+    }
+    let body = ui.column().max_w(820.0);
+    let body = if let Some(background) = style.background {
+        body.bg(background).rounded(2)
+    } else {
+        body
+    };
+    let (text_response, container) = body.children_with_response(|ui| {
+        let text = ui
+            .text(text)
+            .text_color(style.color)
+            .text_size(style.size)
+            .selectable();
+        let text = if style.bold { text.font_bold() } else { text };
+        let text = if style.italic { text.italic() } else { text };
+        let text = if style.mono { text.mono() } else { text };
+        let response = text.response();
+        if style.underline || style.strike {
+            let offset = if style.strike {
+                -style.size * 0.54
+            } else {
+                -1.0
+            };
+            ui.column()
+                .w_fill()
+                .h(1.0)
+                .offset(0, offset)
+                .bg(style.color)
+                .children(|_| {});
+        }
+        response
+    });
+    if let Some(url) = style.link.filter(|link| !link.is_empty()) {
+        if container.hovered() || text_response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+            ui.tooltip(&container, url);
+        }
+        if text_response.clicked() || container.clicked() {
+            open_link(url);
+        }
+    }
+}
+
+pub(super) fn open_link(link: &str) {
+    let Ok(url) = reqwest::Url::parse(link) else {
+        return;
+    };
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("rundll32.exe");
+        command
+            .creation_flags(0x08000000)
+            .arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    if let Ok(mut child) = command.arg(url.as_str()).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}

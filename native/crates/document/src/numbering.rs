@@ -20,6 +20,15 @@ pub enum NumberingStyle {
 }
 
 impl NumberingStyle {
+    /// Resolve explicit or inherited markers at the current ordered-list depth.
+    pub fn for_level(value: &str, level: usize) -> Self {
+        match value {
+            "" if level >= 3 => Self::LowerRoman,
+            "" if level == 2 => Self::UpperAlpha,
+            value => Self::from_attr(value),
+        }
+    }
+
     pub fn from_attr(value: &str) -> Self {
         match value {
             "circle" => Self::Circle,
@@ -519,11 +528,7 @@ fn end_of(n: &Value) -> u64 {
 }
 
 fn displayed_style(n: &Value, level: usize) -> NumberingStyle {
-    match attr(n, "numberStyle") {
-        "" if level >= 3 => NumberingStyle::LowerRoman,
-        "" if level == 2 => NumberingStyle::UpperAlpha,
-        style => NumberingStyle::from_attr(style),
-    }
+    NumberingStyle::for_level(attr(n, "numberStyle"), level)
 }
 
 fn summary(n: Option<&Value>) -> String {
