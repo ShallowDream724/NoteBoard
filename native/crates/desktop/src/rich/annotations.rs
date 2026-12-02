@@ -2,6 +2,7 @@ use super::{RichAction, RichView, attr, children, handle_rich_action, kind};
 use crate::{
     Palette,
     format::{FileFormat, FileKind},
+    recovery::{AnnotationSnapshot, EditorRevision, RecoveredAnnotation},
     source::SourceEditor,
     tab::{LoadedTab, Tab, TabContent},
 };
@@ -12,16 +13,28 @@ use std::path::Path;
 
 const DIALOG: &str = "noteboard-annotation-edit";
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) enum Target {
-    Selection(SemanticAnchor, SemanticAnchor),
+    Selection(
+        #[serde(with = "StoredAnchor")] SemanticAnchor,
+        #[serde(with = "StoredAnchor")] SemanticAnchor,
+    ),
     Existing(String),
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(remote = "SemanticAnchor")]
+struct StoredAnchor {
+    block_index: usize,
+    path: Vec<usize>,
+    byte_in_value: usize,
 }
 
 pub(super) struct Draft {
     target: Target,
     body: Box<LoadedTab>,
     open: bool,
+    finished: bool,
     focus: bool,
     error: Option<String>,
 }
@@ -35,6 +48,10 @@ impl Draft {
         let document = document
             .annotation_draft(id)
             .map_err(|error| error.to_string())?;
+        Self::with_document(document, target)
+    }
+
+    fn with_document(document: Document, target: Target) -> Result<Self, String> {
         let TabContent::Ready(mut body) =
             Tab::draft(0, FileFormat::draft(FileKind::Markdown)).content
         else {
@@ -51,13 +68,18 @@ impl Draft {
             target,
             body,
             open: false,
+            finished: false,
             focus: true,
             error: None,
         })
     }
 
     pub(super) fn showing(&self, ui: &Ui<'_>) -> bool {
-        !self.open || ui.is_dialog_open(DIALOG)
+        !self.finished && (self.dirty() || !self.open || ui.is_dialog_open(DIALOG))
+    }
+
+    fn dirty(&self) -> bool {
+        !self.finished && self.body.edited()
     }
 
     pub(super) fn configure(&mut self, presentation: super::Presentation) {
@@ -78,7 +100,11 @@ impl Draft {
         palette: Palette,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        if !self.open {
+        if self.finished {
+            ui.close_dialog(DIALOG);
+            return None;
+        }
+        if !self.open || (self.dirty() && !ui.is_dialog_open(DIALOG)) {
             self.open = true;
             ui.open_dialog(DIALOG);
         }
@@ -103,7 +129,9 @@ impl Draft {
                             return Some(RichAction::RemoveAnnotation(id.clone()));
                         }
                         if ui.button("取消").ghost().clicked() {
+                            self.finished = true;
                             ui.close_dialog(DIALOG);
+                            return None;
                         }
                         let available = self.body.note.as_ref().is_some_and(|note| {
                             note.document
@@ -111,7 +139,7 @@ impl Draft {
                                 .iter()
                                 .any(|block| block.node.is_some())
                         });
-                        let changed = !self.body.source.is_saved() || self.body.block.is_some();
+                        let changed = self.dirty();
                         let pressed = ui
                             .button("保存说明")
                             .primary()
@@ -149,12 +177,6 @@ impl Draft {
                 })
             })
             .flatten();
-        if matches!(
-            &action,
-            Some(RichAction::SaveAnnotation { .. } | RichAction::RemoveAnnotation(_))
-        ) {
-            ui.close_dialog(DIALOG);
-        }
         action
     }
 
@@ -246,6 +268,47 @@ impl Draft {
                 None
             }
             None => None,
+        }
+    }
+}
+
+impl RichView {
+    pub(crate) fn annotation_revision(&self) -> Option<EditorRevision> {
+        let draft = self.annotation.as_ref().filter(|draft| draft.dirty())?;
+        Some(EditorRevision::of(&draft.body))
+    }
+
+    pub(crate) fn snapshot_annotation(&self) -> Option<AnnotationSnapshot> {
+        let draft = self.annotation.as_ref().filter(|draft| draft.dirty())?;
+        Some(AnnotationSnapshot {
+            target: draft.target.clone(),
+            source: draft.body.source.text_rope().clone(),
+            block: crate::recovery::snapshot_block(&draft.body),
+            caret: draft.body.source.caret(),
+        })
+    }
+
+    pub(crate) fn restore_annotation(
+        &mut self,
+        recovered: RecoveredAnnotation,
+    ) -> Result<(), String> {
+        let document = Document::open(noteboard_document::Format::Markdown, &recovered.source);
+        let mut draft = Draft::with_document(document, recovered.target)?;
+        draft.body.source.invalidate_saved_snapshot();
+        draft
+            .body
+            .source
+            .select_range(recovered.caret..recovered.caret);
+        self.annotation = Some(draft);
+        Ok(())
+    }
+
+    pub(super) fn complete_annotation(&mut self, result: &Result<(), String>) {
+        if let Some(draft) = &mut self.annotation {
+            match result {
+                Ok(()) => draft.finished = true,
+                Err(error) => draft.error = Some(error.clone()),
+            }
         }
     }
 }

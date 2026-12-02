@@ -91,43 +91,67 @@ impl Document {
             .iter()
             .position(|note| attr(note, "id") == id)
             .ok_or_else(selection_error)?;
-        let (range, text) =
-            if let Some((_, range)) = block.annotation_ranges.iter().find(|(i, _)| *i == index) {
-                let old = self
-                    .source()
-                    .get(range.clone())
-                    .ok_or_else(selection_error)?;
-                let definition =
-                    markdown::project(&markdown::node("annotationStore", vec![replacement]));
-                let text = if old.trim_start().starts_with("::: explain")
-                    && !old.lines().next().unwrap_or_default().contains("ref=")
-                {
-                    format!("::: explain ref={id}\n\n:::\n\n{definition}")
-                } else {
-                    definition
-                };
-                (range.clone(), text)
-            } else if !block.range.is_empty() {
-                let content = children(root)
+        let (range, text) = if let Some((_, range)) =
+            block.annotation_ranges.iter().find(|(i, _)| *i == index)
+        {
+            let old = self
+                .source()
+                .get(range.clone())
+                .ok_or_else(selection_error)?;
+            if old.trim_start().starts_with("\\note{") {
+                let block = self
+                    .block_slice()
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, note)| {
-                        if i == index {
-                            Some(replacement.clone())
-                        } else if !block.annotation_ranges.iter().any(|(p, _)| *p == i) {
-                            Some(note.clone())
-                        } else {
-                            None
-                        }
+                    .find(|candidate| {
+                        candidate.range.start <= range.start
+                            && range.end <= candidate.range.end
+                            && candidate
+                                .node
+                                .as_ref()
+                                .is_some_and(|node| ty(node) != "annotationStore")
                     })
-                    .collect();
-                (
-                    block.range.clone(),
-                    markdown::project(&markdown::node("annotationStore", content)),
-                )
+                    .ok_or_else(selection_error)?;
+                let nodes = std::slice::from_ref(block.node.as_ref().expect("annotation owner"));
+                let edits = [(block.range.start..block.edit_range().end, nodes)];
+                return project_changes_with_annotation_policy(
+                    self,
+                    &edits,
+                    &[replacement],
+                    Some(id),
+                )?
+                .commit(self);
+            }
+            let definition =
+                markdown::project(&markdown::node("annotationStore", vec![replacement]));
+            let text = if old.trim_start().starts_with("::: explain")
+                && !old.lines().next().unwrap_or_default().contains("ref=")
+            {
+                format!("::: explain ref={id}\n\n:::\n\n{definition}")
             } else {
-                return Err(selection_error());
+                definition
             };
+            (range.clone(), text)
+        } else if !block.range.is_empty() {
+            let content = children(root)
+                .iter()
+                .enumerate()
+                .filter_map(|(i, note)| {
+                    if i == index {
+                        Some(replacement.clone())
+                    } else if !block.annotation_ranges.iter().any(|(p, _)| *p == i) {
+                        Some(note.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (
+                block.range.clone(),
+                markdown::project(&markdown::node("annotationStore", content)),
+            )
+        } else {
+            return Err(selection_error());
+        };
         let mut candidate = self.source().to_owned();
         let text = if candidate.contains("\r\n") {
             text.replace('\n', "\r\n")
@@ -400,6 +424,32 @@ mod tests {
         assert!(document.source().contains("更新说明"));
         assert!(document.undo());
         assert!(document.source().contains("跨段说明"));
+    }
+
+    #[test]
+    fn editing_inline_note_keeps_other_notes_in_the_same_paragraph() {
+        let original = r"甲 \note{词一}{原说明} 与 \note{词二}{邻居说明}。";
+        let mut document = Document::open(Format::Markdown, original);
+        document
+            .update_rich_annotation("note-1", "更新\n\n完整正文")
+            .unwrap();
+        assert!(
+            document
+                .rich_annotation("note-1")
+                .unwrap()
+                .to_string()
+                .contains("完整正文")
+        );
+        assert!(
+            document
+                .rich_annotation("note-2")
+                .unwrap()
+                .to_string()
+                .contains("邻居说明")
+        );
+        assert!(document.source().contains("词一") && document.source().contains("词二"));
+        assert!(document.undo());
+        assert_eq!(document.source(), original);
     }
 
     #[test]

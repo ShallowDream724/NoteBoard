@@ -44,6 +44,13 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
                 Ok(())
             };
         }
+        action @ (RichAction::SaveAnnotation { .. } | RichAction::RemoveAnnotation(_)) => {
+            let result = apply_semantic_edit(loaded, action);
+            if let Some(note) = &mut loaded.note {
+                note.view.complete_annotation(&result);
+            }
+            return result;
+        }
         action => return apply_semantic_edit(loaded, action),
     };
     if replacement.is_none()

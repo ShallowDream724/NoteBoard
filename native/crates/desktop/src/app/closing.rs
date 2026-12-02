@@ -1,19 +1,30 @@
 use super::{CloseTarget, Desktop};
-use crate::tab::{Tab, TabId};
+use crate::{
+    recovery::Revision,
+    tab::{Tab, TabId},
+};
 use cpui::Ui;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct DirtyDocument {
     pub id: TabId,
-    source_revision: (u64, Option<u64>),
-    block_revision: Option<(u64, Option<u64>)>,
+    revision: Revision,
 }
 
 pub(crate) struct CloseReview {
     pub target: CloseTarget,
     pub documents: Vec<DirtyDocument>,
     pub updated: bool,
+}
+
+impl CloseReview {
+    pub(crate) fn annotation_tab(&self) -> Option<TabId> {
+        self.documents
+            .iter()
+            .find(|document| document.revision.annotation.is_some())
+            .map(|document| document.id)
+    }
 }
 
 pub(super) struct ClosingSave {
@@ -95,14 +106,9 @@ impl Desktop {
             })
             .filter(|tab| tab.dirty())
             .filter_map(|tab| {
-                let loaded = tab.ready()?;
-                Some(DirtyDocument {
+                Revision::of(tab).map(|revision| DirtyDocument {
                     id: tab.id,
-                    source_revision: (loaded.source.revision(), loaded.source.last_edit_order()),
-                    block_revision: loaded
-                        .block
-                        .as_ref()
-                        .map(|block| (block.source.revision(), block.source.last_edit_order())),
+                    revision,
                 })
             })
             .collect()
@@ -144,6 +150,12 @@ impl Desktop {
         if !self.validate_close(review.target, &review.documents, ui) {
             return;
         }
+        if let Some(id) = review.annotation_tab() {
+            self.activate(id, ui);
+            self.preferences.cancel_update_close();
+            self.report("请先保存或取消说明草稿。", false);
+            return;
+        }
         let pending = review
             .documents
             .iter()
@@ -166,11 +178,17 @@ impl Desktop {
         }
         let mut pending = HashMap::new();
         for document in &review.documents {
-            let Some(tab) = self.tabs.iter().find(|tab| tab.id == document.id && tab.dirty()) else {
+            let Some(tab) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == document.id && tab.dirty())
+            else {
                 continue;
             };
             match self.recovery.checkpoint(tab, ui) {
-                Ok(ticket) => { pending.insert(tab.id, ticket); }
+                Ok(ticket) => {
+                    pending.insert(tab.id, ticket);
+                }
                 Err(error) => {
                     self.report(format!("无法暂存后关闭：{error}"), true);
                     self.pending_close = Some(review);
@@ -187,8 +205,17 @@ impl Desktop {
         }
     }
 
-    pub(super) fn finish_recovery_write(&mut self, work: crate::recovery::Completion, ui: &mut Ui<'_>) {
-        if self.staging_close.as_ref().and_then(|step| step.pending.get(&work.id)) != Some(&work.ticket) {
+    pub(super) fn finish_recovery_write(
+        &mut self,
+        work: crate::recovery::Completion,
+        ui: &mut Ui<'_>,
+    ) {
+        if self
+            .staging_close
+            .as_ref()
+            .and_then(|step| step.pending.get(&work.id))
+            != Some(&work.ticket)
+        {
             if let Err(error) = work.result
                 && error.kind() != std::io::ErrorKind::Interrupted
             {
