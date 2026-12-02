@@ -3,7 +3,7 @@ use crate::{
     app::{CLOSE_DIALOG, CloseTarget, Desktop, RenameInput, display_path},
     format::{FileFormat, FileKind},
     session::View,
-    tab::TabId,
+    tab::{Tab, TabId},
     tree::TreeRow,
 };
 use cpui::{
@@ -198,7 +198,10 @@ impl App for Desktop {
             || self.source_status_dialogs(ui)
             || self.preferences.is_open(ui)
             || self.quick_access_dialog(ui);
-        if !closing && !menu_open {
+        let rich_dialog = self.active_tab().filter(|tab| tab.view == View::Note)
+            .and_then(Tab::ready).and_then(|loaded| loaded.note.as_ref())
+            .is_some_and(|note| note.view.dialog_open(ui));
+        if !closing && !menu_open && !rich_dialog {
             self.shortcuts(ui);
         }
         if !closing {
@@ -1080,7 +1083,7 @@ impl Desktop {
         let mut sample = false;
         ui.container(Style::column().size(width, height).center().bg(palette.bg))
             .children(|ui| {
-                let width = (width - 54.0).clamp(260.0, 446.0);
+                let width = (width - 42.0).clamp(250.0, 614.0);
                 ui.container(
                     Style::column()
                         .w(width)
@@ -1094,11 +1097,22 @@ impl Desktop {
                     ui.icon(IconName::FileText)
                         .size(29)
                         .text_color(palette.accent);
-                    ui.heading("打开或新建笔记").text_size(23).font_semibold();
+                    ui.heading("欢迎使用 NoteBoard").text_size(25).font_semibold();
                     ui.text("可以将文件拖到此处。").text_size(13).muted();
                     ui.container(Style::row().items_center().w_fill().gap(8))
                         .children(|ui| {
                             if ui
+                    ui.row().w_fill().flex_wrap().gap(7).children(|ui| {
+                        for (kind, label) in [
+                            (FileKind::NoteBoard, "新建 NoteBoard 文档"),
+                            (FileKind::Markdown, "新建 Markdown 笔记"),
+                            (FileKind::Source, "新建文本文档"),
+                        ] {
+                            if ui.button(label).icon(IconName::Plus).outline().small().clicked() {
+                                command = Some(Command::New(kind));
+                            }
+                        }
+                    });
                                 .button("打开文件")
                                 .icon(IconName::FolderOpen)
                                 .primary()
@@ -1107,12 +1121,12 @@ impl Desktop {
                                 command = Some(Command::OpenFiles);
                             }
                             if ui
-                                .button("新建笔记")
-                                .icon(IconName::Plus)
+                                .button("打开文件夹")
+                                .icon(IconName::Folder)
                                 .outline()
                                 .clicked()
                             {
-                                command = Some(Command::New(FileKind::NoteBoard));
+                                command = Some(Command::OpenFolder);
                             }
                         });
                     sample = ui
@@ -1361,7 +1375,11 @@ impl Desktop {
         } else if command('/') {
             self.toggle_view();
             ui.request_repaint();
-        } else if command('b') {
+        } else if command('b')
+            && !self.active_tab().filter(|tab| tab.view == View::Note)
+                .and_then(Tab::ready).and_then(|loaded| loaded.note.as_ref())
+                .is_some_and(|note| note.view.keyboard_focused())
+        {
             self.sidebar_hidden = !self.sidebar_hidden;
         } else if command('f') || command('h') {
             self.open_search(command('h'));

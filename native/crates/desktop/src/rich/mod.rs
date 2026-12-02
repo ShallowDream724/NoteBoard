@@ -4,16 +4,20 @@ mod commands;
 mod editing;
 mod infographic;
 mod inline;
+mod markers;
 mod navigation;
 mod numbering;
 mod selection;
 mod table;
+mod toolbar;
+mod transactions;
 mod welcome;
+pub(crate) use welcome::first_run_showcase;
 
 use crate::palette::Palette;
 pub(crate) use annotations::Target as AnnotationTarget;
 use assets::{Flavor, Key as MediaKey, Preview, Rendition};
-use cpui::{Color, CursorIcon, Font, IconName, Key, Sizing, Ui};
+use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Sizing, Ui};
 pub(crate) use editing::RichAction;
 use editing::{FORM_DIALOG, Form};
 use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
@@ -24,12 +28,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+pub(crate) use transactions::handle_rich_action;
 
 const BLOCKS_PER_PAGE: usize = 56;
 const ITEMS_PER_PAGE: usize = 80;
 
 pub(crate) struct RichView {
     read_only: bool,
+    annotation_body: bool,
     #[cfg(test)]
     test_dpi: Option<u16>,
     version: Option<u64>,
@@ -40,6 +46,7 @@ pub(crate) struct RichView {
     form: Option<Form>,
     scroll_target: Option<usize>,
     target_end: Option<usize>,
+    center_restore: Option<(u64, SemanticAnchor, SemanticAnchor)>,
     editor: selection::Editor,
     insert: Option<commands::InsertDraft>,
     navigation: navigation::Navigation,
@@ -58,6 +65,7 @@ struct Content<'a> {
     dpi: u16,
     palette: Palette,
     path: Option<&'a Path>,
+    bookmarks: Option<&'a std::collections::BTreeMap<usize, Vec<navigation::BookmarkMarker>>>,
     three_line_tables: bool,
 }
 
@@ -73,12 +81,19 @@ struct Draw<'a, 'view> {
     form: &'view mut Option<Form>,
     action: &'view mut Option<RichAction>,
     editor: &'view mut selection::Editor,
+    caption_source: Option<usize>,
+    caption_focus: Option<Rect>,
 }
 
 impl RichView {
+    pub(crate) fn keyboard_focused(&self) -> bool {
+        self.editor.keyboard_focused()
+    }
+
     pub fn new() -> Self {
         Self {
             read_only: false,
+            annotation_body: false,
             #[cfg(test)]
             test_dpi: None,
             version: None,
@@ -89,6 +104,7 @@ impl RichView {
             form: None,
             scroll_target: None,
             target_end: None,
+            center_restore: None,
             editor: selection::Editor::default(),
             insert: None,
             navigation: navigation::Navigation::default(),
@@ -101,6 +117,15 @@ impl RichView {
             read_only: true,
             ..Self::new()
         }
+    }
+
+    fn annotation_body() -> Self {
+        let mut view = Self {
+            annotation_body: true,
+            ..Self::new()
+        };
+        view.editor.set_annotation_body();
+        view
     }
 
     fn device_dpi(&self) -> u16 {
@@ -130,8 +155,16 @@ impl RichView {
         self.navigation.open_find();
     }
 
-    pub(crate) fn open_annotation(&mut self, document: &Document, target: annotations::Target) {
-        self.annotation = annotations::Draft::new(document, target);
+    pub(crate) fn open_annotation(
+        &mut self,
+        document: &Document,
+        target: annotations::Target,
+    ) -> Result<(), String> {
+        if self.annotation_body {
+            return Ok(());
+        }
+        self.annotation = Some(annotations::Draft::new(document, target)?);
+        Ok(())
     }
 
     pub(crate) fn navigate(
@@ -151,13 +184,13 @@ impl RichView {
         self.editor.restore_selection(version, selection);
     }
 
-    pub(crate) fn toggle_pending_mark(
+    pub(crate) fn apply_pending_style(
         &mut self,
         document: &Document,
         head: &SemanticAnchor,
-        mark: noteboard_document::TextMark,
+        format: &noteboard_document::RichFormat,
     ) {
-        self.editor.toggle_mark(document, head, mark);
+        self.editor.apply_style(document, head, format);
     }
 
     fn authoring_target(
@@ -192,7 +225,7 @@ impl RichView {
         area_height: f32,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        if !self.read_only {
+        if !self.read_only && !self.annotation_body {
             self.navigation.attach(document_path);
         }
         if !self.navigation.visible() {
@@ -294,35 +327,52 @@ impl RichView {
         };
         let shown = &self.visible_blocks;
         if let Some(block) = self.editor.focus_block()
+            bookmarks: (!self.read_only && !self.annotation_body)
+                .then(|| self.navigation.markers(document, source_version)),
             && let Ok(position) = shown.binary_search(&block)
         {
             self.page = position / BLOCKS_PER_PAGE;
         }
-        let focused_block = self.scroll_target.take().and_then(|target| {
-            if let Some(caret) = document.semantic_anchor_at(target) {
-                if let Some(end) = self.target_end.take().filter(|end| *end != target) {
-                    let head = blocks[caret.block_index]
-                        .semantic_anchor_at(end)
-                        .map(|(path, byte_in_value)| SemanticAnchor {
-                            block_index: caret.block_index,
-                            path,
-                            byte_in_value,
-                        })
-                        .or_else(|| document.semantic_anchor_at(end))
-                        .unwrap_or_else(|| caret.clone());
-                    self.editor.restore_selection(source_version, (caret, head));
-                } else {
-                    self.editor.set_caret(caret);
-                }
-            }
+        if let Some((version, anchor, head)) = self.center_restore.take()
+            && version == source_version
+        {
+            self.editor.restore_selection(version, (anchor, head));
+        }
+        let center = self.scroll_target.take().and_then(|target| {
             if shown.is_empty() {
                 return None;
             }
-            let position = shown
-                .partition_point(|index| blocks[*index].range.end < target)
-                .min(shown.len() - 1);
+            let anchor = document.semantic_anchor_at(target);
+            let position = anchor
+                .as_ref()
+                .and_then(|anchor| shown.binary_search(&anchor.block_index).ok())
+                .unwrap_or_else(|| {
+                    shown
+                        .partition_point(|index| blocks[*index].range.end < target)
+                        .min(shown.len() - 1)
+                });
             self.page = position / BLOCKS_PER_PAGE;
-            Some(shown[position])
+            if let Some(anchor) = &anchor {
+                let head = self
+                    .target_end
+                    .take()
+                    .filter(|end| *end != target)
+                    .and_then(|end| {
+                        blocks[anchor.block_index]
+                            .semantic_anchor_at(end)
+                            .map(|(path, byte_in_value)| SemanticAnchor {
+                                block_index: anchor.block_index,
+                                path,
+                                byte_in_value,
+                            })
+                            .or_else(|| document.semantic_anchor_at(end))
+                    })
+                    .unwrap_or_else(|| anchor.clone());
+                self.center_restore = Some((source_version, anchor.clone(), head));
+            }
+            self.editor.defer_focus();
+            ui.request_repaint();
+            Some((shown[position], anchor, target))
         });
         let page = self
             .page
@@ -336,6 +386,7 @@ impl RichView {
             .w_fill()
             .h(area_height.max(0.0))
             .bg(palette.paper)
+        let mut centered_caption = false;
             .children(|ui| {
                 if shown.len() > BLOCKS_PER_PAGE {
                     self.page =
@@ -388,6 +439,9 @@ impl RichView {
                                                 content,
                                                 version: source_version,
                                                 index,
+                                            let reveal = center
+                                                .as_ref()
+                                                .filter(|(block, _, _)| *block == index);
                                                 block,
                                                 raw: document
                                                     .source()
@@ -400,9 +454,28 @@ impl RichView {
                                                 action: &mut action,
                                                 editor: &mut self.editor,
                                             };
-                                            draw.block(ui, focused_block == Some(index));
+                                            draw.block(
+                                                ui,
+                                                reveal.map(|(_, anchor, _)| {
+                                                    (anchor.as_ref(), area_height - page_height)
+                                                }),
+                                            );
+                                            centered_caption |=
+                                                draw.caption_focus.is_some_and(|rect| rect.h > 0.0);
                                         });
                                     }
+                                                caption_source: reveal.and_then(
+                                                    |(_, anchor, byte)| {
+                                                        let at_leaf =
+                                                            anchor.as_ref().and_then(|anchor| {
+                                                                document.source_byte_at(anchor)
+                                                            }) == Some(*byte);
+                                                        (!at_leaf).then(|| {
+                                                            byte.saturating_sub(block.range.start)
+                                                        })
+                                                    },
+                                                ),
+                                                caption_focus: None,
                                 });
                         });
                 });
@@ -411,6 +484,9 @@ impl RichView {
             if let Some(patch) = form.show(ui, palette, document_path) {
                 action = Some(patch);
             }
+        if centered_caption {
+            self.center_restore = None;
+        }
             if !ui.is_dialog_open(FORM_DIALOG) {
                 self.form = None;
             }
@@ -420,7 +496,7 @@ impl RichView {
                 self.insert = None;
             }
         } else if let Some(draft) = &mut self.annotation {
-            action = draft.show(ui);
+            action = draft.show(ui, palette, document_path);
             if !draft.showing(ui) {
                 self.annotation = None;
             }
@@ -507,7 +583,7 @@ impl RichView {
 }
 
 impl Draw<'_, '_> {
-    fn block(&mut self, ui: &mut Ui<'_>, focus: bool) {
+    fn block(&mut self, ui: &mut Ui<'_>, reveal: Option<(Option<&SemanticAnchor>, f32)>) {
         let block = self.block;
         let needs_form = !self.content.read_only
             && block.node.as_ref().is_none_or(|node| match kind(node) {
@@ -517,55 +593,76 @@ impl Draw<'_, '_> {
                 _ => true,
             });
         let tools_visible = ui.local("block-tools-visible", || false);
-        let annotation_ids = ui.local(("annotation-ids", self.version), || {
-            let mut ids = Vec::new();
-            if !self.content.read_only
-                && let Some(node) = &block.node
-            {
-                annotations::ids(node, &mut ids);
-            }
-            Arc::new(ids)
+        let bounds = ui.local("block-bounds", Rect::default);
+        let annotations = ui.local(("annotation-markers", self.version), || {
+            Arc::new(
+                block
+                    .node
+                    .as_ref()
+                    .filter(|_| !self.content.read_only)
+                    .map_or_else(Vec::new, |node| annotations::markers(node, self.index)),
+            )
         });
         let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
             ui.column().w_fill().children(|ui| {
                 if let Some(node) = block.node.as_ref() {
                     self.node(ui, node, 0);
+        let bookmarks = self
+            .content
+            .bookmarks
+            .and_then(|markers| markers.get(&self.index))
+            .map_or(&[][..], Vec::as_slice);
                 } else {
                     self.fallback(ui, block);
                 }
             });
-            if !annotation_ids.is_empty() || needs_form && (tools_visible || focus) {
+            let position = |endpoint: Option<&SemanticAnchor>, slot: usize| {
+                let right = bounds.w
+                    - (markers::SIZE + 4.0) * (slot + 1) as f32
+                    - if needs_form && tools_visible {
+                        57.0
+                    } else {
+                        0.0
+                    };
+                endpoint
+                    .and_then(|anchor| self.editor.caret_rect(anchor))
+                    .filter(|_| bounds.w > 0.0)
+                    .map_or((right.max(0.0), 0.0), |caret| {
+                        (caret.x - bounds.x + 3.0, caret.y - bounds.y)
+                    })
+            };
+            for (slot, badge) in annotations.iter().enumerate() {
+                ui.key(("annotation-mark", slot), |ui| {
+                    let (x, y) = position(badge.endpoint.as_ref(), slot);
+                    if markers::show(ui, markers::Kind::Annotation, x, y, self.content.palette) {
+                        *self.action = Some(RichAction::OpenAnnotation(
+                            AnnotationTarget::Existing(badge.id.clone()),
+                        ));
+                    }
+                });
+            }
+            for (slot, badge) in bookmarks.iter().enumerate() {
+                ui.key(("bookmark-mark", badge.index), |ui| {
+                    let (x, y) = position(badge.endpoint.as_ref(), slot + annotations.len());
+                    let x = x + if badge.endpoint.is_some() {
+                        markers::SIZE + 2.0
+                    } else {
+                        0.0
+                    };
+                    if markers::show(ui, markers::Kind::Bookmark, x, y, self.content.palette) {
+                        *self.action = Some(RichAction::Navigate(
+                            navigation::NavigationAction::OpenBookmark(badge.index),
+                        ));
+                    }
+                });
+            }
+            if needs_form && tools_visible {
                 ui.row()
                     .gap(3)
                     .justify_self_end()
                     .self_start()
                     .children(|ui| {
-                        if !annotation_ids.is_empty() {
-                            let open = ui
-                                .button("?")
-                                .small()
-                                .outline()
-                                .tooltip("补充说明")
-                                .response();
-                            if let [id] = annotation_ids.as_slice() {
-                                if open.clicked() {
-                                    *self.action = Some(RichAction::OpenAnnotation(
-                                        AnnotationTarget::Existing(id.clone()),
-                                    ));
-                                }
-                            } else {
-                                ui.dropdown_menu(&open).children(|ui| {
-                                    for (index, id) in annotation_ids.iter().enumerate() {
-                                        if ui.menu_item(format!("说明 {}", index + 1)).clicked() {
-                                            *self.action = Some(RichAction::OpenAnnotation(
-                                                AnnotationTarget::Existing(id.clone()),
-                                            ));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        if needs_form && (tools_visible || focus) {
+                        if needs_form && tools_visible {
                             if ui
                                 .button("在下方插入段落")
                                 .icon(IconName::Plus)
@@ -589,9 +686,6 @@ impl Draw<'_, '_> {
                                 .small()
                                 .tooltip("编辑此块")
                                 .response();
-                            if focus {
-                                ui.focus(&edit);
-                            }
                             if edit.clicked() {
                                 self.open_form(ui, Form::for_block(block, self.raw));
                             }
@@ -602,7 +696,35 @@ impl Draw<'_, '_> {
         if needs_form && response.hovered() != tools_visible {
             ui.local_mut(
                 "block-tools-visible",
+            if let Some((anchor, viewport)) = reveal {
+                let focus_y = self
+                    .caption_focus
+                    .filter(|rect| rect.h > 0.0)
+                    .or_else(|| anchor.and_then(|anchor| self.editor.caret_rect(anchor)))
+                    .filter(|_| bounds.h > 0.0)
+                    .map_or(bounds.h * 0.5, |caret| caret.y - bounds.y + caret.h * 0.5);
+                let height = (viewport - 16.0).max(1.0);
+                // The focused proxy makes CPUI reveal a viewport-sized band, centering
+                // the requested line or block before focus returns to the editor.
+                ui.column()
+                    .w(1)
+                    .h(0)
+                    .self_start()
+                    .offset(0, focus_y - 0.5 * height)
+                    .children(|ui| {
+                        let proxy = ui.canvas(1.0, height).focusable().paint(|_| {});
+                        ui.focus(&proxy);
+                    });
+            }
                 || false,
+        if bounds != response.rect() {
+            ui.local_mut("block-bounds", Rect::default, |rect| {
+                *rect = response.rect()
+            });
+            if !annotations.is_empty() || !bookmarks.is_empty() {
+                ui.request_repaint();
+            }
+        }
                 |value| *value = response.hovered(),
             );
             ui.request_repaint();
@@ -934,21 +1056,37 @@ impl Draw<'_, '_> {
 
     fn caption(&mut self, ui: &mut Ui<'_>, node: &Value) {
         let palette = self.content.palette;
-        if let Some(children) = node["attrs"]["captionContent"]
+        let runs = node["attrs"]["captionContent"]
             .as_array()
-            .filter(|children| !children.is_empty())
-        {
-            self.inlines(ui, children, 13.0, false, "center", palette.muted);
-        } else if let Some(text) = node["attrs"]["caption"]
+            .filter(|children| !children.is_empty());
+        let text = node["attrs"]["caption"]
             .as_str()
-            .filter(|text| !text.is_empty())
-        {
-            ui.text(text)
-                .w_fill()
-                .text_size(13)
-                .text_align(cpui::Align::Center)
-                .selectable()
-                .text_color(palette.muted);
+            .filter(|text| !text.is_empty());
+        if runs.is_none() && text.is_none() {
+            return;
+        }
+        let (_, response) = ui.column().w_fill().children_with_response(|ui| {
+            if let Some(runs) = runs {
+                self.inlines(ui, runs, 13.0, false, "center", palette.muted);
+            } else if let Some(text) = text {
+                ui.text(text)
+                    .w_fill()
+                    .text_size(13.0)
+                    .text_align(cpui::Align::Center)
+                    .selectable()
+                    .text_color(palette.muted);
+            }
+        });
+        if self.caption_source.is_some_and(|offset| {
+            text.into_iter()
+                .chain(
+                    runs.into_iter()
+                        .flatten()
+                        .filter_map(|node| node["text"].as_str()),
+                )
+                .any(|part| caption_contains_source(self.raw, offset, part))
+        }) {
+            self.caption_focus = Some(response.rect());
         }
     }
 
@@ -1029,6 +1167,7 @@ impl Draw<'_, '_> {
     }
 
     fn slot(&mut self, ui: &mut Ui<'_>, slot: &Value, in_grid: bool, depth: usize) {
+            self.caption(ui, node);
         let palette = self.content.palette;
         ui.column()
             .w_fill()
@@ -1248,6 +1387,21 @@ fn attr<'a>(node: &'a Value, name: &str) -> &'a str {
     node["attrs"][name].as_str().unwrap_or_default()
 }
 fn children(node: &Value) -> &[Value] {
+
+fn caption_contains_source(raw: &str, offset: usize, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let contains = |part: &str| {
+        raw.match_indices(part)
+            .any(|(start, _)| (start..=start + part.len()).contains(&offset))
+    };
+    contains(value)
+        || serde_json::to_string(value)
+            .ok()
+            .and_then(|encoded| encoded.get(1..encoded.len() - 1).map(contains))
+            .unwrap_or(false)
+}
     node["content"].as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -1564,6 +1718,150 @@ mod tests {
         view: RichView,
         document: Document,
         theme: ThemeName,
+    #[test]
+    fn switching_from_figure_caption_source_centers_the_caption() {
+        use base64::Engine;
+        use std::time::{Duration, Instant};
+
+        let vector = r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="360"><rect width="160" height="360" fill="crimson"/></svg>"#;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(vector)
+        );
+        let picture = serde_json::json!({"type":"image","attrs":{
+            "src":uri, "alt":"测试插图", "caption":"定位图注位置"
+        }});
+        let source = format!(
+            "{}{}\n\n{}",
+            "上文\n\n".repeat(14),
+            noteboard_document::authored_block(&picture),
+            "下文\n\n".repeat(18)
+        );
+        let byte = source.find("定位图注位置").unwrap() + "定位".len();
+        let appearance = ThemeName::ChenGuang;
+        let mut app = Example {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            theme: appearance,
+            height: 420.0,
+        };
+        let mut context = Context::new(appearance.theme());
+        let mut target = Offscreen::new(760.0, 420.0, 1.0).unwrap();
+        let key = MediaKey::photo(&uri, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            context.frame(&mut target, &mut app);
+            if assets::ready(&key) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        app.view.scroll_to_source(byte);
+        for _ in 0..5 {
+            context.frame(&mut target, &mut app);
+        }
+        let palette = appearance.palette();
+        let rgb = ((palette.muted.r * 255.0).round() as u32) << 16
+            | ((palette.muted.g * 255.0).round() as u32) << 8
+            | (palette.muted.b * 255.0).round() as u32;
+        let snapshot = target.snapshot();
+        let (row, count) = snapshot
+            .pixels
+            .chunks_exact(snapshot.width as usize)
+            .enumerate()
+            .map(|(row, pixels)| {
+                (
+                    row,
+                    pixels
+                        .iter()
+                        .filter(|pixel| **pixel & 0xffffff == rgb)
+                        .count(),
+                )
+            })
+            .max_by_key(|&(_, count)| count)
+            .unwrap();
+        assert!(count > 3, "the centered figure caption must be visible");
+        assert!(row.abs_diff(210) < 22, "caption at row {row}");
+    }
+
+    #[test]
+    fn heading_markers_follow_text_edges_at_large_sizes() {
+        let mut document = Document::open(Format::Markdown, "# 大号正文标题\n\n补充正文");
+        let offset = document.source().find("大号").unwrap();
+        let begin = document.semantic_anchor_at(offset).unwrap();
+        let end = SemanticAnchor {
+            byte_in_value: "大号".len(),
+            ..begin.clone()
+        };
+        document
+            .create_rich_annotation(&begin, &end, "说明")
+            .unwrap();
+        let at = document.source().find("标题").unwrap();
+        let palette = ThemeName::ChenGuang.palette();
+        let mut view = RichView::new();
+        view.navigate(
+            navigation::NavigationAction::Bookmark,
+            at..at + "标题".len(),
+            &document,
+        );
+        let mut app = Example {
+            view,
+            document,
+            theme: ThemeName::ChenGuang,
+            height: 270.0,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut image = Offscreen::new(820.0, 270.0, 2.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut image, &mut app);
+        }
+        let heading = app
+            .document
+            .block_slice()
+            .iter()
+            .position(|block| matches!(block.kind, BlockKind::Heading(1)))
+            .unwrap();
+        let marks = annotations::markers(
+            app.document.block_slice()[heading].node.as_ref().unwrap(),
+            heading,
+        );
+        let caret = app
+            .view
+            .editor
+            .caret_rect(marks[0].endpoint.as_ref().unwrap())
+            .unwrap();
+        assert!(caret.h >= 40.0);
+        let snapshot = image.snapshot();
+        let tinted = |x: usize, y: usize| {
+            let paper = palette.paper;
+            let rgb = ((paper.r * 255.0).round() as u32) << 16
+                | ((paper.g * 255.0).round() as u32) << 8
+                | (paper.b * 255.0).round() as u32;
+            snapshot.pixels[y * snapshot.width as usize + x] & 0x00ffffff != rgb
+        };
+        let x = ((caret.x + 10.0) * 2.0).round() as usize;
+        let y = ((caret.y + 8.0) * 2.0).round() as usize;
+        assert!(
+            tinted(x, y),
+            "the note marker must be within the large heading's first line"
+        );
+        if let Some(path) = std::env::var_os("NOTEBOARD_RICH_MARKER_IMAGE") {
+            let samples: Vec<_> = snapshot
+                .pixels
+                .iter()
+                .flat_map(|pixel| {
+                    let [a, r, g, b] = pixel.to_be_bytes();
+                    [r, g, b, a]
+                })
+                .collect();
+            image::save_buffer(path, &samples, 1640, 540, image::ColorType::Rgba8).unwrap();
+        }
+    }
+
         height: f32,
     }
 

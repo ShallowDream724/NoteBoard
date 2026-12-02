@@ -16,7 +16,7 @@ pub use linked_merge::{LinkedMerge, LinkedMergeConflict, LinkedMergeReason, Link
 pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
 pub use positions::SemanticAnchor;
 pub use references::{document_directory, has_relative_references, rebase_references};
-pub use rich_edit::{RichFormat, TextMark};
+pub use rich_edit::{RichFormat, TextAlignment, TextMark};
 pub use table::TableEdit;
 
 use serde_json::Value;

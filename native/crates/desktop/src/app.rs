@@ -46,6 +46,7 @@ pub(crate) struct Desktop {
     pub theme: ThemeName,
     pub preferences: crate::preferences::Preferences,
     pub navigation: crate::navigation::Navigator,
+    startup_showcase: bool,
     pub reference: crate::reference::ReferencePane,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
@@ -321,8 +322,12 @@ impl Desktop {
                     self.refresh_tree(ui);
                 }
             }
+        let startup_showcase = !cfg!(test) && restore && paths.is_empty() && tabs.is_empty()
+            && session.root.is_none() && preferences.values().revision == 0
+            && crate::rich::first_run_showcase();
             if self.specialties.closing_window
                 && self.specialties.waiting_for.is_none()
+            startup_showcase,
                 && let Some(id) = self.specialties.first(self.active)
             {
                 self.activate(id, ui);
@@ -447,6 +452,10 @@ impl Desktop {
         #[cfg(windows)]
         inbox.remember_window();
         let ready = !self.files.busy
+                    } else if std::mem::take(&mut self.startup_showcase)
+                        && self.tabs.is_empty() && self.active.is_none()
+                    {
+                        self.open_showcase(ui);
             && !self.quitting
             && self.pending_close.is_none()
             && self.save_dialog.is_none();

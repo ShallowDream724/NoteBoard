@@ -28,13 +28,79 @@ impl TextMark {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RichFormat {
     Paragraph,
     Heading(u8),
     Mark(TextMark),
     BulletList,
     TaskList,
+    Alignment(TextAlignment),
+    TextColor(Option<u32>),
+    Highlight(Option<u32>),
+    Link(Option<String>),
+    ClearText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl TextAlignment {
+    pub fn as_attr(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+        }
+    }
+}
+
+impl RichFormat {
+    pub fn is_typing_style(&self) -> bool {
+        matches!(
+            self,
+            Self::Mark(_) | Self::TextColor(_) | Self::Highlight(_) | Self::ClearText
+        )
+    }
+
+    pub fn apply_text_marks(&self, marks: &mut Vec<Value>, remove: bool) {
+        let (name, mark) = match self {
+            Self::Mark(mark) => (mark.name(), (!remove).then(|| json!({"type":mark.name()}))),
+            Self::TextColor(rgb) | Self::Highlight(rgb) => {
+                let name = if matches!(self, Self::TextColor(_)) {
+                    "textColor"
+                } else {
+                    "highlight"
+                };
+                (name, rgb.map(|rgb| json!({"type":name,"attrs":{"color":format!("#{:06x}", rgb & 0xffffff)}})))
+            }
+            Self::Link(href) => (
+                "link",
+                href.as_ref()
+                    .map(|href| json!({"type":"link","attrs":{"href":href}})),
+            ),
+            Self::ClearText => {
+                marks.retain(|mark| matches!(ty(mark), "link" | "annotationReference"));
+                return;
+            }
+            _ => return,
+        };
+        if let Some(index) = marks.iter().position(|mark| ty(mark) == name) {
+            if let Some(mark) = mark {
+                marks[index] = mark;
+            } else {
+                marks.remove(index);
+            }
+        } else if let Some(mark) = mark {
+            marks.push(mark);
+        }
+    }
 }
 
 impl Document {
@@ -127,14 +193,22 @@ impl Document {
             return Err(EditError("标题级别应在 1 至 6 之间。".into()));
         }
         if self.block_slice().is_empty() && empty_document(start) && empty_document(end) {
-            if let RichFormat::Heading(level) = format {
-                let node = json!({"type":"heading","attrs":{"level":level}});
+            let node = match format {
+                RichFormat::Heading(level) => {
+                    Some(json!({"type":"heading","attrs":{"level":level}}))
+                }
+                RichFormat::Alignment(align) if align != TextAlignment::Left => {
+                    Some(json!({"type":"paragraph","attrs":{"textAlign":align.as_attr()}}))
+                }
+                _ => None,
+            };
+            if let Some(node) = node {
                 let caret = self.replace_rich_selection_with_nodes(start, end, &[node])?;
                 return Ok((caret.clone(), caret));
             }
             return Ok((anchor.clone(), head.clone()));
         }
-        if start == end && matches!(format, RichFormat::Mark(_)) {
+        if start == end && format.is_typing_style() {
             return Ok((anchor.clone(), head.clone()));
         }
         let left = Point::read(self, start)?;
@@ -161,7 +235,7 @@ impl Document {
             let Some(mut node) = block.node.clone() else {
                 continue;
             };
-            if update(&mut node, &scope(index), &mut Vec::new(), format, remove) {
+            if update(&mut node, &scope(index), &mut Vec::new(), &format, remove) {
                 changes.push((index, block.range.start..block.edit_range().end, [node]));
             }
         }
@@ -220,6 +294,47 @@ impl Document {
             "heading" => Some(node["attrs"]["level"].as_u64().unwrap_or(1).clamp(1, 6) as u8),
             _ => None,
         }
+    }
+
+    pub fn rich_alignment_at(&self, anchor: &SemanticAnchor) -> Option<&str> {
+        let point = Point::read(self, anchor).ok()?;
+        let node = node_at(
+            self.block_slice().get(anchor.block_index)?.node.as_ref()?,
+            &point.path,
+        )?;
+        Some(node["attrs"]["textAlign"].as_str().unwrap_or("left"))
+    }
+
+    pub fn rich_link_at(
+        &self,
+        anchor: &SemanticAnchor,
+    ) -> Option<(String, SemanticAnchor, SemanticAnchor)> {
+        let (&index, path) = anchor.path.split_last()?;
+        let parent = node_at(
+            self.block_slice().get(anchor.block_index)?.node.as_ref()?,
+            path,
+        )?;
+        let content = children(parent);
+        let href = link_href(content.get(index)?)?;
+        let start = (0..index)
+            .rev()
+            .take_while(|&i| link_href(&content[i]) == Some(href))
+            .last()
+            .unwrap_or(index);
+        let end = (index + 1..content.len())
+            .take_while(|&i| link_href(&content[i]) == Some(href))
+            .last()
+            .unwrap_or(index);
+        let at = |i, byte_in_value| SemanticAnchor {
+            block_index: anchor.block_index,
+            path: path.iter().copied().chain([i]).collect(),
+            byte_in_value,
+        };
+        Some((
+            href.to_owned(),
+            at(start, 0),
+            at(end, content[end]["text"].as_str()?.len()),
+        ))
     }
 
     fn rich_list(
@@ -461,7 +576,7 @@ fn update(
     node: &mut Value,
     scope: &Scope<'_>,
     path: &mut Vec<usize>,
-    format: RichFormat,
+    format: &RichFormat,
     remove: bool,
 ) -> bool {
     if !scope.intersects(path) || ty(node) == "annotationStore" {
@@ -482,17 +597,21 @@ fn update(
         }
         return match format {
             RichFormat::Paragraph => set_paragraph_type(node, 0),
-            RichFormat::Heading(level) => set_paragraph_type(node, level),
-            RichFormat::Mark(mark) if !selection.is_empty() => {
+            RichFormat::Heading(level) => set_paragraph_type(node, *level),
+            RichFormat::Alignment(align) => set_alignment(node, *align),
+            RichFormat::Mark(_)
+            | RichFormat::TextColor(_)
+            | RichFormat::Highlight(_)
+            | RichFormat::Link(_)
+            | RichFormat::ClearText
+                if !selection.is_empty() =>
+            {
                 let mut content = slice(node, 0..selection.start);
                 let mut middle = slice(node, selection.clone());
                 for leaf in &mut middle {
                     if ty(leaf) == "text" {
                         let mut marks = leaf["marks"].as_array().cloned().unwrap_or_default();
-                        marks.retain(|value| ty(value) != mark.name());
-                        if !remove {
-                            marks.push(json!({"type": mark.name()}));
-                        }
+                        format.apply_text_marks(&mut marks, remove);
                         if marks.is_empty() {
                             leaf.as_object_mut().unwrap().remove("marks");
                         } else {
@@ -508,7 +627,11 @@ fn update(
                 set_children(node, content);
                 true
             }
-            RichFormat::Mark(_) => false,
+            RichFormat::Mark(_)
+            | RichFormat::TextColor(_)
+            | RichFormat::Highlight(_)
+            | RichFormat::Link(_)
+            | RichFormat::ClearText => false,
             RichFormat::BulletList | RichFormat::TaskList => unreachable!(),
         };
     }
@@ -525,6 +648,32 @@ fn update(
         path.pop();
     }
     changed
+}
+
+fn set_alignment(node: &mut Value, align: TextAlignment) -> bool {
+    let previous = node["attrs"]["textAlign"].as_str().unwrap_or("left");
+    if previous == align.as_attr() {
+        return false;
+    }
+    if align == TextAlignment::Left {
+        if let Some(attrs) = node.get_mut("attrs").and_then(Value::as_object_mut) {
+            attrs.remove("textAlign");
+            if attrs.is_empty() {
+                node.as_object_mut().unwrap().remove("attrs");
+            }
+        }
+    } else {
+        node["attrs"]["textAlign"] = align.as_attr().into();
+    }
+    true
+}
+
+fn link_href(node: &Value) -> Option<&str> {
+    node["marks"]
+        .as_array()?
+        .iter()
+        .find(|mark| ty(mark) == "link")?["attrs"]["href"]
+        .as_str()
 }
 
 fn set_paragraph_type(node: &mut Value, level: u8) -> bool {
@@ -637,5 +786,40 @@ mod tests {
         assert!(document.source().contains("**开始**记录"));
         assert!(document.undo());
         assert_eq!(document.rich_paragraph_level(&start), Some(1));
+    }
+
+    #[test]
+    fn toolbar_formats_keep_links_and_the_selected_text_through_roundtrip() {
+        let mut document = Document::open(Format::Markdown, "开头 中间 结尾\n\n下一段");
+        let mut start = document.semantic_anchor_at("开头 ".len()).unwrap();
+        let mut end = SemanticAnchor {
+            byte_in_value: "开头 中间".len(),
+            ..start.clone()
+        };
+        let href = "https://example.test/note";
+        for format in [
+            RichFormat::Mark(TextMark::Bold),
+            RichFormat::TextColor(Some(0x2563eb)),
+            RichFormat::Highlight(Some(0xfef08a)),
+            RichFormat::Link(Some(href.to_owned())),
+            RichFormat::Alignment(TextAlignment::Center),
+        ] {
+            (start, end) = document
+                .format_rich_selection(&start, &end, format)
+                .unwrap();
+            assert_eq!(document.rich_selection_text(&start, &end).unwrap(), "中间");
+        }
+        let (start, end) = document
+            .format_rich_selection(&start, &end, RichFormat::ClearText)
+            .unwrap();
+        assert_eq!(document.rich_selection_text(&start, &end).unwrap(), "中间");
+        let reopened = Document::open(Format::Markdown, document.source());
+        assert_eq!(reopened.rich_alignment_at(&end), Some("center"));
+        assert_eq!(reopened.rich_link_at(&end).unwrap().0, href);
+        let leaf = node_at(reopened.block_slice()[0].node.as_ref().unwrap(), &end.path).unwrap();
+        assert_eq!(leaf["marks"].as_array().unwrap().len(), 1);
+        assert!(reopened.source().ends_with("\n\n下一段"));
+        assert!(document.undo());
+        assert!(document.source().contains("fef08a"));
     }
 }

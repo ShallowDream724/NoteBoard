@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
 
 pub(crate) enum RichAction {
+    History {
+        redo: bool,
+    },
     Edit(Range<usize>),
     MoveSelection(Range<usize>),
     InsertBelow(SemanticAnchor),
@@ -15,8 +18,10 @@ pub(crate) enum RichAction {
     OpenAnnotation(super::annotations::Target),
     SaveAnnotation {
         target: super::annotations::Target,
-        text: String,
+        content: Vec<Value>,
     },
+    SubmitAnnotation,
+    RemoveAnnotation(String),
     FormatSelection {
         from: SemanticAnchor,
         to: SemanticAnchor,

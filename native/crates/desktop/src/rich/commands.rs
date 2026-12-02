@@ -1,7 +1,7 @@
-use super::{AnnotationTarget, RichAction, RichView, navigation::NavigationAction};
+use super::{AnnotationTarget, RichAction, RichView};
 use crate::Palette;
-use cpui::{IconName, Key, Place, Rect, Ui};
-use noteboard_document::{NumberingEdit, RichFormat, SemanticAnchor, TextMark};
+use cpui::{Key, Place, Rect, Ui};
+use noteboard_document::{Document, NumberingEdit, RichFormat, SemanticAnchor};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -16,6 +16,7 @@ pub(crate) enum InsertKind {
     Mermaid,
     Infographic,
     Disclosure,
+    Link,
 }
 
 impl InsertKind {
@@ -28,6 +29,7 @@ impl InsertKind {
             Self::Mermaid => "Mermaid 图表",
             Self::Infographic => "信息图",
             Self::Disclosure => "折叠块",
+            Self::Link => "链接",
         }
     }
 
@@ -41,8 +43,8 @@ impl InsertKind {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Command {
+#[derive(Clone)]
+pub(super) enum Command {
     Format(RichFormat),
     Ordered,
     Bullet,
@@ -55,7 +57,7 @@ enum Command {
     Insert(InsertKind),
 }
 
-const COMMANDS: [(&str, &str, Command); 22] = [
+pub(super) const COMMANDS: [(&str, &str, Command); 22] = [
     (
         "正文段落",
         "paragraph p",
@@ -143,7 +145,7 @@ const COMMANDS: [(&str, &str, Command); 22] = [
 type Selection = (SemanticAnchor, SemanticAnchor);
 
 impl Command {
-    fn action(self, (from, to): Selection) -> RichAction {
+    pub(super) fn action(self, (from, to): Selection) -> RichAction {
         match self {
             Self::Format(format) => RichAction::FormatSelection { from, to, format },
             Self::Ordered => RichAction::Numbering {
@@ -197,14 +199,16 @@ pub(super) struct Slash {
     target: Selection,
     query: String,
     index: usize,
+    allow_annotations: bool,
 }
 
 impl Slash {
-    pub(super) fn new(target: Selection) -> Self {
+    pub(super) fn new(target: Selection, allow_annotations: bool) -> Self {
         Self {
             target,
             query: String::new(),
             index: 0,
+            allow_annotations,
         }
     }
 
@@ -213,7 +217,9 @@ impl Slash {
         COMMANDS
             .into_iter()
             .filter_map(move |(label, aliases, command)| {
-                (label.contains(&query) || aliases.contains(&query)).then_some((label, command))
+                ((self.allow_annotations || !matches!(command, Command::Annotation))
+                    && (label.contains(&query) || aliases.contains(&query)))
+                .then_some((label, command))
             })
     }
 
@@ -309,136 +315,30 @@ pub(super) enum SlashOutcome {
 }
 
 impl RichView {
-    pub(crate) fn formatting_toolbar(
-        &self,
-        ui: &mut Ui<'_>,
-        document: &noteboard_document::Document,
-        source_caret: usize,
-        palette: Palette,
-    ) -> Option<RichAction> {
-        let target = self.authoring_target(document, source_caret);
-        let level = target
-            .as_ref()
-            .and_then(|(_, head)| document.rich_paragraph_level(head))
-            .unwrap_or(0);
-        let mut choice = None;
-        let title = if level == 0 {
-            "段落".into()
-        } else {
-            format!("标题 {level}")
-        };
-        let anchor = ui
-            .button(title)
-            .icon(IconName::ChevronDown)
-            .small()
-            .ghost()
-            .disabled(target.is_none())
-            .response();
-        ui.dropdown_menu(&anchor).children(|ui| {
-            if ui.menu_item("正文段落").clicked() {
-                choice = Some(Command::Format(RichFormat::Paragraph));
-            }
-            for level in 1..=6 {
-                if ui.menu_item(format!("标题 {level}")).clicked() {
-                    choice = Some(Command::Format(RichFormat::Heading(level)));
-                }
-            }
-        });
-        for (mark, name, label) in [
-            (TextMark::Bold, "加粗", "B"),
-            (TextMark::Italic, "斜体", "I"),
-            (TextMark::Underline, "下划线", "U"),
-            (TextMark::Strike, "删除线", "S"),
-            (TextMark::Code, "行内代码", "<>"),
-        ] {
-            let button = ui
-                .button(label)
-                .tooltip(name)
-                .disabled(target.is_none())
-                .small();
-            let active = target
-                .as_ref()
-                .is_some_and(|(_, head)| self.editor.mark_active(document, head, mark));
-            if (if active {
-                button.outline()
-            } else {
-                button.ghost()
-            })
-            .clicked()
-            {
-                choice = Some(Command::Format(RichFormat::Mark(mark)));
-            }
-        }
-        let numbering = self.numbering_toolbar(ui, document, source_caret, palette);
-        for (command, label) in [(Command::Bullet, "无序列表"), (Command::Task, "待办")] {
-            if ui
-                .button(label)
-                .small()
-                .ghost()
-                .disabled(target.is_none())
-                .clicked()
-            {
-                choice = Some(command);
-            }
-        }
-        let insert = ui
-            .button("插入")
-            .icon(IconName::Plus)
-            .small()
-            .ghost()
-            .disabled(target.is_none())
-            .response();
-        ui.dropdown_menu(&insert).children(|ui| {
-            for (label, _, command) in &COMMANDS[10..] {
-                if ui.menu_item(label).clicked() {
-                    choice = Some(*command);
-                }
-            }
-        });
-        ui.spacer();
-        let mut navigation = None;
-        if ui
-            .button("查找")
-            .icon(IconName::Search)
-            .icon_only()
-            .small()
-            .ghost()
-            .tooltip("查找正文")
-            .clicked()
-        {
-            navigation = Some(NavigationAction::Find);
-        }
-        if ui
-            .button("书签")
-            .small()
-            .ghost()
-            .tooltip("添加书签")
-            .clicked()
-        {
-            navigation = Some(NavigationAction::Bookmark);
-        }
-        if ui.button("大纲").small().ghost().clicked() {
-            navigation = Some(NavigationAction::Outline);
-        }
-        choice
-            .zip(target)
-            .map(|(command, target)| command.action(target))
-            .or(numbering)
-            .or(navigation.map(RichAction::Navigate))
-    }
-
     pub(crate) fn queue_insert(
         &mut self,
+        document: &Document,
         from: SemanticAnchor,
         to: SemanticAnchor,
         kind: InsertKind,
     ) {
+        let existing_link = matches!(kind, InsertKind::Link)
+            .then(|| document.rich_link_at(&to))
+            .flatten();
+        let (target, source, replace_link) = match existing_link {
+            Some((href, start, end)) => {
+                let target = if from == to { (start, end) } else { (from, to) };
+                (target, href, true)
+            }
+            None => ((from, to), kind.initial().into(), false),
+        };
         self.insert = Some(InsertDraft {
             kind,
-            target: (from, to),
+            target,
             open: false,
-            source: kind.initial().into(),
+            source,
             title: String::new(),
+            replace_link,
         });
     }
 }
@@ -449,6 +349,7 @@ pub(super) struct InsertDraft {
     open: bool,
     source: String,
     title: String,
+    replace_link: bool,
 }
 
 impl InsertDraft {
@@ -460,6 +361,9 @@ impl InsertDraft {
         if !self.open {
             self.open = true;
             ui.open_dialog(INSERT_DIALOG);
+        }
+        if matches!(self.kind, InsertKind::Link) {
+            return self.show_link(ui);
         }
         let clicked = ui
             .dialog(INSERT_DIALOG)
@@ -568,6 +472,65 @@ impl InsertDraft {
         })
     }
 
+    fn show_link(&mut self, ui: &mut Ui<'_>) -> Option<RichAction> {
+        let collapsed = self.target.0 == self.target.1;
+        let apply = ui
+            .dialog(INSERT_DIALOG)
+            .title("链接")
+            .children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    if collapsed {
+                        ui.text_input(&mut self.title)
+                            .w_fill()
+                            .placeholder("显示文字（可选）");
+                    }
+                    let url = ui
+                        .text_input(&mut self.source)
+                        .w_fill()
+                        .placeholder("链接地址或相对路径")
+                        .autofocus()
+                        .response();
+                    let href = self.source.trim();
+                    let valid = valid_link(href);
+                    ui.row().justify_end().gap(6).children(|ui| {
+                        if self.replace_link && ui.button("移除链接").ghost().clicked() {
+                            return Some(None);
+                        }
+                        if ui.button("取消").ghost().clicked() {
+                            ui.close_dialog(INSERT_DIALOG);
+                        }
+                        let clicked = ui.button("应用").primary().disabled(!valid).clicked();
+                        (valid && (url.submitted() || clicked)).then(|| Some(href.to_owned()))
+                    })
+                })
+            })
+            .flatten()?;
+        ui.close_dialog(INSERT_DIALOG);
+        let (from, to) = self.target.clone();
+        if !collapsed {
+            return Some(RichAction::FormatSelection {
+                from,
+                to,
+                format: RichFormat::Link(apply),
+            });
+        }
+        let href = apply?;
+        let title = self.title.trim();
+        let label = if title.is_empty() {
+            href.as_str()
+        } else {
+            title
+        };
+        Some(RichAction::PasteSelection {
+            from,
+            to,
+            nodes: vec![
+                json!({"type":"paragraph","content":[{"type":"text","text":label,"marks":[{"type":"link","attrs":{"href":href}}]}]}),
+            ],
+            fallback: String::new(),
+        })
+    }
+
     fn nodes(&self) -> Vec<Value> {
         let source = self.source.trim();
         let title = self.title.trim();
@@ -600,7 +563,20 @@ impl InsertDraft {
                 };
                 json!({"type":"disclosure","attrs":{"title":title},"content":if content.is_empty() { vec![json!({"type":"paragraph"})] } else { content }})
             }
+            InsertKind::Link => unreachable!("links have their own dialog"),
         };
         vec![node]
     }
+}
+
+fn valid_link(href: &str) -> bool {
+    if href.is_empty() || href.chars().any(char::is_control) {
+        return false;
+    }
+    let separator = href.find(['/', '?', '#']).unwrap_or(href.len());
+    href[..separator].split_once(':').is_none_or(|(scheme, _)| {
+        ["http", "https", "mailto"]
+            .iter()
+            .any(|value| scheme.eq_ignore_ascii_case(value))
+    })
 }

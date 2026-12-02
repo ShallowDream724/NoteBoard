@@ -34,7 +34,12 @@ impl RichView {
         let mut operation = None;
         let mut start = ui.local("restart-start", || "1".to_owned());
         ui.row().items_center().gap(0).children(|ui| {
-            let toggle = ui.button("有序列表").small().tooltip("切换有序列表");
+            let toggle = ui
+                .button("有序列表")
+                .icon(IconName::ListOrdered)
+                .icon_only()
+                .small()
+                .tooltip("切换有序列表 (Ctrl+Shift+7)");
             let toggle = if context.is_some() {
                 toggle.outline()
             } else {

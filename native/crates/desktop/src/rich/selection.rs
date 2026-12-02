@@ -1,7 +1,7 @@
 use super::{assets, attr, children, inline::Style, kind, theme};
 use crate::palette::Palette;
 use cpui::{CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
-use noteboard_document::{Document, SemanticAnchor, TextMark};
+use noteboard_document::{Document, RichFormat, SemanticAnchor, TextMark};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, path::Path, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -22,11 +22,13 @@ pub(super) struct Editor {
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
+    keyboard_focused: bool,
     dragging: bool,
     regions: Vec<Region>,
     input: Option<Input>,
     slash: Option<Slash>,
     pending_marks: Option<Vec<Value>>,
+    annotation_body: bool,
     pending_paste: Option<clipboard::PendingPaste>,
 }
 
@@ -42,6 +44,7 @@ struct Input {
     composing: bool,
     paste: bool,
     insert_below: bool,
+    shortcuts: Vec<Shortcut>,
     keys: Vec<Key>,
     shift: bool,
 }
@@ -64,6 +67,7 @@ struct Layout {
 struct Line {
     width: f32,
     origin: f32,
+    wrapped: bool,
     fragments: Vec<Fragment>,
     stops: Vec<Stop>,
 }
@@ -91,6 +95,27 @@ struct Formula {
 }
 
 impl Editor {
+    pub(super) fn set_annotation_body(&mut self) {
+        self.annotation_body = true;
+    }
+
+    pub(super) fn defer_focus(&mut self) {
+        self.focus = false;
+    }
+
+    pub(super) fn caret_rect(&self, anchor: &SemanticAnchor) -> Option<Rect> {
+        let (region, row, slot) = self.locate(anchor)?;
+        let region = &self.regions[region];
+        let line = &region.layout.lines[row];
+        let height = region.layout.line_height;
+        Some(Rect::new(
+            region.rect.x + line.origin + line.stops[slot].x,
+            region.rect.y + row as f32 * height,
+            1.0,
+            height,
+        ))
+    }
+
     pub(super) fn begin(
         &mut self,
         changed: bool,
@@ -117,6 +142,7 @@ impl Editor {
         }
         self.regions.clear();
         self.input = None;
+        self.keyboard_focused = false;
     }
 
     pub(super) fn set_caret(&mut self, caret: SemanticAnchor) {
@@ -157,18 +183,16 @@ impl Editor {
             .any(|value| kind(value) == mark.name())
     }
 
-    pub(super) fn toggle_mark(
+    pub(super) fn apply_style(
         &mut self,
         document: &Document,
         head: &SemanticAnchor,
-        mark: TextMark,
+        format: &RichFormat,
     ) {
         let mut marks = self.marks(document, head).to_vec();
-        if let Some(index) = marks.iter().position(|value| kind(value) == mark.name()) {
-            marks.remove(index);
-        } else {
-            marks.push(json!({"type":mark.name()}));
-        }
+        let remove =
+            matches!(format, RichFormat::Mark(mark) if self.mark_active(document, head, *mark));
+        format.apply_text_marks(&mut marks, remove);
         self.selection = Some((head.clone(), head.clone()));
         self.pending_marks = Some(marks);
         self.focus = true;
@@ -189,6 +213,10 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    pub(super) fn keyboard_focused(&self) -> bool {
+        self.keyboard_focused
     }
 
     pub(super) fn draw(
@@ -361,9 +389,11 @@ impl Editor {
                 composing: !ime.preedit().is_empty(),
                 paste: input.shortcuts.contains(&Shortcut::command('v')),
                 insert_below: input.shortcuts.contains(&Shortcut::command(Key::Enter)),
+                shortcuts: input.shortcuts.clone(),
                 keys: input.keys.clone(),
                 shift: input.shift,
             });
+            self.keyboard_focused = true;
         }
     }
 
@@ -469,7 +499,10 @@ impl Editor {
             };
         }
         if input.text == "/" && !input.paste && from == to && slash_boundary(document, from) {
-            self.slash = Some(Slash::new((from.clone(), to.clone())));
+            self.slash = Some(Slash::new(
+                (from.clone(), to.clone()),
+                !self.annotation_body,
+            ));
             ui.request_repaint();
             return None;
         }
@@ -500,12 +533,26 @@ impl Editor {
                 )
             };
         }
+        if !input.composing
+            && let Some(action) =
+                super::toolbar::shortcut(&input.shortcuts, anchor.clone(), head.clone())
+        {
+            return Some(action);
+        }
         if !input.text.is_empty() {
             let marks = self.marks(document, from);
-            if from == to && !input.paste && !marks.is_empty() {
-                let nodes = input.text.split('\n').map(|text| {
-                    json!({"type":"paragraph","content":[{"type":"text","text":text,"marks":marks}]})
-                }).collect();
+            if from == to && (self.pending_marks.is_some() || !marks.is_empty()) {
+                let nodes = input
+                    .text
+                    .split('\n')
+                    .map(|text| {
+                        let mut leaf = json!({"type":"text","text":text});
+                        if !marks.is_empty() {
+                            leaf["marks"] = json!(marks);
+                        }
+                        json!({"type":"paragraph","content":[leaf]})
+                    })
+                    .collect();
                 return Some(RichAction::PasteSelection {
                     from: from.clone(),
                     to: to.clone(),
@@ -543,6 +590,9 @@ impl Editor {
                         return Some(replace(start, end, ""));
                     }
                     continue;
+                }
+                Key::Enter if self.annotation_body && !input.shift => {
+                    return Some(RichAction::SubmitAnnotation);
                 }
                 Key::Enter => return Some(replace(from, to, "\n")),
                 Key::Left => {
@@ -984,7 +1034,7 @@ impl Layout {
                     )
                     .min(width);
                 if line.width > 0.0 && line.width + advance > width {
-                    lines.push(std::mem::take(&mut line));
+                    line.wrap(&mut lines);
                 }
                 line.append(child, 0, latex.len().max(1), advance);
                 continue;
@@ -996,12 +1046,12 @@ impl Layout {
             for word in text.split_word_bounds() {
                 let word_width = p.measure(f, word);
                 if line.width > 0.0 && line.width + word_width > width && word_width <= width {
-                    lines.push(std::mem::take(&mut line));
+                    line.wrap(&mut lines);
                 }
                 for grapheme in word.graphemes(true) {
                     let advance = p.measure(f, grapheme).max(0.0);
                     if line.width > 0.0 && line.width + advance > width {
-                        lines.push(std::mem::take(&mut line));
+                        line.wrap(&mut lines);
                     }
                     let end = offset + grapheme.len();
                     line.append(child, offset, end, advance);
@@ -1030,6 +1080,9 @@ impl Layout {
                 "right" => (width - line.width).max(0.0),
                 _ => 0.0,
             };
+            if style.alignment == "justify" && line.wrapped {
+                line.justify(nodes, width);
+            }
         }
         Self {
             lines,
@@ -1071,6 +1124,74 @@ impl Layout {
 }
 
 impl Line {
+    fn wrap(&mut self, lines: &mut Vec<Self>) {
+        self.wrapped = true;
+        lines.push(std::mem::take(self));
+    }
+
+    fn justify(&mut self, nodes: &[Value], width: f32) {
+        let extra = width - self.width;
+        if extra <= 0.0 {
+            return;
+        }
+        let mut spaces = Vec::new();
+        let mut last_content = 0;
+        for fragment in &self.fragments {
+            let Some(text) = nodes[fragment.child]["text"].as_str() else {
+                last_content = *fragment.stops.end();
+                continue;
+            };
+            for index in (*fragment.stops.start() + 1)..=*fragment.stops.end() {
+                let value = &text[self.stops[index - 1].byte..self.stops[index].byte];
+                if value == " " {
+                    spaces.push(index);
+                } else {
+                    last_content = index;
+                }
+            }
+        }
+        spaces.retain(|&index| index < last_content);
+        if spaces.is_empty() {
+            return;
+        }
+        let advance = extra / spaces.len() as f32;
+        let mut breaks = spaces.iter().copied().peekable();
+        let mut offset = 0.0;
+        for (index, stop) in self.stops.iter_mut().enumerate() {
+            if breaks.peek() == Some(&index) {
+                breaks.next();
+                offset += advance;
+            }
+            stop.x += offset;
+        }
+        let mut breaks = spaces.into_iter().peekable();
+        let mut parts = Vec::new();
+        for fragment in self.fragments.drain(..) {
+            let end = *fragment.stops.end();
+            let mut start = *fragment.stops.start();
+            while let Some(&index) = breaks.peek().filter(|&&index| index <= end) {
+                breaks.next();
+                if index > start && index < end {
+                    parts.push(Fragment {
+                        child: fragment.child,
+                        start: self.stops[start].byte,
+                        end: self.stops[index].byte,
+                        stops: start..=index,
+                    });
+                    start = index;
+                }
+            }
+            parts.push(Fragment {
+                child: fragment.child,
+                start: self.stops[start].byte,
+                end: fragment.end,
+                stops: start..=end,
+            });
+        }
+        self.fragments = parts;
+        self.width = width;
+    }
+
     fn append(&mut self, child: usize, start: usize, end: usize, advance: f32) {
         if self.fragments.last().is_none_or(|last| last.child != child) {
             let index = self.stops.len();
@@ -1184,6 +1305,36 @@ mod tests {
     use crate::{palette::ThemeName, rich::RichView};
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
+
+    #[test]
+    fn switching_from_nested_table_source_centers_the_rich_caret() {
+        let source = format!(
+            "{}| 指标 | 数值 |\n| --- | --- |\n| 目标内容 | 一 |\n\n{}",
+            "上文\n\n".repeat(17),
+            "下文\n\n".repeat(18),
+        );
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut canvas = Offscreen::new(620.0, 420.0, 1.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut canvas, &mut pane);
+        }
+        let offset = source.find("目标内容").unwrap() + "目标".len();
+        let anchor = pane.document.semantic_anchor_at(offset).unwrap();
+        pane.view.scroll_to_source(offset);
+        for _ in 0..5 {
+            context.frame(&mut canvas, &mut pane);
+        }
+        let caret = pane.view.editor.caret_rect(&anchor).unwrap();
+        assert!(
+            (caret.y + caret.h * 0.5 - 200.0).abs() < 22.0,
+            "caret at {caret:?}"
+        );
+    }
 
     #[test]
     fn slash_keyboard_reaches_heading_command_without_inserting_query() {

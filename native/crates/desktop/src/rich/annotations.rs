@@ -1,7 +1,14 @@
-use super::{RichAction, attr, children, kind, text_of};
-use cpui::Ui;
+use super::{RichAction, RichView, attr, children, handle_rich_action, kind};
+use crate::{
+    Palette,
+    format::{FileFormat, FileKind},
+    source::SourceEditor,
+    tab::{LoadedTab, Tab, TabContent},
+};
+use cpui::{Shortcut, Ui};
 use noteboard_document::{Document, SemanticAnchor};
 use serde_json::Value;
+use std::path::Path;
 
 const DIALOG: &str = "noteboard-annotation-edit";
 
@@ -13,26 +20,39 @@ pub(crate) enum Target {
 
 pub(super) struct Draft {
     target: Target,
-    original: String,
-    text: String,
+    body: Box<LoadedTab>,
     open: bool,
+    focus: bool,
+    error: Option<String>,
 }
 
 impl Draft {
-    pub(super) fn new(document: &Document, target: Target) -> Option<Self> {
-        let original = match &target {
-            Target::Selection(..) => String::new(),
-            Target::Existing(id) => children(document.rich_annotation(id)?)
-                .iter()
-                .map(text_of)
-                .collect::<Vec<_>>()
-                .join("\n"),
+    pub(super) fn new(document: &Document, target: Target) -> Result<Self, String> {
+        let id = match &target {
+            Target::Selection(..) => None,
+            Target::Existing(id) => Some(id.as_str()),
         };
-        Some(Self {
+        let document = document
+            .annotation_draft(id)
+            .map_err(|error| error.to_string())?;
+        let TabContent::Ready(mut body) =
+            Tab::draft(0, FileFormat::draft(FileKind::Markdown)).content
+        else {
+            unreachable!("draft tab is immediately available");
+        };
+        body.source = SourceEditor::new(document.source());
+        body.source.set_language("markdown");
+        if let Some(note) = &mut body.note {
+            note.document = document;
+            note.view = RichView::annotation_body();
+        }
+        body.sync_note()?;
+        Ok(Self {
             target,
-            text: original.clone(),
-            original,
+            body,
             open: false,
+            focus: true,
+            error: None,
         })
     }
 
@@ -40,7 +60,12 @@ impl Draft {
         !self.open || ui.is_dialog_open(DIALOG)
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui<'_>) -> Option<RichAction> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
         if !self.open {
             self.open = true;
             ui.open_dialog(DIALOG);
@@ -50,53 +75,268 @@ impl Draft {
         } else {
             "补充说明"
         };
-        let apply = ui
+        let action = ui
             .dialog(DIALOG)
             .title(title)
             .children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
-                    ui.textarea(&mut self.text)
-                        .placeholder("说明正文")
-                        .w_fill()
-                        .multiline(8)
-                        .autofocus();
+                    let submitted = self.editor(ui, palette, document_path);
+                    if let Some(error) = &self.error {
+                        ui.text(error).text_sm().text_color(palette.muted);
+                    }
                     ui.row().justify_end().gap(6).children(|ui| {
+                        if let Target::Existing(id) = &self.target
+                            && ui.button("删除说明").ghost().clicked()
+                        {
+                            return Some(RichAction::RemoveAnnotation(id.clone()));
+                        }
                         if ui.button("取消").ghost().clicked() {
                             ui.close_dialog(DIALOG);
                         }
-                        ui.button("保存说明")
+                        let available = self.body.note.as_ref().is_some_and(|note| {
+                            note.document
+                                .block_slice()
+                                .iter()
+                                .any(|block| block.node.is_some())
+                        });
+                        let changed = !self.body.source.is_saved() || self.body.block.is_some();
+                        let pressed = ui
+                            .button("保存说明")
                             .primary()
-                            .disabled(self.text.trim().is_empty() || self.text == self.original)
-                            .clicked()
+                            .disabled(!available || !changed)
+                            .clicked();
+                        if (pressed || submitted) && available && changed {
+                            self.body.apply_block();
+                            if let Err(error) = self.body.sync_note() {
+                                self.error = Some(error);
+                                return None;
+                            }
+                            let content = self
+                                .body
+                                .note
+                                .as_ref()?
+                                .document
+                                .block_slice()
+                                .iter()
+                                .filter_map(|block| block.node.clone())
+                                .collect();
+                            Some(RichAction::SaveAnnotation {
+                                target: self.target.clone(),
+                                content,
+                            })
+                        } else {
+                            None
+                        }
                     })
                 })
             })
-            .unwrap_or(false);
-        if !apply {
-            return None;
+            .flatten();
+        if action.is_some() {
+            ui.close_dialog(DIALOG);
         }
-        ui.close_dialog(DIALOG);
-        Some(RichAction::SaveAnnotation {
-            target: self.target.clone(),
-            text: self.text.clone(),
-        })
+        action
+    }
+
+    fn editor(&mut self, ui: &mut Ui<'_>, palette: Palette, path: Option<&Path>) -> bool {
+        let pane = &mut *self.body;
+        if let Err(error) = pane.sync_note() {
+            self.error = Some(error);
+            return false;
+        }
+        let resize = ui.window_size().1;
+        let height = (resize * 0.43).clamp(190.0, 345.0);
+        let width = ui.available_width();
+        let mut apply = false;
+        let mut cancel = false;
+        if let Some(block) = &mut pane.block {
+            ui.row().w_fill().justify_end().gap(5).children(|ui| {
+                cancel = ui.button("取消块编辑").small().ghost().clicked();
+                apply = ui.button("应用块修改").small().outline().clicked();
+            });
+            let focus = std::mem::take(&mut block.focus);
+            block.source.show(ui, palette, width, 115.0, focus);
+        }
+        if apply {
+            pane.apply_block();
+        }
+        if cancel {
+            pane.block = None;
+        }
+        let caret = pane.source.caret();
+        let source = pane
+            .block
+            .as_ref()
+            .map_or(&pane.source, |block| &block.source);
+        let history = [
+            source.history_order(false).is_some(),
+            source.history_order(true).is_some(),
+        ];
+        let selection = pane.source.selection();
+        let anchor = if caret == selection.start {
+            selection.end
+        } else {
+            selection.start
+        };
+        let action = if let Some(note) = &mut pane.note {
+            if std::mem::take(&mut self.focus) {
+                note.view.focus_at_source(&note.document, caret);
+            }
+            let command = ui
+                .row()
+                .w_fill()
+                .h(35.0)
+                .gap(3)
+                .items_center()
+                .children(|ui| {
+                    note.view
+                        .formatting_toolbar(ui, &note.document, caret, palette, history)
+                });
+            let edit = note.view.show(
+                ui,
+                &note.document,
+                pane.source.revision(),
+                caret,
+                anchor,
+                palette,
+                height,
+                path,
+            );
+            if !note.view.dialog_open(ui) {
+                if ui.shortcut_pressed(Shortcut::command('z').shift())
+                    || ui.shortcut_pressed(Shortcut::command('y'))
+                {
+                    pane.source.redo();
+                } else if ui.shortcut_pressed(Shortcut::command('z')) {
+                    pane.source.undo();
+                }
+            }
+            command.or(edit)
+        } else {
+            None
+        };
+        match action {
+            Some(RichAction::SubmitAnnotation) => true,
+            Some(action) => {
+                self.error = handle_rich_action(pane, action).err();
+                ui.request_repaint();
+                false
+            }
+            None => false,
+        }
     }
 }
 
-pub(super) fn ids(node: &Value, result: &mut Vec<String>) {
-    let id = attr(node, "annotationId");
-    if !id.is_empty() && !result.iter().any(|value| value == id) {
-        result.push(id.to_owned());
-    }
-    for mark in node["marks"].as_array().into_iter().flatten() {
-        if kind(mark) == "annotationReference" {
+pub(super) struct Marker {
+    pub id: String,
+    pub endpoint: Option<SemanticAnchor>,
+}
+
+pub(super) fn markers(node: &Value, block: usize) -> Vec<Marker> {
+    fn collect(node: &Value, block: usize, path: &mut Vec<usize>, result: &mut Vec<Marker>) {
+        let id = attr(node, "annotationId");
+        if !id.is_empty() {
+            register(result, id, None);
+        }
+        for mark in node["marks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|mark| kind(mark) == "annotationReference")
+        {
             let id = attr(mark, "id");
-            if !id.is_empty() && !result.iter().any(|value| value == id) {
-                result.push(id.to_owned());
+            if !id.is_empty() {
+                let endpoint = node["text"].as_str().map(|text| SemanticAnchor {
+                    block_index: block,
+                    path: path.clone(),
+                    byte_in_value: text.len(),
+                });
+                register(result, id, endpoint);
+            }
+        }
+        for (i, child) in children(node).iter().enumerate() {
+            path.push(i);
+            collect(child, block, path, result);
+            path.pop();
+        }
+    }
+    fn register(result: &mut Vec<Marker>, id: &str, endpoint: Option<SemanticAnchor>) {
+        if let Some(previous) = result.iter_mut().find(|marker| marker.id == id) {
+            if endpoint.is_some() {
+                previous.endpoint = endpoint;
+            }
+        } else {
+            result.push(Marker {
+                id: id.to_owned(),
+                endpoint,
+            });
+        }
+    }
+    let mut result = Vec::new();
+    collect(node, block, &mut Vec::new(), &mut result);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::ThemeName;
+    use cpui::{App, Context, Key, Offscreen};
+    use noteboard_document::{Format, RichFormat, TextMark};
+
+    struct Pane {
+        draft: Draft,
+        saved: Option<RichAction>,
+    }
+
+    impl App for Pane {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(action) = self.draft.show(ui, ThemeName::ChenGuang.palette(), None) {
+                self.saved = Some(action);
             }
         }
     }
-    for child in children(node) {
-        ids(child, result);
+
+    #[test]
+    fn annotation_dialog_edits_rich_content_and_submits_on_enter() {
+        let parent = Document::open(Format::Markdown, "锚点文字");
+        let caret = parent.semantic_anchor_at(0).unwrap();
+        let mut app = Pane {
+            draft: Draft::new(&parent, Target::Selection(caret.clone(), caret)).unwrap(),
+            saved: None,
+        };
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(760.0, 680.0, 1.0).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(ctx.frame(&mut target, &mut app).ime);
+        ctx.input.text.push_str("一条说明");
+        ctx.frame(&mut target, &mut app);
+        let pane = &mut *app.draft.body;
+        pane.sync_note().unwrap();
+        let source = &pane.note.as_ref().unwrap().document;
+        let from = source.semantic_anchor_at(0).unwrap();
+        let to = SemanticAnchor {
+            byte_in_value: "一条说明".len(),
+            ..from.clone()
+        };
+        handle_rich_action(
+            pane,
+            RichAction::FormatSelection {
+                from,
+                to,
+                format: RichFormat::Mark(TextMark::Bold),
+            },
+        )
+        .unwrap();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.keys.push(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        let Some(RichAction::SaveAnnotation { content, .. }) = app.saved else {
+            panic!("Enter must submit the annotation");
+        };
+        assert_eq!(content[0]["content"][0]["text"], "一条说明");
+        assert_eq!(content[0]["content"][0]["marks"][0]["type"], "bold");
+        assert_eq!(parent.source(), "锚点文字");
     }
 }

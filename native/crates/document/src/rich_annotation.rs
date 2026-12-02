@@ -1,4 +1,7 @@
-use super::{Point, inline_len, ordered, project_changes_with_annotations, selection_error, slice};
+use super::{
+    Point, inline_len, ordered, project_change, project_changes_with_annotation_policy,
+    project_changes_with_annotations, selection_error, slice,
+};
 use crate::{
     Document, EditError, SemanticAnchor, attr, children, markdown, node_at_mut, set_children, ty,
 };
@@ -16,6 +19,15 @@ impl Document {
         anchor: &SemanticAnchor,
         head: &SemanticAnchor,
         body: &str,
+    ) -> Result<SemanticAnchor, EditError> {
+        self.create_rich_annotation_with_nodes(anchor, head, &plain_body(body))
+    }
+
+    pub fn create_rich_annotation_with_nodes(
+        &mut self,
+        anchor: &SemanticAnchor,
+        head: &SemanticAnchor,
+        body: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
         let (start, end) = ordered(anchor, head);
         let left = Point::read(self, start)?;
@@ -65,6 +77,14 @@ impl Document {
     }
 
     pub fn update_rich_annotation(&mut self, id: &str, body: &str) -> Result<(), EditError> {
+        self.update_rich_annotation_with_nodes(id, &plain_body(body))
+    }
+
+    pub fn update_rich_annotation_with_nodes(
+        &mut self,
+        id: &str,
+        body: &[Value],
+    ) -> Result<(), EditError> {
         let replacement = annotation(id, body)?;
         let (block, root) = annotation_store(self).ok_or_else(selection_error)?;
         let index = children(root)
@@ -127,6 +147,77 @@ impl Document {
         let _ = self.view.set(blocks);
         Ok(())
     }
+
+    pub fn annotation_draft(&self, id: Option<&str>) -> Result<Self, EditError> {
+        let mut draft = Document::empty(crate::Format::Markdown);
+        if let Some(id) = id {
+            let note = self.rich_annotation(id).ok_or_else(selection_error)?;
+            let edit = project_change(&draft, 0..0, children(note))?;
+            edit.commit(&mut draft)?;
+            draft.undo.clear();
+            draft.redo.clear();
+            draft.mark_saved();
+        }
+        Ok(draft)
+    }
+
+    pub fn remove_rich_annotation(&mut self, id: &str) -> Result<(), EditError> {
+        let (store, root) = annotation_store(self).ok_or_else(selection_error)?;
+        let index = children(root)
+            .iter()
+            .position(|note| attr(note, "id") == id)
+            .ok_or_else(selection_error)?;
+        let definition = store
+            .annotation_ranges
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, range)| range.clone())
+            .unwrap_or_else(|| store.range.clone());
+        let mut changes = Vec::new();
+        for block in self.block_slice() {
+            let Some(node) = &block.node else { continue };
+            if ty(node) == "annotationStore" {
+                continue;
+            }
+            if has_reference(node, id) {
+                let mut node = node.clone();
+                strip_references(&mut node, Some(id));
+                changes.push((block.range.start..block.edit_range().end, vec![node]));
+            }
+        }
+        if !definition.is_empty()
+            && !changes
+                .iter()
+                .any(|(range, _)| range.start <= definition.start && definition.end <= range.end)
+        {
+            changes.push((definition, Vec::new()));
+        }
+        changes.sort_by_key(|(range, _)| range.start);
+        if changes.is_empty()
+            || changes
+                .windows(2)
+                .any(|change| change[0].0.end > change[1].0.start)
+        {
+            return Err(selection_error());
+        }
+        let edits: Vec<_> = changes
+            .iter()
+            .map(|(range, nodes)| (range.clone(), nodes.as_slice()))
+            .collect();
+        let edit = project_changes_with_annotation_policy(self, &edits, &[], Some(id))?;
+        if edit
+            .blocks
+            .iter()
+            .filter_map(|block| block.node.as_ref())
+            .any(|node| {
+                ty(node) == "annotationStore"
+                    && children(node).iter().any(|note| attr(note, "id") == id)
+            })
+        {
+            return Err(selection_error());
+        }
+        edit.commit(self)
+    }
 }
 
 fn annotation_store(document: &Document) -> Option<(&crate::Block, &Value)> {
@@ -139,19 +230,92 @@ fn annotation_store(document: &Document) -> Option<(&crate::Block, &Value)> {
     })
 }
 
-fn annotation(id: &str, body: &str) -> Result<Value, EditError> {
-    if body.trim().is_empty() {
-        return Err(EditError("请填写说明正文。".into()));
-    }
+fn plain_body(body: &str) -> Vec<Value> {
     let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    let content: Vec<_> = normalized
+    normalized
         .split('\n')
         .map(|line| {
             let text = (!line.is_empty()).then(|| markdown::text(line));
             markdown::node("paragraph", text.into_iter().collect())
         })
+        .collect()
+}
+
+fn annotation(id: &str, body: &[Value]) -> Result<Value, EditError> {
+    let mut content: Vec<_> = body
+        .iter()
+        .filter(|node| {
+            !matches!(
+                ty(node),
+                "annotationStore" | "annotationBody" | "documentPresentation"
+            )
+        })
+        .cloned()
         .collect();
+    if content
+        .iter()
+        .all(|node| ty(node) == "paragraph" && children(node).is_empty())
+    {
+        return Err(EditError("请填写说明正文。".into()));
+    }
+    for node in &mut content {
+        strip_references(node, None);
+    }
     Ok(json!({"type":"annotationBody","attrs":{"id":id},"content":content}))
+}
+
+fn strip_references(node: &mut Value, excluded: Option<&str>) {
+    if let Some(attrs) = node.get_mut("attrs").and_then(Value::as_object_mut)
+        && attrs
+            .get("annotationId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| excluded.is_none_or(|expected| expected == id))
+    {
+        attrs.remove("annotationId");
+    }
+    if let Some(marks) = node.get_mut("marks").and_then(Value::as_array_mut) {
+        marks.retain(|mark| {
+            ty(mark) != "annotationReference" || excluded.is_some_and(|id| attr(mark, "id") != id)
+        });
+        if marks.is_empty() {
+            node.as_object_mut().unwrap().remove("marks");
+        }
+    }
+    for child in node
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        strip_references(child, excluded);
+    }
+    for child in node
+        .get_mut("attrs")
+        .and_then(|attrs| attrs.get_mut("captionContent"))
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        strip_references(child, excluded);
+    }
+}
+
+fn has_reference(node: &Value, id: &str) -> bool {
+    attr(node, "annotationId") == id
+        || node["marks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mark| ty(mark) == "annotationReference" && attr(mark, "id") == id)
+        || children(node)
+            .iter()
+            .chain(
+                node["attrs"]["captionContent"]
+                    .as_array()
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|child| has_reference(child, id))
 }
 
 fn mark_selection(
@@ -236,5 +400,49 @@ mod tests {
         assert!(document.source().contains("更新说明"));
         assert!(document.undo());
         assert!(document.source().contains("跨段说明"));
+    }
+
+    #[test]
+    fn rich_body_and_deletion_round_trip_with_shared_references() {
+        let original = "甲乙\n\n丙丁";
+        let mut document = Document::open(Format::Markdown, original);
+        let from = document.semantic_anchor_at("甲".len()).unwrap();
+        let to = document.semantic_anchor_at("甲乙\n\n丙".len()).unwrap();
+        let content = [json!({"type":"paragraph","content":[
+            {"type":"text","text":"加粗","marks":[{"type":"bold"}]},
+            {"type":"mathInline","attrs":{"latex":"x+1","delimiter":"\\("}},
+        ]})];
+        document
+            .create_rich_annotation_with_nodes(&from, &to, &content)
+            .unwrap();
+        let draft = document.annotation_draft(Some("nb-note-1")).unwrap();
+        assert!(draft.is_dirty() == false);
+        assert!(
+            draft.block_slice()[0]
+                .node
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("bold")
+        );
+        assert!(
+            draft.block_slice()[0]
+                .node
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("mathInline")
+        );
+        document.remove_rich_annotation("nb-note-1").unwrap();
+        assert!(document.rich_annotation("nb-note-1").is_none());
+        assert!(
+            document
+                .block_slice()
+                .iter()
+                .filter_map(|block| block.node.as_ref())
+                .all(|node| !node.to_string().contains("annotationReference"))
+        );
+        assert!(document.undo());
+        assert!(document.rich_annotation("nb-note-1").is_some());
     }
 }

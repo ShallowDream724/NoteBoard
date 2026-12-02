@@ -9,7 +9,7 @@ use std::ops::Range;
 mod rich_annotation;
 #[path = "rich_format.rs"]
 mod rich_format;
-pub use rich_format::{RichFormat, TextMark};
+pub use rich_format::{RichFormat, TextAlignment, TextMark};
 
 #[path = "rich_copy.rs"]
 mod rich_copy;
@@ -516,6 +516,15 @@ fn project_changes_with_annotations(
     changes: &[(Range<usize>, &[Value])],
     annotation_bodies: &[Value],
 ) -> Result<ProjectedEdit, EditError> {
+    project_changes_with_annotation_policy(document, changes, annotation_bodies, None)
+}
+
+fn project_changes_with_annotation_policy(
+    document: &Document,
+    changes: &[(Range<usize>, &[Value])],
+    annotation_bodies: &[Value],
+    remove_annotation: Option<&str>,
+) -> Result<ProjectedEdit, EditError> {
     let source = document.source();
     let eol = if source
         .find('\n')
@@ -537,10 +546,21 @@ fn project_changes_with_annotations(
                 .map(|n| (b, n))
         })
         .flat_map(|(block, node)| {
-            block
-                .annotation_ranges
+            children(node)
                 .iter()
-                .map(|(index, authored)| (authored, &children(node)[*index]))
+                .enumerate()
+                .filter_map(|(index, body)| {
+                    if remove_annotation == Some(crate::attr(body, "id")) {
+                        return None;
+                    }
+                    let authored = block
+                        .annotation_ranges
+                        .iter()
+                        .find(|(i, _)| *i == index)
+                        .map(|(_, range)| range)
+                        .or_else(|| (!block.range.is_empty()).then_some(&block.range))?;
+                    Some((authored, body))
+                })
         })
         .collect();
     let definitions: Vec<_> = changes

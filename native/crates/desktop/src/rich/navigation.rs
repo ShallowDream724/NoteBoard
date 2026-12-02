@@ -5,6 +5,7 @@ use noteboard_document::{Document, SemanticAnchor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
@@ -18,6 +19,7 @@ pub(crate) enum NavigationAction {
     Outline,
     Find,
     Bookmark,
+    OpenBookmark(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +40,16 @@ pub(super) struct Navigation {
     matches_for: Option<(u64, String)>,
     matches: Vec<Entry>,
     selected_match: usize,
+    selected_bookmark: Option<usize>,
+    focus_bookmark: bool,
+    marker_revision: Option<u64>,
+    markers: BTreeMap<usize, Vec<BookmarkMarker>>,
     error: Option<String>,
+}
+
+pub(super) struct BookmarkMarker {
+    pub index: usize,
+    pub endpoint: Option<SemanticAnchor>,
 }
 
 struct Entry {
@@ -65,6 +76,8 @@ struct Bookmark {
     offset: usize,
     source: String,
     label: String,
+    #[serde(default)]
+    explicit_range: bool,
 }
 
 impl Navigation {
@@ -90,19 +103,68 @@ impl Navigation {
             NavigationAction::Find => self.open_find(),
             NavigationAction::Bookmark => {
                 self.panel = Some(Panel::Bookmarks);
+                self.marker_revision = None;
                 if let Some(range) = selection
                     && let Err(error) = self.bookmarks.add(document, range)
                 {
                     self.error = Some(error.to_string());
                 }
             }
+            NavigationAction::OpenBookmark(index) => {
+                self.panel = Some(Panel::Bookmarks);
+                self.selected_bookmark = Some(index);
+                self.focus_bookmark = true;
+            }
         }
     }
 
     pub(super) fn attach(&mut self, path: Option<&Path>) {
+        if self.bookmarks.identity.as_deref() != path {
+            self.marker_revision = None;
+        }
         if let Err(error) = self.bookmarks.attach(path) {
             self.error = Some(error.to_string());
         }
+    }
+
+    pub(super) fn markers(
+        &mut self,
+        document: &Document,
+        revision: u64,
+    ) -> &BTreeMap<usize, Vec<BookmarkMarker>> {
+        if self.marker_revision != Some(revision) {
+            self.markers.clear();
+            for (index, bookmark) in self.bookmarks.entries.iter().enumerate() {
+                let Some(range) = bookmark.resolve(document.source()) else {
+                    continue;
+                };
+                let Some(begin) = document.semantic_anchor_at(range.start) else {
+                    continue;
+                };
+                let endpoint = bookmark
+                    .explicit_range
+                    .then(|| {
+                        document.block_slice()[begin.block_index]
+                            .semantic_anchor_at(range.end)
+                            .map(|(path, byte_in_value)| SemanticAnchor {
+                                block_index: begin.block_index,
+                                path,
+                                byte_in_value,
+                            })
+                            .or_else(|| document.semantic_anchor_at(range.end))
+                    })
+                    .flatten();
+                let block = endpoint
+                    .as_ref()
+                    .map_or(begin.block_index, |anchor| anchor.block_index);
+                self.markers
+                    .entry(block)
+                    .or_default()
+                    .push(BookmarkMarker { index, endpoint });
+            }
+            self.marker_revision = Some(revision);
+        }
+        &self.markers
     }
 
     pub(super) fn show(
@@ -151,6 +213,7 @@ impl Navigation {
                             .button("关闭导航")
                             .icon(IconName::Close)
                             .icon_only()
+                            .tooltip("关闭导航")
                             .small()
                             .ghost()
                             .clicked()
@@ -181,6 +244,7 @@ impl Navigation {
                                 .button("上一个")
                                 .icon(IconName::ChevronUp)
                                 .icon_only()
+                                .tooltip("上一个")
                                 .small()
                                 .ghost()
                                 .clicked();
@@ -188,6 +252,7 @@ impl Navigation {
                                 .button("下一个")
                                 .icon(IconName::ChevronDown)
                                 .icon_only()
+                                .tooltip("下一个")
                                 .small()
                                 .ghost()
                                 .clicked()
@@ -254,20 +319,30 @@ impl Navigation {
                                     let target = bookmark.resolve(document.source());
                                     ui.key(index, |ui| {
                                         ui.row().w_fill().gap(3).children(|ui| {
-                                            if ui
+                                            let button = ui
                                                 .button(&bookmark.label)
                                                 .small()
-                                                .ghost()
                                                 .w_fill()
-                                                .disabled(target.is_none())
-                                                .clicked()
+                                                .disabled(target.is_none());
+                                            let selected = self.selected_bookmark == Some(index);
+                                            let response = if selected {
+                                                button.outline()
+                                            } else {
+                                                button.ghost()
+                                            }
+                                            .response();
+                                            if selected && std::mem::take(&mut self.focus_bookmark)
                                             {
+                                                ui.focus(&response);
+                                            }
+                                            if response.clicked() {
                                                 jump = target;
                                             }
                                             if ui
                                                 .button("移除书签")
                                                 .icon(IconName::Close)
                                                 .icon_only()
+                                                .tooltip("移除书签")
                                                 .ghost()
                                                 .small()
                                                 .clicked()
@@ -279,6 +354,8 @@ impl Navigation {
                                 }
                                 if let Some(index) = remove {
                                     self.bookmarks.entries.remove(index);
+                                    self.marker_revision = None;
+                                    self.selected_bookmark = None;
                                     self.error =
                                         self.bookmarks.save().err().map(|error| error.to_string());
                                     ui.request_repaint();
@@ -341,6 +418,7 @@ impl Bookmarks {
     }
 
     fn add(&mut self, document: &Document, range: Range<usize>) -> io::Result<()> {
+        let explicit_range = !range.is_empty();
         let range = if range.is_empty() {
             let Some(block) = document.block_at(range.start) else {
                 return Ok(());
@@ -366,6 +444,7 @@ impl Bookmarks {
                 .chars()
                 .take(44)
                 .collect(),
+            explicit_range,
         };
         if self
             .entries
@@ -396,7 +475,11 @@ impl Bookmarks {
             entries: &self.entries,
         })
         .map_err(io::Error::other)?;
-        noteboard_workspace::write_state(&bookmark_path(path)?, &data)
+        let target = bookmark_path(path)?;
+        if let Some(directory) = target.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        noteboard_workspace::write_state(&target, &data)
     }
 }
 

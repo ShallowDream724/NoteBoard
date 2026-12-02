@@ -1,0 +1,613 @@
+use super::{
+    RichAction, RichView,
+    commands::{COMMANDS, Command, InsertKind},
+    navigation::NavigationAction,
+};
+use crate::Palette;
+use cpui::{Color, IconName, Key, Rect, Response, Shortcut, Ui};
+use noteboard_document::{Document, RichFormat, SemanticAnchor, TextAlignment, TextMark};
+
+const MARKS: [(TextMark, IconName, &str); 5] = [
+    (TextMark::Bold, IconName::Bold, "加粗"),
+    (TextMark::Italic, IconName::Italic, "斜体"),
+    (TextMark::Underline, IconName::Underline, "下划线"),
+    (TextMark::Strike, IconName::Strikethrough, "删除线"),
+    (TextMark::Code, IconName::Code, "行内代码"),
+];
+const ALIGNMENTS: [(TextAlignment, IconName, &str); 4] = [
+    (TextAlignment::Left, IconName::AlignLeft, "左对齐"),
+    (TextAlignment::Center, IconName::AlignCenter, "居中"),
+    (TextAlignment::Right, IconName::AlignRight, "右对齐"),
+    (TextAlignment::Justify, IconName::AlignJustify, "两端对齐"),
+];
+const LISTS: [(IconName, &str, Command); 2] = [
+    (IconName::List, "无序列表", Command::Bullet),
+    (IconName::SquareCheck, "待办列表", Command::Task),
+];
+const EXTRAS: [(IconName, &str, Command); 3] = [
+    (IconName::Link, "链接", Command::Insert(InsertKind::Link)),
+    (
+        IconName::Image,
+        "插入图片",
+        Command::Insert(InsertKind::Image),
+    ),
+    (
+        IconName::Eraser,
+        "清除文字格式",
+        Command::Format(RichFormat::ClearText),
+    ),
+];
+const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
+    (IconName::Search, "查找正文", NavigationAction::Find),
+    (IconName::Bookmark, "添加书签", NavigationAction::Bookmark),
+    (IconName::ListTree, "大纲", NavigationAction::Outline),
+];
+
+const INKS: [(u32, &str); 7] = [
+    (0x64748b, "灰色"),
+    (0xdc2626, "红色"),
+    (0xc2410c, "橙色"),
+    (0xa16207, "金色"),
+    (0x15803d, "绿色"),
+    (0x2563eb, "蓝色"),
+    (0x7c3aed, "紫色"),
+];
+const FILLS: [(u32, &str); 14] = [
+    (0xf1f5f9, "浅灰"),
+    (0xfecaca, "浅红"),
+    (0xfed7aa, "浅橙"),
+    (0xfef08a, "浅黄"),
+    (0xbbf7d0, "浅绿"),
+    (0xbfdbfe, "浅蓝"),
+    (0xe9d5ff, "浅紫"),
+    (0xcbd5e1, "灰色"),
+    (0x94a3b8, "深灰"),
+    (0xf87171, "红色"),
+    (0xfb923c, "橙色"),
+    (0xfacc15, "黄色"),
+    (0x4ade80, "绿色"),
+    (0x93c5fd, "蓝色"),
+];
+
+pub(super) fn shortcut(
+    shortcuts: &[Shortcut],
+    from: SemanticAnchor,
+    to: SemanticAnchor,
+) -> Option<RichAction> {
+    let command = |key| shortcuts.contains(&Shortcut::command(key));
+    let shifted = |key| shortcuts.contains(&Shortcut::command(key).shift());
+    let command = if command('b') {
+        Command::Format(RichFormat::Mark(TextMark::Bold))
+    } else if command('i') {
+        Command::Format(RichFormat::Mark(TextMark::Italic))
+    } else if command('u') {
+        Command::Format(RichFormat::Mark(TextMark::Underline))
+    } else if command('\\') {
+        Command::Format(RichFormat::ClearText)
+    } else if shifted('7') {
+        Command::Ordered
+    } else if shifted('8') {
+        Command::Bullet
+    } else if shifted('9') {
+        Command::Task
+    } else if let Some(level) = (0..=6_u8).find(|level| command(char::from(b'0' + level))) {
+        let format = if level == 0 {
+            RichFormat::Paragraph
+        } else {
+            RichFormat::Heading(level)
+        };
+        Command::Format(format)
+    } else {
+        return None;
+    };
+    Some(command.action((from, to)))
+}
+
+struct Toolbar<'a> {
+    view: &'a RichView,
+    document: &'a Document,
+    target: Option<(SemanticAnchor, SemanticAnchor)>,
+    action: Option<RichAction>,
+}
+
+impl RichView {
+    pub(crate) fn formatting_toolbar(
+        &self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        source_caret: usize,
+        palette: Palette,
+        history: [bool; 2],
+    ) -> Option<RichAction> {
+        let mut toolbar = Toolbar {
+            view: self,
+            document,
+            target: self.authoring_target(document, source_caret),
+            action: None,
+        };
+        let width = ui.available_width();
+        let full = width >= 664.0;
+        let basic = width >= 410.0;
+        let history_visible = width >= 292.0;
+        let lists_visible = full && !self.annotation_body;
+        let marks_visible = if full {
+            MARKS.len()
+        } else if basic {
+            3
+        } else {
+            1
+        };
+        if history_visible {
+            toolbar.history(ui, history);
+            divider(ui);
+        }
+        toolbar.heading(ui);
+        for index in 0..marks_visible {
+            toolbar.mark(ui, index, false);
+        }
+        if basic {
+            toolbar.colors(ui, false);
+            if !self.annotation_body {
+                toolbar.alignment(ui, false);
+            }
+        }
+        if !self.annotation_body {
+            divider(ui);
+            if lists_visible {
+                toolbar.button(ui, IconName::List, "无序列表", Command::Bullet);
+            }
+            if let Some(action) = self.numbering_toolbar(ui, document, source_caret, palette) {
+                toolbar.action = Some(action);
+            }
+            if lists_visible {
+                toolbar.button(ui, IconName::SquareCheck, "待办列表", Command::Task);
+            }
+        }
+        divider(ui);
+        toolbar.insert(ui, basic);
+        if full {
+            for (icon, label, command) in EXTRAS {
+                toolbar.button(ui, icon, label, command);
+            }
+            if !self.annotation_body {
+                ui.spacer();
+                for (icon_name, label, command) in NAVIGATION {
+                    if icon(ui, icon_name, label, false, false).clicked() {
+                        toolbar.action = Some(RichAction::Navigate(command));
+                    }
+                }
+            }
+        } else {
+            let overflow = icon(ui, IconName::More, "更多正文操作", false, false);
+            ui.dropdown_menu(&overflow).children(|ui| {
+                if !history_visible {
+                    ui.row().gap(2).children(|ui| toolbar.history(ui, history));
+                }
+                for index in marks_visible..MARKS.len() {
+                    toolbar.mark(ui, index, true);
+                }
+                if !basic {
+                    toolbar.colors(ui, true);
+                    if !self.annotation_body {
+                        toolbar.alignment(ui, true);
+                    }
+                }
+                for (icon, label, command) in EXTRAS {
+                    toolbar.menu(ui, icon, label, command);
+                }
+                if !self.annotation_body {
+                    ui.menu_separator();
+                    for (icon, label, command) in LISTS {
+                        toolbar.menu(ui, icon, label, command);
+                    }
+                    for (icon, label, command) in NAVIGATION {
+                        if ui.menu_item(label).icon(icon).clicked() {
+                            toolbar.action = Some(RichAction::Navigate(command));
+                        }
+                    }
+                }
+            });
+        }
+        toolbar.action
+    }
+}
+
+impl Toolbar<'_> {
+    fn set(&mut self, command: Command) {
+        if let Some(target) = &self.target {
+            self.action = Some(command.action(target.clone()));
+        }
+    }
+
+    fn head(&self) -> Option<&SemanticAnchor> {
+        self.target.as_ref().map(|(_, head)| head)
+    }
+
+    fn history(&mut self, ui: &mut Ui<'_>, [undo, redo]: [bool; 2]) {
+        for (icon_name, label, enabled, redo) in [
+            (IconName::Undo, "撤销 (Ctrl+Z)", undo, false),
+            (IconName::Redo, "重做 (Ctrl+Y)", redo, true),
+        ] {
+            if icon(ui, icon_name, label, false, !enabled).clicked() {
+                self.action = Some(RichAction::History { redo });
+            }
+        }
+    }
+
+    fn heading(&mut self, ui: &mut Ui<'_>) {
+        let level = self
+            .head()
+            .and_then(|head| self.document.rich_paragraph_level(head))
+            .unwrap_or(0);
+        let title = if level == 0 {
+            "正文".into()
+        } else {
+            format!("H{level}")
+        };
+        let anchor = ui
+            .button(title)
+            .icon(if level == 0 {
+                IconName::Type
+            } else {
+                IconName::Heading1
+            })
+            .icon_end(IconName::ChevronDown)
+            .small()
+            .ghost()
+            .tooltip("段落样式")
+            .disabled(self.target.is_none())
+            .response();
+        ui.dropdown_menu(&anchor).children(|ui| {
+            if ui
+                .menu_item("正文")
+                .icon(IconName::Type)
+                .checked(level == 0)
+                .shortcut(Shortcut::command('0'))
+                .clicked()
+            {
+                self.set(Command::Format(RichFormat::Paragraph));
+            }
+            for heading in 1..=6 {
+                let label = format!("标题 {heading}");
+                let key = char::from(b'0' + heading);
+                if ui
+                    .menu_item(label)
+                    .checked(level == heading)
+                    .shortcut(Shortcut::command(key))
+                    .clicked()
+                {
+                    self.set(Command::Format(RichFormat::Heading(heading)));
+                }
+            }
+        });
+    }
+
+    fn mark(&mut self, ui: &mut Ui<'_>, index: usize, in_menu: bool) {
+        let (mark, icon_name, label) = MARKS[index];
+        let active = self
+            .head()
+            .is_some_and(|head| self.view.editor.mark_active(self.document, head, mark));
+        let disabled = self.target.is_none();
+        let clicked = if in_menu {
+            ui.menu_item(label)
+                .icon(icon_name)
+                .checked(active)
+                .disabled(disabled)
+                .clicked()
+        } else {
+            let tooltip = match mark {
+                TextMark::Bold => "加粗 (Ctrl+B)",
+                TextMark::Italic => "斜体 (Ctrl+I)",
+                TextMark::Underline => "下划线 (Ctrl+U)",
+                _ => label,
+            };
+            icon(ui, icon_name, tooltip, active, disabled).clicked()
+        };
+        if clicked {
+            self.set(Command::Format(RichFormat::Mark(mark)));
+        }
+    }
+
+    fn button(&mut self, ui: &mut Ui<'_>, icon_name: IconName, label: &str, command: Command) {
+        if icon(ui, icon_name, label, false, self.target.is_none()).clicked() {
+            self.set(command);
+        }
+    }
+
+    fn menu(&mut self, ui: &mut Ui<'_>, icon: IconName, label: &str, command: Command) {
+        if ui
+            .menu_item(label)
+            .icon(icon)
+            .disabled(self.target.is_none())
+            .clicked()
+        {
+            self.set(command);
+        }
+    }
+
+    fn insert(&mut self, ui: &mut Ui<'_>, show_label: bool) {
+        let insert = if show_label {
+            ui.button("插入")
+                .icon(IconName::PlusCircle)
+                .icon_end(IconName::ChevronDown)
+                .ghost()
+                .small()
+                .disabled(self.target.is_none())
+                .response()
+        } else {
+            icon(
+                ui,
+                IconName::PlusCircle,
+                "插入",
+                false,
+                self.target.is_none(),
+            )
+        };
+        ui.dropdown_menu(&insert).children(|ui| {
+            self.menu(
+                ui,
+                IconName::Link,
+                "链接",
+                Command::Insert(InsertKind::Link),
+            );
+            let first = if self.view.annotation_body { 7 } else { 10 };
+            for (label, _, command) in &COMMANDS[first..] {
+                if self.view.annotation_body && matches!(command, Command::Annotation) {
+                    continue;
+                }
+                if ui.menu_item(label).clicked() {
+                    self.set(command.clone());
+                }
+            }
+        });
+    }
+
+    fn alignment(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
+        let align = self
+            .head()
+            .and_then(|head| self.document.rich_alignment_at(head))
+            .unwrap_or("left");
+        let (_, icon_name, _) = ALIGNMENTS
+            .iter()
+            .find(|(value, _, _)| value.as_attr() == align)
+            .unwrap_or(&ALIGNMENTS[0]);
+        let anchor = if in_menu {
+            ui.button("段落对齐")
+                .icon(*icon_name)
+                .icon_end(IconName::ChevronRight)
+                .ghost()
+                .small()
+                .w_fill()
+                .disabled(self.target.is_none())
+                .response()
+        } else {
+            icon(ui, *icon_name, "段落对齐", false, self.target.is_none())
+        };
+        let selected = ui
+            .dropdown_menu(&anchor)
+            .side(if in_menu {
+                cpui::Side::Right
+            } else {
+                cpui::Side::Bottom
+            })
+            .children(|ui| {
+                ALIGNMENTS.into_iter().find_map(|(value, icon, label)| {
+                    ui.menu_item(label)
+                        .icon(icon)
+                        .checked(align == value.as_attr())
+                        .clicked()
+                        .then_some(value)
+                })
+            })
+            .flatten();
+        if let Some(value) = selected {
+            self.set(Command::Format(RichFormat::Alignment(value)));
+        }
+    }
+
+    fn colors(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
+        let anchor = if in_menu {
+            ui.button("文字颜色与高亮")
+                .icon(IconName::Palette)
+                .icon_end(IconName::ChevronRight)
+                .ghost()
+                .small()
+                .w_fill()
+                .disabled(self.target.is_none())
+                .response()
+        } else {
+            icon(
+                ui,
+                IconName::Palette,
+                "文字颜色与高亮",
+                false,
+                self.target.is_none(),
+            )
+        };
+        let format = ui
+            .popover(&anchor)
+            .side(if in_menu {
+                cpui::Side::Right
+            } else {
+                cpui::Side::Bottom
+            })
+            .children(|ui| {
+                ui.column().w(248.0).gap(6).children(|ui| {
+                    let ink = swatches(ui, "文字颜色", "默认", &INKS).map(RichFormat::TextColor);
+                    let fill = swatches(ui, "高亮", "透明", &FILLS).map(RichFormat::Highlight);
+                    ink.or(fill)
+                })
+            })
+            .flatten();
+        if let Some(format) = format {
+            ui.close_popover();
+            self.set(Command::Format(format));
+        }
+    }
+}
+
+fn icon(ui: &mut Ui<'_>, icon: IconName, label: &str, active: bool, disabled: bool) -> Response {
+    let button = ui
+        .button(label)
+        .icon(icon)
+        .icon_only()
+        .small()
+        .tooltip(label)
+        .disabled(disabled);
+    if active {
+        button.outline()
+    } else {
+        button.ghost()
+    }
+    .response()
+}
+
+fn divider(ui: &mut Ui<'_>) {
+    ui.canvas(5.0, 16.0).paint(|p| {
+        p.line((2.0, 0.0), (2.0, 16.0), 1.0, p.theme().border);
+    });
+}
+
+fn swatches(
+    ui: &mut Ui<'_>,
+    label: &str,
+    reset: &str,
+    colors: &[(u32, &str)],
+) -> Option<Option<u32>> {
+    let mut selected = None;
+    ui.row().items_center().children(|ui| {
+        ui.text(label).text_sm();
+        ui.spacer();
+        if ui.button(reset).small().ghost().clicked() {
+            selected = Some(None);
+        }
+    });
+    for row in colors.chunks(7) {
+        ui.row().gap(6).children(|ui| {
+            for &(rgb, name) in row {
+                let response = ui
+                    .canvas(28.0, 26.0)
+                    .keys(&[Key::Enter, Key::Space])
+                    .aria_role(cpui::accesskit::Role::Button)
+                    .aria_label(name)
+                    .paint(|p| {
+                        let bounds = Rect::new(1.0, 1.0, 26.0, 24.0);
+                        let active = p.response().hovered() || p.response().focused();
+                        p.rounded(
+                            bounds,
+                            5.0,
+                            if active {
+                                p.theme().accent
+                            } else {
+                                p.theme().border
+                            },
+                        );
+                        let inset = if active { 2.0 } else { 1.0 };
+                        p.rounded(bounds.inset(inset, inset), 4.0, Color::hex(rgb));
+                    });
+                ui.tooltip(&response, name);
+                if response.clicked()
+                    || ui.key_pressed_on(&response, Key::Enter)
+                    || ui.key_pressed_on(&response, Key::Space)
+                {
+                    selected = Some(Some(rgb));
+                }
+            }
+        });
+    }
+    selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::ThemeName;
+    use cpui::{App, Context, Offscreen};
+    use noteboard_document::Format;
+
+    struct Panel {
+        view: RichView,
+        document: Document,
+        action: Option<RichAction>,
+    }
+
+    impl App for Panel {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let action = ui
+                .row()
+                .w_fill()
+                .h(40.0)
+                .gap(2)
+                .items_center()
+                .children(|ui| {
+                    self.view.formatting_toolbar(
+                        ui,
+                        &self.document,
+                        0,
+                        ThemeName::ChenGuang.palette(),
+                        [true, false],
+                    )
+                });
+            if action.is_some() {
+                self.action = action;
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_toolbar_keeps_numbering_and_the_original_link_range() {
+        let document = Document::open(Format::Markdown, "正文 选中");
+        let mut start = document.semantic_anchor_at(0).unwrap();
+        start.byte_in_value = "正文 ".len();
+        let end = SemanticAnchor {
+            byte_in_value: "正文 选中".len(),
+            ..start.clone()
+        };
+        let mut app = Panel {
+            document,
+            view: RichView::new(),
+            action: None,
+        };
+        app.view.restore_selection(0, (start.clone(), end.clone()));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(350.0, 490.0, 2.0).unwrap();
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        let button = |ctx: &Context, label| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let bounds = button(&context, "有序列表选项");
+        assert!(bounds.x1 < 350.0, "numbering stays in the toolbar");
+        let click = |ctx: &mut Context, target: &mut Offscreen, app: &mut Panel, label| {
+            let bounds = button(ctx, label);
+            ctx.input.pointer = Some((
+                ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                ((bounds.y0 + bounds.y1) * 0.5) as f32,
+            ));
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(target, app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(target, app);
+            ctx.frame(target, app);
+        };
+        click(&mut context, &mut target, &mut app, "更多正文操作");
+        click(&mut context, &mut target, &mut app, "链接");
+        let Some(RichAction::BeginInsert {
+            from,
+            to,
+            kind: InsertKind::Link,
+        }) = app.action.take()
+        else {
+            panic!("overflow must route the link action");
+        };
+        assert_eq!((from, to), (start, end));
+    }
+}
