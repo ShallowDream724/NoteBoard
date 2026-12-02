@@ -2350,6 +2350,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ropey",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "serde_yaml",

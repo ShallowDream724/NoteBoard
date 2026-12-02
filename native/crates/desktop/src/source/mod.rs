@@ -1,5 +1,6 @@
 mod buffer;
 mod completion;
+mod data_format;
 mod display;
 mod format;
 mod indentation;
@@ -17,6 +18,7 @@ use crate::palette::Palette;
 
 use self::buffer::{Buffer, Edit};
 use self::completion::Suggestions;
+pub(crate) use self::data_format::{DataAction, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
 use self::line::{DrawLine, FONT, Lines};
@@ -102,6 +104,7 @@ pub(crate) struct SourceEditor {
     completion_for: Option<(u64, usize, usize)>,
     completion: Option<Suggestions>,
     suggestion_rect: Option<Rect>,
+    data_format: Option<data_format::Pending>,
 }
 
 impl SourceEditor {
@@ -127,6 +130,7 @@ impl SourceEditor {
             completion_for: None,
             completion: None,
             suggestion_rect: None,
+            data_format: None,
         }
     }
 

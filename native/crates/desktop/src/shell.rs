@@ -12,6 +12,7 @@ use cpui::{
 
 mod editor;
 mod navigation;
+mod source_format;
 mod source_status;
 
 #[cfg(test)]
@@ -78,6 +79,7 @@ enum TreeAction {
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_frame(ui);
+        self.source_data_results(ui);
         self.navigation_frame();
         self.theme = self.preferences.sync_theme(ui, self.theme);
 

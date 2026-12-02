@@ -2,6 +2,7 @@ use super::{Command, Desktop, display_path};
 use crate::{
     format::{FileFormat, FileKind},
     navigation::{IndexKey, Mode, RESULT_LIMIT, score, search_terms, unique_paths},
+    source::{DataAction, DataScope},
     tab::TabId,
 };
 use cpui::{IconName, Key, Shortcut, Side, Sizing, Style, Ui};
@@ -17,6 +18,7 @@ enum Target {
     OpenTab(TabId),
     File(PathBuf),
     Command(Command),
+    DataFormat(TabId, DataAction),
 }
 
 struct Choice {
@@ -242,6 +244,9 @@ impl Desktop {
                 Target::OpenTab(id) => self.activate(id, ui),
                 Target::File(path) => self.open_file(&path, ui),
                 Target::Command(command) => self.command(command, ui),
+                Target::DataFormat(id, action) => {
+                    self.request_source_data_format(id, action, DataScope::Selection, ui)
+                }
             }
         }
         true
@@ -412,6 +417,22 @@ impl Desktop {
         add("", "打开设置", Command::Settings, true);
         add("", "回到主界面", Command::Home, true);
         add("", "退出", Command::Quit, true);
+        if save && let Some((id, format)) = self.active_data_format() {
+            let minify = matches!(format, DataAction::FormatJson).then_some(DataAction::MinifyJson);
+            for action in std::iter::once(format).chain(minify) {
+                let (label, detail) = action.selection_command();
+                if let Some(score) = score(&terms, label, detail) {
+                    choices.push((
+                        score,
+                        Choice {
+                            label: label.into(),
+                            detail: detail.into(),
+                            target: Target::DataFormat(id, action),
+                        },
+                    ));
+                }
+            }
+        }
         choices.sort_by_key(|(score, _)| *score);
         choices.into_iter().map(|(_, item)| item).collect()
     }
@@ -667,7 +688,7 @@ fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool, width: f32) -> boo
     let icon = match &item.target {
         Target::File(path) => FileFormat::for_path(path).kind.icon(),
         Target::OpenTab(_) => IconName::File,
-        Target::Command(_) => IconName::Code,
+        Target::Command(_) | Target::DataFormat(..) => IconName::Code,
     };
     let colors = ui.theme();
     let style = Style::row()
