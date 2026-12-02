@@ -1,20 +1,22 @@
 use crate::palette::ThemeName;
-use cpui::{Appearance, FontSet, FontSpec, Shortcut, Ui};
+use cpui::{Appearance, FontSet, FontSpec, Ui};
 use noteboard_settings::{Settings, TypographySettings};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 mod autosave;
+mod shortcuts;
 mod update;
+
+pub(crate) use shortcuts::Bindings;
 
 const DIALOG: &str = "preferences";
 const SETTING_THEMES: [(&str, &str); 3] =
     [("chen-guang", "晨光"), ("hu-po", "琥珀"), ("mo-ye", "墨夜")];
-const SAVE: &str = "file.save";
-const OPEN: &str = "file.open";
 
 pub(crate) struct Preferences {
     values: Settings,
+    bindings: Bindings,
     draft: Option<Draft>,
     page: Page,
     applied_theme: Option<ThemeConfig>,
@@ -24,8 +26,7 @@ pub(crate) struct Preferences {
 
 struct Draft {
     values: Settings,
-    save: String,
-    open: String,
+    shortcuts_editor: shortcuts::Editor,
     error: Option<String>,
 }
 
@@ -55,8 +56,10 @@ impl Preferences {
     }
 
     fn with_values(values: Settings) -> Self {
+        let bindings = Bindings::new(&values.shortcuts);
         Self {
             values,
+            bindings,
             draft: None,
             page: Page::Appearance,
             applied_theme: None,
@@ -85,8 +88,7 @@ impl Preferences {
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>) {
         self.draft = Some(Draft {
             values: self.values.clone(),
-            save: binding(&self.values, SAVE, "Ctrl+S"),
-            open: binding(&self.values, OPEN, "Ctrl+O"),
+            shortcuts_editor: shortcuts::Editor::default(),
             error: None,
         });
         ui.open_dialog(DIALOG);
@@ -142,14 +144,20 @@ impl Preferences {
         })
     }
 
-    pub(crate) fn shortcut(&self, ui: &Ui<'_>, id: &str, fallback: Shortcut) -> bool {
-        match self.values.shortcuts.overrides.get(id) {
-            None => ui.shortcut_pressed(fallback),
-            Some(bindings) => bindings
-                .iter()
-                .filter_map(|key| shortcut(key))
-                .any(|key| ui.shortcut_pressed(key)),
+    pub(crate) fn bindings(&self) -> &Bindings {
+        &self.bindings
+    }
+
+    pub(crate) fn shortcut(&self, ui: &Ui<'_>, id: &str) -> bool {
+        self.bindings.pressed(ui, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bindings_for_test(&mut self, pairs: &[(&str, &[&str])]) {
+        for (id, keys) in pairs {
+            self.values.shortcuts.overrides.insert((*id).into(), keys.iter().map(|key| (*key).into()).collect());
         }
+        self.bindings = Bindings::new(&self.values.shortcuts);
     }
 
     pub(crate) fn take_update_close_request(&mut self) -> bool {
@@ -197,11 +205,7 @@ impl Preferences {
             ui.column().gap(10.).children(|ui| match self.page {
                 Page::Appearance => appearance_ui(ui, &mut draft.values),
                 Page::Files => file_ui(ui, &mut draft.values),
-                Page::Shortcuts => {
-                    field(ui, "打开文件", &mut draft.open, "Ctrl+O");
-                    field(ui, "保存文件", &mut draft.save, "Ctrl+S");
-                    ui.text("留空恢复默认组合键。").muted();
-                }
+                Page::Shortcuts => draft.shortcuts_editor.ui(ui, &mut self.values, &mut self.bindings),
                 Page::About => {
                     ignore = self
                         .update
@@ -257,20 +261,6 @@ impl Draft {
         }
         if self.values.typography.mono_font_family_zh != previous.typography.mono_font_family_zh {
             patch["typography"]["monoFontFamilyZhSource"] = json!("user");
-        }
-        for (id, default, input) in [(OPEN, "Ctrl+O", &self.open), (SAVE, "Ctrl+S", &self.save)] {
-            let input = input.trim();
-            if binding(previous, id, default) == input {
-                continue;
-            }
-            if !input.is_empty() && shortcut(input).is_none() {
-                return Err(format!("无法识别快捷键 {input}。"));
-            }
-            patch["shortcuts"]["overrides"][id] = if input.is_empty() {
-                Value::Null
-            } else {
-                json!([input])
-            };
         }
         if patch.as_object().is_some_and(|fields| fields.is_empty()) {
             return Ok(previous.clone());
@@ -377,23 +367,6 @@ fn theme_from_id(theme: &str) -> Option<ThemeName> {
     }
 }
 
-fn binding(settings: &Settings, id: &str, default: &str) -> String {
-    settings.shortcuts.overrides.get(id).map_or_else(
-        || default.to_owned(),
-        |keys| keys.first().cloned().unwrap_or_else(|| "已停用".into()),
-    )
-}
-
-fn shortcut(key: &str) -> Option<Shortcut> {
-    let normalized = key
-        .replace('+', "-")
-        .replace("ArrowLeft", "left")
-        .replace("ArrowRight", "right")
-        .replace("ArrowUp", "up")
-        .replace("ArrowDown", "down");
-    Shortcut::parse(&normalized)
-}
-
 fn font_names(primary: &str, fallback: &str) -> Vec<FontSpec> {
     [primary, fallback]
         .into_iter()
@@ -432,11 +405,11 @@ mod tests {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             self.title_theme = self.preferences.sync_theme(ui, ThemeName::ChenGuang);
             self.size = ui.theme().font_size;
-            self.save_shortcut |= self.preferences.shortcut(ui, SAVE, Shortcut::command('s'));
+            self.save_shortcut |= self.preferences.shortcut(ui, "file.save");
             if std::mem::take(&mut self.show) {
                 self.preferences.open(ui);
             }
-            self.preferences.ui(ui);
+            self.preferences.ui(ui, self.title_theme);
         }
     }
 
@@ -448,7 +421,7 @@ mod tests {
         values
             .shortcuts
             .overrides
-            .insert(SAVE.into(), vec!["Ctrl+Alt+S".into()]);
+            .insert("file.save".into(), vec!["Ctrl+Alt+S".into()]);
         let mut pane = Pane {
             preferences: Preferences::with_values(values),
             show: false,
@@ -458,7 +431,7 @@ mod tests {
         };
         let mut context = Context::new(Theme::light());
         let mut target = Offscreen::new(740., 520., 1.).unwrap();
-        context.input.shortcuts.push(shortcut("Ctrl+S").unwrap());
+        context.input.shortcuts.push(shortcuts::parse("Ctrl+S").unwrap());
         context.frame(&mut target, &mut pane);
         assert!(pane.title_theme == ThemeName::HuPo);
         assert_eq!(pane.size, 17.);
@@ -466,7 +439,7 @@ mod tests {
         context
             .input
             .shortcuts
-            .push(shortcut("Ctrl+Alt+S").unwrap());
+            .push(shortcuts::parse("Ctrl+Alt+S").unwrap());
         context.frame(&mut target, &mut pane);
         assert!(pane.save_shortcut);
         pane.show = true;

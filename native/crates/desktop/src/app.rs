@@ -1505,6 +1505,23 @@ impl Desktop {
         }
         self.find(false);
     }
+
+    pub fn replace_all(&mut self) {
+        let Some(id) = self.active else { return };
+        if !self.can_edit_source_format(id, true) {
+            return;
+        }
+        let query = self.search.query.clone();
+        let replacement = self.search.replacement.clone();
+        let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else { return };
+        let count = loaded.source.replace_all(&query, &replacement);
+        self.search.found = None;
+        if count == 0 {
+            self.report("未找到匹配项", false);
+        } else {
+            self.report(format!("已替换 {count} 处"), false);
+        }
+    }
 }
 
 pub(crate) fn display_path(path: &Path) -> String {

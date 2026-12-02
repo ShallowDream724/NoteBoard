@@ -14,6 +14,8 @@ mod editor;
 mod navigation;
 mod source_format;
 mod source_status;
+#[cfg(test)]
+mod shortcut_tests;
 
 #[cfg(test)]
 #[path = "desktop_tests.rs"]
@@ -1331,6 +1333,9 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if !ui.input().preedit.is_empty() {
+            return;
+        }
         if let Some(mode) = self.quick_access_shortcut(ui) {
             self.start_quick_access(mode, ui);
             return;
@@ -1339,76 +1344,76 @@ impl Desktop {
             return;
         }
         let command = |key| ui.shortcut_pressed(Shortcut::command(key));
-        let shift = |key| ui.shortcut_pressed(Shortcut::command(key).shift());
+        let bindings = self.preferences.bindings().clone();
+        let pressed = |id| bindings.pressed(ui, id);
         #[cfg(windows)]
-        if command('p') || command('e') {
+        if pressed("file.export") || pressed("file.print") {
             self.print(ui);
             return;
         }
-        let action = if shift('o') {
+        let action = if pressed("file.openFolder") {
             Some(Command::OpenFolder)
-        } else if self
-            .preferences
-            .shortcut(ui, "file.open", Shortcut::command('o'))
-        {
+        } else if pressed("file.open") {
             Some(Command::OpenFiles)
-        } else if shift('n') {
-            Some(Command::New(FileKind::NoteBoard))
-        } else if command('n') {
-            Some(Command::New(FileKind::Markdown))
-        } else if shift('s') {
+        } else if pressed("file.saveAs") {
             Some(Command::SaveAs)
-        } else if self
-            .preferences
-            .shortcut(ui, "file.save", Shortcut::command('s'))
-        {
+        } else if pressed("file.save") {
             Some(Command::Save)
-        } else if command('w') {
+        } else if pressed("tab.close") {
             Some(Command::Close)
-        } else if command('q') {
-            Some(Command::Quit)
+        } else if pressed("layout.explorer") {
+            Some(Command::ToggleSidebar)
+        } else if pressed("search.find") {
+            Some(Command::Find)
+        } else if pressed("search.replace") {
+            Some(Command::Replace)
         } else {
             None
         };
         if let Some(action) = action {
             self.command(action, ui);
-        } else if command('/') {
+        } else if pressed("markdown.mode") && self.active_tab().is_some_and(|tab| {
+            tab.format.kind.note().is_some()
+                || crate::tab::default_view(tab.format.kind) != View::Source
+                || tab.preview.as_ref().and_then(|preview| preview.svg_source_mode()).is_some()
+        }) {
             self.toggle_view();
             ui.request_repaint();
-        } else if command('b')
-            && !self.active_tab().filter(|tab| tab.view == View::Note)
-                .and_then(Tab::ready).and_then(|loaded| loaded.note.as_ref())
-                .is_some_and(|note| note.view.keyboard_focused())
-        {
-            self.sidebar_hidden = !self.sidebar_hidden;
-        } else if command('f') || command('h') {
-            self.open_search(command('h'));
-        } else if ui.shortcut_pressed(Shortcut::command('g').alt()) {
-            self.open_line_input();
-            ui.request_repaint();
-        } else if ui.key_pressed(Key::F2) {
-            let selected = if self.files.focused {
-                self.files.selected.clone()
-            } else {
-                self.active_tab().and_then(|tab| tab.path.clone())
-            };
-            if let Some(path) = selected {
+        } else if pressed("layout.outline") {
+            if let Some(id) = self.active
+                && let Some(note) = self.tab_mut(id).filter(|tab| tab.view == View::Note)
+                    .and_then(Tab::ready_mut).and_then(|loaded| loaded.note.as_mut())
+            {
+                note.view.toggle_outline(&note.document);
+                ui.request_repaint();
+            }
+        } else if self.files.focused && pressed("explorer.rename") {
+            if let Some(path) = self.files.selected.clone() {
                 self.start_rename(path);
             }
         } else if self.files.focused
             && let Some(path) = self.files.selected.clone()
-            && (command('x') || command('c') || command('v'))
+            && (pressed("explorer.cutFiles") || pressed("explorer.copyFiles") || pressed("explorer.pasteFiles"))
         {
-            if command('v') {
+            if pressed("explorer.pasteFiles") {
                 self.paste_files(Some(&path), ui);
             } else {
-                self.file_clipboard(path, command('x'));
+                self.file_clipboard(path, pressed("explorer.cutFiles"));
             }
-        } else if (!self.search.open || !self.search.focused) && (shift('z') || command('y')) {
+        } else if (!self.search.open || !self.search.focused) && pressed("edit.redo") {
             self.history(true, ui);
             ui.request_repaint();
-        } else if (!self.search.open || !self.search.focused) && command('z') {
+        } else if (!self.search.open || !self.search.focused) && pressed("edit.undo") {
             self.history(false, ui);
+            ui.request_repaint();
+        } else if command('n') {
+            self.command(Command::New(FileKind::Markdown), ui);
+        } else if ui.shortcut_pressed(Shortcut::command('n').shift()) {
+            self.command(Command::New(FileKind::NoteBoard), ui);
+        } else if command('q') {
+            self.command(Command::Quit, ui);
+        } else if ui.shortcut_pressed(Shortcut::command('g').alt()) {
+            self.open_line_input();
             ui.request_repaint();
         } else if ui.shortcut_pressed(Shortcut::command(Key::PageDown)) {
             self.activate_next(false, ui);

@@ -18,6 +18,7 @@ const XML_DTD_MESSAGE: &str = "含 DTD 的 XML 请使用外部校验或格式化
 pub(crate) enum DataAction {
     FormatJson,
     MinifyJson,
+    ValidateJson,
     FormatXml,
 }
 
@@ -26,6 +27,12 @@ pub(crate) enum DataScope {
     Document,
     SelectionOrDocument,
     Selection,
+}
+
+pub(crate) enum DataResult {
+    Changed,
+    Unchanged,
+    Valid,
 }
 
 impl DataAction {
@@ -41,6 +48,7 @@ impl DataAction {
         match self {
             Self::FormatJson => "格式化 JSON",
             Self::MinifyJson => "压缩 JSON",
+            Self::ValidateJson => "校验 JSON",
             Self::FormatXml => "格式化 XML",
         }
     }
@@ -49,20 +57,21 @@ impl DataAction {
         match self {
             Self::FormatJson => ("格式化选中的 JSON", "JSON"),
             Self::MinifyJson => ("压缩选中的 JSON", "JSON"),
+            Self::ValidateJson => ("校验选中的 JSON", "JSON"),
             Self::FormatXml => ("格式化选中的 XML", "XML"),
         }
     }
 
     fn language(self) -> &'static str {
         match self {
-            Self::FormatJson | Self::MinifyJson => "json",
+            Self::FormatJson | Self::MinifyJson | Self::ValidateJson => "json",
             Self::FormatXml => "xml",
         }
     }
 
     fn input_limit(self) -> usize {
         match self {
-            Self::FormatJson | Self::MinifyJson => JSON_LIMIT,
+            Self::FormatJson | Self::MinifyJson | Self::ValidateJson => JSON_LIMIT,
             Self::FormatXml => XML_INPUT_LIMIT,
         }
     }
@@ -74,7 +83,7 @@ pub(super) struct Pending {
     range: Range<usize>,
     selected: bool,
     action: DataAction,
-    result: Receiver<Result<String, String>>,
+    result: Receiver<Result<Option<String>, String>>,
 }
 
 impl SourceEditor {
@@ -134,7 +143,7 @@ impl SourceEditor {
         Ok(())
     }
 
-    pub(crate) fn complete_data_action(&mut self) -> Option<Result<bool, String>> {
+    pub(crate) fn complete_data_action(&mut self) -> Option<Result<DataResult, String>> {
         let pending = self.data_format.as_ref()?;
         let output = match pending.result.try_recv() {
             Ok(output) => output,
@@ -151,11 +160,12 @@ impl SourceEditor {
             return Some(Err("内容或选区已变化，本次格式操作已取消。".into()));
         }
         let output = match output {
-            Ok(output) => output,
+            Ok(Some(output)) => output,
+            Ok(None) => return Some(Ok(DataResult::Valid)),
             Err(error) => return Some(Err(format!("{}失败：{error}", pending.action.label()))),
         };
         if self.buffer.rope().byte_slice(pending.range.clone()) == output.as_str() {
-            return Some(Ok(false));
+            return Some(Ok(DataResult::Unchanged));
         }
         let end = pending.range.start + output.len();
         let restored = if pending.selected {
@@ -172,7 +182,11 @@ impl SourceEditor {
         if changed {
             self.buffer.select(restored.0, restored.1);
         }
-        Some(Ok(changed))
+        Some(Ok(if changed {
+            DataResult::Changed
+        } else {
+            DataResult::Unchanged
+        }))
     }
 }
 
@@ -182,11 +196,14 @@ fn transform(
     indent: usize,
     ending: LineEnding,
     selected: bool,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     match action {
-        DataAction::FormatJson => json(input, Some(indent), ending.separator(), !selected),
-        DataAction::MinifyJson => json(input, None, ending.separator(), false),
-        DataAction::FormatXml => xml(input, ending.separator()),
+        DataAction::FormatJson => {
+            json(input, Some(indent), ending.separator(), !selected).map(Some)
+        }
+        DataAction::MinifyJson => json(input, None, ending.separator(), false).map(Some),
+        DataAction::ValidateJson => validate_json(input).map(|()| None),
+        DataAction::FormatXml => xml(input, ending.separator()).map(Some),
     }
 }
 
@@ -226,11 +243,7 @@ fn json(
     newline: &str,
     final_line: bool,
 ) -> Result<String, String> {
-    // Validate the grammar without materializing a map or converting numbers.
-    let mut validation = serde_json::Deserializer::from_str(input);
-    IgnoredAny::deserialize(&mut validation)
-        .and_then(|_| validation.end())
-        .map_err(|error| error.to_string())?;
+    validate_json(input)?;
     let mut output = Bounded::new(JSON_LIMIT);
     let mut previous = b' ';
     let mut depth = 0_usize;
@@ -289,6 +302,14 @@ fn json(
         output.append(newline)?;
     }
     Ok(output.text)
+}
+
+fn validate_json(input: &str) -> Result<(), String> {
+    // Validate the grammar without materializing a map or converting numbers.
+    let mut validation = serde_json::Deserializer::from_str(input);
+    IgnoredAny::deserialize(&mut validation)
+        .and_then(|_| validation.end())
+        .map_err(|error| error.to_string())
 }
 
 fn xml(input: &str, newline: &str) -> Result<String, String> {

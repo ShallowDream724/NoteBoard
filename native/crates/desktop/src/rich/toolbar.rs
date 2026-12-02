@@ -70,31 +70,48 @@ const FILLS: [(u32, &str); 14] = [
 ];
 
 pub(super) fn shortcut(
-    shortcuts: &[Shortcut],
+    pressed: impl Fn(&str) -> bool,
     from: SemanticAnchor,
     to: SemanticAnchor,
 ) -> Option<RichAction> {
-    let command = |key| shortcuts.contains(&Shortcut::command(key));
-    let shifted = |key| shortcuts.contains(&Shortcut::command(key).shift());
-    let command = if command('b') {
+    let heading = [
+        "markdown.heading0",
+        "markdown.heading1",
+        "markdown.heading2",
+        "markdown.heading3",
+        "markdown.heading4",
+        "markdown.heading5",
+        "markdown.heading6",
+    ];
+    let command = if pressed("markdown.bold") {
         Command::Format(RichFormat::Mark(TextMark::Bold))
-    } else if command('i') {
+    } else if pressed("markdown.italic") {
         Command::Format(RichFormat::Mark(TextMark::Italic))
-    } else if command('u') {
+    } else if pressed("markdown.underline") {
         Command::Format(RichFormat::Mark(TextMark::Underline))
-    } else if command('\\') {
+    } else if pressed("markdown.strike") {
+        Command::Format(RichFormat::Mark(TextMark::Strike))
+    } else if pressed("markdown.highlight") {
+        Command::Format(RichFormat::Highlight(Some(0xfef08a)))
+    } else if pressed("markdown.clearStyles") {
         Command::Format(RichFormat::ClearText)
-    } else if shifted('7') {
+    } else if pressed("markdown.link") {
+        Command::Insert(InsertKind::Link)
+    } else if pressed("markdown.codeBlock") {
+        Command::Code
+    } else if pressed("markdown.rule") {
+        Command::Rule
+    } else if pressed("markdown.orderedList") {
         Command::Ordered
-    } else if shifted('8') {
+    } else if pressed("markdown.bulletList") {
         Command::Bullet
-    } else if shifted('9') {
+    } else if pressed("markdown.taskList") {
         Command::Task
-    } else if let Some(level) = (0..=6_u8).find(|level| command(char::from(b'0' + level))) {
+    } else if let Some(level) = heading.iter().position(|id| pressed(id)) {
         let format = if level == 0 {
             RichFormat::Paragraph
         } else {
-            RichFormat::Heading(level)
+            RichFormat::Heading(level as u8)
         };
         Command::Format(format)
     } else {

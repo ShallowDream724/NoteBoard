@@ -159,6 +159,18 @@ impl RichView {
         self.navigation.open_find();
     }
 
+    pub(crate) fn toggle_outline(&mut self, document: &Document) {
+        self.navigation
+            .command(navigation::NavigationAction::Outline, None, document);
+    }
+
+    pub(crate) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings) {
+        self.editor.bindings = bindings.clone();
+        if let Some(annotation) = &mut self.annotation {
+            annotation.set_shortcuts(bindings);
+        }
+    }
+
     pub(crate) fn open_annotation(
         &mut self,
         document: &Document,

@@ -5,7 +5,7 @@ use crate::{
     source::SourceEditor,
     tab::{LoadedTab, Tab, TabContent},
 };
-use cpui::{Shortcut, Ui};
+use cpui::Ui;
 use noteboard_document::{Document, SemanticAnchor};
 use serde_json::Value;
 use std::path::Path;
@@ -58,6 +58,12 @@ impl Draft {
 
     pub(super) fn showing(&self, ui: &Ui<'_>) -> bool {
         !self.open || ui.is_dialog_open(DIALOG)
+    }
+
+    pub(super) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings) {
+        if let Some(note) = &mut self.body.note {
+            note.view.set_shortcuts(bindings);
+        }
     }
 
     pub(super) fn show(
@@ -202,11 +208,9 @@ impl Draft {
                 path,
             );
             if !note.view.dialog_open(ui) {
-                if ui.shortcut_pressed(Shortcut::command('z').shift())
-                    || ui.shortcut_pressed(Shortcut::command('y'))
-                {
+                if note.view.editor.bindings.pressed(ui, "edit.redo") {
                     pane.source.redo();
-                } else if ui.shortcut_pressed(Shortcut::command('z')) {
+                } else if note.view.editor.bindings.pressed(ui, "edit.undo") {
                     pane.source.undo();
                 }
             }

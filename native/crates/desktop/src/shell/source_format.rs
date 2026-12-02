@@ -3,7 +3,7 @@ use cpui::{Shortcut, Ui};
 use crate::{
     app::Desktop,
     session::View,
-    source::{DataAction, DataScope},
+    source::{DataAction, DataResult, DataScope},
     tab::{Tab, TabId},
 };
 
@@ -47,20 +47,11 @@ impl Desktop {
         let Some((id, format)) = self.active_data_format() else {
             return false;
         };
-        let format_pressed = [
-            Shortcut::new('f').shift().alt(),
-            Shortcut::command('l').alt(),
-            Shortcut::command('f').alt(),
-        ]
-        .into_iter()
-        .any(|shortcut| self.preferences.shortcut(ui, "json.format", shortcut));
+        let format_pressed = self.preferences.shortcut(ui, "json.format");
         let minify_pressed = matches!(format, DataAction::FormatJson)
-            && [
-                Shortcut::new('m').shift().alt(),
-                Shortcut::command('m').alt(),
-            ]
-            .into_iter()
-            .any(|shortcut| self.preferences.shortcut(ui, "json.minify", shortcut));
+            && self.preferences.shortcut(ui, "json.minify");
+        let validate_pressed = matches!(format, DataAction::FormatJson)
+            && self.preferences.shortcut(ui, "json.validate");
         if format_pressed {
             self.request_source_data_format(id, format, DataScope::SelectionOrDocument, ui);
         } else if minify_pressed {
@@ -70,8 +61,15 @@ impl Desktop {
                 DataScope::SelectionOrDocument,
                 ui,
             );
+        } else if validate_pressed {
+            self.request_source_data_format(
+                id,
+                DataAction::ValidateJson,
+                DataScope::SelectionOrDocument,
+                ui,
+            );
         }
-        format_pressed || minify_pressed
+        format_pressed || minify_pressed || validate_pressed
     }
 
     pub(super) fn request_source_data_format(
@@ -81,7 +79,7 @@ impl Desktop {
         scope: DataScope,
         ui: &Ui<'_>,
     ) {
-        if !self.can_edit_source_format(id, true) {
+        if !self.can_edit_source_format(id, !matches!(action, DataAction::ValidateJson)) {
             return;
         }
         let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else {
@@ -114,18 +112,16 @@ impl Desktop {
             }
         }
         match active_result {
-            Some(Ok(changed)) => {
+            Some(Ok(result)) => {
                 self.report(
-                    if changed {
-                        "已更新格式"
-                    } else {
-                        "当前格式已符合要求"
+                    match result {
+                        DataResult::Changed => "已更新格式",
+                        DataResult::Unchanged => "当前格式已符合要求",
+                        DataResult::Valid => "JSON 格式校验通过",
                     },
                     false,
                 );
-                if changed {
-                    self.focus_editor = true;
-                }
+                self.focus_editor |= matches!(result, DataResult::Changed);
                 ui.request_repaint();
             }
             Some(Err(error)) => {

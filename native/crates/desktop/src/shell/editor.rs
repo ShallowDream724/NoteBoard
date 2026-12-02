@@ -75,6 +75,7 @@ impl Desktop {
             };
             let height = (height - tool_height - search_height).max(1.0);
             let focus = std::mem::take(&mut self.focus_editor);
+            let bindings = self.preferences.bindings().clone();
             let mut embedded = None;
             let mut issue = None;
             let mut encoding = None;
@@ -180,6 +181,7 @@ impl Desktop {
                             .disabled(saving)
                             .children(|ui| match view {
                                 View::Source => {
+                                    loaded.source.set_shortcuts(&bindings);
                                     loaded.source.show(
                                         ui,
                                         palette,
@@ -228,6 +230,9 @@ impl Desktop {
                                     } else {
                                         selection.start
                                     };
+                                    if let Some(note) = &mut loaded.note {
+                                        note.view.set_shortcuts(&bindings);
+                                    }
                                     if focus
                                         && loaded.block.is_none()
                                         && let Some(note) = &mut loaded.note
@@ -327,11 +332,11 @@ impl Desktop {
         palette: Palette,
         saving: bool,
     ) {
-        let history = [self.can_replay_history(false), self.can_replay_history(true)];
         let mut backwards = false;
         let mut forwards = false;
         let mut closed = false;
         let mut replace = false;
+        let mut replace_all = false;
         let mut toggle_replace = false;
         let mut focused = false;
         ui.container(
@@ -396,15 +401,21 @@ impl Desktop {
                             .response();
                         replace = input.submitted()
                             || ui.button("替换当前匹配项").small().outline().clicked();
+                        replace_all = ui.button("全部替换").small().outline().clicked();
                         focused |= input.focused();
                     });
             }
         });
         self.search.focused = focused;
-        if backwards || forwards {
+        replace_all |= !saving && self.search.replace && focused
+            && !self.preferences.is_open(ui)
+            && self.preferences.bindings().matches(ui.input(), "search.replaceAll");
+        if replace_all {
+            self.replace_all();
+        } else if backwards || forwards {
             self.find(backwards);
         }
-        if replace {
+        if replace && !replace_all {
             self.replace_one();
         }
         if closed {

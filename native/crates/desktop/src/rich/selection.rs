@@ -18,6 +18,7 @@ mod clipboard;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    pub(super) bindings: crate::preferences::Bindings,
     selection: Option<(SemanticAnchor, SemanticAnchor)>,
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
@@ -506,6 +507,18 @@ impl Editor {
             ui.request_repaint();
             return None;
         }
+        if !input.composing
+            && let Some(action) = super::toolbar::shortcut(
+                |id| {
+                    self.bindings
+                        .matches_keys(&input.shortcuts, &input.keys, id)
+                },
+                anchor.clone(),
+                head.clone(),
+            )
+        {
+            return Some(action);
+        }
         if input.keys.contains(&Key::Copy) || input.keys.contains(&Key::Cut) {
             if from != to {
                 match clipboard::copy(ui, document, from, to, document_path) {
@@ -532,12 +545,6 @@ impl Editor {
                     document_path,
                 )
             };
-        }
-        if !input.composing
-            && let Some(action) =
-                super::toolbar::shortcut(&input.shortcuts, anchor.clone(), head.clone())
-        {
-            return Some(action);
         }
         if !input.text.is_empty() {
             let marks = self.marks(document, from);

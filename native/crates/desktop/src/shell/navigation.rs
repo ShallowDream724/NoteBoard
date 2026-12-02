@@ -5,7 +5,7 @@ use crate::{
     source::{DataAction, DataScope},
     tab::TabId,
 };
-use cpui::{IconName, Key, Shortcut, Side, Sizing, Style, Ui};
+use cpui::{IconName, Key, Side, Sizing, Style, Ui};
 use noteboard_settings::shortcuts;
 use std::path::{Path, PathBuf};
 
@@ -47,15 +47,11 @@ impl Desktop {
     }
 
     pub(super) fn quick_access_shortcut(&self, ui: &Ui<'_>) -> Option<Mode> {
-        if self.preferences.shortcut(
-            ui,
-            "workspace.commandPalette",
-            Shortcut::command('p').shift(),
-        ) {
+        if self.preferences.shortcut(ui, "workspace.commandPalette") {
             Some(Mode::Commands)
         } else if self
             .preferences
-            .shortcut(ui, "workspace.quickOpen", Shortcut::command('p').alt())
+            .shortcut(ui, "workspace.quickOpen")
         {
             Some(Mode::Files)
         } else {

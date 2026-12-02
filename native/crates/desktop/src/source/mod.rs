@@ -18,7 +18,7 @@ use crate::palette::Palette;
 
 use self::buffer::{Buffer, Edit};
 use self::completion::Suggestions;
-pub(crate) use self::data_format::{DataAction, DataScope};
+pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
 use self::line::{DrawLine, FONT, Lines};
@@ -64,6 +64,7 @@ struct Input {
     keys: Vec<Key>,
     fold: bool,
     unfold: bool,
+    blank_line: bool,
     paste: bool,
 }
 
@@ -81,8 +82,9 @@ impl From<&cpui::Input> for Input {
             shift: input.shift,
             command: input.command,
             keys: input.keys.clone(),
-            fold: input.shortcuts.contains(&Shortcut::command('[').shift()),
-            unfold: input.shortcuts.contains(&Shortcut::command(']').shift()),
+            fold: false,
+            unfold: false,
+            blank_line: false,
             paste: input.shortcuts.iter().any(|key| {
                 key.key == paste.key
                     && ((paste.mods.ctrl && key.mods.ctrl) || (paste.mods.cmd && key.mods.cmd))
@@ -93,6 +95,7 @@ impl From<&cpui::Input> for Input {
 
 pub(crate) struct SourceEditor {
     buffer: Buffer,
+    bindings: crate::preferences::Bindings,
     lines: Lines,
     syntax: Syntax,
     language: String,
@@ -120,6 +123,7 @@ impl SourceEditor {
         Self {
             display: Display::new(buffer.line_count()),
             buffer,
+            bindings: crate::preferences::Bindings::default(),
             lines: Lines::default(),
             syntax: Syntax::new(),
             language: "markdown".into(),
@@ -289,6 +293,38 @@ impl SourceEditor {
         }
     }
 
+    pub(crate) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings) {
+        self.bindings = bindings.clone();
+    }
+
+    pub(crate) fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        if self.read_only || self.is_composing() || query.is_empty() {
+            return 0;
+        }
+        let Ok(query) = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build() else {
+            return 0;
+        };
+        let text = self.text();
+        let mut matches = query.find_iter(&text).peekable();
+        if matches.peek().is_none() {
+            return 0;
+        }
+        let mut output = String::with_capacity(text.len());
+        let (mut offset, mut count) = (0, 0);
+        for found in matches {
+            output.push_str(&text[offset..found.start()]);
+            output.push_str(replacement);
+            offset = found.end();
+            count += 1;
+        }
+        output.push_str(&text[offset..]);
+        let caret = self.caret();
+        if self.replace(0..text.len(), &output) {
+            self.select_range(caret..caret);
+        }
+        count
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui<'_>,
@@ -298,7 +334,11 @@ impl SourceEditor {
         focus: bool,
     ) {
         self.dismiss_stale_completion();
-        let input = Input::from(ui.input());
+        let raw = ui.input();
+        let mut input = Input::from(raw);
+        input.fold = self.bindings.matches(raw, "code.fold");
+        input.unfold = self.bindings.matches(raw, "code.unfold");
+        input.blank_line = self.bindings.matches(raw, "code.blankLine");
         let mut clipboard = None;
         let mut repaint = false;
         let mut text_cursor = false;
@@ -576,6 +616,13 @@ impl SourceEditor {
         if input.fold || input.unfold {
             let line = self.buffer.line(self.caret());
             self.toggle_fold(line, input.fold, input.unfold);
+            return None;
+        }
+        if input.blank_line && !self.read_only {
+            let line = self.buffer.line(self.caret());
+            let position = self.buffer.line_end(line);
+            self.replace(position..position, self.line_ending().separator());
+            return None;
         }
         for key in input.keys.iter().copied() {
             self.dismiss_stale_completion();
