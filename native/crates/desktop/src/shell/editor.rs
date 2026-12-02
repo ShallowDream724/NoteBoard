@@ -117,21 +117,11 @@ impl Desktop {
                 let Some(tab) = self.tab_mut(id) else { return };
                 if let Some(preview) = &mut tab.preview {
                     #[cfg(windows)]
-                    let preview_tools = if preview.can_edit_image() {
-                        edit_image = ui.row().w_fill().h(36.0).px(12).items_center().children(|ui| {
-                            ui.button("编辑图片").outline().small().disabled(saving).clicked()
-                        });
-                        36.0
-                    } else {
-                        0.0
-                    };
-                    #[cfg(not(windows))]
-                    let preview_tools = 0.0;
-                    preview.ui_in(ui, width, (height - preview_tools).max(1.0));
-                    #[cfg(windows)]
-                    if preview_tools == 0.0 && preview.can_edit_image() {
-                        ui.request_repaint();
+                    {
+                        edit_image = preview.ui_with_image_edit(ui, width, height, !saving);
                     }
+                    #[cfg(not(windows))]
+                    preview.ui_in(ui, width, height);
                     return;
                 }
                 if kind == Some(FileKind::External) {

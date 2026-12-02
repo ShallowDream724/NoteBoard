@@ -5,13 +5,14 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
 pub struct Clipboard;
 
 const UNICODE_TEXT: u32 = 13;
 const MAX_RICH_FORMAT: usize = 16 * 1024 * 1024;
+const DIB_V5_HEADER: usize = 124;
 
 pub struct RichTextSnapshot {
     pub text: Option<String>,
@@ -103,6 +104,64 @@ pub fn read_bitmap() -> io::Result<Option<ClipboardImage>> {
     read_image()
 }
 
+/// Publish a lossless PNG and a Windows bitmap for applications that prefer DIB.
+pub fn write_bitmap(
+    owner: usize,
+    png: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    const CF_DIBV5: u32 = 17;
+    let (width, height) = (width as i32, height as i32);
+    let bytes = u32::try_from(rgba.len()).map_err(|error| error.to_string())?;
+    if width <= 0 || height <= 0 || u64::from(bytes) != (width as u64) * (height as u64) * 4 {
+        return Err("无效的剪贴板图像尺寸".into());
+    }
+    let Some(dib_size) = DIB_V5_HEADER.checked_add(rgba.len()) else {
+        return Err("剪贴板图像过大".into());
+    };
+    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    if png_format == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut png = OwnedGlobal::from_bytes(png)?;
+    let mut dib = OwnedGlobal::from_initialized(dib_size, |dib| {
+        fill_dib_v5(dib, width, height, bytes, rgba);
+    })?;
+    let _clipboard = Clipboard::open(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|error| error.to_string())?;
+    png.give_to_clipboard(png_format)?;
+    dib.give_to_clipboard(CF_DIBV5)
+}
+
+fn fill_dib_v5(dib: &mut [u8], width: i32, height: i32, bytes: u32, rgba: &[u8]) {
+    // BITMAPV5HEADER. Negative height keeps the source's top-down row order.
+    dib[..4].copy_from_slice(&(DIB_V5_HEADER as u32).to_le_bytes());
+    dib[4..8].copy_from_slice(&width.to_le_bytes());
+    dib[8..12].copy_from_slice(&(-height).to_le_bytes());
+    dib[12..14].copy_from_slice(&1_u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32_u16.to_le_bytes());
+    dib[16..20].copy_from_slice(&3_u32.to_le_bytes()); // BI_BITFIELDS
+    dib[20..24].copy_from_slice(&bytes.to_le_bytes());
+    for (offset, mask) in [
+        (40, 0x00ff0000_u32),
+        (44, 0x0000ff00),
+        (48, 0x000000ff),
+        (52, 0xff000000),
+    ] {
+        dib[offset..offset + 4].copy_from_slice(&mask.to_le_bytes());
+    }
+    dib[56..60].copy_from_slice(&0x73524742_u32.to_le_bytes()); // LCS_sRGB
+    dib[108..112].copy_from_slice(&4_u32.to_le_bytes()); // LCS_GM_IMAGES
+    for (bgra, pixel) in dib[DIB_V5_HEADER..]
+        .chunks_exact_mut(4)
+        .zip(rgba.chunks_exact(4))
+    {
+        bgra.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+}
+
 pub fn write_rich_text(
     owner: usize,
     text: &str,
@@ -175,6 +234,20 @@ impl Drop for Clipboard {
 pub struct OwnedGlobal(Option<HGLOBAL>);
 
 impl OwnedGlobal {
+    fn from_initialized(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<Self, String> {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) }
+            .map_err(|error| error.to_string())?;
+        let owner = Self(Some(handle));
+        let pointer = unsafe { GlobalLock(handle) }.cast::<u8>();
+        if pointer.is_null() {
+            return Err("无法锁定剪贴板内存".into());
+        }
+        // The buffer is initialized and stays locked while we write pixels.
+        fill(unsafe { slice::from_raw_parts_mut(pointer, size) });
+        let _ = unsafe { GlobalUnlock(handle) };
+        Ok(owner)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
             .map_err(|error| error.to_string())?;
@@ -201,5 +274,21 @@ impl Drop for OwnedGlobal {
         if let Some(handle) = self.0.take() {
             let _ = unsafe { GlobalFree(handle) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_bitmap_preserves_source_row_order_and_alpha() {
+        let rgba = [20, 30, 40, 151, 130, 140, 150, 77];
+        let mut dib = [0; DIB_V5_HEADER + 8];
+        fill_dib_v5(&mut dib, 1, 2, rgba.len() as u32, &rgba);
+        assert_eq!(&dib[4..8], &1_i32.to_le_bytes());
+        assert_eq!(&dib[8..12], &(-2_i32).to_le_bytes());
+        assert_eq!(&dib[52..56], &0xff000000_u32.to_le_bytes());
+        assert_eq!(&dib[DIB_V5_HEADER..], &[40, 30, 20, 151, 150, 140, 130, 77]);
     }
 }
