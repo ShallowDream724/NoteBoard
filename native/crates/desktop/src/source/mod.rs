@@ -2,6 +2,7 @@ mod authoring;
 mod buffer;
 mod completion;
 mod data_format;
+mod diagnostics;
 mod display;
 mod format;
 #[cfg(windows)]
@@ -121,6 +122,7 @@ pub(crate) struct SourceEditor {
     completion: Option<Suggestions>,
     suggestion_rect: Option<Rect>,
     data_format: Option<data_format::Pending>,
+    diagnostics: diagnostics::Diagnostics,
     #[cfg(windows)]
     image_paste: image_paste::Images,
 }
@@ -157,6 +159,7 @@ impl SourceEditor {
             completion: None,
             suggestion_rect: None,
             data_format: None,
+            diagnostics: diagnostics::Diagnostics::default(),
             #[cfg(windows)]
             image_paste: image_paste::Images::default(),
         }
@@ -248,6 +251,18 @@ impl SourceEditor {
 
     pub(crate) fn language(&self) -> &str {
         &self.language
+    }
+
+    fn diagnostic_revision(&self) -> Option<diagnostics::Revision> {
+        if self.view.composing || self.comparison.is_some() {
+            return None;
+        }
+        diagnostics::Language::from_label(self.language())
+            .map(|language| diagnostics::Revision(language, self.revision()))
+    }
+
+    fn diagnostic(&self) -> Option<&diagnostics::Diagnostic> {
+        self.diagnostics.issue(self.diagnostic_revision()?)
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -495,6 +510,7 @@ impl SourceEditor {
         let mut clipboard = None;
         let mut repaint = false;
         let mut text_cursor = false;
+        let mut hovered_diagnostic = false;
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
@@ -564,7 +580,14 @@ impl SourceEditor {
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
                 self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
-                self.paint(p, palette, &area, visible, ime.filter(|_| !self.read_only));
+                hovered_diagnostic = self.paint(
+                    p,
+                    palette,
+                    &area,
+                    visible,
+                    ime.filter(|_| !self.read_only),
+                    pointer.filter(|_| response.hovered()),
+                );
                 self.lines
                     .keep(first.saturating_sub(16)..last.saturating_add(17));
             });
@@ -584,6 +607,11 @@ impl SourceEditor {
         if text_cursor {
             ui.set_cursor(CursorIcon::Text);
         }
+        if hovered_diagnostic && let Some(issue) = self.diagnostic() {
+            ui.tooltip(&response, &issue.message);
+        }
+        let revision = self.diagnostic_revision();
+        repaint |= self.diagnostics.update(revision, self.buffer.rope(), ui.waker());
         if repaint {
             ui.request_repaint();
         }
@@ -1179,7 +1207,8 @@ impl SourceEditor {
         area: &Area,
         visible: Range<usize>,
         ime: Option<Ime<'_>>,
-    ) {
+        pointer: Option<(f32, f32)>,
+    ) -> bool {
         p.rect(Rect::new(0.0, 0.0, area.width, area.height), palette.paper);
         p.opaque();
         let caret = self.caret();
@@ -1194,6 +1223,9 @@ impl SourceEditor {
         let glyph_top = (area.row_height - appearance.font_size) * 0.5;
         let guide = if appearance.guides { cell * self.buffer.indentation.width as f32 } else { 0.0 };
         let mut caret_for_suggestions = None;
+        let revision = self.diagnostic_revision();
+        let diagnostic = revision.and_then(|key| self.diagnostics.issue(key));
+        let mut hovered_diagnostic = false;
         for row in visible.clone() {
             let Visual { line: number, part } = self.display.at(row);
             let y = area.y(row, self.view.top);
@@ -1241,6 +1273,21 @@ impl SourceEditor {
                 };
                 let x2 = origin + line.x(span.end.min(visual_end) - start) + tail;
                 fill_horizontal(p, clipped.clone(), x1..x2, y, area.row_height, palette.selected);
+            }
+            if let Some(issue) = diagnostic {
+                let span = &issue.bytes;
+                let at_end = span.is_empty() && last_part && span.start == visual_end;
+                if at_end || span.start < selection_end && span.end > visual_start {
+                    let left = origin + line.x(span.start.max(visual_start).min(visual_end) - start);
+                    let right = origin + line.x(span.end.min(visual_end) - start);
+                    let right = right.max(left + if at_end { cell * 0.5 } else { 3.0 });
+                    let color = p.theme().danger;
+                    fill_horizontal(p, clipped.clone(), left..right, y + area.row_height - 3.0, 2.0, color);
+                    hovered_diagnostic |= pointer.is_some_and(|(x, py)| {
+                        clipped.contains(&x) && (left..right).contains(&x)
+                            && (y..y + area.row_height).contains(&py)
+                    });
+                }
             }
             if p.response().focused()
                 && let Some(pair) = self.pair.as_ref()
@@ -1412,6 +1459,7 @@ impl SourceEditor {
                 .as_ref()
                 .and_then(|suggestions| paint_suggestions(p, palette, area, caret, suggestions))
         });
+        hovered_diagnostic
     }
 }
 

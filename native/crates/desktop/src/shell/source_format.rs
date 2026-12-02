@@ -1,4 +1,4 @@
-use cpui::{Shortcut, Ui};
+use cpui::Ui;
 
 use crate::{
     app::Desktop,
@@ -8,35 +8,57 @@ use crate::{
 };
 
 impl Desktop {
-    pub(super) fn active_data_format(&self) -> Option<(TabId, DataAction)> {
+    pub(super) fn active_source_actions(
+        &self,
+    ) -> Option<(
+        TabId,
+        impl Iterator<Item = (DataAction, &'static str)> + use<>,
+    )> {
         let tab = self
             .active_tab()
             .filter(|tab| tab.view == View::Source && !tab.parked)?;
-        let action = DataAction::format_for(tab.ready()?.source.language())?;
-        Some((tab.id, action))
+        let language = tab.ready()?.source.language();
+        let format = DataAction::format_for(language);
+        let minify =
+            matches!(format, Some(DataAction::FormatJson)).then_some(DataAction::MinifyJson);
+        let validate = DataAction::validate_for(language);
+        let actions = [
+            (format, "json.format"),
+            (minify, "json.minify"),
+            (validate, "json.validate"),
+        ];
+        Some((
+            tab.id,
+            actions
+                .into_iter()
+                .filter_map(|(action, shortcut)| action.map(|action| (action, shortcut))),
+        ))
     }
 
     pub(super) fn source_data_menu(&mut self, ui: &mut Ui<'_>) {
-        let Some((id, format)) = self.active_data_format() else {
+        let Some((id, actions)) = self.active_source_actions() else {
             return;
         };
         let busy = self.files.busy || self.saving.contains(&id) || self.save_dialog.is_some();
-        let format_button = ui
-            .menu_item(format.label())
-            .disabled(busy)
-            .shortcut(Shortcut::command('l').alt())
-            .clicked();
-        let minify_button = matches!(format, DataAction::FormatJson)
-            && ui
-                .menu_item(DataAction::MinifyJson.label())
-                .disabled(busy)
-                .shortcut(Shortcut::command('m').alt())
-                .clicked();
-        ui.menu_separator();
-        if format_button {
-            self.request_source_data_format(id, format, DataScope::Document, ui);
-        } else if minify_button {
-            self.request_source_data_format(id, DataAction::MinifyJson, DataScope::Document, ui);
+        let mut shown = false;
+        let mut selected = None;
+        for (action, shortcut) in actions {
+            shown = true;
+            let item = ui.menu_item(action.label()).disabled(busy);
+            let item = if let Some(binding) = self.preferences.bindings().first(shortcut) {
+                item.shortcut(binding)
+            } else {
+                item
+            };
+            if item.clicked() {
+                selected = Some(action);
+            }
+        }
+        if shown {
+            ui.menu_separator();
+        }
+        if let Some(action) = selected {
+            self.request_source_data_format(id, action, DataScope::Document, ui);
         }
     }
 
@@ -44,32 +66,16 @@ impl Desktop {
         if self.files.focused || (self.search.open && self.search.focused) {
             return false;
         }
-        let Some((id, format)) = self.active_data_format() else {
+        let Some((id, actions)) = self.active_source_actions() else {
             return false;
         };
-        let format_pressed = self.preferences.shortcut(ui, "json.format");
-        let minify_pressed = matches!(format, DataAction::FormatJson)
-            && self.preferences.shortcut(ui, "json.minify");
-        let validate_pressed = matches!(format, DataAction::FormatJson)
-            && self.preferences.shortcut(ui, "json.validate");
-        if format_pressed {
-            self.request_source_data_format(id, format, DataScope::SelectionOrDocument, ui);
-        } else if minify_pressed {
-            self.request_source_data_format(
-                id,
-                DataAction::MinifyJson,
-                DataScope::SelectionOrDocument,
-                ui,
-            );
-        } else if validate_pressed {
-            self.request_source_data_format(
-                id,
-                DataAction::ValidateJson,
-                DataScope::SelectionOrDocument,
-                ui,
-            );
+        for (action, shortcut) in actions {
+            if self.preferences.shortcut(ui, shortcut) {
+                self.request_source_data_format(id, action, DataScope::SelectionOrDocument, ui);
+                return true;
+            }
         }
-        format_pressed || minify_pressed || validate_pressed
+        false
     }
 
     pub(super) fn request_source_data_format(
@@ -79,7 +85,7 @@ impl Desktop {
         scope: DataScope,
         ui: &Ui<'_>,
     ) {
-        if !self.can_edit_source_format(id, !matches!(action, DataAction::ValidateJson)) {
+        if !self.can_edit_source_format(id, !matches!(action, DataAction::Validate(_))) {
             return;
         }
         let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else {
@@ -112,37 +118,104 @@ impl Desktop {
             }
         }
         match active_result {
-            Some(Ok(result)) => {
-                self.report(
-                    match result {
-                        DataResult::Changed => "已更新格式",
-                        DataResult::Unchanged => "当前格式已符合要求",
-                        DataResult::Valid => "JSON 格式校验通过",
-                    },
-                    false,
-                );
-                self.focus_editor |= matches!(result, DataResult::Changed);
-                ui.request_repaint();
+            Some(Ok(DataResult::Changed)) => {
+                self.report("已更新格式", false);
+                self.focus_editor = true;
             }
-            Some(Err(error)) => {
+            Some(Ok(DataResult::Unchanged)) => self.report("当前格式已符合要求", false),
+            Some(Ok(DataResult::Valid(message))) => self.report(message, false),
+            Some(Ok(DataResult::Invalid(error))) => {
                 self.report(error, true);
-                ui.request_repaint();
+                self.focus_editor = true;
             }
-            None => {}
+            Some(Err(error)) => self.report(error, true),
+            None => return,
         }
+        ui.request_repaint();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpui::{Context, Offscreen, accesskit::Role};
+    use cpui::{Context, Offscreen, Shortcut, accesskit::Role};
     use std::time::{Duration, Instant};
 
     use crate::{
         format::{FileFormat, FileKind},
         palette::ThemeName,
     };
+
+    #[test]
+    fn native_syntax_shortcut_checks_document_and_selection_without_editing() {
+        let directory = tempfile::tempdir().unwrap();
+        for (extension, original, valid, language) in [
+            ("json", "{\"标题\":[1,2],\"错误\":@}", "[1,2]", "JSON"),
+            ("yaml", "标题: [1,2]\r\n错误: [1, }", "[1,2]", "YAML"),
+            ("xml", "<r>标题<a/></x>", "<a/>", "XML"),
+        ] {
+            let path = directory.path().join(format!("sample.{extension}"));
+            std::fs::write(&path, original).unwrap();
+            let mut desktop = Desktop::new(vec![path.clone()], false);
+            let mut context = Context::new(ThemeName::ChenGuang.theme());
+            let mut offscreen = Offscreen::new(1000.0, 720.0, 1.0).unwrap();
+            let mut wait_for = |desktop: &mut Desktop, ready: &dyn Fn(&Desktop) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !ready(desktop) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{language}: {:?}",
+                        desktop.status
+                    );
+                    context.frame(&mut offscreen, desktop);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            wait_for(&mut desktop, &|desktop| {
+                desktop.active_tab().and_then(Tab::ready).is_some()
+            });
+
+            let id = desktop.active.unwrap();
+            let source = &desktop.tab(id).unwrap().ready().unwrap().source;
+            let revision = source.revision();
+            assert!(!desktop.tab(id).unwrap().dirty());
+            let mut check = |desktop: &mut Desktop, expected: &str, error: bool| {
+                context.input.shortcuts.push(Shortcut::command('j').alt());
+                context.frame(&mut offscreen, desktop);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !desktop.status.as_ref().is_some_and(|(message, is_error)| {
+                    message.starts_with(expected) && *is_error == error
+                }) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{language}: {:?}",
+                        desktop.status
+                    );
+                    context.frame(&mut offscreen, desktop);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            check(&mut desktop, &format!("校验 {language}失败"), true);
+            let source = &mut desktop.tab_mut(id).unwrap().ready_mut().unwrap().source;
+            let error_token = &original[source.selection()];
+            match language {
+                "JSON" => assert_eq!(error_token, "@"),
+                "YAML" => assert_eq!(error_token, "}"),
+                "XML" => assert!(source.selection().start >= original.find("</x>").unwrap()),
+                _ => unreachable!(),
+            }
+            let start = original.find(valid).unwrap();
+            source.select_range(start..start + valid.len());
+            check(&mut desktop, &format!("{language} 格式校验通过"), false);
+            let source = &mut desktop.tab_mut(id).unwrap().ready_mut().unwrap().source;
+            assert_eq!(source.selection(), start..start + valid.len());
+            assert_eq!(source.revision(), revision);
+            assert_eq!(source.text(), original);
+            assert!(!source.undo());
+            assert!(!desktop.tab(id).unwrap().dirty());
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        }
+    }
 
     #[test]
     fn native_controls_format_documents_and_replace_selected_fragments() {

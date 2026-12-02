@@ -4,21 +4,20 @@ use std::{
 };
 
 use cpui::Waker;
-use serde::de::{Deserialize, IgnoredAny};
 
+use super::diagnostics::{self, Diagnostic, Language, Problem, XML_DTD_MESSAGE};
 use super::{LineEnding, SourceEditor};
 
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const XML_INPUT_LIMIT: usize = 256 * 1024;
 const XML_OUTPUT_LIMIT: usize = 1024 * 1024;
 const LIMIT_MESSAGE: &str = "内容过大，请选择较小片段或使用外部工具。";
-const XML_DTD_MESSAGE: &str = "含 DTD 的 XML 请使用外部校验或格式化工具。";
 
 #[derive(Clone, Copy)]
 pub(crate) enum DataAction {
     FormatJson,
     MinifyJson,
-    ValidateJson,
+    Validate(Language),
     FormatXml,
 }
 
@@ -32,7 +31,14 @@ pub(crate) enum DataScope {
 pub(crate) enum DataResult {
     Changed,
     Unchanged,
-    Valid,
+    Valid(&'static str),
+    Invalid(String),
+}
+
+enum Output {
+    Formatted(String),
+    Valid(Language),
+    Invalid(Diagnostic),
 }
 
 impl DataAction {
@@ -44,11 +50,17 @@ impl DataAction {
         }
     }
 
+    pub fn validate_for(language: &str) -> Option<Self> {
+        Language::from_label(language).map(Self::Validate)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::FormatJson => "格式化 JSON",
             Self::MinifyJson => "压缩 JSON",
-            Self::ValidateJson => "校验 JSON",
+            Self::Validate(Language::Json) => "校验 JSON",
+            Self::Validate(Language::Yaml) => "校验 YAML",
+            Self::Validate(Language::Xml) => "校验 XML",
             Self::FormatXml => "格式化 XML",
         }
     }
@@ -57,22 +69,25 @@ impl DataAction {
         match self {
             Self::FormatJson => ("格式化选中的 JSON", "JSON"),
             Self::MinifyJson => ("压缩选中的 JSON", "JSON"),
-            Self::ValidateJson => ("校验选中的 JSON", "JSON"),
+            Self::Validate(Language::Json) => ("校验选中的 JSON", "JSON"),
+            Self::Validate(Language::Yaml) => ("校验选中的 YAML", "YAML"),
+            Self::Validate(Language::Xml) => ("校验选中的 XML", "XML"),
             Self::FormatXml => ("格式化选中的 XML", "XML"),
         }
     }
 
     fn language(self) -> &'static str {
         match self {
-            Self::FormatJson | Self::MinifyJson | Self::ValidateJson => "json",
+            Self::FormatJson | Self::MinifyJson => "json",
             Self::FormatXml => "xml",
+            Self::Validate(language) => language.label(),
         }
     }
 
     fn input_limit(self) -> usize {
         match self {
-            Self::FormatJson | Self::MinifyJson | Self::ValidateJson => JSON_LIMIT,
-            Self::FormatXml => XML_INPUT_LIMIT,
+            Self::FormatXml | Self::Validate(Language::Xml) => XML_INPUT_LIMIT,
+            _ => JSON_LIMIT,
         }
     }
 }
@@ -83,7 +98,7 @@ pub(super) struct Pending {
     range: Range<usize>,
     selected: bool,
     action: DataAction,
-    result: Receiver<Result<Option<String>, String>>,
+    result: Receiver<Result<Output, String>>,
 }
 
 impl SourceEditor {
@@ -116,17 +131,20 @@ impl SourceEditor {
         if range.len() > action.input_limit() {
             return Err(LIMIT_MESSAGE.into());
         }
-        let input = self.buffer.rope().byte_slice(range.clone()).to_string();
-        if input.trim().is_empty() {
-            return Err("文本内容为空。".into());
-        }
+        let snapshot = self.buffer.rope().clone();
+        let work_range = range.clone();
         let indent = self.indentation().width;
         let ending = self.line_ending();
         let (send, result) = channel();
         std::thread::Builder::new()
             .name("noteboard-format".into())
             .spawn(move || {
-                let output = transform(action, &input, indent, ending, selected);
+                let input = snapshot.byte_slice(work_range).to_string();
+                let output = if input.trim().is_empty() {
+                    Err("文本内容为空。".into())
+                } else {
+                    transform(action, &input, indent, ending, selected)
+                };
                 if send.send(output).is_ok() {
                     waker.wake();
                 }
@@ -160,8 +178,19 @@ impl SourceEditor {
             return Some(Err("内容或选区已变化，本次格式操作已取消。".into()));
         }
         let output = match output {
-            Ok(Some(output)) => output,
-            Ok(None) => return Some(Ok(DataResult::Valid)),
+            Ok(Output::Formatted(output)) => output,
+            Ok(Output::Valid(language)) => {
+                return Some(Ok(DataResult::Valid(language.valid_message())));
+            }
+            Ok(Output::Invalid(issue)) => {
+                let start = pending.range.start;
+                self.select_range(start + issue.bytes.start..start + issue.bytes.end);
+                return Some(Ok(DataResult::Invalid(format!(
+                    "{}失败：{}",
+                    pending.action.label(),
+                    issue.message
+                ))));
+            }
             Err(error) => return Some(Err(format!("{}失败：{error}", pending.action.label()))),
         };
         if self.buffer.rope().byte_slice(pending.range.clone()) == output.as_str() {
@@ -196,14 +225,20 @@ fn transform(
     indent: usize,
     ending: LineEnding,
     selected: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Output, String> {
     match action {
         DataAction::FormatJson => {
-            json(input, Some(indent), ending.separator(), !selected).map(Some)
+            json(input, Some(indent), ending.separator(), !selected).map(Output::Formatted)
         }
-        DataAction::MinifyJson => json(input, None, ending.separator(), false).map(Some),
-        DataAction::ValidateJson => validate_json(input).map(|()| None),
-        DataAction::FormatXml => xml(input, ending.separator()).map(Some),
+        DataAction::MinifyJson => {
+            json(input, None, ending.separator(), false).map(Output::Formatted)
+        }
+        DataAction::FormatXml => xml(input, ending.separator()).map(Output::Formatted),
+        DataAction::Validate(language) => match language.validate(input) {
+            Ok(()) => Ok(Output::Valid(language)),
+            Err(Problem::Syntax(issue)) => Ok(Output::Invalid(issue)),
+            Err(Problem::Unsupported) => Err(XML_DTD_MESSAGE.into()),
+        },
     }
 }
 
@@ -243,7 +278,7 @@ fn json(
     newline: &str,
     final_line: bool,
 ) -> Result<String, String> {
-    validate_json(input)?;
+    diagnostics::parse_json(input).map_err(|error| error.to_string())?;
     let mut output = Bounded::new(JSON_LIMIT);
     let mut previous = b' ';
     let mut depth = 0_usize;
@@ -304,16 +339,8 @@ fn json(
     Ok(output.text)
 }
 
-fn validate_json(input: &str) -> Result<(), String> {
-    // Validate the grammar without materializing a map or converting numbers.
-    let mut validation = serde_json::Deserializer::from_str(input);
-    IgnoredAny::deserialize(&mut validation)
-        .and_then(|_| validation.end())
-        .map_err(|error| error.to_string())
-}
-
 fn xml(input: &str, newline: &str) -> Result<String, String> {
-    let source = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let source = diagnostics::without_bom(input);
     let document = roxmltree::Document::parse(source).map_err(|error| match error {
         roxmltree::Error::DtdDetected => XML_DTD_MESSAGE.into(),
         other => other.to_string(),

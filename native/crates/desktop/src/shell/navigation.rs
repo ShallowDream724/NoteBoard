@@ -414,9 +414,8 @@ impl Desktop {
         add("", "打开设置", Command::Settings, true);
         add("", "回到主界面", Command::Home, true);
         add("", "退出", Command::Quit, true);
-        if save && let Some((id, format)) = self.active_data_format() {
-            let minify = matches!(format, DataAction::FormatJson).then_some(DataAction::MinifyJson);
-            for action in std::iter::once(format).chain(minify) {
+        if save && let Some((id, actions)) = self.active_source_actions() {
+            for (action, _) in actions {
                 let (label, detail) = action.selection_command();
                 if let Some(score) = score(&terms, label, detail) {
                     choices.push((
