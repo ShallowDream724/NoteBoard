@@ -15,6 +15,7 @@ type Selection = (SemanticAnchor, SemanticAnchor);
 
 #[path = "selection_clipboard.rs"]
 mod clipboard;
+pub(crate) use clipboard::PreparedPaste;
 
 #[derive(Default)]
 pub(super) struct Editor {

@@ -1,6 +1,7 @@
 use super::{AnnotationTarget, RichAction};
 use crate::tab::LoadedTab;
-use noteboard_document::SemanticAnchor;
+use noteboard_document::{Document, EditError, SemanticAnchor};
+use serde_json::Value;
 
 pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
     let (mut range, replacement) = match action {
@@ -92,6 +93,7 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     let revision = note.document.revision();
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
     let selected = match &action {
+        RichAction::PreparedPaste(paste) => paste.selection,
         RichAction::ReplaceSelection { from, to, .. }
         | RichAction::PasteSelection { from, to, .. }
         | RichAction::Numbering { from, to, .. }
@@ -119,17 +121,13 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             to,
             nodes,
             fallback,
-        } => note
-            .document
-            .replace_rich_selection_with_nodes(&from, &to, &nodes)
-            .or_else(|error| {
-                if fallback.is_empty() {
-                    Err(error)
-                } else {
-                    note.document.replace_rich_selection(&from, &to, &fallback)
-                }
-            })
-            .map(collapse),
+        } => paste_nodes(&mut note.document, &from, &to, &nodes, &fallback).map(collapse),
+        RichAction::PreparedPaste(paste) => {
+            let caret = paste.caret;
+            note.document
+                .adopt_projected_edit(paste.revision, paste.document)
+                .map(|()| collapse(caret))
+        }
         RichAction::Table {
             index,
             path,
@@ -194,4 +192,22 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .restore_selection(loaded.source.revision(), (anchor, head));
     }
     Ok(())
+}
+
+pub(super) fn paste_nodes(
+    document: &mut Document,
+    from: &SemanticAnchor,
+    to: &SemanticAnchor,
+    nodes: &[Value],
+    fallback: &str,
+) -> Result<SemanticAnchor, EditError> {
+    document
+        .replace_rich_selection_with_nodes(from, to, nodes)
+        .or_else(|error| {
+            if fallback.is_empty() {
+                Err(error)
+            } else {
+                document.replace_rich_selection(from, to, fallback)
+            }
+        })
 }

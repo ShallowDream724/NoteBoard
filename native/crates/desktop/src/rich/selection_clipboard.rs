@@ -39,9 +39,14 @@ pub(super) fn copy(
 
 pub(super) struct PendingPaste {
     revision: u64,
-    from: SemanticAnchor,
-    to: SemanticAnchor,
-    receiver: Receiver<std::io::Result<DecodedPaste>>,
+    receiver: Receiver<Result<Option<PreparedPaste>, String>>,
+}
+
+pub(crate) struct PreparedPaste {
+    pub revision: u64,
+    pub document: Document,
+    pub selection: Option<(usize, usize)>,
+    pub caret: SemanticAnchor,
 }
 
 pub(super) fn paste(
@@ -71,24 +76,28 @@ pub(super) fn paste(
         return apply(from, to, snapshot.decode(document_path));
     }
     let destination = document_path.map(Path::to_path_buf);
+    let source = document.source().to_owned();
+    let revision = document.revision();
     let waker = ui.waker();
     let (send, receiver) = channel();
     let task = std::thread::Builder::new()
         .name("noteboard-paste".into())
         .spawn(move || {
-            if send.send(snapshot.decode(destination.as_deref())).is_ok() {
+            let action = prepare(
+                source,
+                revision,
+                from,
+                to,
+                snapshot.decode(destination.as_deref()),
+            );
+            if send.send(action).is_ok() {
                 waker.wake();
             }
         });
     if let Err(error) = task {
         return Some(RichAction::Rejected(format!("无法启动剪贴板处理：{error}")));
     }
-    *pending = Some(PendingPaste {
-        revision: document.revision(),
-        from,
-        to,
-        receiver,
-    });
+    *pending = Some(PendingPaste { revision, receiver });
     None
 }
 
@@ -100,7 +109,7 @@ pub(super) fn complete(
     let result = match request.receiver.try_recv() {
         Ok(result) => result,
         Err(TryRecvError::Empty) => return None,
-        Err(TryRecvError::Disconnected) => Err(std::io::Error::other("剪贴板处理已中断。")),
+        Err(TryRecvError::Disconnected) => Err("剪贴板处理已中断。".into()),
     };
     let request = pending.take().expect("pending clipboard request");
     if request.revision != document.revision() {
@@ -108,7 +117,43 @@ pub(super) fn complete(
             "文档已变化，请在目标位置重新粘贴。".into(),
         ));
     }
-    apply(request.from, request.to, result)
+    match result {
+        Ok(paste) => paste.map(|paste| RichAction::PreparedPaste(Box::new(paste))),
+        Err(error) => Some(RichAction::Rejected(error)),
+    }
+}
+
+fn prepare(
+    source: String,
+    revision: u64,
+    from: SemanticAnchor,
+    to: SemanticAnchor,
+    decoded: std::io::Result<DecodedPaste>,
+) -> Result<Option<PreparedPaste>, String> {
+    let Some(action) = apply(from.clone(), to.clone(), decoded) else {
+        return Ok(None);
+    };
+    let mut document = Document::from_markdown_source(source);
+    let selection = document
+        .source_byte_at(&from)
+        .zip(document.source_byte_at(&to));
+    let caret = match action {
+        RichAction::PasteSelection {
+            nodes, fallback, ..
+        } => super::super::transactions::paste_nodes(&mut document, &from, &to, &nodes, &fallback),
+        RichAction::ReplaceSelection { text, .. } => {
+            document.replace_rich_selection(&from, &to, &text)
+        }
+        RichAction::Rejected(error) => return Err(error),
+        _ => unreachable!("clipboard decoding yields only paste actions"),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(Some(PreparedPaste {
+        revision,
+        document,
+        selection,
+        caret,
+    }))
 }
 
 fn apply(
@@ -142,11 +187,19 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noteboard_document::Format;
+    use crate::{
+        format::{FileFormat, FileKind},
+        rich::handle_rich_action,
+        tab::Tab,
+    };
 
     #[test]
     fn deferred_paste_uses_captured_range_and_rejects_later_edits() {
-        let mut document = Document::open(Format::Markdown, "开头\n\n正文");
+        let source = "开头\n\n正文";
+        let mut tab = Tab::draft(1, FileFormat::draft(FileKind::NoteBoard));
+        let loaded = tab.ready_mut().unwrap();
+        loaded.source.replace(0..0, source);
+        loaded.sync_note().unwrap();
         let from = SemanticAnchor {
             block_index: 0,
             path: vec![0],
@@ -159,27 +212,65 @@ mod tests {
         };
         let request = |revision| {
             let (send, receiver) = channel();
-            send.send(Ok(DecodedPaste {
-                plain: "替换".into(),
-                nodes: None,
-                structured: false,
-            }))
-            .unwrap();
-            Some(PendingPaste {
+            let paste = prepare(
+                source.into(),
                 revision,
-                from: from.clone(),
-                to: to.clone(),
-                receiver,
-            })
+                from.clone(),
+                to.clone(),
+                Ok(DecodedPaste {
+                    plain: "替换".into(),
+                    nodes: None,
+                    structured: false,
+                }),
+            );
+            send.send(paste).map_err(|_| ()).unwrap();
+            Some(PendingPaste { revision, receiver })
         };
+        let document = &loaded.note.as_ref().unwrap().document;
         let version = document.revision();
-        assert!(
-            matches!(complete(&mut request(version), &document), Some(RichAction::ReplaceSelection { from: a, to: b, .. }) if a == from && b == to)
-        );
-        document.set_source("新版本").unwrap();
+        let action = complete(&mut request(version), document).unwrap();
+        handle_rich_action(loaded, action).unwrap();
+        assert_eq!(loaded.source.text(), "替换文");
+        let document = &loaded.note.as_ref().unwrap().document;
         assert!(matches!(
-            complete(&mut request(version), &document),
+            complete(&mut request(version), document),
             Some(RichAction::Rejected(_))
         ));
+        assert!(loaded.source.undo());
+        assert_eq!(loaded.source.selection(), 0.."开头\n\n正".len());
+        assert_eq!(loaded.source.text(), source);
+        assert!(loaded.source.redo());
+        assert_eq!(loaded.source.text(), "替换文");
+    }
+
+    #[test]
+    fn structured_web_content_is_preserved_when_destination_rejects_its_shape() {
+        let source = "| 左 | 右 |\n| --- | --- |\n| 甲 | 乙 |";
+        let document = Document::from_markdown_source(source.into());
+        let anchor = |value: char| {
+            document
+                .semantic_anchor_at(source.find(value).unwrap())
+                .unwrap()
+        };
+        let attempt = |structured| {
+            prepare(
+                source.into(),
+                document.revision(),
+                anchor('甲'),
+                anchor('乙'),
+                Ok(DecodedPaste {
+                    plain: "网页标题".into(),
+                    nodes: Some(vec![serde_json::json!({
+                        "type": "heading",
+                        "attrs": { "level": 2 },
+                        "content": [{ "type": "text", "text": "网页标题" }]
+                    })]),
+                    structured,
+                }),
+            )
+        };
+        assert!(attempt(true).is_err());
+        assert!(attempt(false).unwrap().is_some());
+        assert_eq!(document.source(), source);
     }
 }

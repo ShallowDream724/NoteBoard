@@ -20,6 +20,7 @@ pub struct Snapshot {
 pub struct DecodedPaste {
     pub plain: String,
     pub nodes: Option<Vec<Value>>,
+    /// Require the imported structure when inserting at the target selection.
     pub structured: bool,
 }
 
@@ -96,19 +97,19 @@ impl Snapshot {
                 _ => {}
             }
         }
-        let result = import_flavors(&self.plain, self.html.as_deref());
+        let result = import_content(&self.plain, self.html.as_deref());
         #[cfg(windows)]
-        if matches!(result, Ok(None) | Err(_)) && let Some(image) = self.image {
+        if matches!(result, Ok((None, _)) | Err(_)) && let Some(image) = self.image {
             let source = images::stage_bitmap(image)?;
             let node = serde_json::json!({"type":"image", "attrs":{"src":source, "alt":"图片"}});
             return Ok(DecodedPaste { plain: self.plain, nodes: Some(vec![node]), structured: true });
         }
-        let mut nodes = result?;
+        let (mut nodes, structured) = result?;
         if let Some(nodes) = &mut nodes { images::stage_inline(nodes)?; }
         Ok(DecodedPaste {
             plain: self.plain,
             nodes,
-            structured: false,
+            structured,
         })
     }
 }
@@ -157,16 +158,20 @@ pub fn read_for_paste(plain: &str) -> io::Result<Option<Vec<Value>>> {
 }
 
 pub fn import_flavors(plain: &str, html: Option<&[u8]>) -> io::Result<Option<Vec<Value>>> {
+    import_content(plain, html).map(|(nodes, _)| nodes)
+}
+
+fn import_content(plain: &str, html: Option<&[u8]>) -> io::Result<(Option<Vec<Value>>, bool)> {
     if let Some(raw) = html {
         let result = transport::selection(raw)
             .and_then(|s| html::convert(s.fragment, s.source_url, s.marked, Some(plain)));
         match result {
-            Ok(nodes) if !nodes.is_empty() => return Ok(Some(nodes)),
+            Ok(nodes) if !nodes.is_empty() => return Ok((Some(nodes), true)),
             Err(e) if plain.is_empty() => return Err(e),
             _ => {}
         }
     }
-    Ok(markdown::infer(plain))
+    Ok((markdown::infer(plain), false))
 }
 
 #[cfg(test)]
@@ -189,6 +194,17 @@ mod tests {
                 .contains("<strong>中文 &lt;x&gt;</strong>")
         );
         assert!(!selection.fragment.contains("补充内容"));
+        let external = Snapshot {
+            #[cfg(windows)]
+            image: None,
+            plain: "中文 <x>".into(),
+            html: Some(html.clone()),
+            document: None,
+        }
+        .decode(None)
+        .unwrap();
+        assert!(external.structured);
+        assert_eq!(external.nodes.unwrap()[0]["content"][0]["marks"][0]["type"], "bold");
         let decoded = Snapshot {
             #[cfg(windows)]
             image: None,

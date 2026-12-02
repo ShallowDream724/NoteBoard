@@ -48,6 +48,7 @@ pub(crate) enum RichAction {
         nodes: Vec<Value>,
         fallback: String,
     },
+    PreparedPaste(Box<super::selection::PreparedPaste>),
     Table {
         index: usize,
         path: Vec<usize>,

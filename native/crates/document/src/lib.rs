@@ -223,6 +223,19 @@ impl Document {
         self.replace(a, &source[b])
     }
 
+    /// Transfer an edit projected off the UI thread without rebuilding its display blocks.
+    /// The caller supplies the revision that the worker captured from this document.
+    pub fn adopt_projected_edit(&mut self, revision: u64, prepared: Self) -> Result<(), EditError> {
+        if self.revision != revision {
+            return Err(EditError("文档已变化，请在目标位置重新粘贴。".into()));
+        }
+        self.set_source(&prepared.source)?;
+        if let Some(blocks) = prepared.view.into_inner() {
+            let _ = self.view.set(blocks);
+        }
+        Ok(())
+    }
+
     /// Synchronization barrier for a view that owns its own undo history.
     pub fn sync_source(&mut self, source: &str) -> Result<(), EditError> {
         let (a, b) = changed_ranges(&self.source, source);
