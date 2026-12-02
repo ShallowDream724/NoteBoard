@@ -53,6 +53,7 @@ impl Desktop {
                 return None;
             }
             let ready = self.tab(id).is_some_and(|tab| tab.ready().is_some());
+            let rich_presentation = crate::rich::Presentation::new(self.preferences.values());
             let saving = self.files.busy || self.saving.contains(&id);
             let tool_height = if ready && self.tab(id).is_some_and(|tab| tab.view == View::Note) {
                 TOOLS
@@ -232,6 +233,7 @@ impl Desktop {
                                     };
                                     if let Some(note) = &mut loaded.note {
                                         note.view.set_shortcuts(&bindings);
+                                        note.view.configure(rich_presentation);
                                     }
                                     if focus
                                         && loaded.block.is_none()

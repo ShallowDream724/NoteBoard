@@ -60,6 +60,12 @@ impl Draft {
         !self.open || ui.is_dialog_open(DIALOG)
     }
 
+    pub(super) fn configure(&mut self, presentation: super::Presentation) {
+        if let Some(note) = &mut self.body.note {
+            note.view.configure(presentation);
+        }
+    }
+
     pub(super) fn set_shortcuts(&mut self, bindings: &crate::preferences::Bindings) {
         if let Some(note) = &mut self.body.note {
             note.view.set_shortcuts(bindings);

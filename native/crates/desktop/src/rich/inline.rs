@@ -1,6 +1,6 @@
 use super::assets::{self, Flavor, Key, Preview};
 use super::{Draw, attr, children, kind, parse_color, theme};
-use cpui::{Align, Color, CursorIcon, Ui};
+use cpui::{Align, Color, CursorIcon, FontKind, Ui};
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
@@ -78,7 +78,7 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         if !self.content.read_only && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
-                self.editor.draw(
+                let formula = self.editor.draw(
                     ui,
                     self.version,
                     self.index,
@@ -88,9 +88,19 @@ impl Draw<'_, '_> {
                     super::selection::TextStyle {
                         base: Style::base(size, bold, palette.ink),
                         alignment,
+                        line_spacing: self.content.presentation.line_height,
+                        render_math: self.content.presentation.math,
+                        font_revision: self.content.presentation.font_revision,
                     },
                     palette,
                 );
+                if let Some(child) = formula {
+                    let path = self.path.iter().copied().chain([child]).collect();
+                    self.open_form(
+                        ui,
+                        super::editing::Form::inline_math(self.block, self.raw, path),
+                    );
+                }
             });
         } else {
             self.inlines(ui, nodes, size, bold, alignment, palette.ink);
@@ -115,6 +125,7 @@ impl Draw<'_, '_> {
                         .text(node["text"].as_str().unwrap_or_default())
                         .w_fill()
                         .selectable()
+                        .font(FontKind::Custom(0))
                         .text_size(size)
                         .text_color(color)
                         .text_align(alignment_value(alignment));
@@ -131,7 +142,9 @@ impl Draw<'_, '_> {
             }
         }
         if nodes.is_empty() {
-            ui.column().h(size * 1.34).children(|_| {});
+            ui.column()
+                .h(size * self.content.presentation.line_height)
+                .children(|_| {});
             return;
         }
         let mut line = Vec::new();
@@ -159,7 +172,7 @@ impl Draw<'_, '_> {
                         let width = ui.available_width().max(1.0);
                         let row = ui
                             .row()
-                            .min_h(size * 1.28)
+                            .min_h(size * self.content.presentation.line_height)
                             .w_fill()
                             .flex_wrap()
                             .items_baseline()
@@ -203,6 +216,13 @@ impl Draw<'_, '_> {
                                         }
                                         "mathInline" => {
                                             let latex = attr(node, "latex");
+                                            if !self.content.presentation.math {
+                                                ui.text(latex)
+                                                    .mono()
+                                                    .text_size(size)
+                                                    .text_color(palette.muted);
+                                                return;
+                                            }
                                             let key = Key::Diagram(
                                                 latex.into(),
                                                 Flavor::Math,
@@ -288,6 +308,7 @@ fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) {
             .text(text)
             .text_color(style.color)
             .text_size(style.size)
+            .font(FontKind::Custom(0))
             .selectable();
         let text = if style.bold { text.font_bold() } else { text };
         let text = if style.italic { text.italic() } else { text };

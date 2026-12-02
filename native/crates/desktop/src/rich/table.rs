@@ -1,5 +1,5 @@
 use super::{Draw, attr, children, editing::Form, kind, paginated, parse_color};
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, CursorIcon, IconName, Rect, Ui};
 use noteboard_document::TableEdit;
 use serde_json::Value;
 use std::{ops::Range, sync::Arc};
@@ -49,6 +49,21 @@ impl Draw<'_, '_> {
             1.0
         };
         let widths = widths(&layout.widths, available, column_gap);
+        let resize_id = ("table-column-drag", self.version);
+        let mut resize: Option<ColumnDrag> = ui.local(resize_id, || None);
+        let (pressed, released, cancel, pointer) = {
+            let input = ui.input();
+            (input.pressed, input.released, input.cancel, input.pointer)
+        };
+        if cancel {
+            resize = None;
+        }
+        let adjacent = self.content.presentation.adjacent_columns;
+        let resized = resize
+            .as_ref()
+            .zip(pointer)
+            .map(|(drag, (x, _))| drag.widths_at(x, adjacent));
+        let widths = resized.as_deref().unwrap_or(&widths);
         let width =
             widths.iter().sum::<f32>() + column_gap * (widths.len().saturating_sub(1)) as f32;
         let alignment = attr(node, "tableAlign");
@@ -73,73 +88,95 @@ impl Draw<'_, '_> {
                         table.border(1, palette.border)
                     };
                     table.children(|ui| {
-                        for (index, cells) in &layout.rows {
-                            let index = *index;
-                            let row = &rows[index];
-                            let head = index < header_count;
-                            ui.key(index, |ui| {
-                                let surface = if head && !three_line {
-                                    palette.bar
-                                } else {
-                                    palette.paper
-                                };
-                                let min_height = row["attrs"]["height"]
-                                    .as_f64()
-                                    .unwrap_or(34.0)
-                                    .clamp(28.0, 600.0)
-                                    as f32;
-                                ui.row()
-                                    .w_fill()
-                                    .gap(column_gap)
-                                    .items_stretch()
-                                    .children(|ui| {
-                                        let mut col = 0;
-                                        for placed in cells {
-                                            if placed.col > col {
-                                                empty_cell(
-                                                    ui,
-                                                    width_for(&widths, col, placed.col, column_gap),
-                                                    surface,
-                                                    min_height,
-                                                );
-                                            }
-                                            col = placed.col + placed.span;
-                                            let cell = &children(row)[placed.index];
-                                            let row_span = cell["attrs"]["rowspan"]
-                                                .as_u64()
-                                                .unwrap_or(1)
-                                                .clamp(1, rows.len() as u64)
-                                                as usize;
-                                            let target = CellRect {
-                                                rows: index..(index + row_span).min(rows.len()),
-                                                columns: placed.col..col,
-                                            };
-                                            let selected = editing
-                                                && selection.as_ref().is_some_and(|selection| {
-                                                    intersects(&selection.area(), &target)
-                                                });
-                                            let background = parse_color(attr(cell, "background"))
-                                                .unwrap_or(surface);
-                                            let background = if selected {
-                                                palette.accent.alpha(0.18)
+                        ui.stack().w_fill().children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .gap(if three_line { 0 } else { 1 })
+                                .children(|ui| {
+                                    for (index, cells) in &layout.rows {
+                                        let index = *index;
+                                        let row = &rows[index];
+                                        let head = index < header_count;
+                                        ui.key(index, |ui| {
+                                            let surface = if head && !three_line {
+                                                palette.bar
                                             } else {
-                                                background
+                                                palette.paper
                                             };
-                                            let cell_view = ui
-                                                .column()
-                                                .w(width_for(&widths, placed.col, col, column_gap))
-                                                .min_h(min_height)
-                                                .px(8)
-                                                .py(6)
-                                                .gap(4)
-                                                .bg(background);
-                                            let cell_view = match attr(cell, "verticalAlign") {
-                                                "middle" | "center" => cell_view.justify_center(),
-                                                "bottom" => cell_view.justify_end(),
-                                                _ => cell_view,
-                                            };
-                                            cell_view.children(|ui| {
-                                                if editing
+                                            let min_height = row["attrs"]["height"]
+                                                .as_f64()
+                                                .unwrap_or(34.0)
+                                                .clamp(28.0, 600.0)
+                                                as f32;
+                                            ui.row()
+                                                .w_fill()
+                                                .gap(column_gap)
+                                                .items_stretch()
+                                                .children(|ui| {
+                                                    let mut col = 0;
+                                                    for placed in cells {
+                                                        if placed.col > col {
+                                                            empty_cell(
+                                                                ui,
+                                                                width_for(
+                                                                    &widths, col, placed.col,
+                                                                    column_gap,
+                                                                ),
+                                                                surface,
+                                                                min_height,
+                                                            );
+                                                        }
+                                                        col = placed.col + placed.span;
+                                                        let cell = &children(row)[placed.index];
+                                                        let row_span = cell["attrs"]["rowspan"]
+                                                            .as_u64()
+                                                            .unwrap_or(1)
+                                                            .clamp(1, rows.len() as u64)
+                                                            as usize;
+                                                        let target = CellRect {
+                                                            rows: index
+                                                                ..(index + row_span)
+                                                                    .min(rows.len()),
+                                                            columns: placed.col..col,
+                                                        };
+                                                        let selected = editing
+                                                            && selection.as_ref().is_some_and(
+                                                                |selection| {
+                                                                    intersects(
+                                                                        &selection.area(),
+                                                                        &target,
+                                                                    )
+                                                                },
+                                                            );
+                                                        let background =
+                                                            parse_color(attr(cell, "background"))
+                                                                .unwrap_or(surface);
+                                                        let background = if selected {
+                                                            palette.accent.alpha(0.18)
+                                                        } else {
+                                                            background
+                                                        };
+                                                        let cell_view = ui
+                                                            .column()
+                                                            .w(width_for(
+                                                                &widths, placed.col, col,
+                                                                column_gap,
+                                                            ))
+                                                            .min_h(min_height)
+                                                            .px(8)
+                                                            .py(6)
+                                                            .gap(4)
+                                                            .bg(background);
+                                                        let cell_view =
+                                                            match attr(cell, "verticalAlign") {
+                                                                "middle" | "center" => {
+                                                                    cell_view.justify_center()
+                                                                }
+                                                                "bottom" => cell_view.justify_end(),
+                                                                _ => cell_view,
+                                                            };
+                                                        cell_view.children(|ui| {
+                                                            if editing
                                                     && ui
                                                         .button(if selected {
                                                             "已选中"
@@ -165,11 +202,11 @@ impl Draw<'_, '_> {
                                                     }
                                                     ui.request_repaint();
                                                 }
-                                                let align = attr(cell, "textAlign");
-                                                for (i, content) in
-                                                    children(cell).iter().enumerate()
-                                                {
-                                                    ui.key(i, |ui| {
+                                                            let align = attr(cell, "textAlign");
+                                                            for (i, content) in
+                                                                children(cell).iter().enumerate()
+                                                            {
+                                                                ui.key(i, |ui| {
                                                         if kind(content) == "paragraph" {
                                                             let paragraph_align =
                                                                 attr(content, "textAlign");
@@ -181,7 +218,7 @@ impl Draw<'_, '_> {
                                                             self.paragraph(
                                                                 ui,
                                                                 children(content),
-                                                                13.0,
+                                                                self.content.presentation.size * (13.0 / 16.0),
                                                                 head || kind(cell) == "tableHeader",
                                                                 if paragraph_align.is_empty() {
                                                                     align
@@ -242,27 +279,58 @@ impl Draw<'_, '_> {
                                                             });
                                                         }
                                                     });
-                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                    if col < widths.len() {
+                                                        empty_cell(
+                                                            ui,
+                                                            width_for(
+                                                                &widths,
+                                                                col,
+                                                                widths.len(),
+                                                                column_gap,
+                                                            ),
+                                                            surface,
+                                                            min_height,
+                                                        );
+                                                    }
+                                                });
+                                            if three_line && index + 1 == header_count {
+                                                ui.column()
+                                                    .w_fill()
+                                                    .h(1)
+                                                    .bg(palette.border)
+                                                    .children(|_| {});
+                                            }
+                                        });
+                                    }
+                                });
+                            if !self.content.read_only {
+                                let mut edge = 0.0;
+                                for (index, &column_width) in widths.iter().enumerate() {
+                                    edge += column_width;
+                                    ui.key(("resize-column", index), |ui| {
+                                        let active = resize
+                                            .as_ref()
+                                            .is_some_and(|drag| drag.column == index);
+                                        if column_handle(ui, edge, active, palette)
+                                            && pressed
+                                            && resize.is_none()
+                                            && let Some((start, _)) = pointer
+                                        {
+                                            resize = Some(ColumnDrag {
+                                                column: index,
+                                                start,
+                                                widths: widths.to_vec(),
                                             });
-                                        }
-                                        if col < widths.len() {
-                                            empty_cell(
-                                                ui,
-                                                width_for(&widths, col, widths.len(), column_gap),
-                                                surface,
-                                                min_height,
-                                            );
+                                            ui.request_repaint();
                                         }
                                     });
-                                if three_line && index + 1 == header_count {
-                                    ui.column()
-                                        .w_fill()
-                                        .h(1)
-                                        .bg(palette.border)
-                                        .children(|_| {});
+                                    edge += column_gap;
                                 }
-                            });
-                        }
+                            }
+                        })
                     });
                 };
                 if width > available + 0.5 {
@@ -341,12 +409,80 @@ impl Draw<'_, '_> {
             }
             ui.request_repaint();
         }
+        if released && let Some(drag) = resize.take() {
+            if let Some((x, _)) = pointer
+                && (x - drag.start).abs() >= 2.0
+            {
+                let widths = drag
+                    .widths_at(x, adjacent)
+                    .into_iter()
+                    .map(|width| width.round().clamp(20.0, 1800.0) as u16)
+                    .collect();
+                *self.action = Some(super::RichAction::Table {
+                    index: self.index,
+                    path: self.path.clone(),
+                    operation: TableEdit::ResizeColumns(widths),
+                });
+            }
+            ui.request_repaint();
+        } else if resize.is_some() {
+            ui.request_repaint();
+        }
+        ui.local_mut(resize_id, || None, |state| *state = resize);
         ui.local_mut(
             ("table-selection", self.version),
             || None,
             |value| *value = selection,
         );
     }
+}
+
+#[derive(Clone)]
+struct ColumnDrag {
+    column: usize,
+    start: f32,
+    widths: Vec<f32>,
+}
+
+impl ColumnDrag {
+    fn widths_at(&self, x: f32, adjacent: bool) -> Vec<f32> {
+        let mut widths = self.widths.clone();
+        let column = widths[self.column];
+        let neighbor = widths.get(self.column + 1).copied().filter(|_| adjacent);
+        let mut min = 48.0_f32.min(column) - column;
+        let mut max = 1800.0_f32.max(column) - column;
+        if let Some(neighbor) = neighbor {
+            min = min.max(neighbor - 1800.0_f32.max(neighbor));
+            max = max.min(neighbor - 48.0_f32.min(neighbor));
+        }
+        let delta = (x - self.start).clamp(min, max);
+        widths[self.column] += delta;
+        if neighbor.is_some() {
+            widths[self.column + 1] -= delta;
+        }
+        widths
+    }
+}
+
+fn column_handle(ui: &mut Ui<'_>, edge: f32, active: bool, palette: crate::Palette) -> bool {
+    let response = ui
+        .column()
+        .w(0)
+        .h(0)
+        .self_start()
+        .justify_self_start()
+        .offset((edge - 6.0).max(0.0), 0)
+        .children(|ui| {
+            ui.canvas(8.0, 33.0).aria_label("拖动调整列宽").paint(|p| {
+                if active || p.response().hovered() {
+                    p.rect(Rect::new(5.0, 0.0, 2.0, 33.0), palette.accent);
+                }
+            })
+        });
+    if active || response.hovered() {
+        ui.set_cursor(CursorIcon::ResizeHorizontal);
+    }
+    response.hovered()
 }
 
 #[derive(Clone)]

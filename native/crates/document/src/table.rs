@@ -10,6 +10,7 @@ pub enum TableEdit {
     DeleteRow(usize),
     InsertColumn(usize),
     DeleteColumn(usize),
+    ResizeColumns(Vec<u16>),
     Merge {
         rows: Range<usize>,
         columns: Range<usize>,
@@ -220,6 +221,17 @@ impl Grid {
                     }
                     !cell.columns.is_empty()
                 });
+            }
+            TableEdit::ResizeColumns(widths)
+                if widths.len() == width
+                    && widths.iter().all(|width| (20..=1800).contains(width)) =>
+            {
+                for (column, width) in self.columns.iter_mut().zip(widths) {
+                    column.width = width.into();
+                }
+                for cell in &mut self.cells {
+                    set_widths(&mut cell.node, &self.columns[cell.columns.clone()]);
+                }
             }
             TableEdit::Merge { rows, columns }
                 if !rows.is_empty()

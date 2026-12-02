@@ -52,7 +52,7 @@ const INKS: [(u32, &str); 7] = [
     (0x2563eb, "蓝色"),
     (0x7c3aed, "紫色"),
 ];
-const FILLS: [(u32, &str); 14] = [
+const FILLS: [(u32, &str); 15] = [
     (0xf1f5f9, "浅灰"),
     (0xfecaca, "浅红"),
     (0xfed7aa, "浅橙"),
@@ -67,6 +67,7 @@ const FILLS: [(u32, &str); 14] = [
     (0xfacc15, "黄色"),
     (0x4ade80, "绿色"),
     (0x93c5fd, "蓝色"),
+    (0xc4b5fd, "紫色"),
 ];
 
 pub(super) fn shortcut(
@@ -128,6 +129,61 @@ struct Toolbar<'a> {
 }
 
 impl RichView {
+    pub(super) fn selected_text_toolbar(
+        &self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        body: Rect,
+        palette: Palette,
+    ) -> Option<RichAction> {
+        let target = self.editor.selection().cloned()?;
+        let selection = self.editor.selection_rect(body)?;
+        let side = if self.presentation.selection_above {
+            cpui::Side::Top
+        } else {
+            cpui::Side::Bottom
+        };
+        let mut toolbar = Toolbar {
+            view: self,
+            document,
+            target: Some(target),
+            action: None,
+        };
+        ui.key("selected-text-toolbar", |ui| {
+            ui.overlay(cpui::Place::Anchored {
+                anchor: selection,
+                side,
+                align: cpui::Align::End,
+            })
+            .p(4)
+            .bg(palette.bar)
+            .border(1, palette.border)
+            .rounded(7)
+            .children(|ui| {
+                ui.row().items_center().gap(0).children(|ui| {
+                    for index in 0..4 {
+                        toolbar.mark(ui, index, false);
+                    }
+                    divider(ui);
+                    toolbar.colors(ui, false);
+                    toolbar.button(
+                        ui,
+                        IconName::Link,
+                        "链接",
+                        Command::Insert(InsertKind::Link),
+                    );
+                    toolbar.button(
+                        ui,
+                        IconName::Eraser,
+                        "清除文字格式",
+                        Command::Format(RichFormat::ClearText),
+                    );
+                });
+            });
+        });
+        toolbar.action
+    }
+
     pub(crate) fn formatting_toolbar(
         &self,
         ui: &mut Ui<'_>,
@@ -261,17 +317,17 @@ impl Toolbar<'_> {
         } else {
             format!("H{level}")
         };
-        let anchor = ui
-            .button(title)
-            .icon(if level == 0 {
-                IconName::Type
-            } else {
-                IconName::Heading1
-            })
+        let button = ui.button(title);
+        let button = if level == 0 {
+            button.icon(IconName::Type)
+        } else {
+            button
+        };
+        let anchor = button
             .icon_end(IconName::ChevronDown)
             .small()
             .ghost()
-            .tooltip("段落样式")
+            .tooltip("标题等级")
             .disabled(self.target.is_none())
             .response();
         ui.dropdown_menu(&anchor).children(|ui| {
@@ -449,7 +505,7 @@ impl Toolbar<'_> {
                 cpui::Side::Bottom
             })
             .children(|ui| {
-                ui.column().w(248.0).gap(6).children(|ui| {
+                ui.column().w(278.0).gap(6).children(|ui| {
                     let ink = swatches(ui, "文字颜色", "默认", &INKS).map(RichFormat::TextColor);
                     let fill = swatches(ui, "高亮", "透明", &FILLS).map(RichFormat::Highlight);
                     ink.or(fill)
@@ -499,7 +555,7 @@ fn swatches(
             selected = Some(None);
         }
     });
-    for row in colors.chunks(7) {
+    for row in colors.chunks(8) {
         ui.row().gap(6).children(|ui| {
             for &(rgb, name) in row {
                 let response = ui

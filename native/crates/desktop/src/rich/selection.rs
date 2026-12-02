@@ -23,12 +23,12 @@ pub(super) struct Editor {
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
-    keyboard_focused: bool,
     dragging: bool,
     regions: Vec<Region>,
     input: Option<Input>,
     slash: Option<Slash>,
     pending_marks: Option<Vec<Value>>,
+    dismiss_selection_toolbar: bool,
     annotation_body: bool,
     pending_paste: Option<clipboard::PendingPaste>,
 }
@@ -37,6 +37,15 @@ pub(super) struct Editor {
 pub(super) struct TextStyle<'a> {
     pub base: Style<'a>,
     pub alignment: &'a str,
+    pub line_spacing: f32,
+    pub render_math: bool,
+    pub font_revision: u64,
+}
+
+impl TextStyle<'_> {
+    fn line_height(self) -> f32 {
+        (self.base.size * self.line_spacing).ceil()
+    }
 }
 
 #[derive(Default)]
@@ -88,7 +97,15 @@ struct Fragment {
     stops: std::ops::RangeInclusive<usize>,
 }
 
-type LayoutCache = Option<(u64, u32, Vec<(usize, u32, u32)>, Arc<Layout>)>;
+#[derive(Clone, PartialEq, Eq)]
+struct LayoutKey {
+    document: u64,
+    width: u32,
+    size: u32,
+    line_height: u32,
+    font_revision: u64,
+    formulas: Vec<(usize, u32, u32)>,
+}
 
 struct Formula {
     child: usize,
@@ -121,6 +138,24 @@ impl Editor {
         ))
     }
 
+    pub(super) fn selection_rect(&self, body: Rect) -> Option<Rect> {
+        if self.dragging || self.slash.is_some() || self.dismiss_selection_toolbar {
+            return None;
+        }
+        let (start, end) = self.selection.as_ref()?;
+        if start == end {
+            return None;
+        }
+        let first = self.caret_rect(start)?;
+        let last = self.caret_rect(end)?;
+        let x = first.x.min(last.x);
+        let y = first.y.min(last.y);
+        let width = (first.x + first.w).max(last.x + last.w) - x;
+        let height = (first.y + first.h).max(last.y + last.h) - y;
+        let visible = body.intersect(Rect::new(x, y, width, height));
+        (visible.h > 0.0 && visible.w > 0.0).then_some(visible)
+    }
+
     pub(super) fn begin(
         &mut self,
         changed: bool,
@@ -147,7 +182,6 @@ impl Editor {
         }
         self.regions.clear();
         self.input = None;
-        self.keyboard_focused = false;
     }
 
     pub(super) fn set_caret(&mut self, caret: SemanticAnchor) {
@@ -161,6 +195,7 @@ impl Editor {
         self.selection = Some(selection);
         self.focus = true;
         self.selection_changed = true;
+        self.dismiss_selection_toolbar = false;
     }
 
     pub(super) fn focus_at_source(&mut self, document: &Document, byte: usize) {
@@ -220,10 +255,6 @@ impl Editor {
         }
     }
 
-    pub(super) fn keyboard_focused(&self) -> bool {
-        self.keyboard_focused
-    }
-
     pub(super) fn draw(
         &mut self,
         ui: &mut Ui<'_>,
@@ -234,13 +265,13 @@ impl Editor {
         dpi: u16,
         style: TextStyle<'_>,
         palette: Palette,
-    ) {
+    ) -> Option<usize> {
         let width = ui.available_width().max(1.0);
         let formulas = nodes
             .iter()
             .enumerate()
             .filter_map(|(child, node)| {
-                if kind(node) != "mathInline" {
+                if !style.render_math || kind(node) != "mathInline" {
                     return None;
                 }
                 let key = assets::Key::Diagram(
@@ -256,29 +287,33 @@ impl Editor {
                 }
             })
             .collect::<Vec<_>>();
-        let sizes = formulas
-            .iter()
-            .map(|formula| {
-                let (w, h) = formula.bitmap.logical_size;
-                (formula.child, w.to_bits(), h.to_bits())
-            })
-            .collect::<Vec<_>>();
-        let cached: LayoutCache = ui.local("rich-text-layout", || None);
+        let key = LayoutKey {
+            document: document_version,
+            width: width.to_bits(),
+            size: style.base.size.to_bits(),
+            line_height: style.line_height().to_bits(),
+            font_revision: style.font_revision,
+            formulas: formulas
+                .iter()
+                .map(|formula| {
+                    let (w, h) = formula.bitmap.logical_size;
+                    (formula.child, w.to_bits(), h.to_bits())
+                })
+                .collect(),
+        };
+        let cached: Option<(LayoutKey, Arc<Layout>)> = ui.local("rich-text-layout", || None);
         let cached = cached
-            .filter(|(version, previous, atoms, _)| {
-                *version == document_version && *previous == width.to_bits() && *atoms == sizes
-            })
-            .map(|(_, _, _, layout)| layout);
-        let height = cached
-            .as_ref()
-            .map_or(line_height(style.base.size), |layout| {
-                layout.lines.len() as f32 * layout.line_height
-            });
+            .filter(|(previous, _)| *previous == key)
+            .map(|(_, layout)| layout);
+        let height = cached.as_ref().map_or(style.line_height(), |layout| {
+            layout.lines.len() as f32 * layout.line_height
+        });
         let (pointer, pressed, shift, command) = {
             let input = ui.input();
             (input.pointer, input.pressed, input.shift, input.command)
         };
         let mut next_layout = None;
+        let mut formula_to_edit = None;
         if let Some(layout) = &cached {
             layout.draw_formulas(ui, &formulas, nodes);
         }
@@ -318,7 +353,12 @@ impl Editor {
                     && let Some((x, y)) = pointer
                 {
                     let caret = region.hit(x, y);
-                    if let Some(child) = caret.path.get(path.len()).copied()
+                    if let Some(child) = region.child_at(x, y)
+                        && kind(&nodes[child]) == "mathInline"
+                    {
+                        formula_to_edit = Some(child);
+                        self.dragging = false;
+                    } else if let Some(child) = caret.path.get(path.len()).copied()
                         && let Some(text) = nodes[child]["text"].as_str()
                         && let Some((start, word)) =
                             text.split_word_bound_indices().find(|(start, word)| {
@@ -350,7 +390,7 @@ impl Editor {
                 "rich-text-layout",
                 || None,
                 |slot| {
-                    *slot = Some((document_version, width.to_bits(), sizes, layout));
+                    *slot = Some((key, layout));
                 },
             );
             ui.request_repaint();
@@ -385,6 +425,16 @@ impl Editor {
                 }
             } else {
                 ui.set_cursor(CursorIcon::Text);
+                if self
+                    .regions
+                    .last()
+                    .filter(|region| region.rect == response.rect())
+                    .zip(pointer)
+                    .and_then(|(region, (x, y))| region.child_at(x, y))
+                    .is_some_and(|child| kind(&nodes[child]) == "mathInline")
+                {
+                    ui.tooltip(&response, "双击编辑行内公式");
+                }
             }
         }
         if let Some(ime) = ui.ime_on(&response) {
@@ -398,8 +448,8 @@ impl Editor {
                 keys: input.keys.clone(),
                 shift: input.shift,
             });
-            self.keyboard_focused = true;
         }
+        formula_to_edit
     }
 
     pub(super) fn finish(
@@ -581,10 +631,16 @@ impl Editor {
         }
         for key in input.keys {
             let next = match key {
+                Key::Escape => {
+                    self.dismiss_selection_toolbar = true;
+                    ui.request_repaint();
+                    continue;
+                }
                 Key::SelectAll => {
                     if let Some((start, end)) = self.select_all(&head, document) {
                         self.selection = Some((start, end));
                         self.selection_changed = true;
+                        self.dismiss_selection_toolbar = false;
                         ui.request_repaint();
                     }
                     continue;
@@ -636,6 +692,7 @@ impl Editor {
     }
 
     fn move_to(&mut self, caret: SemanticAnchor, extend: bool) {
+        self.dismiss_selection_toolbar = false;
         if self
             .selection
             .as_ref()
@@ -1034,7 +1091,7 @@ impl Layout {
             }
             if kind(node) == "mathInline" {
                 let latex = attr(node, "latex");
-                let max_height = line_height(style.base.size) - 3.0;
+                let max_height = style.line_height() - 3.0;
                 let advance = formula(formulas, child)
                     .map_or_else(
                         || p.measure(Font::mono(style.base.size), latex).max(8.0),
@@ -1097,7 +1154,7 @@ impl Layout {
         }
         Self {
             lines,
-            line_height: line_height(style.base.size),
+            line_height: style.line_height(),
         }
     }
 
@@ -1146,14 +1203,25 @@ impl Line {
             return;
         }
         let mut spaces = Vec::new();
+        let mut ideographic_gaps = Vec::new();
+        let mut preceding_ideograph = None;
         let mut last_content = 0;
         for fragment in &self.fragments {
             let Some(text) = nodes[fragment.child]["text"].as_str() else {
                 last_content = *fragment.stops.end();
+                preceding_ideograph = None;
                 continue;
             };
             for index in (*fragment.stops.start() + 1)..=*fragment.stops.end() {
                 let value = &text[self.stops[index - 1].byte..self.stops[index].byte];
+                let ideograph = value
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch as u32, 0x3400..=0x9fff | 0x20000..=0x323af));
+                if ideograph && let Some(prior) = preceding_ideograph {
+                    ideographic_gaps.push(prior);
+                }
+                preceding_ideograph = ideograph.then_some(index);
                 if value == " " {
                     spaces.push(index);
                 } else {
@@ -1162,6 +1230,9 @@ impl Line {
             }
         }
         spaces.retain(|&index| index < last_content);
+        if spaces.is_empty() {
+            spaces = ideographic_gaps;
+        }
         if spaces.is_empty() {
             return;
         }
@@ -1300,14 +1371,10 @@ fn font(style: Style<'_>) -> Font {
     let font = if style.mono {
         Font::mono(style.size)
     } else {
-        Font::ui(style.size)
+        Font::new(cpui::FontKind::Custom(0), style.size)
     };
     let font = if style.bold { font.bold() } else { font };
     if style.italic { font.italic() } else { font }
-}
-
-fn line_height(size: f32) -> f32 {
-    (size * 1.42).ceil()
 }
 
 #[cfg(test)]
@@ -1371,6 +1438,137 @@ mod tests {
         assert_eq!(format, noteboard_document::RichFormat::Heading(1));
         assert_eq!(from, to);
         assert_eq!(pane.document.source(), "");
+    }
+
+    #[test]
+    fn live_typography_and_selection_placement_use_the_same_geometry() {
+        let source = "前一段文字\n\n布局设置示例";
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, source),
+            action: None,
+        };
+        let start = pane
+            .document
+            .semantic_anchor_at(source.find("布局").unwrap())
+            .unwrap();
+        let end = SemanticAnchor {
+            byte_in_value: "布局".len(),
+            ..start.clone()
+        };
+        pane.view.restore_selection(0, (start.clone(), end));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(680.0, 440.0, 2.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        let before = pane.view.editor.regions[0].clone();
+        let mut settings = noteboard_settings::Settings::default();
+        settings.typography.content_width = "65%".into();
+        settings.typography.content_font_size = 26;
+        settings.typography.content_line_height = 2.0;
+        settings.editor.selection_toolbar_position = "above".into();
+        pane.view
+            .configure(super::super::Presentation::new(&settings));
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        let region = &pane.view.editor.regions[0];
+        assert!(region.rect.w + 100.0 < before.rect.w);
+        assert_eq!(region.layout.line_height, 52.0);
+        let height = pane.view.editor.caret_rect(&start).unwrap().y;
+        let placement = |context: &Context| {
+            context
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    node.label()
+                        .is_some_and(|label| label.starts_with("加粗"))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .next()
+                .expect("selection toolbar")
+        };
+        assert!(placement(&context).y1 <= f64::from(height));
+        settings.editor.selection_toolbar_position = "below".into();
+        pane.view
+            .configure(super::super::Presentation::new(&settings));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut pane);
+        }
+        assert!(placement(&context).y0 >= f64::from(height + 52.0));
+    }
+
+    #[test]
+    fn table_column_drag_preserves_total_width_in_adjacent_mode() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, "| 左 | 右 |\n| --- | --- |\n| 一 | 二 |"),
+            action: None,
+        };
+        let mut settings = noteboard_settings::Settings::default();
+        settings.editor.table_column_resize_mode =
+            noteboard_settings::TableColumnResizeMode::Adjacent;
+        pane.view
+            .configure(super::super::Presentation::new(&settings));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(680.0, 440.0, 1.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        let bounds = context
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.label() == Some("拖动调整列宽"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .min_by(|a, b| a.x0.total_cmp(&b.x0))
+            .expect("visible column edge");
+        let x = ((bounds.x0 + bounds.x1) * 0.5) as f32;
+        let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+        let before = pane
+            .view
+            .editor
+            .regions
+            .iter()
+            .take(2)
+            .map(|region| region.rect.w)
+            .sum::<f32>();
+        context.input.pointer = Some((x, y));
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut pane);
+        context.input.pointer = Some((x + 41.0, y));
+        context.frame(&mut target, &mut pane);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(&mut target, &mut pane);
+        let Some(RichAction::Table {
+            index,
+            path,
+            operation: noteboard_document::TableEdit::ResizeColumns(widths),
+        }) = pane.action
+        else {
+            panic!("releasing a resized column must commit a table edit");
+        };
+        assert!(widths[0] > widths[1] + 70);
+        assert!((widths.iter().copied().map(f32::from).sum::<f32>() - before).abs() < 45.0);
+        let original = pane.document.source().to_owned();
+        pane.document
+            .edit_table(
+                index,
+                &path,
+                noteboard_document::TableEdit::ResizeColumns(widths),
+            )
+            .unwrap();
+        assert!(pane.document.source().contains("\"colwidth\""));
+        assert!(pane.document.undo());
+        assert_eq!(pane.document.source(), original);
     }
 
     struct Pane {

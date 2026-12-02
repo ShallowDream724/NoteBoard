@@ -116,6 +116,20 @@ struct VisualSize {
 }
 
 impl Form {
+    pub(super) fn inline_math(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
+        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "mathInline")?;
+        Self::new(
+            block,
+            raw,
+            path,
+            "编辑行内公式",
+            Fields::Code {
+                text: attr(node, "latex").into(),
+                field: Some("latex"),
+            },
+        )
+    }
+
     pub fn for_block(block: &Block, raw: &str) -> Option<Self> {
         let root = block.node.as_ref()?;
         match kind(root) {
@@ -700,6 +714,25 @@ mod tests {
             children(node)
                 .iter()
                 .any(|node| kind(node) == "mathInline" && node["attrs"]["latex"] == "x^2")
+        );
+        let inline = children(node)
+            .iter()
+            .position(|node| kind(node) == "mathInline")
+            .unwrap();
+        let block = &doc.block_slice()[1];
+        let mut formula =
+            Form::inline_math(block, &doc.source()[block.range.clone()], vec![inline]).unwrap();
+        let Fields::Code { text, .. } = &mut formula.fields else {
+            panic!("expected an editable LaTeX field");
+        };
+        *text = "x^3".into();
+        apply(&mut doc, formula.patch());
+        let edited = doc.block_slice()[1].node.as_ref().unwrap();
+        assert_eq!(children(edited)[inline]["attrs"]["latex"], "x^3");
+        assert!(
+            children(edited)
+                .iter()
+                .any(|child| child["text"] == "改动" && child["marks"][0]["type"] == "bold")
         );
         assert!(
             doc.source().starts_with("上方\r\n\r\n") && doc.source().ends_with("\r\n\r\n下方\r\n")
