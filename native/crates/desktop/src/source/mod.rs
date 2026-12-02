@@ -411,12 +411,21 @@ impl SourceEditor {
         area
     }
 
-    fn ensure_line(&mut self, p: &Painter<'_>, line: usize) {
+    fn ensure_line(&mut self, p: &Painter<'_>, line: usize) -> usize {
         let rows = self
             .lines
             .get(&self.buffer, line, p)
             .wrap(self.display.width());
         self.display.set_rows(line, rows);
+        rows
+    }
+
+    fn ensure_preceding_rows(&mut self, p: &Painter<'_>, mut before: usize, mut rows: usize) {
+        while before > 0 && rows > 0 {
+            let line = self.display.at(before - 1).line;
+            rows = rows.saturating_sub(self.ensure_line(p, line));
+            before = self.display.first(line);
+        }
     }
 
     fn ensure_visible(&mut self, p: &Painter<'_>, area: &mut Area) -> Range<usize> {
@@ -438,15 +447,22 @@ impl SourceEditor {
         self.display.reveal(line);
         self.ensure_line(p, line);
         let offset = byte - self.buffer.line_start(line);
-        let measured = self.lines.get(&self.buffer, line, p);
-        let part = measured.part_at(offset);
+        let part = self.lines.get(&self.buffer, line, p).part_at(offset);
         area.rows = self.display.len();
-        let row = self.display.first(line) + part;
-        let row_top = f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT);
+        let first = self.display.first(line);
+        let top_of = |row: usize| f64::from(TOP_PAD) + row as f64 * f64::from(ROW_HEIGHT);
+        let mut row_top = top_of(first + part);
         if row_top < self.view.top + f64::from(TOP_PAD) {
             self.view.top = (row_top - f64::from(TOP_PAD)).max(0.0);
         } else if row_top + f64::from(ROW_HEIGHT + TOP_PAD) > self.view.top + f64::from(area.height)
         {
+            if self.soft_wrap {
+                // Unmeasured wrapping above a distant target would otherwise move it again.
+                let before = ((area.height / ROW_HEIGHT).ceil() as usize).saturating_sub(part);
+                self.ensure_preceding_rows(p, first, before);
+                area.rows = self.display.len();
+                row_top = top_of(self.display.first(line) + part);
+            }
             self.view.top = (row_top + f64::from(ROW_HEIGHT + TOP_PAD - area.height))
                 .clamp(0.0, area.max_top());
         }
@@ -454,7 +470,7 @@ impl SourceEditor {
             self.view.left = 0.0;
             return;
         }
-        let x = measured.x(offset);
+        let x = self.lines.get(&self.buffer, line, p).x(offset);
         let width = area.text_width();
         if x < self.view.left {
             self.view.left = (x - TEXT_PAD).max(0.0);
@@ -1231,7 +1247,12 @@ mod tests {
     fn search_reveals_and_copies_a_selection_at_the_end_of_a_long_document() {
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
-        let text = format!("{}目标条目", "- 项目\r\n".repeat(100_000));
+        let text = format!(
+            "{}{}\r\n{}目标条目",
+            "- 项目\r\n".repeat(99_989),
+            "长行 ".repeat(400),
+            "- 项目\r\n".repeat(10),
+        );
         let mut pane = Pane {
             editor: SourceEditor::new(&text),
             focus: true,
@@ -1242,6 +1263,9 @@ mod tests {
         assert!(output.ime_area.is_some());
         assert_eq!(pane.editor.position(), (100_001, 5));
         assert!(pane.editor.view.top > 2_000_000.0);
+        let row = pane.editor.display.first(100_000);
+        let bottom = f64::from(super::TOP_PAD) + (row + 1) as f64 * f64::from(super::ROW_HEIGHT);
+        assert!(bottom - pane.editor.view.top <= 300.0);
 
         ctx.input.keys.push(Key::Copy);
         let output = ctx.frame(&mut target, &mut pane);
