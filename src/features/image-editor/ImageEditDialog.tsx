@@ -142,9 +142,11 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
     if (hasImageEditorDraft(options.key)) setClosing(true);
     else { discardImageEditorDraft(options.key); close('discard'); }
   }
-  async function save(allowLargeExport = false, afterClose = false) {
+  const largeCopy = useRef(false);
+  async function save(allowLargeExport = false, afterClose = false, copy = false) {
     finishGesture(); const current = historyRef.current?.present.recipe, image = resource.current;
-    if (!current || !image || busy) { if (afterClose) options.onCloseCancelled?.(); return; }
+    const publish = copy ? options.onSaveCopy : options.onSave;
+    if (!current || !image || busy || !publish) { if (afterClose) options.onCloseCancelled?.(); return; }
     const abort = new AbortController(); exportAbort.current = abort; setBusy(true); setError(''); setLarge('');
     let accepted = false;
     try {
@@ -156,13 +158,13 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
       // still cancels its pending reference replacement through this signal.
       saving.current = true;
       setWriting(true);
-      const result = await options.onSave(blob, { ...getImageExportSize(current, settings), mimeType: mime, extension: mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp' }, abort.signal);
+      const result = await publish(blob, { ...getImageExportSize(current, settings), mimeType: mime, extension: mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp' }, abort.signal);
       if (!alive.current || abort.signal.aborted || result === false) return;
       accepted = true;
       discardImageEditorDraft(options.key); close('saved');
     } catch (failure) {
       if (alive.current && !abort.signal.aborted) {
-        if (failure instanceof LargeImageExportConfirmationError) setLarge(failure.message);
+        if (failure instanceof LargeImageExportConfirmationError) { largeCopy.current = copy; setLarge(failure.message); }
         else setError(failure instanceof Error ? failure.message : String(failure));
       }
     } finally {
@@ -172,9 +174,9 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
     }
   }
   const shortcuts = (event: React.KeyboardEvent) => {
-    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 's') {
+    if ((event.ctrlKey || event.metaKey) && (!event.shiftKey || options.onSaveCopy) && event.key.toLowerCase() === 's') {
       event.preventDefault(); event.stopPropagation();
-      if (!closing && !busy) void save();
+      if (!closing && !busy) void save(false, false, event.shiftKey);
       return;
     }
     if (isTyping(event.target)) return;
@@ -213,9 +215,12 @@ export function ImageEditDialog({ options, register, close }: { options: ImageEd
         </aside>
       </div>
       {error && <div role="alert" className="nb-ie-message">{error}</div>}
-      {large && <div className="nb-ie-message" role="alert"><span>{large}</span><button onClick={() => void save(true)}>继续导出</button><button onClick={() => setLarge('')}>取消</button></div>}
+      {large && <div className="nb-ie-message" role="alert"><span>{large}</span><button onClick={() => void save(true, false, largeCopy.current)}>继续导出</button><button onClick={() => setLarge('')}>取消</button></div>}
       <footer className="nb-ie-footer"><div className="nb-ie-actions"><button aria-label="缩小预览" onClick={() => setZoom(value => Math.max(.25, value / 1.25))}><Minus size={16}/></button><span>{Math.round(displayScale * 100)}%</span><button aria-label="放大预览" onClick={() => setZoom(value => Math.min(8, value * 1.25))}><Plus size={16}/></button><button aria-label="适合窗口" title="适合窗口" onClick={() => setZoom(1)}><Maximize size={16}/></button></div><span className="nb-ie-hint">{interactionHint}</span>
-        <button className="nb-ie-save" disabled={loading || !recipe || busy} onClick={() => void save()}><Save size={16}/>{busy ? '正在保存…' : options.saveLabel || '保存图片'}</button></footer>
+        <div className="nb-ie-save-actions">
+          {options.onSaveCopy && <button disabled={loading || !recipe || busy} onClick={() => void save(false, false, true)}>另存为</button>}
+          <button className="nb-ie-save" disabled={loading || !recipe || busy} onClick={() => void save()}><Save size={16}/>{busy ? '正在保存…' : options.saveLabel || '保存图片'}</button>
+        </div></footer>
       {closing && <div className="nb-ie-confirm"><div role="alertdialog" aria-label="保留图片编辑"><h3>保留这次编辑？</h3><p>稍后继续会保留编辑进度，原图保持不变。</p><div><button onClick={resume}>继续编辑</button><button className="nb-ie-discard" onClick={() => { discardImageEditorDraft(options.key); close('discard'); }}>放弃改动</button><button onClick={() => close('suspend')}>稍后继续</button><button className="nb-ie-save" onClick={() => { setClosing(false); void save(false, true); }}>保存</button></div></div></div>}
     </Dialog.Content></Dialog.Portal>
   </Dialog.Root>;

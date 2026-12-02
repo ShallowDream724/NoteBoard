@@ -7,12 +7,13 @@ import { showToast } from '../../stores/toastStore';
 import { ImageEditDialog } from '../image-editor/ImageEditDialog';
 import { archiveImageDraft, restoreImageDraft } from '../image-editor/draftArchive';
 import { getImageEditorDraft, updateImageEditorDraft } from '../image-editor/sessions';
-import type { ImageEditorClose, ImageEditorController, ImageEditorOptions } from '../image-editor/types';
+import type { ImageEditorClose, ImageEditorController, ImageEditorOptions, ImageEditorSaveMetadata } from '../image-editor/types';
 
 export interface ImageCanvasSource {
   path: string;
   name: string;
   mimeType: string;
+  documentOutput?: string | null;
 }
 
 export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource }) {
@@ -20,6 +21,7 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
   const [error, setError] = useState('');
   const controller = useRef<ImageEditorController | null>(null);
   const finishing = useRef(false);
+  const documentSaved = useRef(false);
   const register = useCallback((value: ImageEditorController) => { controller.current = value; }, []);
   const cancelClose = useCallback(() => {
     void invoke('native_specialty_cancel_close')
@@ -63,7 +65,7 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
     const finish = async () => {
       const history = reason === 'suspend' ? getImageEditorDraft(image.path) : undefined;
       const draft = history ? archiveImageDraft(history) : null;
-      await invoke<void>('native_specialty_store_image_draft', { draft });
+      await invoke<void>('native_specialty_store_image_draft', { draft, commitDocument: reason === 'saved' && documentSaved.current });
       await getCurrentWindow().destroy();
     };
     void finish().catch((failure: unknown) => {
@@ -73,27 +75,41 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
     });
   }, [image.path, cancelClose]);
 
-  const options = useMemo<ImageEditorOptions | undefined>(() => source && ({
-    key: image.path,
-    src: source,
-    name: image.name,
-    saveLabel: '另存为',
-    onCloseCancelled: cancelClose,
-    async onSave(blob, output, signal) {
-      const base = image.path.replace(/\.[^./\\]+$/, '');
-      const path = await save({
-        title: '保存编辑后的图片',
-        defaultPath: `${base}-edited.${output.extension}`,
-        filters: [{ name: output.extension.toUpperCase(), extensions: [output.extension] }],
-      });
-      if (!path || signal?.aborted) return false;
+  const options = useMemo<ImageEditorOptions | undefined>(() => {
+    if (!source) return undefined;
+    const write = async (path: string, blob: Blob, signal?: AbortSignal) => {
+      if (signal?.aborted) return false;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       if (signal?.aborted) return false;
       const result = await writeImageEdit(path, bytes);
       if (!result.ok) throw new Error(result.error?.kind === 'io' ? result.error.message : '图片保存失败');
       return true;
-    },
-  }), [source, image, cancelClose]);
+    };
+    const saveCopy = async (blob: Blob, output: ImageEditorSaveMetadata, signal?: AbortSignal) => {
+      const base = (image.documentOutput ? image.name : image.path).replace(/\.[^./\\]+$/, '');
+      const path = await save({
+        title: '保存编辑后的图片',
+        defaultPath: `${base}-edited.${output.extension}`,
+        filters: [{ name: output.extension.toUpperCase(), extensions: [output.extension] }],
+      });
+      if (!path) return false;
+      documentSaved.current = false;
+      return write(path, blob, signal);
+    };
+    return {
+      key: image.path,
+      src: source,
+      name: image.name,
+      saveLabel: image.documentOutput ? '保存到文档' : '另存为',
+      onCloseCancelled: cancelClose,
+      onSaveCopy: image.documentOutput ? saveCopy : undefined,
+      onSave: image.documentOutput ? async (blob, output, signal) => {
+        const saved = await write(`${image.documentOutput}\\edited.${output.extension}`, blob, signal);
+        documentSaved.current = saved;
+        return saved;
+      } : saveCopy,
+    };
+  }, [source, image, cancelClose]);
 
   if (!options) return <div className="specialty-status" role={error ? 'alert' : 'status'}>
     {error || '正在打开图片…'}

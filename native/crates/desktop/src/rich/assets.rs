@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::Duration;
 
-const IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const IMAGE_BYTES: usize = noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE_BYTES;
 const SVG_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_BYTES: usize = 96 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
@@ -267,18 +267,24 @@ struct Worker {
 }
 
 impl Worker {
-    fn load(&mut self, key: &Key) -> Result<Rendition, String> {
+    fn photo_bytes(&mut self, key: &Key) -> Result<Vec<u8>, String> {
         match key {
             Key::File(path) => {
                 let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-                let bytes = limited_read(file, IMAGE_BYTES)?;
-                decode_image(&bytes)
+                limited_read(file, IMAGE_BYTES)
             }
             Key::Remote(src) => {
                 let client = client(&mut self.client, Policy::limited(5))?;
-                decode_image(&download(client, src, IMAGE_BYTES)?)
+                download(client, src, IMAGE_BYTES)
             }
-            Key::Data(src) => decode_image(&decode_data_url(src)?),
+            Key::Data(src) => decode_data_url(src),
+            _ => Err("无法打开此图片".into()),
+        }
+    }
+
+    fn load(&mut self, key: &Key) -> Result<Rendition, String> {
+        match key {
+            Key::File(_) | Key::Remote(_) | Key::Data(_) => decode_image(&self.photo_bytes(key)?),
             Key::Diagram(source, flavor, display, palette, dpi) => {
                 let theme = match palette {
                     1 => Theme::Dark,
@@ -309,6 +315,11 @@ impl Worker {
             }
         }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn editor_photo_bytes(key: &Key) -> Result<Vec<u8>, String> {
+    Worker::default().photo_bytes(key)
 }
 
 fn client(slot: &mut Option<Client>, redirect: Policy) -> Result<&Client, String> {

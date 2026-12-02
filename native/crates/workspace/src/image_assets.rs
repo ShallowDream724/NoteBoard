@@ -6,6 +6,7 @@ use std::{
 };
 
 pub const RECOVERY_DIRECTORY: &str = ".noteboard-assets";
+pub const MAX_EMBEDDED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
 pub fn stage_bytes(root: &Path, extension: &str, bytes: &[u8]) -> Result<String, String> {
     let directory = root.join(RECOVERY_DIRECTORY);

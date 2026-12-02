@@ -101,14 +101,32 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
             }
             Some(path)
         };
+        let document_image = match args.next() {
+            Some(flag) if file_mode && flag == "--document-image" => Some((
+                args.next()
+                    .map(PathBuf::from)
+                    .ok_or("缺少文档图片输出路径")?,
+                args.next()
+                    .and_then(|key| key.into_string().ok())
+                    .ok_or("缺少文档图片编辑标识")?,
+            )),
+            Some(_) => return Err("无效的专用窗口启动参数".into()),
+            None => None,
+        };
         if args.next().is_some() {
             return Err("专用窗口启动参数过多".into());
         }
         let host = Host::authenticate(parent)?;
-        let input = match path {
+        let mut input = match path {
             Some(path) => authorize_input(path)?,
             None => Input::Print(read_print_source(std::io::stdin().lock())?),
         };
+        if let Some((output, key)) = document_image {
+            let Input::Image(input) = &mut input else {
+                return Err("文档图片路径无效".into());
+            };
+            input.authorize_document_output(output, key)?;
+        }
         Ok(Request {
             host,
             input,
@@ -118,7 +136,9 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
 }
 
 fn authorize_input(path: OsString) -> Result<Input, String> {
-    let kind = path.to_str().map(|value| crate::dto::kind_from_path(value).0);
+    let kind = path
+        .to_str()
+        .map(|value| crate::dto::kind_from_path(value).0);
     if kind == Some(DocumentKind::Image) {
         return image::ImageInput::new(path).map(Input::Image);
     }
@@ -261,7 +281,9 @@ async fn native_specialty_payload(
         Input::Print(snapshot) => Ok(Payload::Print {
             snapshot: snapshot.clone(),
         }),
-        Input::Image(input) => Ok(Payload::Image { image: input.source() }),
+        Input::Image(input) => Ok(Payload::Image {
+            image: input.source(),
+        }),
         Input::File(path) => {
             let mut baseline = session.baseline.lock().await;
             if baseline.is_none() {

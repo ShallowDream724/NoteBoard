@@ -24,6 +24,12 @@ const DRAFT_HEADER: &str = "noteboard-image-draft 1";
 pub(super) struct ImageInput {
     path: Arc<PathBuf>,
     original: Arc<Mutex<Option<String>>>,
+    document: Option<Arc<DocumentOutput>>,
+}
+
+struct DocumentOutput {
+    directory: PathBuf,
+    key: String,
 }
 
 #[derive(Serialize)]
@@ -32,6 +38,7 @@ pub(super) struct ImageSource {
     path: String,
     name: String,
     mime_type: &'static str,
+    document_output: Option<String>,
 }
 
 impl ImageInput {
@@ -47,7 +54,27 @@ impl ImageInput {
         Ok(Self {
             path: Arc::new(path),
             original: Arc::new(Mutex::new(None)),
+            document: None,
         })
+    }
+
+    pub(super) fn authorize_document_output(
+        &mut self,
+        directory: PathBuf,
+        key: String,
+    ) -> Result<(), String> {
+        if !directory.is_absolute()
+            || key.len() != 64
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("无效的文档图片编辑会话".into());
+        }
+        let directory = dunce::canonicalize(directory).map_err(|error| error.to_string())?;
+        if !directory.is_dir() {
+            return Err("无法打开文档图片输出目录".into());
+        }
+        self.document = Some(Arc::new(DocumentOutput { directory, key }));
+        Ok(())
     }
 
     pub(super) fn source(&self) -> ImageSource {
@@ -60,6 +87,10 @@ impl ImageInput {
                 .to_string_lossy()
                 .into_owned(),
             mime_type: mime_type(&self.path).expect("authorized image extension"),
+            document_output: self
+                .document
+                .as_ref()
+                .map(|document| document.directory.to_string_lossy().into_owned()),
         }
     }
 
@@ -83,8 +114,12 @@ impl ImageInput {
         let directory = noteboard_workspace::state_directory()
             .map_err(|error| error.to_string())?
             .join("image-canvas-drafts");
-        let key = self.path.to_string_lossy();
-        Ok(directory.join(format!("{}.recipe", hash(key.to_lowercase().as_bytes()))))
+        let key = if let Some(document) = &self.document {
+            document.key.clone()
+        } else {
+            hash(self.path.to_string_lossy().to_lowercase().as_bytes())
+        };
+        Ok(directory.join(format!("{key}.recipe")))
     }
 
     fn read_draft(&self) -> Result<Option<String>, String> {
@@ -141,6 +176,45 @@ impl ImageInput {
             return image_edit::write_export(&canonical, data);
         }
         image_edit::write_export(destination, data)
+    }
+
+    fn is_document_output(&self, destination: &Path) -> bool {
+        self.document.as_ref().is_some_and(|document| {
+            destination.file_stem().is_some_and(|name| name == "edited")
+                && destination.parent().is_some_and(|parent| {
+                    same_path(
+                        &parent.to_string_lossy(),
+                        &document.directory.to_string_lossy(),
+                    )
+                })
+        })
+    }
+
+    fn commit_document_image(
+        &self,
+        destination: &Path,
+        data: &[u8],
+    ) -> Result<WriteResult, String> {
+        let document = self.document.as_ref().ok_or("文档图片编辑未打开")?;
+        image_edit::validate_export(destination, data)?;
+        if data.len() > noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE_BYTES {
+            return Err("图片超出正文预览大小限制。请选择较小的输出尺寸，或另存为文件。".into());
+        }
+        let extension = destination
+            .extension()
+            .and_then(|value| value.to_str())
+            .ok_or("图片格式无效")?;
+        let root = noteboard_workspace::state_directory().map_err(|error| error.to_string())?;
+        let asset = noteboard_workspace::image_assets::stage_bytes(&root, extension, data)?;
+        let reply = serde_json::to_vec(&asset).map_err(|error| error.to_string())?;
+        noteboard_workspace::write_state(&document.directory.join("image.json"), &reply)
+            .map_err(|error| error.to_string())?;
+        Ok(WriteResult {
+            ok: true,
+            mtime: 0,
+            size: data.len() as u64,
+            error: None,
+        })
     }
 }
 
@@ -222,11 +296,26 @@ pub(super) async fn native_specialty_store_image_draft(
     window: WebviewWindow,
     session: State<'_, Session>,
     draft: Option<String>,
+    commit_document: Option<bool>,
 ) -> Result<(), String> {
     let input = image_input(&window, &session)?;
-    tauri::async_runtime::spawn_blocking(move || input.store_draft(draft.as_deref()))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        input.store_draft(draft.as_deref())?;
+        if let Some(document) = input
+            .document
+            .as_ref()
+            .filter(|_| commit_document == Some(false))
+        {
+            match fs::remove_file(document.directory.join("image.json")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename = "write_image_edit")]
@@ -237,10 +326,19 @@ pub(super) async fn native_specialty_write_image(
 ) -> Result<WriteResult, String> {
     let input = image_input(&window, &session)?;
     let (destination, data) = image_edit::export_request(&request)?;
-    allow_export(&window, &session, &destination)?;
-    tauri::async_runtime::spawn_blocking(move || input.write(Path::new(&destination), &data))
-        .await
-        .map_err(|error| error.to_string())?
+    let document = input.is_document_output(Path::new(&destination));
+    if !document {
+        allow_export(&window, &session, &destination)?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if document {
+            input.commit_document_image(Path::new(&destination), &data)
+        } else {
+            input.write(Path::new(&destination), &data)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]

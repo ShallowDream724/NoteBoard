@@ -3,7 +3,9 @@ use crate::{
     tab::TabId,
 };
 use cpui::{Rect, Waker};
-use noteboard_web_surface::{ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface};
+use noteboard_web_surface::{
+    ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -15,6 +17,7 @@ pub(crate) struct SpecialtyViews {
     pub errors: HashMap<TabId, String>,
     pub prints: HashMap<TabId, PrintRequest>,
     pub images: HashMap<TabId, PathBuf>,
+    pub document_images: HashMap<TabId, crate::app::image_edit::Pending>,
     pub closing_window: bool,
     pub waiting_for: Option<TabId>,
 }
@@ -85,6 +88,19 @@ impl SpecialtyViews {
                 source: &print.source,
             };
             SpecialtySurface::open_print(hwnd, bounds, companion.as_deref(), snapshot, wake)?
+        } else if let Some(image) = self.document_images.get_mut(&id) {
+            let Some((path, reply, key)) = image.launch()? else {
+                return Ok(());
+            };
+            SpecialtySurface::open_document_image(
+                hwnd,
+                bounds,
+                companion.as_deref(),
+                path,
+                reply,
+                key,
+                wake,
+            )?
         } else if let Some(path) = self.images.get(&id).map(PathBuf::as_path).or(file_path) {
             SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
         } else {
@@ -143,6 +159,7 @@ impl SpecialtyViews {
         self.errors.remove(&id);
         self.prints.remove(&id);
         self.images.remove(&id);
+        self.document_images.remove(&id);
     }
 }
 

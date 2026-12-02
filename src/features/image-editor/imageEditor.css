@@ -39,6 +39,7 @@
 .nb-ie-output > p:not(.nb-ie-note) { margin:8px 0; font-size:12px; font-variant-numeric:tabular-nums; }
 .nb-ie-dialog .nb-ie-delete { margin-top:14px; font-size:12px; color:var(--error-500,#dc4444); }
 .nb-ie-footer { display:flex; align-items:center; gap:12px; padding:12px 16px; border-top:1px solid var(--editor-border,#e2e6ed); flex-shrink:0; }
+.nb-ie-save-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
 .nb-ie-footer .nb-ie-actions > span { min-width:42px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }
 .nb-ie-hint { flex:1; color:var(--editor-text-muted,#8590a1); font-size:11px; }
 .nb-ie-dialog .nb-ie-save { background:var(--editor-accent,#3b82f6); color:#fff; border-color:transparent; white-space:nowrap; padding:9px 14px; }

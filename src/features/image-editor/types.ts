@@ -10,6 +10,7 @@ export interface ImageEditorOptions {
   name?: string;
   saveLabel?: string;
   onSave(blob: Blob, metadata: ImageEditorSaveMetadata, signal?: AbortSignal): Promise<boolean | void>;
+  onSaveCopy?(blob: Blob, metadata: ImageEditorSaveMetadata, signal?: AbortSignal): Promise<boolean | void>;
   onCloseCancelled?(): void;
 }
 export type ImageEditorClose = 'discard' | 'suspend' | 'saved';

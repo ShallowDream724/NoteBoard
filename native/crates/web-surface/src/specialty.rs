@@ -79,7 +79,10 @@ struct ChildState {
 }
 
 enum Launch {
-    File(PathBuf),
+    File {
+        path: PathBuf,
+        document_image: Option<(PathBuf, String)>,
+    },
     Print {
         title: String,
         path: Option<PathBuf>,
@@ -111,7 +114,34 @@ impl SpecialtySurface {
             hwnd,
             bounds,
             companion,
-            Launch::File(file.to_path_buf()),
+            Launch::File {
+                path: file.to_path_buf(),
+                document_image: None,
+            },
+            wake,
+        )
+    }
+
+    pub fn open_document_image(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        file: &Path,
+        output: &Path,
+        draft_key: &str,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if !file.is_absolute() || !output.is_absolute() || !file.is_file() || !output.is_dir() {
+            return Err("无法打开文档图片".into());
+        }
+        Self::open(
+            hwnd,
+            bounds,
+            companion,
+            Launch::File {
+                path: file.to_owned(),
+                document_image: Some((output.to_owned(), draft_key.to_owned())),
+            },
             wake,
         )
     }
@@ -332,11 +362,17 @@ fn run_child(
     let parent = (host.0 as isize).to_string();
     let mut reply = None;
     match &launch {
-        Launch::File(file) => {
+        Launch::File {
+            path,
+            document_image,
+        } => {
             command
                 .args(["--native-specialty-file", &parent])
-                .arg(file)
+                .arg(path)
                 .stdin(Stdio::null());
+            if let Some((output, key)) = document_image {
+                command.arg("--document-image").arg(output).arg(key);
+            }
         }
         Launch::Print { .. } => {
             let directory = tempfile::Builder::new()

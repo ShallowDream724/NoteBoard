@@ -470,6 +470,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacing_an_image_preserves_other_uses_of_the_original_file() {
+        let original = "![First](shared.png)\n\n![Second](shared.png)\n";
+        let mut document = crate::Document::open(Format::Markdown, original);
+        let index = document
+            .block_slice()
+            .iter()
+            .position(|block| {
+                block
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| crate::attr(node, "alt") == "First")
+            })
+            .unwrap();
+        assert!(
+            document
+                .replace_image_source(index, &[], "elsewhere.png", "edited.png")
+                .is_err()
+        );
+        assert_eq!(document.source(), original);
+        document
+            .replace_image_source(index, &[], "shared.png", "edited.png")
+            .unwrap();
+        assert!(document.source().contains("![First](edited.png)"));
+        assert!(document.source().contains("![Second](shared.png)"));
+        assert!(document.undo());
+        assert_eq!(document.source(), original);
+    }
+
+    #[test]
     fn rewrites_images_without_rewriting_code_links_titles_or_other_html_attributes() {
         let data = "data:image/png;base64,YQ==";
         let source = format!(
@@ -525,5 +554,25 @@ mod tests {
         assert_eq!(source.lines().last(), rewritten.lines().last());
         assert!(rewritten.contains("\"src\":\"./img/test.png\""));
         assert!(rewritten.contains("\"marks\":[{\"type\":\"bold\"}],\"text\":\"图注\""));
+    }
+}
+impl crate::Document {
+    /// Replace one image reference and preserve the rest of its authored block.
+    pub fn replace_image_source(
+        &mut self,
+        index: usize,
+        path: &[usize],
+        expected: &str,
+        source: &str,
+    ) -> Result<(), crate::EditError> {
+        let stale = || crate::EditError("正文中的图片位置已变化。".into());
+        let block = self.block_slice().get(index).ok_or_else(stale)?;
+        let mut root = block.node.clone().ok_or_else(stale)?;
+        let node = crate::node_at_mut(&mut root, path).ok_or_else(stale)?;
+        if crate::ty(node) != "image" || crate::attr(node, "src") != expected {
+            return Err(stale());
+        }
+        node["attrs"]["src"] = source.into();
+        crate::rich_edit::project_change(self, block.edit_range(), &[root])?.commit(self)
     }
 }
