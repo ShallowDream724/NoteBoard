@@ -10,6 +10,7 @@ mod image_paste;
 mod indentation;
 mod line;
 mod markdown_style;
+pub(crate) mod markdown_toolbar;
 mod presentation;
 mod quick_navigation;
 mod reading;

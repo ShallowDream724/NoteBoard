@@ -6,6 +6,7 @@ use crate::{
     format::FileKind,
     rich::handle_rich_action,
     session::View,
+    source::markdown_toolbar::{self, Action as SourceTool},
     tab::{Tab, TabContent, TabId},
 };
 use cpui::{IconName, Rect, Style, Ui};
@@ -53,14 +54,17 @@ impl Desktop {
             let rich_presentation = crate::rich::Presentation::new(self.preferences.values());
             let saving = self.files.busy || self.saving.contains(&id);
             let height = (height - self.external_banner(ui, id)).max(1.0);
-            let tool_height = if ready && self.tab(id).is_some_and(|tab| tab.view == View::Note) {
-                TOOLS
-            } else {
-                0.0
+            let tool_height = match self.tab(id).filter(|_| ready).map(|tab| tab.view) {
+                Some(View::Note) => {
+                    self.editor_toolbar(ui, id, width, palette, saving);
+                    TOOLS
+                }
+                Some(View::Source) if kind == Some(FileKind::Markdown) => {
+                    self.markdown_source_toolbar(ui, id, width, palette, saving);
+                    TOOLS
+                }
+                _ => 0.0,
             };
-            if tool_height > 0.0 {
-                self.editor_toolbar(ui, id, width, palette, saving);
-            }
 
             let search_height = if self.search.open
                 && ready
@@ -448,39 +452,17 @@ impl Desktop {
         };
         let Some(note) = &loaded.note else { return };
         let history = [self.can_replay_history(false), self.can_replay_history(true)];
-        let action = ui
-            .container(
-                Style::column()
-                    .size(width, TOOLS)
-                    .overflow_hidden()
-                    .bg(palette.bar),
-            )
-            .disabled(saving)
-            .children(|ui| {
-                let action = ui
-                    .container(
-                        Style::row()
-                            .items_center()
-                            .size(width, TOOLS - 1.0)
-                            .pl(10)
-                            .pr(8)
-                            .gap(2),
-                    )
-                    .children(|ui| {
-                        ui.key(("rich-format", id), |ui| {
-                            note.view.formatting_toolbar(
-                                ui,
-                                &note.document,
-                                loaded.source.caret(),
-                                palette,
-                                history,
-                            )
-                        })
-                    });
-                ui.canvas(width, 1.0)
-                    .paint(|p| p.rect(Rect::new(0.0, 0.0, width, 1.0), palette.border));
-                action
-            });
+        let action = format_bar(ui, width, palette, saving, |ui| {
+            ui.key(("rich-format", id), |ui| {
+                note.view.formatting_toolbar(
+                    ui,
+                    &note.document,
+                    loaded.source.caret(),
+                    palette,
+                    history,
+                )
+            })
+        });
         if let Some(crate::rich::RichAction::History { redo }) = action {
             self.history(redo, ui);
         } else if let Some(action) = action
@@ -491,6 +473,50 @@ impl Desktop {
         {
             self.report(format!("无法编辑正文：{error}"), true);
         }
+    }
+
+    fn markdown_source_toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        id: TabId,
+        width: f32,
+        palette: Palette,
+        saving: bool,
+    ) {
+        let history = [self.can_replay_history(false), self.can_replay_history(true)];
+        let (action, inserted_image) = format_bar(ui, width, palette, saving, |ui| {
+            ui.key(("markdown-source-format", id), |ui| {
+                let action = markdown_toolbar::show(ui, palette, history);
+                let Some(tab) = self.tab_mut(id).filter(|_| !saving) else {
+                    return (None, false);
+                };
+                let picked = markdown_toolbar::picked_image(ui);
+                let path = picked.as_ref().and_then(|_| tab.resource_path()).map(ToOwned::to_owned);
+                let Some(loaded) = tab.ready_mut() else {
+                    return (None, false);
+                };
+                if matches!(action, Some(SourceTool::PickImage)) {
+                    markdown_toolbar::pick_image(ui, &loaded.source);
+                    return (None, false);
+                }
+                let inserted_image = picked.is_some_and(|picked| {
+                    markdown_toolbar::insert_picked_image(ui, picked, &mut loaded.source, path.as_deref())
+                });
+                (action, inserted_image)
+            })
+        });
+        match action {
+            Some(SourceTool::History(redo)) => self.history(redo, ui),
+            Some(SourceTool::Edit(command)) => {
+                if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                    loaded.source.apply_markdown_style(command);
+                }
+            }
+            _ if inserted_image => {}
+            _ => return,
+        }
+        self.focus_editor = true;
+        ui.request_repaint();
     }
 
     fn search_bar(
@@ -597,6 +623,33 @@ impl Desktop {
     }
 }
 
+fn format_bar<R>(
+    ui: &mut Ui<'_>,
+    width: f32,
+    palette: Palette,
+    disabled: bool,
+    content: impl FnOnce(&mut Ui<'_>) -> R,
+) -> R {
+    ui.column()
+        .size(width, TOOLS)
+        .overflow_hidden()
+        .bg(palette.bar)
+        .disabled(disabled)
+        .children(|ui| {
+            let action = ui
+                .row()
+                .items_center()
+                .size(width, TOOLS - 1.0)
+                .pl(10)
+                .pr(8)
+                .gap(2)
+                .children(content);
+            ui.canvas(width, 1.0)
+                .paint(|p| p.rect(Rect::new(0.0, 0.0, width, 1.0), palette.border));
+            action
+        })
+}
+
 fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {
     let button = ui.button(text).small();
     if active {
@@ -610,6 +663,58 @@ fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {
 mod rich_history_tests {
     use super::*;
     use crate::{format::FileFormat, rich::RichAction};
+
+    #[test]
+    fn markdown_source_toolbar_formats_the_selection_and_undoes_without_rewriting_bytes() {
+        use crate::palette::ThemeName;
+        use cpui::{Context, Offscreen};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("note.md");
+        let source = "# 标题\r\n\r\n左边 文字 右边\r\n\r\n-   保留\n";
+        std::fs::write(&path, source).unwrap();
+        let mut desktop = Desktop::new(vec![path], false);
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(1040.0, 620.0, 1.0).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let id = loop {
+            context.frame(&mut surface, &mut desktop);
+            if let Some(tab) = desktop.active_tab().filter(|tab| tab.ready().is_some()) {
+                break tab.id;
+            }
+            assert!(std::time::Instant::now() < deadline, "note did not open");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        };
+        desktop.set_view(View::Source);
+        let start = source.find("文字").unwrap();
+        desktop.tab_mut(id).unwrap().ready_mut().unwrap().source
+            .select_range(start..start + "文字".len());
+        for _ in 0..3 {
+            context.frame(&mut surface, &mut desktop);
+        }
+        let click = |context: &mut Context, surface: &mut Offscreen, desktop: &mut Desktop, label| {
+            let bounds = context.accessibility().nodes.iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing Markdown toolbar button {label}"));
+            context.input.pointer = Some((
+                ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                ((bounds.y0 + bounds.y1) * 0.5) as f32,
+            ));
+            context.input.down = true;
+            context.input.pressed = true;
+            context.frame(surface, desktop);
+            context.input.down = false;
+            context.input.released = true;
+            context.frame(surface, desktop);
+            context.frame(surface, desktop);
+        };
+        click(&mut context, &mut surface, &mut desktop, "加粗 (Ctrl+B)");
+        let loaded = desktop.tab(id).and_then(Tab::ready).unwrap();
+        assert_eq!(loaded.source.text(), source.replace("文字", "**文字**"));
+        assert_eq!(loaded.source.selection(), start + 2..start + 2 + "文字".len());
+        click(&mut context, &mut surface, &mut desktop, "撤销 (Ctrl+Z)");
+        assert_eq!(desktop.tab(id).and_then(Tab::ready).unwrap().source.text(), source);
+    }
 
     #[test]
     fn rich_link_click_opens_a_local_tab_and_keeps_the_origin_available() {

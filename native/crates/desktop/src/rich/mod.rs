@@ -16,7 +16,7 @@ mod presentation;
 mod scroll;
 mod selection;
 mod table;
-mod toolbar;
+pub(crate) mod toolbar;
 mod transactions;
 mod welcome;
 pub(crate) use welcome::first_run_showcase;

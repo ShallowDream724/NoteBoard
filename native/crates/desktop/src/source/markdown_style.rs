@@ -9,14 +9,23 @@ use super::SourceEditor;
 use crate::preferences::Bindings;
 
 #[derive(Clone, Copy)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Wrap(&'static str),
     Underline,
     Highlight,
+    Ink(Option<u32>),
+    Paint(Option<u32>),
     Clear,
     Heading(u8),
     List(&'static str),
     Link,
+    Image,
+    Quote,
+    Table(u8),
+    Math(bool),
+    Diagram(bool),
+    Alert(&'static str),
+    Date,
     CodeBlock,
     Rule,
 }
@@ -60,7 +69,10 @@ pub(super) fn shortcut(bindings: &Bindings, input: &Input) -> Option<Command> {
 }
 
 impl SourceEditor {
-    pub(super) fn apply_markdown_style(&mut self, command: Command) {
+    pub(crate) fn apply_markdown_style(&mut self, command: Command) {
+        if self.read_only {
+            return;
+        }
         let selection = self.buffer.selection();
         let range = selection.range();
         match command {
@@ -83,16 +95,87 @@ impl SourceEditor {
                 )]);
             }
             Command::List(marker) => self.markdown_lists(range, marker),
-            Command::Link => {
+            Command::Link | Command::Image => {
                 let label = self.buffer.selected_text();
                 let label = if range.is_empty() {
-                    Cow::Borrowed("链接文字")
+                    Cow::Borrowed(if matches!(command, Command::Image) {
+                        "图片"
+                    } else {
+                        "链接文字"
+                    })
                 } else {
                     Cow::from(label)
                 };
-                let url_start = range.start + label.len() + 3;
-                let text = format!("[{label}](https://)");
+                let image = if matches!(command, Command::Image) {
+                    "!"
+                } else {
+                    ""
+                };
+                let url_start = range.start + label.len() + image.len() + 3;
+                let text = format!("{image}[{label}](https://)");
                 self.markdown_replace(range, &text, url_start..url_start + "https://".len());
+            }
+            Command::Quote => {
+                let line = self.buffer.line(range.start);
+                self.buffer
+                    .replace_prefixes(vec![(self.buffer.line_start(line), 0, "> ".into())]);
+            }
+            Command::Table(size) => {
+                let newline = self.line_ending().separator();
+                let row = |cells: Vec<String>| format!("| {} |{newline}", cells.join(" | "));
+                let header = row((1..=size).map(|column| format!("列 {column}")).collect());
+                let divider = row(vec!["---".into(); size as usize]);
+                let blank = row(vec![String::new(); size as usize]).repeat(size as usize - 1);
+                self.replace(
+                    range.start..range.start,
+                    &format!("{newline}{header}{divider}{blank}{newline}"),
+                );
+            }
+            Command::Math(display) => {
+                let newline = self.line_ending().separator();
+                let (prefix, suffix) = if display {
+                    (
+                        format!("{newline}$${newline}"),
+                        format!("{newline}$${newline}"),
+                    )
+                } else {
+                    ("$".into(), "$".into())
+                };
+                let at = range.start + prefix.len();
+                self.markdown_replace(
+                    range.start..range.start,
+                    &format!("{prefix}{suffix}"),
+                    at..at,
+                );
+            }
+            Command::Diagram(infographic) => {
+                let newline = self.line_ending().separator();
+                let (language, text) = if infographic {
+                    (
+                        "infographic",
+                        "type: metrics\nitems:\n  - label: 指标\n    value: 0",
+                    )
+                } else {
+                    ("mermaid", "flowchart LR\n  A --> B")
+                };
+                let fence = char::from(0x60).to_string().repeat(3);
+                self.replace(
+                    range.start..range.start,
+                    &format!(
+                        "{newline}{fence}{language}{newline}{}{newline}{fence}{newline}",
+                        text.replace('\n', newline)
+                    ),
+                );
+            }
+            Command::Alert(kind) => {
+                let newline = self.line_ending().separator();
+                self.replace(
+                    range.start..range.start,
+                    &format!("{newline}> [!{kind}]{newline}> 提示内容{newline}{newline}"),
+                );
+            }
+            Command::Date => {
+                self.replace(range, &cpui::Date::today().to_string());
             }
             Command::Rule | Command::CodeBlock => {
                 let newline = self.line_ending().separator();
@@ -114,10 +197,15 @@ impl SourceEditor {
                 };
                 self.markdown_replace(range, &text, caret..caret);
             }
-            Command::Underline | Command::Highlight | Command::Clear => {
+            Command::Underline
+            | Command::Highlight
+            | Command::Ink(_)
+            | Command::Paint(_)
+            | Command::Clear => {
                 self.markdown_semantic_mark(command);
             }
         }
+        self.reveal();
     }
 
     fn markdown_replace(&mut self, range: Range<usize>, text: &str, new: Range<usize>) {
@@ -230,10 +318,10 @@ impl SourceEditor {
             let Some(node) = leaf(&document, &from) else {
                 return;
             };
-            let mark = if matches!(command, Command::Underline) {
-                "underline"
-            } else {
-                "highlight"
+            let mark = match command {
+                Command::Underline => "underline",
+                Command::Ink(_) => "textColor",
+                _ => "highlight",
             };
             if clear || !has_mark(node, mark) {
                 return;
@@ -247,6 +335,8 @@ impl SourceEditor {
                 (!all_marked(&document, &from, &to, "highlight")).then_some(0xfef08a),
             ),
             Command::Clear => RichFormat::ClearText,
+            Command::Ink(value) => RichFormat::TextColor(value),
+            Command::Paint(value) => RichFormat::Highlight(value),
             _ => return,
         };
         let (from, to) = if current.anchor <= current.head {

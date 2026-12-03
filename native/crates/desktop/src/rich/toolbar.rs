@@ -43,7 +43,7 @@ const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
     (IconName::ListTree, "大纲", NavigationAction::Outline),
 ];
 
-const INKS: [(u32, &str); 7] = [
+pub(crate) const INKS: [(u32, &str); 7] = [
     (0x64748b, "灰色"),
     (0xdc2626, "红色"),
     (0xc2410c, "橙色"),
@@ -52,7 +52,7 @@ const INKS: [(u32, &str); 7] = [
     (0x2563eb, "蓝色"),
     (0x7c3aed, "紫色"),
 ];
-const FILLS: [(u32, &str); 15] = [
+pub(crate) const FILLS: [(u32, &str); 15] = [
     (0xf1f5f9, "浅灰"),
     (0xfecaca, "浅红"),
     (0xfed7aa, "浅橙"),
@@ -605,7 +605,7 @@ impl Toolbar<'_> {
     }
 }
 
-pub(super) fn toolbar_button<'u, 'a>(
+pub(crate) fn toolbar_button<'u, 'a>(
     ui: &'u mut Ui<'a>,
     palette: Palette,
     label: &str,
@@ -631,7 +631,7 @@ pub(super) fn toolbar_button<'u, 'a>(
     }
 }
 
-pub(super) fn toolbar_chevron(
+pub(crate) fn toolbar_chevron(
     ui: &mut Ui<'_>,
     palette: Palette,
     label: &str,
@@ -648,7 +648,7 @@ pub(super) fn toolbar_chevron(
         .response()
 }
 
-fn toolbar_icon(
+pub(crate) fn toolbar_icon(
     ui: &mut Ui<'_>,
     palette: Palette,
     icon: IconName,
@@ -664,13 +664,13 @@ fn toolbar_icon(
         .response()
 }
 
-fn divider(ui: &mut Ui<'_>, palette: Palette) {
+pub(crate) fn divider(ui: &mut Ui<'_>, palette: Palette) {
     ui.canvas(5.0, 16.0).paint(|p| {
         p.rect(Rect::new(2.0, 0.0, 1.0, 16.0), palette.border);
     });
 }
 
-fn swatches(
+pub(crate) fn swatches(
     ui: &mut Ui<'_>,
     label: &str,
     reset: &str,
