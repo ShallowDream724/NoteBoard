@@ -1,7 +1,11 @@
+mod layout;
 mod store;
 
-use cpui::{FileDialog, IconName, Ui};
-use std::path::{Path, PathBuf};
+use cpui::{IconName, Ui};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use store::{Change, Data, Entry};
 
 pub(crate) const DIALOG: &str = "noteboard-favorites";
@@ -12,6 +16,7 @@ pub(crate) struct Manager {
     path: Option<PathBuf>,
     data: Option<Data>,
     folder: Option<String>,
+    expanded: HashSet<String>,
     filter: String,
     draft: Option<Draft>,
     error: Option<String>,
@@ -38,6 +43,7 @@ enum Action {
     OpenFile(PathBuf),
     Draft(Draft),
     Change(Change),
+    CancelDraft,
     Reload,
 }
 
@@ -52,50 +58,27 @@ impl Manager {
     }
 
     pub(crate) fn show(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<PathBuf> {
-        if let Some(paths) = ui.file_dialog_result(ADD_FILES).filter(|paths| !paths.is_empty()) {
+        if let Some(paths) = ui
+            .file_dialog_result(ADD_FILES)
+            .filter(|paths| !paths.is_empty())
+        {
             self.apply(Change::Add {
                 folder: self.folder.clone(),
                 paths: paths.to_vec(),
             });
         }
-        let available = self.data.is_some();
+        let (width, height) = layout::size(ui);
         let action = ui
             .dialog(DIALOG)
             .title("收藏夹")
-            .children(|ui| {
-                ui.column().w_fill().gap(8).children(|ui| {
-                    let mut action = self.toolbar(ui, active, available);
-                    if let Some(error) = &self.error {
-                        ui.text(error).text_sm().muted();
-                    }
-                    if let Some(data) = &self.data {
-                        let rows =
-                            ui.scroll().w_fill().h(260.0).children(|ui| {
-                                rows(ui, data, self.folder.as_deref(), &self.filter)
-                            });
-                        action = rows.or(action);
-                        if let Some(draft) = &mut self.draft {
-                            action = edit(ui, draft, data, self.folder.as_deref())
-                                .map(Action::Change)
-                                .or(action);
-                        }
-                    }
-                    ui.row().justify_end().children(|ui| {
-                        if self.draft.is_some() && ui.button("取消操作").ghost().small().clicked()
-                        {
-                            self.draft = None;
-                        }
-                        if ui.button("关闭").outline().small().clicked() {
-                            self.draft = None;
-                            ui.close_dialog(DIALOG);
-                        }
-                    });
-                    action
-                })
-            })
+            .frame(layout::WIDTH, layout::HEIGHT)
+            .children(|ui| layout::show(self, ui, active, width, height))
             .flatten();
         match action {
             Some(Action::ShowFolder(folder)) => {
+                if let Some((data, id)) = self.data.as_ref().zip(folder.as_deref()) {
+                    layout::reveal_folder(&data.roots, id, &mut self.expanded);
+                }
                 self.folder = folder;
                 self.filter.clear();
                 self.draft = None;
@@ -113,6 +96,10 @@ impl Manager {
                 self.apply(change);
                 ui.request_repaint();
             }
+            Some(Action::CancelDraft) => {
+                self.draft = None;
+                ui.request_repaint();
+            }
             Some(Action::Reload) => {
                 self.reload();
                 ui.request_repaint();
@@ -120,86 +107,6 @@ impl Manager {
             None => {}
         }
         None
-    }
-
-    fn toolbar(
-        &mut self,
-        ui: &mut Ui<'_>,
-        active: Option<&Path>,
-        available: bool,
-    ) -> Option<Action> {
-        let folder = self
-            .folder
-            .as_deref()
-            .and_then(|id| store::find(&self.data.as_ref()?.roots, id));
-        let mut action = None;
-        ui.row().w_fill().gap(3).items_center().children(|ui| {
-            if ui
-                .button("收藏夹根目录")
-                .icon(IconName::Home)
-                .ghost()
-                .small()
-                .clicked()
-            {
-                action = Some(Action::ShowFolder(None));
-            }
-            if let Some(folder) = folder {
-                ui.text(folder.name()).text_sm().truncate().w_fill();
-            } else {
-                ui.spacer();
-            }
-            if ui
-                .button("刷新")
-                .icon(IconName::Refresh)
-                .icon_only()
-                .tooltip("刷新收藏夹")
-                .ghost()
-                .small()
-                .clicked()
-            {
-                action = Some(Action::Reload);
-            }
-        });
-        ui.text_input(&mut self.filter)
-            .placeholder("搜索收藏夹")
-            .w_fill();
-        ui.row().gap(5).flex_wrap().children(|ui| {
-            if ui
-                .button("添加文件…")
-                .small()
-                .outline()
-                .icon(IconName::Plus)
-                .disabled(!available)
-                .clicked()
-            {
-                ui.show_file_dialog(ADD_FILES, FileDialog::open_files());
-            }
-            if let Some(active) = active
-                && ui
-                    .button("收藏当前文件")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Star)
-                    .disabled(!available)
-                    .clicked()
-            {
-                action = Some(Action::Change(Change::Add {
-                    folder: self.folder.clone(),
-                    paths: vec![active.to_owned()],
-                }));
-            }
-            if ui
-                .button("新建收藏夹")
-                .small()
-                .ghost()
-                .icon(IconName::Folder)
-                .disabled(!available)
-                .clicked()
-            {
-                action = Some(Action::Draft(Draft::Folder(String::new())));
-            }
-        });
-        action
     }
 
     fn reload(&mut self) {
@@ -235,6 +142,10 @@ impl Manager {
     }
 
     fn reconcile_folder(&mut self) {
+        if let Some(data) = &self.data {
+            self.expanded
+                .retain(|id| store::find(&data.roots, id).is_some());
+        }
         if let Some(id) = &self.folder
             && self
                 .data
@@ -245,82 +156,6 @@ impl Manager {
             self.folder = None;
         }
     }
-}
-
-fn rows(ui: &mut Ui<'_>, data: &Data, folder: Option<&str>, filter: &str) -> Option<Action> {
-    let query = filter.trim().to_lowercase();
-    let children = folder
-        .and_then(|id| store::find(&data.roots, id))
-        .map_or(&data.roots[..], Entry::entries);
-    let mut matched = Vec::new();
-    if query.is_empty() {
-        matched.extend(children.iter());
-    } else {
-        search(&data.roots, &query, &mut matched);
-    }
-    let mut action = None;
-    if matched.is_empty() {
-        ui.text(if query.is_empty() {
-            "此处还没有收藏。"
-        } else {
-            "没有匹配的收藏。"
-        })
-        .text_sm()
-        .muted();
-    }
-    for item in matched {
-        ui.key(item.id(), |ui| {
-            ui.row().w_fill().gap(4).items_center().children(|ui| {
-                let symbol = if matches!(item, Entry::Folder { .. }) {
-                    IconName::Folder
-                } else {
-                    IconName::FileText
-                };
-                let button = ui.button(item.name()).small().ghost().icon(symbol);
-                let button = if let Entry::File { path, .. } = item {
-                    button.tooltip(path.to_string_lossy())
-                } else {
-                    button
-                };
-                if button.clicked() {
-                    action = Some(match item {
-                        Entry::File { path, .. } => Action::OpenFile(path.clone()),
-                        Entry::Folder { .. } => Action::ShowFolder(Some(item.id().to_owned())),
-                    });
-                }
-                ui.spacer();
-                let more = ui
-                    .button("收藏操作")
-                    .icon(IconName::More)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .tooltip("收藏操作")
-                    .response();
-                ui.dropdown_menu(&more).children(|ui| {
-                    if ui.menu_item("重命名").clicked() {
-                        action = Some(Action::Draft(Draft::Rename {
-                            item: item.id().to_owned(),
-                            name: item.name().into(),
-                        }));
-                    }
-                    if ui.menu_item("移动到…").clicked() {
-                        action = Some(Action::Draft(Draft::Move {
-                            item: item.id().to_owned(),
-                            folder: None,
-                        }));
-                    }
-                    if ui.menu_item("移除收藏").danger().clicked() {
-                        action = Some(Action::Draft(Draft::Delete {
-                            item: item.id().to_owned(),
-                            name: item.name().into(),
-                        }));
-                    }
-                });
-            });
-        });
-    }
-    action
 }
 
 fn search<'a>(entries: &'a [Entry], query: &str, result: &mut Vec<&'a Entry>) {
