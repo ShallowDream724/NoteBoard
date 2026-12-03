@@ -166,6 +166,7 @@ impl<'a> Ui<'a> {
             side: Side::Bottom,
             align: Align::Start,
             hover_open: false,
+            metrics: None,
         }
     }
 
@@ -825,6 +826,14 @@ pub struct DropdownMenu<'u, 'a> {
     side: Side,
     align: Align,
     hover_open: bool,
+    metrics: Option<DropdownMetrics>,
+}
+
+struct DropdownMetrics {
+    width: f32,
+    padding: f32,
+    radius: f32,
+    item_height: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -835,6 +844,18 @@ struct DropdownHover {
 }
 
 impl<'a> DropdownMenu<'_, 'a> {
+    /// Sets the menu width, inner padding, corner radius and minimum item height.
+    /// Only this menu uses these metrics.
+    pub fn metrics(mut self, width: f32, padding: f32, radius: f32, item_height: f32) -> Self {
+        self.metrics = Some(DropdownMetrics {
+            width,
+            padding,
+            radius,
+            item_height,
+        });
+        self
+    }
+
     /// Also open on a stationary pointer and dismiss a hover-opened menu after the
     /// pointer leaves its trigger and panel. Click and keyboard activation still work.
     pub fn hover_open(mut self, enabled: bool) -> Self {
@@ -971,8 +992,20 @@ impl<'a> DropdownMenu<'_, 'a> {
             side: self.side,
             align: self.align,
         };
-        let (result, chosen) =
-            ui.menu_panel(place, |s| s.min_w(MENU_MIN_WIDTH), accesskit::Role::Menu, f);
+        let item_height = self.metrics.as_ref().map(|metrics| metrics.item_height);
+        let (result, chosen) = ui.menu_panel_sized(
+            place,
+            |style| match self.metrics {
+                Some(metrics) => style
+                    .w(metrics.width)
+                    .p(metrics.padding)
+                    .rounded(metrics.radius),
+                None => style.min_w(MENU_MIN_WIDTH),
+            },
+            accesskit::Role::Menu,
+            item_height,
+            f,
+        );
         if chosen {
             ui.ctx.popups.remove(&id);
             ui.ctx.focus = Some(id);

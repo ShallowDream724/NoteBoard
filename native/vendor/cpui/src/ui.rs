@@ -229,6 +229,7 @@ pub struct Ui<'a> {
     avatars: Option<avatar::Grouped>,
     /// In a menu: whether its items keep room for an icon, and whether one has had an icon.
     menu_icons: (bool, bool),
+    menu_row_height: Option<f32>,
     pub(crate) in_modal: bool,
     menu_bar: Option<menu_bar::BarScope>,
 }
@@ -251,6 +252,7 @@ impl<'a> Ui<'a> {
             chosen: false,
             avatars: None,
             menu_icons: (false, false),
+            menu_row_height: None,
             in_modal: false,
             menu_bar: None,
         }
@@ -719,6 +721,11 @@ impl<'a> Ui<'a> {
         (result, id, node)
     }
 
+    /// Draws a styled floating box without taking pointer input from the content below.
+    pub fn decorative_overlay(&mut self, place: Place, style: Style) {
+        self.float_layer(place, style, false, |_| {});
+    }
+
     /// A floating panel with a scrolling body, at least `margin` from the window's top and bottom.
     /// Padding goes inside the scroll area, whose clip would otherwise cut focus rings.
     pub(crate) fn panel_layer<R>(
@@ -896,7 +903,9 @@ impl<'a> Ui<'a> {
     ) -> R {
         let id = self.parent.with(("local", key));
         let frame = self.ctx.frames;
-        let slot = (self.ctx.locals).entry(id).or_insert_with(|| (Box::new(()), frame));
+        let slot = (self.ctx.locals)
+            .entry(id)
+            .or_insert_with(|| (Box::new(()), frame));
         slot.1 = frame;
         if let Some(value) = slot.0.downcast_mut::<T>() {
             return f(value);
@@ -1214,7 +1223,9 @@ impl<'a> Ui<'a> {
             None => self.ctx.tree.leaf(style, (content, line)),
         };
         // First baseline, for baseline alignment.
-        self.ctx.tree.set_baseline(node, crate::paint::baseline_in(&m, line));
+        self.ctx
+            .tree
+            .set_baseline(node, crate::paint::baseline_in(&m, line));
         self.ctx.elements.push(Content::Text {
             text: spec.text,
             font: face,
@@ -1236,7 +1247,10 @@ impl<'a> Ui<'a> {
 
     fn measure(&self, range: Range<u32>, size: f32) -> f32 {
         let text = &self.ctx.strings[range.start as usize..range.end as usize];
-        self.renderer.font_system().measure(Font::ui(size), text).ceil()
+        self.renderer
+            .font_system()
+            .measure(Font::ui(size), text)
+            .ceil()
     }
 
     pub(super) fn line_height(&self, size: f32) -> f32 {

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{CursorIcon, IconName, Key, Place, Rect, Side, Ui};
+use cpui::{CursorIcon, IconName, Key, Place, Rect, Side, Style, Ui};
 use noteboard_document::{BlockEdit, Document, RichFormat, SemanticAnchor, TextAlignment};
 use serde_json::Value;
 
@@ -108,9 +108,16 @@ impl Controls {
                         &drag.blocks,
                         viewport,
                         palette,
+                        true,
                     );
                     if let Some((_, _, indicator)) = drop {
-                        paint(ui, indicator, palette.accent, false);
+                        ui.decorative_overlay(
+                            Place::At(indicator.x, indicator.y),
+                            Style::column()
+                                .w(indicator.w)
+                                .h(indicator.h)
+                                .bg(palette.accent),
+                        );
                     }
                     ui.set_cursor(if drop.is_some() {
                         CursorIcon::Grabbing
@@ -259,9 +266,11 @@ impl Controls {
                 &blocks,
                 viewport,
                 palette,
+                false,
             );
         }
         let mut action = None;
+        let menu_was_open = self.menu;
         ui.key(("block-control", anchor.block_index, &anchor.path), |ui| {
             ui.overlay(Place::At(rect.x, rect.y)).children(|ui| {
                 let (icon, heading) = handle_icon(node, empty, blocks.len() > 1);
@@ -336,10 +345,13 @@ impl Controls {
                         moving: false,
                     });
                 }
+                let menu_width = (if empty { 260.0_f32 } else { 228.0 })
+                    .min((ui.window_size().0 - 24.0).max(1.0));
                 self.menu = ui
                     .dropdown_menu(&response)
                     .side(Side::Left)
                     .hover_open(!editor.selecting_text())
+                    .metrics(menu_width, 7.0, 10.0, 34.0)
                     .children(|ui| {
                         action = menu(
                             ui,
@@ -358,6 +370,9 @@ impl Controls {
                     && action.is_none();
             });
         });
+        if self.menu != menu_was_open {
+            ui.request_repaint();
+        }
         if released {
             self.drag = None;
         }
@@ -412,7 +427,7 @@ fn menu(
         if ui
             .menu_item("删除所选内容")
             .icon(IconName::Trash)
-            .danger()
+            .danger_on_hover()
             .clicked()
         {
             return Some(delete_selection(selection));
@@ -770,7 +785,7 @@ fn menu(
     if ui
         .menu_item("删除内容块")
         .icon(IconName::Trash)
-        .danger()
+        .danger_on_hover()
         .clicked()
     {
         return Some(change(BlockEdit::Delete));
@@ -971,39 +986,40 @@ fn range_feedback(
     source: &Range<usize>,
     viewport: Rect,
     palette: Palette,
+    dragging: bool,
 ) {
     let mut rects = mounted
         .filter(|(index, _)| source.contains(index))
         .map(|(_, rect)| rect);
     if let Some(first) = rects.next() {
         let last = rects.last().unwrap_or(first);
+        let left = first.x.min(last.x) - 2.0;
+        let right = (first.x + first.w).max(last.x + last.w) + 2.0;
         let rect = viewport.intersect(Rect::new(
-            first.x,
-            first.y,
-            first.w,
-            last.y + last.h - first.y,
+            left,
+            first.y - 2.0,
+            right - left,
+            last.y + last.h - first.y + 4.0,
         ));
-        paint(ui, rect, palette.accent.alpha(0.48), true);
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let fill = if dragging {
+            palette.paper.alpha(0.48)
+        } else {
+            palette.accent.alpha(0.08)
+        };
+        let border = palette.accent.alpha(if dragging { 0.45 } else { 0.22 });
+        ui.decorative_overlay(
+            Place::At(rect.x, rect.y),
+            Style::column()
+                .w(rect.w)
+                .h(rect.h)
+                .bg(fill)
+                .border(1, border)
+                .rounded(6),
+        );
     }
-}
-
-fn paint(ui: &mut Ui<'_>, rect: Rect, color: cpui::Color, outline: bool) {
-    if rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
-    }
-    ui.overlay(Place::At(rect.x, rect.y)).children(|ui| {
-        ui.canvas(rect.w, rect.h).paint(move |paint| {
-            paint.rect(
-                Rect::new(0.0, 0.0, rect.w, if outline { 1.0 } else { rect.h }),
-                color,
-            );
-            if outline {
-                paint.rect(Rect::new(0.0, rect.h - 1.0, rect.w, 1.0), color);
-                paint.rect(Rect::new(0.0, 0.0, 1.0, rect.h), color);
-                paint.rect(Rect::new(rect.w - 1.0, 0.0, 1.0, rect.h), color);
-            }
-        });
-    });
 }
 
 #[cfg(test)]
@@ -1133,6 +1149,115 @@ mod tests {
             .edit_rich_blocks(range, BlockEdit::Move { target, after })
             .unwrap();
         assert_eq!(app.document.block_slice()[2].text, "第一段");
+    }
+
+    #[test]
+    fn carousel_block_menu_matches_released_geometry_and_leaves_pagination_clickable() {
+        use noteboard_document::authored_block;
+        use serde_json::json;
+
+        let slot = |caption: &str| {
+            json!({"type":"imageSlot","content":[
+                {"type":"image","attrs":{"src":"missing-fixture.png","alt":caption}},
+                {"type":"paragraph","content":[{"type":"text","text":caption}]}
+            ]})
+        };
+        let source = authored_block(&json!({"type":"imageCollection",
+            "attrs":{"layout":"carousel","width":"50%"},
+            "content":[slot("第一页图注"), slot("第二页图注")]
+        }));
+        let mut settings = noteboard_settings::Settings::default();
+        settings.editor.enable_block_handle = true;
+        let mut view = RichView::new();
+        view.configure(Presentation::new(&settings));
+        let mut app = Panel {
+            view,
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(750.0, 410.0, 1.0).unwrap();
+        let frames = |context: &mut Context, target: &mut Offscreen, app: &mut Panel| {
+            for _ in 0..4 {
+                context.frame(target, app);
+            }
+        };
+        let click = |context: &mut Context, target: &mut Offscreen, app: &mut Panel, rect: Rect| {
+            context.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+            context.input.pressed = true;
+            context.input.down = true;
+            context.frame(target, app);
+            context.input.down = false;
+            context.input.released = true;
+            frames(context, target, app);
+        };
+        frames(&mut context, &mut target, &mut app);
+        let (_, body) = app.view.block_controls.mounted[0];
+        let fill_pixels = |target: &Offscreen| {
+            let image = target.snapshot();
+            let x = (body.x + body.w - 20.0) as usize;
+            let far_end = (body.y + body.h - 10.0).min(image.height as f32 - 10.0);
+            [body.y + 15.0, (body.y + far_end) * 0.5, far_end]
+                .map(|y| image.pixels[y as usize * image.width as usize + x] & 0xffffff)
+        };
+        let before = fill_pixels(&target);
+        context.input.pointer = Some((body.x + 5.0, body.y + 10.0));
+        frames(&mut context, &mut target, &mut app);
+        let handle = bounds(&context, "内容块操作")[0];
+        click(&mut context, &mut target, &mut app, handle);
+        let after = fill_pixels(&target);
+        for (before, after) in before.into_iter().zip(after) {
+            assert_ne!(after, before, "feedback covers the whole carousel row");
+            assert!(
+                (after & 0xff) > (after >> 16),
+                "feedback uses the accent tint"
+            );
+        }
+        let menu_width = context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == cpui::accesskit::Role::Menu)
+            .and_then(|(_, node)| node.bounds())
+            .unwrap()
+            .width();
+        assert!((menu_width - 228.0).abs() < 1.0, "menu width {menu_width}");
+
+        let delete = bounds(&context, "删除内容块")[0];
+        assert!((delete.h - 34.0).abs() < 1.0, "row height {}", delete.h);
+        let red_pixels = |target: &Offscreen| {
+            let image = target.snapshot();
+            let (x0, x1) = (delete.x as usize, (delete.x + delete.w) as usize);
+            let (y0, y1) = (delete.y as usize, (delete.y + delete.h) as usize);
+            image
+                .pixels
+                .chunks_exact(image.width as usize)
+                .skip(y0)
+                .take(y1 - y0)
+                .flat_map(|line| &line[x0..x1])
+                .filter(|pixel| {
+                    let [_, r, g, b] = pixel.to_be_bytes();
+                    r > 140 && r > g.saturating_add(30) && r > b.saturating_add(30)
+                })
+                .count()
+        };
+        assert_eq!(red_pixels(&target), 0);
+        context.input.pointer = Some((delete.x + delete.w * 0.5, delete.y + delete.h * 0.5));
+        frames(&mut context, &mut target, &mut app);
+        assert!(red_pixels(&target) > 0);
+
+        let next = bounds(&context, "下一张图片")[0];
+        let now = Instant::now();
+        context.input.time = Some(now);
+        click(&mut context, &mut target, &mut app, next);
+        context.input.time = Some(now + Duration::from_millis(500));
+        frames(&mut context, &mut target, &mut app);
+        assert!(context.accessibility().nodes.iter().any(|(_, node)| {
+            node.value() == Some("第二页图注") || node.label() == Some("第二页图注")
+        }));
+        assert!(bounds(&context, "删除内容块").is_empty());
+        assert!(app.action.is_none());
+        assert_eq!(app.document.source(), source);
     }
 
     #[test]

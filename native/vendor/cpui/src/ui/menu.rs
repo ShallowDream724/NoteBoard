@@ -42,6 +42,7 @@ pub(super) struct MenuRow {
     pub(super) icon: Option<IconName>,
     pub(super) shortcut: Option<Shortcut>,
     pub(super) danger: bool,
+    pub(super) danger_on_hover: bool,
     pub(super) action: Option<ActionKey>,
 }
 
@@ -102,7 +103,8 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn menu_separator(&mut self) {
-        self.open(Style::column().w_fill().py(4), Content::Box);
+        let padding = if self.menu_row_height.is_some() { 5 } else { 4 };
+        self.open(Style::column().w_fill().py(padding), Content::Box);
         self.separator();
         self.ctx.tree.close();
     }
@@ -121,7 +123,11 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn menu_label(&mut self, text: impl Display) {
-        let style = Style::row().w_fill().px(crate::style::ITEM_PADDING).pt(6).pb(4);
+        let style = Style::row()
+            .w_fill()
+            .px(crate::style::ITEM_PADDING)
+            .pt(6)
+            .pb(4);
         self.open(style, Content::Box);
         self.text(text).text_sm().muted().font_medium().truncate();
         self.ctx.tree.close();
@@ -136,6 +142,17 @@ impl<'a> Ui<'a> {
         role: accesskit::Role,
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, bool) {
+        self.menu_panel_sized(place, style, role, None, f)
+    }
+
+    pub(super) fn menu_panel_sized<R>(
+        &mut self,
+        place: Place,
+        style: impl FnOnce(Style) -> Style,
+        role: accesskit::Role,
+        row_height: Option<f32>,
+        f: impl FnOnce(&mut Ui<'a>) -> R,
+    ) -> (R, bool) {
         let radius = self.ctx.theme.radius;
         let style = style(self.panel_style(4.0).gap(0).rounded(radius));
         let outer = std::mem::take(&mut self.chosen);
@@ -144,7 +161,9 @@ impl<'a> Ui<'a> {
         let key = (self.peek_id(Kind::Overlay), "icons");
         let reserve = self.local(key, || false);
         let icons = std::mem::replace(&mut self.menu_icons, (reserve, false));
+        let old_height = std::mem::replace(&mut self.menu_row_height, row_height);
         let (result, id, node) = self.panel_layer(place, style, FLOAT_GAP, f);
+        self.menu_row_height = old_height;
         let (_, seen) = std::mem::replace(&mut self.menu_icons, icons);
         if seen != reserve {
             self.local_mut(key, || false, |kept| *kept = seen);
@@ -170,8 +189,15 @@ impl<'a> Ui<'a> {
         }
         let lit = response.hovered || focused;
         let hover = ui.ctx.animate(id, 0, if lit { 1.0 } else { 0.0 });
-        let color = if row.danger { t.danger } else { t.foreground };
+        let color = if row.danger || (row.danger_on_hover && lit) {
+            t.danger
+        } else {
+            t.foreground
+        };
         let mut style = Style::item(&t, hover).dimmed(&t, disabled);
+        if let Some(height) = ui.menu_row_height {
+            style = style.min_h(height).px(10).gap(10).rounded(5);
+        }
         if row.description.is_some() {
             // Two lines need room above and below that one line gets from the row height.
             style = style.py(6);
@@ -247,6 +273,11 @@ impl<'a> Ui<'a> {
 }
 
 impl Element<'_, '_, MenuItem> {
+    /// Shows the danger color only under the pointer or when focused from the keyboard.
+    pub fn danger_on_hover(self) -> Self {
+        self.with(|item| item.row.danger_on_hover = true)
+    }
+
     /// Shows the icon `icon` before the text.
     ///
     /// # Examples
