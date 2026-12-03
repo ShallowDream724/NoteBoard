@@ -15,7 +15,7 @@ mod tests;
 
 const ROWS_PER_PAGE: usize = 48;
 const MAX_COLUMNS: usize = 256;
-const RAIL: f32 = 13.0;
+const RAIL: f32 = 16.0;
 
 impl Draw<'_, '_> {
     pub(super) fn table(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
@@ -60,6 +60,8 @@ impl Draw<'_, '_> {
         let mut state = ui.local(("table-interaction", page), Interaction::default);
         let resize_key = ("table-column-drag", self.version, page);
         let mut resize: Option<ColumnDrag> = ui.local(resize_key, || None);
+        let row_drag_key = ("table-row-drag", self.version, page);
+        let mut row_drag: Option<RowDrag> = ui.local(row_drag_key, || None);
         let input = ui.input();
         let pointer = input.pointer;
         let (pressed, down, released, shift) =
@@ -67,6 +69,7 @@ impl Draw<'_, '_> {
         let escape = input.keys.contains(&Key::Escape);
         if input.cancel || escape {
             resize = None;
+            row_drag = None;
             state.selection = None;
             state.cell_drag = false;
             state.dismissed = true;
@@ -103,7 +106,6 @@ impl Draw<'_, '_> {
                 .flatten()
                 .map(|path| (path[0], path[1]))
         });
-        let rails_visible = state.hovered || state.selection.is_some() || caret.is_some();
         let mut geometry = Geometry::default();
         let font_size = self.content.presentation.size;
         let (_, response) = ui.column().w_fill().children_with_response(|ui| {
@@ -119,8 +121,10 @@ impl Draw<'_, '_> {
                                     RAIL + gap,
                                     RAIL,
                                     true,
-                                    rails_visible,
                                     false,
+                                    state.selection.as_ref().is_some_and(|selection| {
+                                        selection.kind == Selection::Table
+                                    }),
                                     palette,
                                 ) {
                                     state.select(Selection::Table, full_area(dimensions), false);
@@ -139,7 +143,7 @@ impl Draw<'_, '_> {
                                         width,
                                         RAIL,
                                         true,
-                                        rails_visible,
+                                        state.hovered_column == Some(column),
                                         active,
                                         palette,
                                     ) {
@@ -163,7 +167,14 @@ impl Draw<'_, '_> {
                             for (row, cells) in &layout.rows {
                                 let row = *row;
                                 let (_, response) = ui.key(row, |ui| {
-                                    let min_height = row_min_height(&rows[row], font_size);
+                                    let min_height = row_drag
+                                        .as_ref()
+                                        .zip(pointer)
+                                        .filter(|(drag, (_, y))| drag.row == row && drag.moved(*y))
+                                        .map_or_else(
+                                            || row_min_height(&rows[row], font_size),
+                                            |(drag, (_, y))| drag.height_at(y),
+                                        );
                                     let top_rule = if three_line {
                                         if row == 0 || (header_count == 0 && row == start) {
                                             2.0
@@ -191,33 +202,38 @@ impl Draw<'_, '_> {
                                                             && selection.area().rows.contains(&row)
                                                     },
                                                 );
-                                                ui.column().w(RAIL).justify_center().children(
-                                                    |ui| {
-                                                        if selection_handle(
-                                                            ui,
-                                                            "选择行",
-                                                            RAIL,
-                                                            min_height,
-                                                            false,
-                                                            rails_visible,
-                                                            active,
-                                                            palette,
-                                                        ) {
-                                                            let rows = complete_axis(
-                                                                &layout.row_boundaries,
-                                                                row,
-                                                            );
-                                                            state.select(
-                                                                Selection::Row,
-                                                                TableArea {
-                                                                    rows,
-                                                                    columns: 0..widths.len(),
-                                                                },
-                                                                shift,
-                                                            );
-                                                        }
-                                                    },
-                                                );
+                                                let rail_height = state
+                                                    .row_heights
+                                                    .binary_search_by_key(&row, |&(row, _)| row)
+                                                    .ok()
+                                                    .map_or(min_height + top_rule, |i| {
+                                                        state.row_heights[i].1
+                                                    });
+                                                ui.column().w(RAIL).h(0).children(|ui| {
+                                                    if selection_handle(
+                                                        ui,
+                                                        "选择行",
+                                                        RAIL,
+                                                        rail_height,
+                                                        false,
+                                                        state.hovered_row == Some(row),
+                                                        active,
+                                                        palette,
+                                                    ) {
+                                                        let rows = complete_axis(
+                                                            &layout.row_boundaries,
+                                                            row,
+                                                        );
+                                                        state.select(
+                                                            Selection::Row,
+                                                            TableArea {
+                                                                rows,
+                                                                columns: 0..widths.len(),
+                                                            },
+                                                            shift,
+                                                        );
+                                                    }
+                                                });
                                             }
                                             ui.row()
                                                 .w(width)
@@ -320,6 +336,36 @@ impl Draw<'_, '_> {
                             });
                         });
                         if editable {
+                            if let Some((_, first)) = geometry.rows.first() {
+                                for &(row, rect) in &geometry.rows {
+                                    if rect.h < 1.0 {
+                                        continue;
+                                    }
+                                    ui.key(("resize-row", row), |ui| {
+                                        let active =
+                                            row_drag.as_ref().is_some_and(|drag| drag.row == row);
+                                        if row_handle(
+                                            ui,
+                                            rail,
+                                            width,
+                                            rect.bottom() - first.y,
+                                            active,
+                                        ) && pressed
+                                            && row_drag.is_none()
+                                            && resize.is_none()
+                                            && let Some((_, start)) = pointer
+                                        {
+                                            row_drag = Some(RowDrag {
+                                                row,
+                                                start,
+                                                height: rect.h,
+                                            });
+                                            state.cell_drag = false;
+                                            ui.request_repaint();
+                                        }
+                                    });
+                                }
+                            }
                             let mut edge = rail + gap;
                             for (column, &width) in widths.iter().enumerate() {
                                 edge += width;
@@ -330,6 +376,7 @@ impl Draw<'_, '_> {
                                     if column_handle(ui, edge, height, active, palette)
                                         && pressed
                                         && resize.is_none()
+                                        && row_drag.is_none()
                                         && let Some((start, _)) = pointer
                                     {
                                         resize = Some(ColumnDrag {
@@ -365,13 +412,38 @@ impl Draw<'_, '_> {
         });
         let frame = self.content.viewport;
         let clip = frame.intersect(response.rect());
-        if editable
-            && resize.is_none()
-            && let Some((x, y)) = pointer.filter(|&(x, y)| clip.contains(x, y))
-            && let Some(cell) = geometry
+        let point = pointer.filter(|&(x, y)| clip.contains(x, y));
+        let hovered_cell = point.and_then(|(x, y)| {
+            geometry
                 .cells
                 .iter()
                 .find(|cell| cell.response.rect().contains(x, y))
+        });
+        let hovered_row = point.and_then(|(x, y)| {
+            geometry
+                .rows
+                .iter()
+                .find_map(|(row, rect)| rect.contains(x, y).then_some(*row))
+        });
+        let hovered_column = hovered_cell
+            .map(|cell| cell.area.columns.start)
+            .or_else(|| {
+                let (x, y) = point?;
+                if y < geometry.grid.y - rail || y > geometry.grid.bottom() {
+                    return None;
+                }
+                let mut edge = geometry.grid.x + rail + gap;
+                widths.iter().position(|width| {
+                    let left = edge;
+                    edge += width + gap;
+                    x >= left && x < edge
+                })
+            });
+        if editable
+            && resize.is_none()
+            && row_drag.is_none()
+            && let Some((x, y)) = point
+            && let Some(cell) = hovered_cell
         {
             if pressed && cell.response.hovered() {
                 if cell.in_padding(x, y) {
@@ -399,6 +471,7 @@ impl Draw<'_, '_> {
             && !state.dismissed
             && !state.cell_drag
             && resize.is_none()
+            && row_drag.is_none()
             && self.form.is_none()
         {
             let explicit = state
@@ -443,9 +516,6 @@ impl Draw<'_, '_> {
                 );
                 state.toolbar = toolbar.rect;
                 state.popup = toolbar.popup;
-                if toolbar.caption {
-                    self.open_form(ui, Form::caption(self.block, self.raw, self.path.clone()));
-                }
                 if let Some(operation) = toolbar.operation {
                     if matches!(
                         operation,
@@ -478,13 +548,40 @@ impl Draw<'_, '_> {
                 self.apply_table_edit(TableEdit::ResizeColumns(widths));
             }
             ui.request_repaint();
-        } else if resize.is_some() || selection_changed || state.hovered != response.hovered() {
+        }
+        if released && let Some(drag) = row_drag.take() {
+            if let Some((_, y)) = pointer
+                && drag.moved(y)
+            {
+                self.apply_table_edit(TableEdit::ResizeRows {
+                    rows: drag.row..drag.row + 1,
+                    height: drag.height_at(y).round() as u16,
+                });
+            }
             ui.request_repaint();
         }
-        state.hovered = response.hovered();
+        let row_heights: Vec<_> = geometry
+            .rows
+            .iter()
+            .filter(|(_, rect)| rect.h > 1.0)
+            .map(|&(row, rect)| (row, rect.h))
+            .collect();
+        if resize.is_some()
+            || row_drag.is_some()
+            || selection_changed
+            || state.hovered_row != hovered_row
+            || state.hovered_column != hovered_column
+            || state.row_heights != row_heights
+        {
+            ui.request_repaint();
+        }
+        state.hovered_row = hovered_row;
+        state.hovered_column = hovered_column;
+        state.row_heights = row_heights;
         state.bounds = response.rect();
         state.grid_height = geometry.grid.h;
         ui.local_mut(resize_key, || None, |value| *value = resize);
+        ui.local_mut(row_drag_key, || None, |value| *value = row_drag);
         ui.local_mut(("table-interaction", page), Interaction::default, |value| {
             *value = state
         });
@@ -651,7 +748,9 @@ struct Interaction {
     selection: Option<CellSelection>,
     cell_drag: bool,
     dismissed: bool,
-    hovered: bool,
+    hovered_row: Option<usize>,
+    hovered_column: Option<usize>,
+    row_heights: Vec<(usize, f32)>,
     popup: bool,
     bounds: Rect,
     toolbar: Rect,
@@ -747,11 +846,11 @@ fn selection_handle(
         let bounds = if label == "选择整个表格" {
             Rect::new(4.0, 4.0, (w - 7.0).max(1.0), h - 7.0)
         } else if horizontal {
-            Rect::new(1.0, h - 4.0, (w - 2.0).max(1.0), 4.0)
+            Rect::new(1.0, h - 14.0, (w - 2.0).max(1.0), 8.0)
         } else {
-            Rect::new(w - 4.0, 1.0, 4.0, (h - 2.0).max(1.0))
+            Rect::new(w - 14.0, 1.0, 8.0, (h - 2.0).max(1.0))
         };
-        p.rect(bounds, color);
+        p.rounded(bounds, 3.0, color);
     });
     if handle.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
@@ -769,6 +868,44 @@ struct ColumnDrag {
     column: usize,
     start: f32,
     widths: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct RowDrag {
+    row: usize,
+    start: f32,
+    height: f32,
+}
+
+impl RowDrag {
+    fn moved(self, y: f32) -> bool {
+        (y - self.start).abs() >= 3.0
+    }
+
+    fn height_at(self, y: f32) -> f32 {
+        (self.height + y - self.start).clamp(24.0, 10_000.0)
+    }
+}
+
+fn row_handle(ui: &mut Ui<'_>, left: f32, width: f32, boundary: f32, active: bool) -> bool {
+    let response = ui
+        .column()
+        .w(0)
+        .h(0)
+        .self_start()
+        .justify_self_start()
+        .offset(left, boundary - 3.0)
+        .children(|ui| {
+            ui.canvas(width, 6.0).aria_label("拖动调整行高").paint(|p| {
+                if active || p.response().hovered() {
+                    p.rect(Rect::new(0.0, 1.0, width, 4.0), Color::hex(0x22a06b));
+                }
+            })
+        });
+    if active || response.hovered() {
+        ui.set_cursor(CursorIcon::ResizeVertical);
+    }
+    response.hovered()
 }
 
 impl ColumnDrag {

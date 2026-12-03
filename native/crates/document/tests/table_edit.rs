@@ -1,4 +1,7 @@
-use noteboard_document::{Document, Format, TableArea, TableEdit, TextAlignment};
+use noteboard_document::{
+    Document, Format, RichFormat, TableArea, TableEdit, TextAlignment, authored_block,
+};
+use serde_json::json;
 
 const TABLE: &str = "| 首列 | 次列 |\n| --- | --- |\n| 上一 | 上二 |\n| 下一 | 下二 |";
 
@@ -200,4 +203,44 @@ fn stale_span_metadata_keeps_newly_authored_gfm_cells() {
         "新写入"
     );
     assert_eq!(document.source(), edited);
+}
+
+#[test]
+fn restoring_a_selected_cell_preserves_its_title_and_inline_marks() {
+    let document = Document::open(Format::Markdown, TABLE);
+    let mut table = document.blocks()[0].node.clone().unwrap();
+    table["content"][1]["content"][0]["content"] = json!([{
+        "type":"disclosure", "attrs":{"title":"标题","open":true}, "content":[{
+            "type":"heading", "attrs":{"level":2}, "content":[{
+                "type":"text", "text":"上一", "marks":[{"type":"bold"}]
+            }]
+        }]
+    }]);
+    let source = authored_block(&table);
+    let mut document = Document::open(Format::Markdown, &source);
+    document
+        .edit_table(
+            0,
+            &[],
+            TableEdit::FormatCells {
+                area: TableArea {
+                    rows: 1..2,
+                    columns: 0..1,
+                },
+                format: RichFormat::Paragraph,
+            },
+        )
+        .unwrap();
+    let blocks = document.blocks();
+    let row = &blocks[0].node.as_ref().unwrap()["content"][1];
+    let body = &row["content"][0]["content"];
+    assert_eq!(body[0]["content"][0]["text"], "标题");
+    assert_eq!(body[1]["type"], "paragraph");
+    assert_eq!(body[1]["content"][0]["marks"][0]["type"], "bold");
+    assert_eq!(
+        row["content"][1]["content"][0]["content"][0]["text"],
+        "上二"
+    );
+    assert!(document.undo());
+    assert_eq!(document.source(), source);
 }

@@ -401,6 +401,16 @@ impl Grid {
                     }
                 }
             }
+            TableEdit::FormatCells {
+                area,
+                format: RichFormat::Paragraph,
+            } if self.valid_area(&area) => {
+                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                    let mut content = take_content(&mut cell.node);
+                    content = content.into_iter().flat_map(restore_paragraphs).collect();
+                    set_children(&mut cell.node, content);
+                }
+            }
             TableEdit::FormatCells { area, format }
                 if self.valid_area(&area) && format.is_typing_style() =>
             {
@@ -759,6 +769,31 @@ fn format_text(node: &mut Value, format: &RichFormat, remove: bool) {
             format_text(child, format, remove);
         }
     }
+}
+
+fn take_content(node: &mut Value) -> Vec<Value> {
+    node.get_mut("content")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+fn restore_paragraphs(mut node: Value) -> Vec<Value> {
+    match ty(&node) {
+        "heading" => {
+            node["type"] = "paragraph".into();
+            clear_attr(&mut node, "level");
+        }
+        "blockquote" | "githubAlert" | "disclosure" | "bulletList" | "orderedList" | "taskList"
+        | "taskItem" | "listItem" => {
+            return crate::containers::restored_body(&node)
+                .into_iter()
+                .flat_map(restore_paragraphs)
+                .collect();
+        }
+        _ => {}
+    }
+    vec![node]
 }
 
 fn intersects(a: &Range<usize>, b: &Range<usize>) -> bool {

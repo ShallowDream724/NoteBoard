@@ -2,22 +2,30 @@ use super::{
     Layout, RichAction, Selection, full_area, intersects, persisted_width, row_min_height,
 };
 use crate::Palette;
-use cpui::{Align, Color, IconName, Place, Rect, Response, Ui};
+use cpui::{Align, Color, Font, IconName, Place, Rect, Response, Ui};
 use noteboard_document::{
     RichFormat, TableArea, TableEdit, TableVerticalAlignment, TextAlignment, TextMark,
 };
 use serde_json::Value;
 
+#[path = "table_icons.rs"]
+mod icons;
+use icons::Glyph;
+
 const BUTTON: f32 = 32.0;
 const BUTTON_GAP: f32 = 2.0;
 const BORDER_PADDING: f32 = 12.0;
-const MARKS: [(TextMark, IconName, &str); 5] = [
-    (TextMark::Bold, IconName::Bold, "加粗"),
-    (TextMark::Italic, IconName::Italic, "斜体"),
-    (TextMark::Underline, IconName::Underline, "下划线"),
-    (TextMark::Strike, IconName::Strikethrough, "删除线"),
-    (TextMark::Code, IconName::Code, "行内代码"),
+const MENU: f32 = 40.0;
+const DIVIDER: f32 = 9.0;
+const MARKS: [(TextMark, Glyph, &str); 5] = [
+    (TextMark::Bold, Glyph::Bold, "粗体"),
+    (TextMark::Italic, Glyph::Italic, "斜体"),
+    (TextMark::Underline, Glyph::Underline, "下划线"),
+    (TextMark::Strike, Glyph::Strikethrough, "删除线"),
+    (TextMark::Code, Glyph::Code, "行内代码"),
 ];
+const TEXT_GROUP: f32 = 5.0 * BUTTON + 47.0 + 46.0 + DIVIDER + 7.0 * BUTTON_GAP;
+const STYLE_GROUP: f32 = 2.0 * MENU + BUTTON_GAP;
 const FILLS: [(&str, Option<u32>); 16] = [
     ("透明", None),
     ("浅灰", Some(0xf1f5f9)),
@@ -52,7 +60,6 @@ pub(super) struct Target<'a> {
 #[derive(Default)]
 pub(super) struct Result {
     pub operation: Option<TableEdit>,
-    pub caption: bool,
     pub popup: bool,
     pub rect: Rect,
 }
@@ -78,30 +85,33 @@ pub(super) fn show(
         matches!(target.kind, Selection::Row | Selection::Table) && target.area.columns.len() > 1;
     let distribute_rows =
         matches!(target.kind, Selection::Column | Selection::Table) && target.area.rows.len() > 1;
-    let capacity =
-        ((frame.w - BORDER_PADDING - 16.0 + BUTTON_GAP) / (BUTTON + BUTTON_GAP)).floor() as usize;
-    // Preserve the button hit areas. Keep the marks together on narrow panes by
-    // moving them into a single menu when they would occupy most of a row.
-    let direct_marks = capacity >= 11;
-    let count = 5
-        + usize::from(can_row_header)
-        + usize::from(can_column_header)
-        + usize::from(distribute_columns)
-        + usize::from(distribute_rows)
-        + usize::from(merge)
-        + usize::from(split)
-        + if explicit && direct_marks {
-            MARKS.len() + 1
-        } else {
-            usize::from(explicit)
-        };
-    let columns = count.min(capacity.max(1));
-    let lines = count.div_ceil(columns);
-    let width = columns as f32 * (BUTTON + BUTTON_GAP) - BUTTON_GAP + BORDER_PADDING;
-    let height = lines as f32 * (BUTTON + BUTTON_GAP) - BUTTON_GAP + 10.0;
+    let layout_buttons = [distribute_columns, distribute_rows, merge, split]
+        .into_iter()
+        .filter(|&shown| shown)
+        .count() as f32;
+    let headers = usize::from(can_row_header) + usize::from(can_column_header);
+    let layout_group = if layout_buttons > 0.0 {
+        DIVIDER + layout_buttons * (BUTTON + BUTTON_GAP)
+    } else {
+        0.0
+    };
+    let structure_group = 2.0 * DIVIDER
+        + 2.0 * MENU
+        + (headers + 1) as f32 * BUTTON
+        + (headers + 4) as f32 * BUTTON_GAP;
+    let group_widths = [
+        if explicit { TEXT_GROUP } else { 0.0 },
+        STYLE_GROUP,
+        layout_group,
+        structure_group,
+    ];
+    let limit = frame.w - BORDER_PADDING - 16.0;
+    let (content_width, content_height) = wrapped_groups(group_widths, limit);
+    let width = content_width + BORDER_PADDING;
+    let height = content_height + 10.0;
     let left =
         (anchor.x + anchor.w * 0.5 - width * 0.5).clamp(frame.x + 8.0, frame.right() - width - 8.0);
-    let outer = grid.y - height - 20.0;
+    let outer = grid.y - super::RAIL - height - 12.0;
     let above = anchor.y - height - 6.0;
     let below = anchor.bottom() + 6.0;
     let top = if anchor.y - grid.y < height * 2.0 && outer >= frame.y + 6.0 {
@@ -131,114 +141,116 @@ pub(super) fn show(
                     .gap(BUTTON_GAP)
                     .children(|ui| {
                         if explicit {
-                            text_controls(ui, palette, &target.area, direct_marks, &mut result);
-                        }
-                        alignment(ui, palette, &target.area, &mut result);
-                        fill(ui, palette, &target, &mut result);
-                        if distribute_columns
-                            && tool(
-                                ui,
-                                palette,
-                                IconName::SplitView,
-                                "平均分布列宽",
-                                false,
-                                false,
-                            )
-                            .clicked()
-                        {
-                            let mut widths: Vec<_> =
-                                target.widths.iter().copied().map(persisted_width).collect();
-                            let selected = &mut widths[target.area.columns.clone()];
-                            let width = (selected.iter().copied().map(f32::from).sum::<f32>()
-                                / selected.len() as f32)
-                                .round() as u16;
-                            selected.fill(width);
-                            result.operation = Some(TableEdit::ResizeColumns(widths));
-                        }
-                        if distribute_rows
-                            && tool(
-                                ui,
-                                palette,
-                                IconName::PanelBottom,
-                                "平均分布行高",
-                                false,
-                                false,
-                            )
-                            .clicked()
-                        {
-                            let height = target.average_rows();
-                            result.operation = Some(TableEdit::ResizeRows {
-                                rows: target.area.rows.clone(),
-                                height,
+                            group(ui, TEXT_GROUP, limit, |ui| {
+                                text_controls(ui, palette, &target, &mut result);
                             });
                         }
-                        if merge
-                            && tool(
-                                ui,
-                                palette,
-                                IconName::Modules,
-                                "合并选中单元格",
-                                false,
-                                false,
-                            )
-                            .clicked()
-                        {
-                            result.operation = Some(TableEdit::Merge {
-                                rows: target.area.rows.clone(),
-                                columns: target.area.columns.clone(),
+                        group(ui, STYLE_GROUP, limit, |ui| {
+                            alignment(ui, palette, &target, &mut result);
+                            fill(ui, palette, &target, &mut result);
+                        });
+                        if layout_group > 0.0 {
+                            group(ui, layout_group, limit, |ui| {
+                                divider(ui, palette);
+                                if distribute_columns
+                                    && tool(
+                                        ui,
+                                        palette,
+                                        Glyph::Columns3,
+                                        "平均分布列宽",
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    let mut widths: Vec<_> = target
+                                        .widths
+                                        .iter()
+                                        .copied()
+                                        .map(persisted_width)
+                                        .collect();
+                                    let selected = &mut widths[target.area.columns.clone()];
+                                    let width =
+                                        (selected.iter().copied().map(f32::from).sum::<f32>()
+                                            / selected.len() as f32)
+                                            .round() as u16;
+                                    selected.fill(width);
+                                    result.operation = Some(TableEdit::ResizeColumns(widths));
+                                }
+                                if distribute_rows
+                                    && tool(ui, palette, Glyph::Rows3, "平均分布行高", false, false)
+                                        .clicked()
+                                {
+                                    let height = target.average_rows();
+                                    result.operation = Some(TableEdit::ResizeRows {
+                                        rows: target.area.rows.clone(),
+                                        height,
+                                    });
+                                }
+                                if merge
+                                    && tool(
+                                        ui,
+                                        palette,
+                                        Glyph::Merge,
+                                        "合并选中单元格",
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    result.operation = Some(TableEdit::Merge {
+                                        rows: target.area.rows.clone(),
+                                        columns: target.area.columns.clone(),
+                                    });
+                                }
+                                if split
+                                    && tool(
+                                        ui,
+                                        palette,
+                                        Glyph::Split,
+                                        "拆分合并单元格",
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    result.operation = Some(TableEdit::Split {
+                                        row: target.area.rows.start,
+                                        column: target.area.columns.start,
+                                    });
+                                }
                             });
                         }
-                        if split
-                            && tool(ui, palette, IconName::Table, "拆分合并单元格", false, false)
-                                .clicked()
-                        {
-                            result.operation = Some(TableEdit::Split {
-                                row: target.area.rows.start,
-                                column: target.area.columns.start,
-                            });
-                        }
-                        if can_row_header {
-                            header(
-                                ui,
-                                palette,
-                                target.rows[0]["content"].as_array().is_some_and(|cells| {
-                                    cells.iter().all(|cell| cell["type"] == "tableHeader")
-                                }),
-                                false,
-                                &mut result,
-                            );
-                        }
-                        if can_column_header {
-                            header(
-                                ui,
-                                palette,
-                                target.layout.first_column_header,
-                                true,
-                                &mut result,
-                            );
-                        }
-                        insert(ui, palette, &target.area, &mut result);
-                        appearance(ui, palette, &target, &mut result);
-                        let (label, operation) = target.delete();
-                        let danger = ui.theme().danger;
-                        let trash = ui
-                            .button(label)
-                            .icon(IconName::Trash)
-                            .icon_only()
-                            .w(BUTTON)
-                            .metrics(BUTTON, 0.0, 6.0, 13.0, 16.0)
-                            .ghost()
-                            .tooltip(label)
-                            .colors(
-                                Color::hex(0).alpha(0.0),
-                                palette.hover,
-                                palette.active,
-                                danger,
-                                danger,
-                            );
-                        if trash.clicked() {
-                            result.operation = Some(operation);
-                        }
+                        group(ui, structure_group, limit, |ui| {
+                            divider(ui, palette);
+                            if can_row_header {
+                                header(
+                                    ui,
+                                    palette,
+                                    target.rows[0]["content"].as_array().is_some_and(|cells| {
+                                        cells.iter().all(|cell| cell["type"] == "tableHeader")
+                                    }),
+                                    false,
+                                    &mut result,
+                                );
+                            }
+                            if can_column_header {
+                                header(
+                                    ui,
+                                    palette,
+                                    target.layout.first_column_header,
+                                    true,
+                                    &mut result,
+                                );
+                            }
+                            insert(ui, palette, &target.area, &mut result);
+                            appearance(ui, palette, &target, &mut result);
+                            divider(ui, palette);
+                            let (label, operation) = target.delete();
+                            if tool(ui, palette, Glyph::Trash2, label, false, false).clicked() {
+                                result.operation = Some(operation);
+                            }
+                        });
                     });
             })
     });
@@ -247,6 +259,14 @@ pub(super) fn show(
 }
 
 impl Target<'_> {
+    fn cells(&self) -> impl Iterator<Item = &Value> {
+        self.layout
+            .rows
+            .iter()
+            .flat_map(|(row, cells)| cells.iter().filter(move |cell| cell.row == *row))
+            .filter(|cell| intersects(&cell.area(), &self.area))
+            .map(|cell| &super::children(&self.rows[cell.row])[cell.index])
+    }
     fn average_rows(&self) -> u16 {
         let sum: f32 = self
             .area
@@ -319,55 +339,233 @@ impl Target<'_> {
     }
 }
 
-fn text_controls(
-    ui: &mut Ui<'_>,
-    palette: Palette,
-    area: &TableArea,
-    direct: bool,
-    result: &mut Result,
-) {
+fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
     let apply = |format| {
         Some(TableEdit::FormatCells {
-            area: area.clone(),
+            area: target.area.clone(),
             format,
         })
     };
-    if direct {
-        for (mark, icon, label) in MARKS {
-            if tool(ui, palette, icon, label, false, false).clicked() {
-                result.operation = apply(RichFormat::Mark(mark));
-            }
+    for (mark, icon, label) in MARKS {
+        let active = target.cells().any(|cell| has_mark(cell, mark.name()))
+            && target
+                .cells()
+                .all(|cell| all_text_marked(cell, mark.name()));
+        if tool(ui, palette, icon, label, active, false).clicked() {
+            result.operation = apply(RichFormat::Mark(mark));
         }
-        if tool(ui, palette, IconName::Eraser, "清除文字格式", false, false).clicked() {
+    }
+    let (mut color, mut highlight) = ui.local("table-text-style", || (None, Some(0xfef08a)));
+    let fill = highlight.map(Color::hex);
+    let ink = color
+        .map(Color::hex)
+        .or_else(|| fill.map(|color| super::super::containers::readable_ink(color, palette.paper)))
+        .unwrap_or(palette.ink);
+    ui.row().w(47).items_center().children(|ui| {
+        if button(
+            ui,
+            palette,
+            "应用文字颜色与高亮",
+            25.0,
+            28.0,
+            false,
+            false,
+            false,
+            |p, _| {
+                if let Some(fill) = fill {
+                    p.rounded(Rect::new(3.5, 4.5, 18.0, 19.0), 2.0, fill);
+                }
+                p.text(Font::ui(17.0), (6.7, 3.5), "A", ink);
+            },
+        )
+        .clicked()
+        {
+            result.operation = apply(RichFormat::TextStyle { color, highlight });
+        }
+        let arrow = chevron(ui, palette, "选择文字颜色与高亮", 22.0);
+        result.popup |= ui
+            .popover(&arrow)
+            .w(228)
+            .children(|ui| {
+                ui.column().p(8).gap(8).children(|ui| {
+                    if let Some(value) = text_swatches(ui, palette, "文字颜色", &INKS, true) {
+                        color = value;
+                        result.operation = apply(RichFormat::TextColor(value));
+                        ui.close_popover();
+                    }
+                    if let Some(value) = text_swatches(ui, palette, "高亮", &FILLS, false) {
+                        highlight = value;
+                        result.operation = apply(RichFormat::Highlight(value));
+                        ui.close_popover();
+                    }
+                    if ui
+                        .button("重置文字颜色与高亮")
+                        .small()
+                        .outline()
+                        .w_fill()
+                        .clicked()
+                    {
+                        color = None;
+                        highlight = None;
+                        result.operation = apply(RichFormat::TextStyle { color, highlight });
+                        ui.close_popover();
+                    }
+                });
+            })
+            .is_some();
+    });
+    ui.local_mut(
+        "table-text-style",
+        || (None, Some(0xfef08a)),
+        |pair| *pair = (color, highlight),
+    );
+    ui.row().w(46).items_center().children(|ui| {
+        let reset = Glyph::RemoveFormatting.bitmap(palette.muted);
+        if button(
+            ui,
+            palette,
+            "清除文字样式",
+            26.0,
+            28.0,
+            false,
+            false,
+            false,
+            |p, _| {
+                p.bitmap(&reset, Rect::new(5.5, 6.5, 15.0, 15.0));
+            },
+        )
+        .clicked()
+        {
             result.operation = apply(RichFormat::ClearText);
         }
-        return;
-    }
-    let trigger = tool(ui, palette, IconName::Bold, "文字格式", false, false);
-    result.popup |= ui
-        .dropdown_menu(&trigger)
-        .children(|ui| {
-            for (mark, icon, label) in MARKS {
-                if ui.menu_item(label).icon(icon).clicked() {
-                    result.operation = apply(RichFormat::Mark(mark));
+        let arrow = chevron(ui, palette, "清除与还原选项", 20.0);
+        result.popup |= ui
+            .dropdown_menu(&arrow)
+            .hover_open(true)
+            .children(|ui| {
+                if ui
+                    .menu_item("清除文字样式")
+                    .icon(IconName::Eraser)
+                    .description("保留链接、列表和内容")
+                    .clicked()
+                {
+                    result.operation = apply(RichFormat::ClearText);
                 }
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item("清除文字格式")
-                .icon(IconName::Eraser)
-                .clicked()
-            {
-                result.operation = apply(RichFormat::ClearText);
-            }
-        })
-        .is_some();
+                if ui
+                    .menu_item("还原为正文")
+                    .icon(IconName::Type)
+                    .description("取消标题、列表或引用，保留文字样式")
+                    .disabled(!target.cells().any(restorable_cell))
+                    .clicked()
+                {
+                    result.operation = apply(RichFormat::Paragraph);
+                }
+            })
+            .is_some();
+    });
+    divider(ui, palette);
 }
 
-fn alignment(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut Result) {
-    let trigger = tool(ui, palette, IconName::AlignLeft, "单元格对齐", false, false);
+const INKS: [(&str, Option<u32>); 8] = [
+    ("默认文字颜色", None),
+    ("灰色", Some(0x64748b)),
+    ("红色", Some(0xdc2626)),
+    ("橙色", Some(0xc2410c)),
+    ("金色", Some(0xa16207)),
+    ("绿色", Some(0x15803d)),
+    ("蓝色", Some(0x2563eb)),
+    ("紫色", Some(0x7c3aed)),
+];
+
+fn text_swatches(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    title: &str,
+    options: &[(&str, Option<u32>)],
+    text_color: bool,
+) -> Option<Option<u32>> {
+    ui.text(title).text_sm().text_color(palette.muted);
+    let mut chosen = None;
+    for row in options.chunks(8) {
+        ui.row().gap(3).children(|ui| {
+            for &(name, color) in row {
+                let swatch = color.map(Color::hex);
+                if button(
+                    ui,
+                    palette,
+                    name,
+                    22.0,
+                    22.0,
+                    false,
+                    false,
+                    false,
+                    |p, _| {
+                        if text_color {
+                            p.text(
+                                Font::ui(14.0),
+                                (6.0, 3.0),
+                                "A",
+                                swatch.unwrap_or(palette.ink),
+                            );
+                        } else if let Some(swatch) = swatch {
+                            p.rounded(Rect::new(2.0, 2.0, 18.0, 18.0), 4.0, swatch);
+                        } else {
+                            p.line((4.0, 18.0), (18.0, 4.0), 1.0, palette.muted);
+                        }
+                    },
+                )
+                .clicked()
+                {
+                    chosen = Some(color);
+                }
+            }
+        });
+    }
+    chosen
+}
+
+fn has_mark(node: &Value, mark: &str) -> bool {
+    node["marks"]
+        .as_array()
+        .is_some_and(|marks| marks.iter().any(|value| value["type"] == mark))
+        || super::children(node)
+            .iter()
+            .any(|child| has_mark(child, mark))
+}
+
+fn all_text_marked(node: &Value, mark: &str) -> bool {
+    if super::kind(node) == "text" {
+        return has_mark(node, mark);
+    }
+    super::children(node)
+        .iter()
+        .all(|child| all_text_marked(child, mark))
+}
+
+fn restorable_cell(node: &Value) -> bool {
+    matches!(
+        super::kind(node),
+        "heading"
+            | "blockquote"
+            | "githubAlert"
+            | "disclosure"
+            | "bulletList"
+            | "orderedList"
+            | "taskList"
+    ) || (super::kind(node) != "table" && super::children(node).iter().any(restorable_cell))
+}
+
+fn alignment(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
+    let area = &target.area;
+    let glyph = match target.cells().next().map(|node| super::attr(node, "align")) {
+        Some("center") => Glyph::AlignCenter,
+        Some("right") => Glyph::AlignRight,
+        _ => Glyph::AlignLeft,
+    };
+    let trigger = menu_button(ui, palette, glyph, "单元格对齐", false);
     result.popup |= ui
         .dropdown_menu(&trigger)
+        .hover_open(true)
         .children(|ui| {
             for (label, icon, alignment) in [
                 ("左对齐", IconName::AlignLeft, TextAlignment::Left),
@@ -399,12 +597,15 @@ fn alignment(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut R
 }
 
 fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
-    let trigger = tool(
+    let trigger = menu_button(
         ui,
         palette,
-        IconName::Brush,
-        "表格底色",
-        false,
+        Glyph::PaintBucket,
+        if target.three_line {
+            "三线表不使用底色"
+        } else {
+            "表格底色"
+        },
         target.three_line,
     );
     let mut scope = ui.local("table-fill-scope", || 0);
@@ -485,10 +686,10 @@ fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Res
 
 fn header(ui: &mut Ui<'_>, palette: Palette, active: bool, column: bool, result: &mut Result) {
     let (label, icon) = match (column, active) {
-        (true, false) => ("首列设为表头", IconName::Sidebar),
-        (true, true) => ("取消表头列", IconName::Sidebar),
-        (false, false) => ("首行设为表头", IconName::PanelBottom),
-        (false, true) => ("取消表头行", IconName::PanelBottom),
+        (true, false) => ("首列设为表头", Glyph::HeaderColumn),
+        (true, true) => ("取消表头列", Glyph::HeaderColumn),
+        (false, false) => ("首行设为表头", Glyph::HeaderRow),
+        (false, true) => ("取消表头行", Glyph::HeaderRow),
     };
     if tool(ui, palette, icon, label, active, false).clicked() {
         result.operation = Some(TableEdit::ToggleHeader { column });
@@ -496,9 +697,10 @@ fn header(ui: &mut Ui<'_>, palette: Palette, active: bool, column: bool, result:
 }
 
 fn insert(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut Result) {
-    let trigger = tool(ui, palette, IconName::Plus, "插入行列", false, false);
+    let trigger = menu_button(ui, palette, Glyph::Plus, "插入行列", false);
     result.popup |= ui
         .dropdown_menu(&trigger)
+        .hover_open(true)
         .children(|ui| {
             for (label, operation) in [
                 ("在上方插入行", TableEdit::InsertRow(area.rows.start)),
@@ -516,11 +718,11 @@ fn insert(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut Resu
 
 fn appearance(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
     let icon = if target.three_line {
-        IconName::Menu
+        Glyph::ThreeLine
     } else {
-        IconName::Table
+        Glyph::Grid3X3
     };
-    let trigger = tool(ui, palette, icon, "表格样式", false, false);
+    let trigger = menu_button(ui, palette, icon, "表格样式", false);
     result.popup |= ui
         .dropdown_menu(&trigger)
         .align(Align::End)
@@ -529,9 +731,6 @@ fn appearance(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &m
                 ui.text("全文表格样式").text_sm().text_color(palette.faint);
             });
             style_menu(ui, target.three_line, &mut result.operation);
-            if ui.menu_item("编辑表注").icon(IconName::Edit).clicked() {
-                result.caption = true;
-            }
         })
         .is_some();
 }
@@ -590,32 +789,170 @@ pub(in crate::rich) fn block_actions(
     })
 }
 
+fn wrapped_groups(widths: [f32; 4], limit: f32) -> (f32, f32) {
+    let mut max_width = 0.0_f32;
+    let mut row = 0.0_f32;
+    let mut height = BUTTON;
+    for width in widths.into_iter().filter(|&width| width > 0.0) {
+        let next = width.min(limit);
+        if row > 0.0 && row + BUTTON_GAP + next > limit {
+            max_width = max_width.max(row);
+            row = 0.0;
+            height += BUTTON + BUTTON_GAP;
+        }
+        row += if row > 0.0 { BUTTON_GAP + next } else { next };
+    }
+    (max_width.max(row), height)
+}
+
+fn group(ui: &mut Ui<'_>, width: f32, limit: f32, draw: impl FnOnce(&mut Ui<'_>)) {
+    if width > limit {
+        ui.scroll().flex_row().w(limit).h(BUTTON).children(|ui| {
+            ui.row()
+                .w(width)
+                .h(BUTTON)
+                .gap(BUTTON_GAP)
+                .items_center()
+                .children(draw);
+        });
+    } else {
+        ui.row()
+            .w(width)
+            .h(BUTTON)
+            .gap(BUTTON_GAP)
+            .items_center()
+            .children(draw);
+    }
+}
+
+fn divider(ui: &mut Ui<'_>, palette: Palette) {
+    ui.canvas(DIVIDER, 18.0).decorative().paint(|p| {
+        p.rect(Rect::new(4.0, 0.0, 1.0, 18.0), palette.border);
+    });
+}
+
 fn tool(
     ui: &mut Ui<'_>,
     palette: Palette,
-    icon: IconName,
+    glyph: Glyph,
     label: &str,
     active: bool,
     disabled: bool,
 ) -> Response {
-    ui.button(label)
-        .icon(icon)
-        .icon_only()
-        .ghost()
-        .disabled(disabled)
-        .tooltip(label)
-        .w(BUTTON)
-        .metrics(BUTTON, 0.0, 6.0, 13.0, 16.0)
-        .colors(
-            if active {
-                palette.active
+    let danger = glyph == Glyph::Trash2;
+    let size = if matches!(glyph, Glyph::HeaderColumn | Glyph::HeaderRow) {
+        17.0
+    } else {
+        16.0
+    };
+    let offset = (BUTTON - size) * 0.5;
+    button(
+        ui,
+        palette,
+        label,
+        BUTTON,
+        BUTTON,
+        active,
+        disabled,
+        danger,
+        |p, hovered| {
+            let ink = if danger && hovered {
+                Color::hex(0xef4444)
+            } else if active {
+                palette.accent
             } else {
-                Color::hex(0).alpha(0.0)
-            },
-            palette.hover,
-            palette.active,
-            if active { palette.accent } else { palette.ink },
-            palette.ink,
-        )
-        .response()
+                palette.ink
+            };
+            p.bitmap(&glyph.bitmap(ink), Rect::new(offset, offset, size, size));
+        },
+    )
+}
+
+fn menu_button(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    glyph: Glyph,
+    label: &str,
+    disabled: bool,
+) -> Response {
+    let ink = if disabled {
+        palette.ink.alpha(0.4)
+    } else {
+        palette.ink
+    };
+    let glyph = glyph.bitmap(ink);
+    let arrow = Glyph::ChevronDown.bitmap(ink);
+    button(
+        ui,
+        palette,
+        label,
+        MENU,
+        BUTTON,
+        false,
+        disabled,
+        false,
+        |p, _| {
+            p.bitmap(&glyph, Rect::new(5.5, 8.0, 16.0, 16.0));
+            p.bitmap(&arrow, Rect::new(23.5, 10.5, 11.0, 11.0));
+        },
+    )
+}
+
+fn chevron(ui: &mut Ui<'_>, palette: Palette, label: &str, width: f32) -> Response {
+    let glyph = Glyph::ChevronDown.bitmap(palette.muted);
+    button(
+        ui,
+        palette,
+        label,
+        width,
+        28.0,
+        false,
+        false,
+        false,
+        |p, _| {
+            p.bitmap(&glyph, Rect::new((width - 12.0) * 0.5, 8.0, 12.0, 12.0));
+        },
+    )
+}
+
+fn button(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    label: &str,
+    w: f32,
+    h: f32,
+    active: bool,
+    disabled: bool,
+    danger: bool,
+    paint: impl FnOnce(&mut cpui::Painter<'_>, bool),
+) -> Response {
+    ui.key(("table-toolbar-button", label), |ui| {
+        ui.stack().w(w).h(h).children(|ui| {
+            let transparent = Color::hex(0).alpha(0.0);
+            let idle = if active {
+                palette.accent.alpha(0.15)
+            } else {
+                transparent
+            };
+            let hover = if danger {
+                Color::hex(0xef4444).alpha(0.12)
+            } else {
+                palette.hover
+            };
+            let response = ui
+                .button("")
+                .aria_label(label)
+                .ghost()
+                .tooltip(label)
+                .disabled(disabled)
+                .w(w)
+                .metrics(h, 0.0, 6.0, 13.0, 16.0)
+                .colors(idle, hover, palette.active, palette.ink, palette.ink)
+                .response();
+            ui.canvas(w, h)
+                .decorative()
+                .paint(|p| paint(p, response.hovered()));
+            response
+        })
+    })
 }
