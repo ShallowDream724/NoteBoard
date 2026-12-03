@@ -1,5 +1,8 @@
-use crate::{Document, EditError, children, markdown, node_at_mut, set_children, ty};
-use serde_json::Value;
+use crate::{
+    Document, EditError, RichFormat, TextAlignment, children, markdown, node_at_mut, set_children,
+    ty,
+};
+use serde_json::{Value, json};
 use std::ops::Range;
 
 /// Zero-based coordinates in the visual grid, in which a spanning cell occupies
@@ -8,9 +11,41 @@ use std::ops::Range;
 pub enum TableEdit {
     InsertRow(usize),
     DeleteRow(usize),
+    DeleteRows(Range<usize>),
     InsertColumn(usize),
     DeleteColumn(usize),
+    DeleteColumns(Range<usize>),
     ResizeColumns(Vec<u16>),
+    ResizeRows {
+        rows: Range<usize>,
+        height: u16,
+    },
+    ResetDimensions,
+    SetDocumentStyle {
+        three_line: bool,
+    },
+    SetTableAlignment(TextAlignment),
+    ToggleHeader {
+        column: bool,
+    },
+    SetAlignment {
+        area: TableArea,
+        alignment: TextAlignment,
+    },
+    SetVerticalAlignment {
+        area: TableArea,
+        alignment: TableVerticalAlignment,
+    },
+    SetFill {
+        area: TableArea,
+        color: Option<u32>,
+    },
+    FormatCells {
+        area: TableArea,
+        format: RichFormat,
+    },
+    Clear(TableArea),
+    DeleteTable,
     Merge {
         rows: Range<usize>,
         columns: Range<usize>,
@@ -19,6 +54,19 @@ pub enum TableEdit {
         row: usize,
         column: usize,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableArea {
+    pub rows: Range<usize>,
+    pub columns: Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableVerticalAlignment {
+    Top,
+    Middle,
+    Bottom,
 }
 
 impl Document {
@@ -39,12 +87,86 @@ impl Document {
         let table = node_at_mut(&mut root, table_path)
             .filter(|n| ty(n) == "table")
             .ok_or_else(table_error)?;
+        match operation {
+            TableEdit::SetDocumentStyle { three_line } => return self.set_table_style(three_line),
+            TableEdit::SetTableAlignment(alignment) if alignment != TextAlignment::Justify => {
+                table["attrs"]["tableAlign"] = alignment.as_attr().into();
+                return crate::rich_edit::project_change(self, range, &[root])?.commit(self);
+            }
+            _ => {}
+        }
+        if operation == TableEdit::DeleteTable {
+            let Some((&index, path)) = table_path.split_last() else {
+                return crate::rich_edit::project_change(self, range, &[])?.commit(self);
+            };
+            let parent = node_at_mut(&mut root, path).ok_or_else(table_error)?;
+            let mut content = children(parent).to_vec();
+            content.remove(index);
+            if content.is_empty() {
+                content.push(markdown::node("paragraph", vec![]));
+            }
+            set_children(parent, content);
+            return crate::rich_edit::project_change(self, range, &[root])?.commit(self);
+        }
         let mut grid = Grid::read(table)?;
         if !grid.edit(operation)? {
             return Ok(());
         }
         grid.write(table)?;
         crate::rich_edit::project_change(self, range, &[root])?.commit(self)
+    }
+
+    fn set_table_style(&mut self, three_line: bool) -> Result<(), EditError> {
+        let source = self.source();
+        let existing = self.block_slice().iter().find(|block| {
+            block
+                .node
+                .as_ref()
+                .is_some_and(|node| ty(node) == "documentPresentation")
+        });
+        let presentation = || {
+            json!({
+                "type": "documentPresentation",
+                "attrs": {"tableStyle": "three-line"}
+            })
+        };
+        match (existing, three_line) {
+            (Some(block), true)
+                if block
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node["attrs"]["tableStyle"] != "three-line") =>
+            {
+                let mut node = block.node.clone().ok_or_else(table_error)?;
+                node["attrs"]["tableStyle"] = "three-line".into();
+                crate::rich_edit::project_change(self, block.edit_range(), &[node])?.commit(self)
+            }
+            (Some(block), false) => {
+                let range = block.edit_range();
+                let tail = source[range.end..]
+                    .strip_prefix("\r\n")
+                    .or_else(|| source[range.end..].strip_prefix('\n'))
+                    .unwrap_or(&source[range.end..]);
+                let tail = tail
+                    .strip_prefix("\r\n")
+                    .or_else(|| tail.strip_prefix('\n'))
+                    .unwrap_or(tail);
+                self.set_source(&format!("{}{}", &source[..range.start], tail))
+            }
+            (None, true) => {
+                let eol = if source
+                    .find('\n')
+                    .is_some_and(|at| source[..at].ends_with('\r'))
+                {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                let authored = markdown::project(&presentation());
+                self.set_source(&format!("{authored}{eol}{eol}{source}"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -82,6 +204,10 @@ impl Cell {
     fn set_spans(&mut self) {
         set_span(&mut self.node, "rowspan", self.rows.len());
         set_span(&mut self.node, "colspan", self.columns.len());
+    }
+
+    fn intersects(&self, area: &TableArea) -> bool {
+        intersects(&self.rows, &area.rows) && intersects(&self.columns, &area.columns)
     }
 }
 
@@ -178,14 +304,10 @@ impl Grid {
                 }
             }
             TableEdit::DeleteRow(row) if row < height && height > 1 => {
-                self.rows.remove(row);
-                self.headers.remove(row);
-                self.cells.retain_mut(|cell| {
-                    if delete_axis(&mut cell.rows, row) {
-                        cell.set_spans();
-                    }
-                    !cell.rows.is_empty()
-                });
+                self.delete_rows(row..row + 1);
+            }
+            TableEdit::DeleteRows(rows) if valid_range(&rows, height) && rows.len() < height => {
+                self.delete_rows(rows);
             }
             TableEdit::InsertColumn(column) if column <= width => {
                 let nearest = column.min(width - 1);
@@ -209,18 +331,12 @@ impl Grid {
                 }
             }
             TableEdit::DeleteColumn(column) if column < width && width > 1 => {
-                self.columns.remove(column);
-                self.cells.retain_mut(|cell| {
-                    let old_columns = cell.columns.clone();
-                    if delete_axis(&mut cell.columns, column) {
-                        if let Some(widths) = cell.node["attrs"]["colwidth"].as_array_mut() {
-                            widths.resize(old_columns.len(), 0.into());
-                            widths.remove(column - old_columns.start);
-                        }
-                        cell.set_spans();
-                    }
-                    !cell.columns.is_empty()
-                });
+                self.delete_columns(column..column + 1);
+            }
+            TableEdit::DeleteColumns(columns)
+                if valid_range(&columns, width) && columns.len() < width =>
+            {
+                self.delete_columns(columns);
             }
             TableEdit::ResizeColumns(widths)
                 if widths.len() == width
@@ -231,6 +347,75 @@ impl Grid {
                 }
                 for cell in &mut self.cells {
                     set_widths(&mut cell.node, &self.columns[cell.columns.clone()]);
+                }
+            }
+            TableEdit::ResizeRows {
+                rows,
+                height: value,
+            } if valid_range(&rows, height) && (24..=10000).contains(&value) => {
+                for row in &mut self.rows[rows] {
+                    row["attrs"]["height"] = value.into();
+                }
+            }
+            TableEdit::ResetDimensions => {
+                for row in &mut self.rows {
+                    clear_attr(row, "height");
+                }
+                for column in &mut self.columns {
+                    column.width = Value::Null;
+                }
+                for cell in &mut self.cells {
+                    clear_attr(&mut cell.node, "colwidth");
+                }
+            }
+            TableEdit::ToggleHeader { column } => return self.toggle_header(column),
+            TableEdit::SetAlignment { area, alignment } if self.valid_area(&area) => {
+                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                    cell.node["attrs"]["align"] = alignment.as_attr().into();
+                }
+            }
+            TableEdit::SetVerticalAlignment { area, alignment } if self.valid_area(&area) => {
+                let value = match alignment {
+                    TableVerticalAlignment::Top => "top",
+                    TableVerticalAlignment::Middle => "middle",
+                    TableVerticalAlignment::Bottom => "bottom",
+                };
+                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                    cell.node["attrs"]["verticalAlign"] = value.into();
+                }
+            }
+            TableEdit::SetFill { area, color } if self.valid_area(&area) => {
+                for cell in self
+                    .cells
+                    .iter_mut()
+                    .filter(|cell| cell.intersects(&area) && ty(&cell.node) != "tableHeader")
+                {
+                    if let Some(color) = color {
+                        cell.node["attrs"]["background"] =
+                            format!("#{:06x}", color & 0xffffff).into();
+                    } else {
+                        clear_attr(&mut cell.node, "background");
+                    }
+                }
+            }
+            TableEdit::FormatCells { area, format }
+                if self.valid_area(&area) && format.is_typing_style() =>
+            {
+                let remove = if let RichFormat::Mark(mark) = format {
+                    self.cells
+                        .iter()
+                        .filter(|cell| cell.intersects(&area))
+                        .all(|cell| all_text_has_mark(&cell.node, mark.name()))
+                } else {
+                    false
+                };
+                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                    format_text(&mut cell.node, &format, remove);
+                }
+            }
+            TableEdit::Clear(area) if self.valid_area(&area) => {
+                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                    set_children(&mut cell.node, vec![markdown::node("paragraph", vec![])]);
                 }
             }
             TableEdit::Merge { rows, columns }
@@ -245,6 +430,89 @@ impl Grid {
                 return self.split(row, column);
             }
             _ => return Err(table_error()),
+        }
+        Ok(true)
+    }
+
+    fn valid_area(&self, area: &TableArea) -> bool {
+        valid_range(&area.rows, self.rows.len()) && valid_range(&area.columns, self.columns.len())
+    }
+
+    fn delete_rows(&mut self, rows: Range<usize>) {
+        self.rows.drain(rows.clone());
+        self.headers.drain(rows.clone());
+        self.cells.retain_mut(|cell| {
+            let length = cell.rows.len();
+            delete_axis(&mut cell.rows, &rows);
+            if cell.rows.len() != length && !cell.rows.is_empty() {
+                cell.set_spans();
+            }
+            !cell.rows.is_empty()
+        });
+    }
+
+    fn delete_columns(&mut self, columns: Range<usize>) {
+        self.columns.drain(columns.clone());
+        self.cells.retain_mut(|cell| {
+            let old = cell.columns.clone();
+            delete_axis(&mut cell.columns, &columns);
+            if cell.columns.len() != old.len() && !cell.columns.is_empty() {
+                if let Some(widths) = cell.node["attrs"]["colwidth"].as_array_mut() {
+                    widths.resize(old.len(), 0.into());
+                    let start = old.start.max(columns.start) - old.start;
+                    let end = old.end.min(columns.end) - old.start;
+                    widths.drain(start..end);
+                }
+                cell.set_spans();
+            }
+            !cell.columns.is_empty()
+        });
+    }
+
+    fn toggle_header(&mut self, column: bool) -> Result<bool, EditError> {
+        let on_axis = |cell: &Cell| {
+            if column {
+                cell.columns.start == 0
+            } else {
+                cell.rows.start == 0
+            }
+        };
+        let on_other_axis = |cell: &Cell| {
+            if column {
+                cell.rows.start == 0
+            } else {
+                cell.columns.start == 0
+            }
+        };
+        if self.cells.iter().filter(|cell| on_axis(cell)).any(|cell| {
+            if column {
+                cell.columns.len() != 1
+            } else {
+                cell.rows.len() != 1
+            }
+        }) {
+            return Err(table_error());
+        }
+        let enabled = !self
+            .cells
+            .iter()
+            .filter(|cell| on_axis(cell))
+            .all(|cell| ty(&cell.node) == "tableHeader");
+        let preserve = self
+            .cells
+            .iter()
+            .filter(|cell| on_other_axis(cell))
+            .all(|cell| ty(&cell.node) == "tableHeader");
+        for cell in self.cells.iter_mut().filter(|cell| on_axis(cell)) {
+            cell.node["type"] = if enabled || (preserve && on_other_axis(cell)) {
+                "tableHeader"
+            } else {
+                "tableCell"
+            }
+            .into();
+        }
+        if !column {
+            self.headers[0] = enabled;
         }
         Ok(true)
     }
@@ -446,16 +714,47 @@ fn insert_axis(range: &mut Range<usize>, at: usize) -> bool {
     }
 }
 
-fn delete_axis(range: &mut Range<usize>, at: usize) -> bool {
-    if at < range.start {
-        range.start -= 1;
-        range.end -= 1;
-        false
-    } else if at < range.end {
-        range.end -= 1;
-        true
-    } else {
-        false
+fn delete_axis(range: &mut Range<usize>, deleted: &Range<usize>) {
+    let map = |at: usize| at - at.saturating_sub(deleted.start).min(deleted.len());
+    *range = map(range.start)..map(range.end);
+}
+
+fn valid_range(range: &Range<usize>, length: usize) -> bool {
+    !range.is_empty() && range.end <= length
+}
+
+fn clear_attr(node: &mut Value, name: &str) {
+    if let Some(attrs) = node.get_mut("attrs").and_then(Value::as_object_mut) {
+        attrs.remove(name);
+    }
+}
+
+fn all_text_has_mark(node: &Value, name: &str) -> bool {
+    if ty(node) == "text" {
+        return node["marks"]
+            .as_array()
+            .is_some_and(|marks| marks.iter().any(|mark| ty(mark) == name));
+    }
+    children(node)
+        .iter()
+        .all(|child| all_text_has_mark(child, name))
+}
+
+fn format_text(node: &mut Value, format: &RichFormat, remove: bool) {
+    if ty(node) == "text" {
+        let mut marks = node["marks"].as_array().cloned().unwrap_or_default();
+        format.apply_text_marks(&mut marks, remove);
+        if marks.is_empty() {
+            if let Some(node) = node.as_object_mut() {
+                node.remove("marks");
+            }
+        } else {
+            node["marks"] = marks.into();
+        }
+    } else if let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) {
+        for child in content {
+            format_text(child, format, remove);
+        }
     }
 }
 

@@ -84,6 +84,7 @@ struct Content<'a> {
     path: Option<&'a Path>,
     bookmarks: Option<&'a std::collections::BTreeMap<usize, Vec<navigation::BookmarkMarker>>>,
     three_line_tables: bool,
+    viewport: Rect,
 }
 
 struct Draw<'a, 'view> {
@@ -430,6 +431,7 @@ impl RichView {
             bookmarks: (!self.read_only && !self.annotation_body)
                 .then(|| self.navigation.markers(document, source_version)),
             three_line_tables: self.three_line_tables,
+            viewport: self.scroll.viewport,
         };
         let shown = &self.visible_blocks;
         let retained = previous_focus.and_then(|block| shown.binary_search(&block).ok());

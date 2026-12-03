@@ -227,6 +227,16 @@ impl Editor {
         self.selection.as_ref()
     }
 
+    pub(super) fn select_table_structure(&mut self) {
+        self.selection = None;
+        self.restore = None;
+        self.dragging = None;
+        self.pending_marks = None;
+        self.slash = None;
+        self.focus = false;
+        self.selection_changed = false;
+    }
+
     pub(super) fn mark_active(
         &self,
         document: &Document,
@@ -1507,7 +1517,7 @@ mod tests {
                 .accessibility()
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("表格操作"))
+                .any(|(_, node)| node.label() == Some("表格样式"))
         };
         assert!(!tools_present(&context));
         let caret = pane
@@ -1714,8 +1724,9 @@ mod tests {
             .editor
             .regions
             .iter()
-            .take(2)
-            .map(|region| region.rect.w)
+            .filter(|(_, node)| node.label() == Some("选择列"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|rect| rect.width() as f32)
             .sum::<f32>();
         context.input.pointer = Some((x, y));
         context.input.pressed = true;
@@ -1735,7 +1746,7 @@ mod tests {
             panic!("releasing a resized column must commit a table edit");
         };
         assert!(widths[0] > widths[1] + 70);
-        assert!((widths.iter().copied().map(f32::from).sum::<f32>() - before).abs() < 45.0);
+        assert!((widths.iter().copied().map(f32::from).sum::<f32>() - before).abs() < 2.0);
         let original = pane.document.source().to_owned();
         pane.document
             .edit_table(

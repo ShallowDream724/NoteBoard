@@ -1,37 +1,51 @@
-use super::{Draw, attr, children, editing::Form, kind, paginated, parse_color};
-use cpui::{Color, CursorIcon, IconName, Rect, Ui};
-use noteboard_document::TableEdit;
+use super::{Draw, RichAction, attr, children, editing::Form, kind, paginated, parse_color};
+use crate::Palette;
+use cpui::{Color, CursorIcon, IconName, Key, Rect, Response, Ui};
+use noteboard_document::{TableArea, TableEdit};
 use serde_json::Value;
 use std::{ops::Range, sync::Arc};
 
+#[path = "table_controls.rs"]
+mod controls;
+pub(super) use controls::block_actions;
+
+#[cfg(test)]
+#[path = "table_tests.rs"]
+mod tests;
+
 const ROWS_PER_PAGE: usize = 48;
 const MAX_COLUMNS: usize = 256;
+const RAIL: f32 = 13.0;
 
 impl Draw<'_, '_> {
     pub(super) fn table(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let palette = self.content.palette;
         let rows = children(node);
         if rows.is_empty() {
             self.caption(ui, node);
             return;
         }
-        let editing = !self.content.read_only && ui.local("table-editing", || false);
-        let mut selection: Option<CellSelection> =
-            ui.local(("table-selection", self.version), || None);
+        let palette = self.content.palette;
+        let editable = !self.content.read_only;
         let header_count = rows
             .iter()
             .take_while(|row| {
                 !children(row).is_empty()
                     && children(row).iter().all(|cell| kind(cell) == "tableHeader")
             })
-            .count()
-            .min(8);
-        let body_count = rows.len().saturating_sub(header_count);
-        let page = paginated(ui, "table-page", body_count, ROWS_PER_PAGE, "行", palette);
+            .take(8)
+            .count();
+        let page = paginated(
+            ui,
+            "table-page",
+            rows.len() - header_count,
+            ROWS_PER_PAGE,
+            "行",
+            palette,
+        );
         let start = header_count + page * ROWS_PER_PAGE;
         let end = (start + ROWS_PER_PAGE).min(rows.len());
         let layout = ui.local(("table-layout", self.version, page), || {
-            Arc::new(place_rows(rows, header_count, start, end))
+            Arc::new(Layout::read(rows, header_count, start..end))
         });
         if layout.too_wide {
             super::placeholder(
@@ -42,377 +56,415 @@ impl Draw<'_, '_> {
             );
             return;
         }
-        let available = ui.available_width().max(1.0);
-        let column_gap = if self.content.three_line_tables {
-            0.0
-        } else {
-            1.0
-        };
-        let widths = widths(&layout.widths, available, column_gap);
-        let resize_id = ("table-column-drag", self.version);
-        let mut resize: Option<ColumnDrag> = ui.local(resize_id, || None);
-        let (pressed, released, cancel, pointer) = {
-            let input = ui.input();
-            (input.pressed, input.released, input.cancel, input.pointer)
-        };
-        if cancel {
+
+        let mut state = ui.local(("table-interaction", page), Interaction::default);
+        let resize_key = ("table-column-drag", self.version, page);
+        let mut resize: Option<ColumnDrag> = ui.local(resize_key, || None);
+        let input = ui.input();
+        let pointer = input.pointer;
+        let (pressed, down, released, shift) =
+            (input.pressed, input.down, input.released, input.shift);
+        let escape = input.keys.contains(&Key::Escape);
+        if input.cancel || escape {
             resize = None;
+            state.selection = None;
+            state.cell_drag = false;
+            state.dismissed = true;
         }
+        if pressed {
+            let outside = pointer.is_some_and(|(x, y)| {
+                !state.bounds.contains(x, y) && !state.toolbar.contains(x, y)
+            });
+            if !state.popup && outside {
+                state.selection = None;
+                state.dismissed = true;
+            } else if !outside {
+                state.dismissed = false;
+            }
+        }
+
+        let three_line = self.content.three_line_tables;
+        let gap = if three_line { 0.0 } else { 1.0 };
+        let rail = if editable { RAIL } else { 0.0 };
+        let available = ui.available_width().max(1.0);
+        let base_widths = column_widths(&layout.widths, available - rail, gap);
         let adjacent = self.content.presentation.adjacent_columns;
-        let resized = resize
+        let dragged_widths = resize
             .as_ref()
             .zip(pointer)
             .map(|(drag, (x, _))| drag.widths_at(x, adjacent));
-        let widths = resized.as_deref().unwrap_or(&widths);
-        let width =
-            widths.iter().sum::<f32>() + column_gap * (widths.len().saturating_sub(1)) as f32;
+        let widths = dragged_widths.as_deref().unwrap_or(&base_widths);
+        let width = widths.iter().sum::<f32>() + gap * (widths.len() + 1) as f32;
         let alignment = attr(node, "tableAlign");
-        let (hovered, menu_open) = ui.local("table-tools-visible", || (false, false));
-        let contains_caret = self.editor.selection().is_some_and(|(_, caret)| {
-            caret.block_index == self.index
-                && caret.path.starts_with(&self.path)
-                && caret.path.len() > self.path.len()
+        let dimensions = (rows.len(), widths.len());
+        let caret = self.editor.selection().and_then(|(anchor, head)| {
+            (anchor == head && head.block_index == self.index && head.path.starts_with(&self.path))
+                .then(|| head.path.get(self.path.len()..self.path.len() + 2))
+                .flatten()
+                .map(|path| (path[0], path[1]))
         });
-        let mut open = false;
-        let mut toggle = false;
-        let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
-            ui.column().w_fill().children(|ui| {
-                let mut draw = |ui: &mut Ui<'_>| {
-                    let three_line = self.content.three_line_tables;
-                    let table = super::aligned(
-                        ui.column()
-                            .w(width)
-                            .gap(if three_line { 0 } else { 1 })
-                            .rounded(5)
-                            .bg(palette.border),
-                        alignment,
-                    );
-                    let table = if three_line {
-                        table.py(2)
-                    } else {
-                        table.border(1, palette.border)
-                    };
-                    table.children(|ui| {
-                        ui.stack().w_fill().children(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .gap(if three_line { 0 } else { 1 })
-                                .children(|ui| {
-                                    for (index, cells) in &layout.rows {
-                                        let index = *index;
-                                        let row = &rows[index];
-                                        let head = index < header_count;
-                                        ui.key(index, |ui| {
-                                            let surface = if head && !three_line {
-                                                palette.bar
-                                            } else {
-                                                palette.paper
-                                            };
-                                            let min_height = row["attrs"]["height"]
-                                                .as_f64()
-                                                .unwrap_or(34.0)
-                                                .clamp(28.0, 600.0)
-                                                as f32;
-                                            ui.row()
-                                                .w_fill()
-                                                .gap(column_gap)
-                                                .items_stretch()
-                                                .children(|ui| {
-                                                    let mut col = 0;
-                                                    for placed in cells {
-                                                        if placed.col > col {
-                                                            empty_cell(
-                                                                ui,
-                                                                width_for(
-                                                                    &widths, col, placed.col,
-                                                                    column_gap,
-                                                                ),
-                                                                surface,
-                                                                min_height,
+        let rails_visible = state.hovered || state.selection.is_some() || caret.is_some();
+        let mut geometry = Geometry::default();
+        let font_size = self.content.presentation.size;
+        let (_, response) = ui.column().w_fill().children_with_response(|ui| {
+            let mut draw = |ui: &mut Ui<'_>| {
+                let table = super::aligned(ui.column().w(width + rail), alignment);
+                table.children(|ui| {
+                    if editable {
+                        ui.row().h(RAIL).gap(gap).children(|ui| {
+                            ui.key("all-cells", |ui| {
+                                if selection_handle(
+                                    ui,
+                                    "选择整个表格",
+                                    RAIL + gap,
+                                    RAIL,
+                                    true,
+                                    rails_visible,
+                                    false,
+                                    palette,
+                                ) {
+                                    state.select(Selection::Table, full_area(dimensions), false);
+                                }
+                            });
+                            for (column, &width) in widths.iter().enumerate() {
+                                ui.key(("column-selection", column), |ui| {
+                                    let active =
+                                        state.selection.as_ref().is_some_and(|selection| {
+                                            selection.kind == Selection::Column
+                                                && selection.area().columns.contains(&column)
+                                        });
+                                    if selection_handle(
+                                        ui,
+                                        "选择列",
+                                        width,
+                                        RAIL,
+                                        true,
+                                        rails_visible,
+                                        active,
+                                        palette,
+                                    ) {
+                                        let columns =
+                                            complete_axis(&layout.column_boundaries, column);
+                                        state.select(
+                                            Selection::Column,
+                                            TableArea {
+                                                rows: 0..rows.len(),
+                                                columns,
+                                            },
+                                            shift,
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    let (_, grid) = ui.stack().w_fill().children_with_response(|ui| {
+                        ui.column().w_fill().children(|ui| {
+                            for (row, cells) in &layout.rows {
+                                let row = *row;
+                                let (_, response) = ui.key(row, |ui| {
+                                    let min_height = row_min_height(&rows[row], font_size);
+                                    let top_rule = if three_line {
+                                        if row == 0 || (header_count == 0 && row == start) {
+                                            2.0
+                                        } else if row == 1 && header_count > 0 {
+                                            1.0
+                                        } else {
+                                            0.0
+                                        }
+                                    } else {
+                                        1.0
+                                    };
+                                    let line_color = if three_line {
+                                        palette.muted
+                                    } else {
+                                        palette.border
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .items_stretch()
+                                        .children_with_response(|ui| {
+                                            if editable {
+                                                let active = state.selection.as_ref().is_some_and(
+                                                    |selection| {
+                                                        selection.kind == Selection::Row
+                                                            && selection.area().rows.contains(&row)
+                                                    },
+                                                );
+                                                ui.column().w(RAIL).justify_center().children(
+                                                    |ui| {
+                                                        if selection_handle(
+                                                            ui,
+                                                            "选择行",
+                                                            RAIL,
+                                                            min_height,
+                                                            false,
+                                                            rails_visible,
+                                                            active,
+                                                            palette,
+                                                        ) {
+                                                            let rows = complete_axis(
+                                                                &layout.row_boundaries,
+                                                                row,
+                                                            );
+                                                            state.select(
+                                                                Selection::Row,
+                                                                TableArea {
+                                                                    rows,
+                                                                    columns: 0..widths.len(),
+                                                                },
+                                                                shift,
                                                             );
                                                         }
-                                                        col = placed.col + placed.span;
-                                                        let cell = &children(row)[placed.index];
-                                                        let row_span = cell["attrs"]["rowspan"]
-                                                            .as_u64()
-                                                            .unwrap_or(1)
-                                                            .clamp(1, rows.len() as u64)
-                                                            as usize;
-                                                        let target = CellRect {
-                                                            rows: index
-                                                                ..(index + row_span)
-                                                                    .min(rows.len()),
-                                                            columns: placed.col..col,
-                                                        };
-                                                        let selected = editing
-                                                            && selection.as_ref().is_some_and(
-                                                                |selection| {
-                                                                    intersects(
-                                                                        &selection.area(),
-                                                                        &target,
-                                                                    )
-                                                                },
-                                                            );
-                                                        let background =
-                                                            parse_color(attr(cell, "background"))
-                                                                .unwrap_or(surface);
-                                                        let background = if selected {
-                                                            palette.accent.alpha(0.18)
-                                                        } else {
-                                                            background
-                                                        };
-                                                        let cell_view = ui
-                                                            .column()
-                                                            .w(width_for(
-                                                                &widths, placed.col, col,
-                                                                column_gap,
-                                                            ))
-                                                            .min_h(min_height)
-                                                            .px(8)
-                                                            .py(6)
-                                                            .gap(4)
-                                                            .bg(background);
-                                                        let cell_view =
-                                                            match attr(cell, "verticalAlign") {
-                                                                "middle" | "center" => {
-                                                                    cell_view.justify_center()
-                                                                }
-                                                                "bottom" => cell_view.justify_end(),
-                                                                _ => cell_view,
-                                                            };
-                                                        cell_view.children(|ui| {
-                                                            if editing
-                                                    && ui
-                                                        .button(if selected {
-                                                            "已选中"
-                                                        } else {
-                                                            "选中"
-                                                        })
-                                                        .small()
-                                                        .ghost()
-                                                        .tooltip(
-                                                            "单击选中单元格，按住 Shift 扩展区域",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    if ui.input().shift
-                                                        && let Some(selection) = &mut selection
-                                                    {
-                                                        selection.head = target.clone();
-                                                    } else {
-                                                        selection = Some(CellSelection {
-                                                            anchor: target.clone(),
-                                                            head: target.clone(),
-                                                        });
-                                                    }
-                                                    ui.request_repaint();
-                                                }
-                                                            let align = attr(cell, "textAlign");
-                                                            for (i, content) in
-                                                                children(cell).iter().enumerate()
-                                                            {
-                                                                ui.key(i, |ui| {
-                                                        if kind(content) == "paragraph" {
-                                                            let paragraph_align =
-                                                                attr(content, "textAlign");
-                                                            self.path.extend([
-                                                                index,
-                                                                placed.index,
-                                                                i,
-                                                            ]);
-                                                            self.paragraph(
+                                                    },
+                                                );
+                                            }
+                                            ui.row()
+                                                .w(width)
+                                                .gap(gap)
+                                                .px(gap)
+                                                .items_stretch()
+                                                .bg(line_color)
+                                                .children(|ui| {
+                                                    let mut column = 0;
+                                                    for placed in cells {
+                                                        if placed.col > column {
+                                                            blank_cell(
                                                                 ui,
-                                                                children(content),
-                                                                self.content.presentation.size * (13.0 / 16.0),
-                                                                head || kind(cell) == "tableHeader",
-                                                                if paragraph_align.is_empty() {
-                                                                    align
-                                                                } else {
-                                                                    paragraph_align
-                                                                },
+                                                                span_width(
+                                                                    widths,
+                                                                    column..placed.col,
+                                                                    gap,
+                                                                ),
+                                                                min_height,
+                                                                top_rule,
+                                                                palette.paper,
                                                             );
-                                                            self.path.truncate(self.path.len() - 3);
-                                                            let edit_label =
-                                                                if Form::can_edit_text(content) {
-                                                                    "编辑单元格"
-                                                                } else {
-                                                                    "编辑单元格所在块的源码"
-                                                                };
-                                                            if editing
-                                                                && !super::selection::supported(
-                                                                    children(content),
-                                                                )
-                                                                && ui
-                                                                    .button("")
-                                                                    .icon(cpui::IconName::Edit)
-                                                                    .icon_only()
-                                                                    .ghost()
-                                                                    .small()
-                                                                    .tooltip(edit_label)
-                                                                    .clicked()
-                                                            {
-                                                                let mut path = self.path.clone();
-                                                                path.extend([
-                                                                    index,
-                                                                    placed.index,
-                                                                    i,
-                                                                ]);
-                                                                self.open_form(
+                                                        }
+                                                        column = placed.col + placed.span;
+                                                        let cell = &children(&rows[placed.row])
+                                                            [placed.index];
+                                                        let area = placed.area();
+                                                        let selected = state
+                                                            .selection
+                                                            .as_ref()
+                                                            .is_some_and(|selection| {
+                                                                intersects(&selection.area(), &area)
+                                                            });
+                                                        let response = ui.key(
+                                                            (placed.row, placed.index),
+                                                            |ui| {
+                                                                self.draw_table_cell(
                                                                     ui,
-                                                                    Form::text(
-                                                                        self.block,
-                                                                        self.raw,
-                                                                        path,
-                                                                        "编辑表格单元格",
-                                                                    ),
-                                                                );
-                                                            }
-                                                        } else {
-                                                            self.at_child(index, |view| {
-                                                                view.at_child(
-                                                                    placed.index,
-                                                                    |view| {
-                                                                        view.at_child(i, |view| {
-                                                                            view.node(
-                                                                                ui,
-                                                                                content,
-                                                                                depth + 1,
-                                                                            )
-                                                                        })
+                                                                    cell,
+                                                                    placed,
+                                                                    depth,
+                                                                    CellFrame {
+                                                                        width: span_width(
+                                                                            widths,
+                                                                            area.columns.clone(),
+                                                                            gap,
+                                                                        ),
+                                                                        min_height,
+                                                                        top_rule: if placed.row
+                                                                            == row
+                                                                            || three_line
+                                                                        {
+                                                                            top_rule
+                                                                        } else {
+                                                                            0.0
+                                                                        },
+                                                                        continuation: placed.row
+                                                                            != row,
+                                                                        selected,
                                                                     },
                                                                 )
-                                                            });
-                                                        }
-                                                    });
-                                                            }
+                                                            },
+                                                        );
+                                                        geometry.cells.push(VisibleCell {
+                                                            area,
+                                                            origin: (placed.row, placed.index),
+                                                            continuation: placed.row != row,
+                                                            response,
                                                         });
                                                     }
-                                                    if col < widths.len() {
-                                                        empty_cell(
+                                                    if column < widths.len() {
+                                                        blank_cell(
                                                             ui,
-                                                            width_for(
-                                                                &widths,
-                                                                col,
-                                                                widths.len(),
-                                                                column_gap,
+                                                            span_width(
+                                                                widths,
+                                                                column..widths.len(),
+                                                                gap,
                                                             ),
-                                                            surface,
                                                             min_height,
+                                                            top_rule,
+                                                            palette.paper,
                                                         );
                                                     }
                                                 });
-                                            if three_line && index + 1 == header_count {
-                                                ui.column()
-                                                    .w_fill()
-                                                    .h(1)
-                                                    .bg(palette.border)
-                                                    .children(|_| {});
-                                            }
+                                        })
+                                });
+                                geometry.rows.push((row, response.rect()));
+                            }
+                            ui.row().children(|ui| {
+                                ui.column().w(rail).children(|_| {});
+                                ui.column()
+                                    .w(width)
+                                    .h(if three_line { 2.0 } else { 1.0 })
+                                    .bg(if three_line {
+                                        palette.muted
+                                    } else {
+                                        palette.border
+                                    })
+                                    .children(|_| {});
+                            });
+                        });
+                        if editable {
+                            let mut edge = rail + gap;
+                            for (column, &width) in widths.iter().enumerate() {
+                                edge += width;
+                                ui.key(("resize-column", column), |ui| {
+                                    let active =
+                                        resize.as_ref().is_some_and(|drag| drag.column == column);
+                                    let height = state.grid_height.max(33.0);
+                                    if column_handle(ui, edge, height, active, palette)
+                                        && pressed
+                                        && resize.is_none()
+                                        && let Some((start, _)) = pointer
+                                    {
+                                        resize = Some(ColumnDrag {
+                                            column,
+                                            start,
+                                            widths: widths.to_vec(),
                                         });
+                                        state.cell_drag = false;
+                                        ui.request_repaint();
                                     }
                                 });
-                            if !self.content.read_only {
-                                let mut edge = 0.0;
-                                for (index, &column_width) in widths.iter().enumerate() {
-                                    edge += column_width;
-                                    ui.key(("resize-column", index), |ui| {
-                                        let active = resize
-                                            .as_ref()
-                                            .is_some_and(|drag| drag.column == index);
-                                        if column_handle(ui, edge, active, palette)
-                                            && pressed
-                                            && resize.is_none()
-                                            && let Some((start, _)) = pointer
-                                        {
-                                            resize = Some(ColumnDrag {
-                                                column: index,
-                                                start,
-                                                widths: widths.to_vec(),
-                                            });
-                                            ui.request_repaint();
-                                        }
-                                    });
-                                    edge += column_gap;
-                                }
+                                edge += gap;
                             }
-                        })
+                        }
                     });
-                };
-                if width > available + 0.5 {
-                    let height = (layout.rows.len() as f32 * if editing { 65.0 } else { 43.0 })
-                        .clamp(74.0, 420.0);
-                    ui.scroll()
-                        .flex_row()
-                        .w_fill()
-                        .h(height + 10.0)
-                        .children(|ui| {
-                            ui.scroll().w(width + 12.0).h(height).children(&mut draw);
-                        });
-                } else {
-                    draw(ui);
-                }
-                super::aligned(ui.column().w(width.min(available)).pt(4), alignment).children(
-                    |ui| {
-                        self.caption(ui, node);
-                    },
-                );
-            });
-            if !self.content.read_only && (hovered || contains_caret || menu_open || editing) {
-                ui.row().justify_self_end().self_start().children(|ui| {
-                    let menu = ui
-                        .button("表格操作")
-                        .icon(IconName::ChevronDown)
-                        .icon_only()
-                        .small()
-                        .outline()
-                        .tooltip("表格操作")
-                        .response();
-                    open = ui
-                        .dropdown_menu(&menu)
-                        .children(|ui| {
-                            let label = if editing {
-                                "结束单元格框选"
-                            } else {
-                                "选择单元格"
-                            };
-                            toggle = ui.menu_item(label).clicked();
-                            if ui.menu_item("编辑表注").clicked() {
-                                self.open_form(
-                                    ui,
-                                    Form::caption(self.block, self.raw, self.path.clone()),
-                                );
-                            }
-                            if let Some(selection) = &selection
-                                && let Some(operation) =
-                                    table_menu(ui, selection, rows.len(), layout.widths.len())
-                            {
-                                *self.action = Some(super::RichAction::Table {
-                                    index: self.index,
-                                    path: self.path.clone(),
-                                    operation,
-                                });
-                            }
-                        })
-                        .is_some();
+                    geometry.grid = grid.rect();
                 });
+            };
+            if width + rail > available + 0.5 {
+                let height = (layout.rows.len() as f32 * 43.0).clamp(74.0, 420.0);
+                ui.scroll()
+                    .flex_row()
+                    .w_fill()
+                    .h(height + 10.0)
+                    .children(|ui| {
+                        ui.scroll().w(width + rail).h(height).children(&mut draw);
+                    });
+            } else {
+                draw(ui);
             }
+            super::aligned(ui.column().w(width.min(available)).pt(8), alignment)
+                .children(|ui| self.caption(ui, node));
         });
-        if response.hovered() != hovered || open != menu_open {
-            ui.local_mut(
-                "table-tools-visible",
-                || (false, false),
-                |state| {
-                    *state = (response.hovered(), open);
-                },
-            );
+        let frame = self.content.viewport;
+        let clip = frame.intersect(response.rect());
+        if editable
+            && resize.is_none()
+            && let Some((x, y)) = pointer.filter(|&(x, y)| clip.contains(x, y))
+            && let Some(cell) = geometry
+                .cells
+                .iter()
+                .find(|cell| cell.response.rect().contains(x, y))
+        {
+            if pressed && cell.response.hovered() {
+                if cell.in_padding(x, y) {
+                    state.select(Selection::Cells, cell.area.clone(), shift);
+                    state.cell_drag = true;
+                } else {
+                    state.selection = None;
+                }
+            } else if state.cell_drag
+                && (down || released)
+                && let Some(selection) = &mut state.selection
+            {
+                selection.head = cell.area.clone();
+            }
+        }
+        let selection_changed = state.cell_drag && (down || released) || pressed || escape;
+        if editable && state.selection.is_some() && self.editor.selection().is_some() {
+            self.editor.select_table_structure();
             ui.request_repaint();
         }
-        if toggle {
-            ui.local_mut("table-editing", || false, |value| *value = !editing);
-            if editing {
-                selection = None;
+        if released {
+            state.cell_drag = false;
+        }
+        if editable
+            && !state.dismissed
+            && !state.cell_drag
+            && resize.is_none()
+            && self.form.is_none()
+        {
+            let explicit = state
+                .selection
+                .as_ref()
+                .filter(|selection| layout.contains(&selection.area(), rows.len()));
+            let active = explicit
+                .map(|selection| {
+                    let anchor = geometry.selection_anchor(selection, clip);
+                    (selection.area(), selection.kind, anchor)
+                })
+                .or_else(|| {
+                    let origin = caret?;
+                    let cell = geometry
+                        .cells
+                        .iter()
+                        .find(|cell| cell.origin == origin && !cell.continuation)?;
+                    Some((
+                        cell.area.clone(),
+                        Selection::Caret,
+                        Some(cell.response.rect()),
+                    ))
+                });
+            if let Some((area, kind, Some(anchor))) = active {
+                let toolbar = controls::show(
+                    ui,
+                    palette,
+                    frame,
+                    anchor.intersect(clip),
+                    geometry.grid,
+                    controls::Target {
+                        area,
+                        kind,
+                        dimensions,
+                        rows,
+                        layout: &layout,
+                        widths,
+                        row_geometry: &geometry.rows,
+                        font_size,
+                        three_line,
+                    },
+                );
+                state.toolbar = toolbar.rect;
+                state.popup = toolbar.popup;
+                if toolbar.caption {
+                    self.open_form(ui, Form::caption(self.block, self.raw, self.path.clone()));
+                }
+                if let Some(operation) = toolbar.operation {
+                    if matches!(
+                        operation,
+                        TableEdit::DeleteTable
+                            | TableEdit::DeleteRows(_)
+                            | TableEdit::DeleteColumns(_)
+                            | TableEdit::InsertRow(_)
+                            | TableEdit::InsertColumn(_)
+                            | TableEdit::Merge { .. }
+                            | TableEdit::Split { .. }
+                    ) {
+                        state.selection = None;
+                    }
+                    self.apply_table_edit(operation);
+                }
+            } else {
+                state.toolbar = Rect::default();
+                state.popup = false;
             }
-            ui.request_repaint();
         }
         if released && let Some(drag) = resize.take() {
             if let Some((x, _)) = pointer
@@ -421,25 +473,295 @@ impl Draw<'_, '_> {
                 let widths = drag
                     .widths_at(x, adjacent)
                     .into_iter()
-                    .map(|width| width.round().clamp(20.0, 1800.0) as u16)
+                    .map(persisted_width)
                     .collect();
-                *self.action = Some(super::RichAction::Table {
-                    index: self.index,
-                    path: self.path.clone(),
-                    operation: TableEdit::ResizeColumns(widths),
-                });
+                self.apply_table_edit(TableEdit::ResizeColumns(widths));
             }
             ui.request_repaint();
-        } else if resize.is_some() {
+        } else if resize.is_some() || selection_changed || state.hovered != response.hovered() {
             ui.request_repaint();
         }
-        ui.local_mut(resize_id, || None, |state| *state = resize);
-        ui.local_mut(
-            ("table-selection", self.version),
-            || None,
-            |value| *value = selection,
-        );
+        state.hovered = response.hovered();
+        state.bounds = response.rect();
+        state.grid_height = geometry.grid.h;
+        ui.local_mut(resize_key, || None, |value| *value = resize);
+        ui.local_mut(("table-interaction", page), Interaction::default, |value| {
+            *value = state
+        });
     }
+
+    fn apply_table_edit(&mut self, operation: TableEdit) {
+        *self.action = Some(RichAction::Table {
+            index: self.index,
+            path: self.path.clone(),
+            operation,
+        });
+    }
+
+    fn draw_table_cell(
+        &mut self,
+        ui: &mut Ui<'_>,
+        cell: &Value,
+        placed: &Placed,
+        depth: usize,
+        frame: CellFrame,
+    ) -> Response {
+        let palette = self.content.palette;
+        let header = kind(cell) == "tableHeader";
+        let standard = !self.content.three_line_tables;
+        let fill = (!header && standard)
+            .then(|| parse_color(attr(cell, "background")))
+            .flatten();
+        let surface = fill.unwrap_or(if header && standard {
+            palette.code
+        } else {
+            palette.paper
+        });
+        ui.column()
+            .w(frame.width)
+            .pt(frame.top_rule)
+            .children(|ui| {
+                let (_, response) = ui.stack().w_fill().h_fill().children_with_response(|ui| {
+                    let cell_view = ui
+                        .column()
+                        .w_fill()
+                        .h_fill()
+                        .min_h(frame.min_height)
+                        .px(12)
+                        .py(8)
+                        .gap(6)
+                        .bg(surface);
+                    let cell_view = match attr(cell, "verticalAlign") {
+                        "middle" | "center" => cell_view.justify_center(),
+                        "bottom" => cell_view.justify_end(),
+                        _ => cell_view,
+                    };
+                    cell_view.children(|ui| {
+                        if !frame.continuation {
+                            self.table_cell(ui, cell, placed, depth, fill.is_some());
+                        }
+                    });
+                    if frame.selected {
+                        ui.column()
+                            .w_fill()
+                            .h_fill()
+                            .bg(palette.accent.alpha(0.15))
+                            .border(1, palette.accent.alpha(0.4))
+                            .children(|_| {});
+                    }
+                });
+                response
+            })
+    }
+
+    fn table_cell(
+        &mut self,
+        ui: &mut Ui<'_>,
+        cell: &Value,
+        placed: &Placed,
+        depth: usize,
+        filled: bool,
+    ) {
+        let palette = self.content.palette;
+        if filled {
+            self.content.palette.ink = Color::hex(0x172033);
+        }
+        let align = attr(cell, "align");
+        let align = if align.is_empty() {
+            attr(cell, "textAlign")
+        } else {
+            align
+        };
+        for (i, content) in children(cell).iter().enumerate() {
+            ui.key(i, |ui| {
+                self.path.extend([placed.row, placed.index, i]);
+                if kind(content) == "paragraph" {
+                    let paragraph_align = attr(content, "textAlign");
+                    self.paragraph(
+                        ui,
+                        children(content),
+                        self.content.presentation.size,
+                        kind(cell) == "tableHeader",
+                        if paragraph_align.is_empty() {
+                            align
+                        } else {
+                            paragraph_align
+                        },
+                    );
+                    let edit_label = if Form::can_edit_text(content) {
+                        "编辑表格单元格"
+                    } else {
+                        "编辑单元格所在块的源码"
+                    };
+                    if !self.content.read_only
+                        && !super::selection::supported(children(content))
+                        && ui
+                            .button(edit_label)
+                            .icon(IconName::Edit)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(edit_label)
+                            .clicked()
+                    {
+                        self.open_form(
+                            ui,
+                            Form::text(self.block, self.raw, self.path.clone(), "编辑表格单元格"),
+                        );
+                    }
+                } else {
+                    self.node(ui, content, depth + 1);
+                }
+                self.path.truncate(self.path.len() - 3);
+            });
+        }
+        self.content.palette = palette;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Caret,
+    Cells,
+    Row,
+    Column,
+    Table,
+}
+
+#[derive(Clone)]
+struct CellSelection {
+    kind: Selection,
+    anchor: TableArea,
+    head: TableArea,
+}
+
+impl CellSelection {
+    fn area(&self) -> TableArea {
+        let a = &self.anchor;
+        let b = &self.head;
+        TableArea {
+            rows: a.rows.start.min(b.rows.start)..a.rows.end.max(b.rows.end),
+            columns: a.columns.start.min(b.columns.start)..a.columns.end.max(b.columns.end),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Interaction {
+    selection: Option<CellSelection>,
+    cell_drag: bool,
+    dismissed: bool,
+    hovered: bool,
+    popup: bool,
+    bounds: Rect,
+    toolbar: Rect,
+    grid_height: f32,
+}
+
+impl Interaction {
+    fn select(&mut self, kind: Selection, area: TableArea, extend: bool) {
+        if extend
+            && let Some(selection) = &mut self.selection
+            && selection.kind == kind
+        {
+            selection.head = area;
+        } else {
+            self.selection = Some(CellSelection {
+                kind,
+                anchor: area.clone(),
+                head: area,
+            });
+        }
+        self.dismissed = false;
+    }
+}
+
+#[derive(Default)]
+struct Geometry {
+    rows: Vec<(usize, Rect)>,
+    cells: Vec<VisibleCell>,
+    grid: Rect,
+}
+
+impl Geometry {
+    fn selection_anchor(&self, selection: &CellSelection, viewport: Rect) -> Option<Rect> {
+        if matches!(selection.kind, Selection::Cells | Selection::Column)
+            && let Some(rect) = self.cells.iter().find_map(|cell| {
+                let rect = cell.response.rect().intersect(viewport);
+                (intersects(&cell.area, &selection.head) && rect.w > 1.0 && rect.h > 1.0)
+                    .then_some(rect)
+            })
+        {
+            return Some(rect);
+        }
+        self.rows.iter().find_map(|(row, rect)| {
+            (selection.head.rows.contains(row) && rect.intersect(viewport).h > 1.0).then_some(*rect)
+        })
+    }
+}
+
+struct CellFrame {
+    width: f32,
+    min_height: f32,
+    top_rule: f32,
+    continuation: bool,
+    selected: bool,
+}
+
+struct VisibleCell {
+    area: TableArea,
+    origin: (usize, usize),
+    continuation: bool,
+    response: Response,
+}
+
+impl VisibleCell {
+    fn in_padding(&self, x: f32, y: f32) -> bool {
+        let rect = self.response.rect();
+        x < rect.x + 10.0
+            || x >= rect.right() - 10.0
+            || y < rect.y + 7.0
+            || y >= rect.bottom() - 7.0
+    }
+}
+
+fn selection_handle(
+    ui: &mut Ui<'_>,
+    label: &str,
+    w: f32,
+    h: f32,
+    horizontal: bool,
+    visible: bool,
+    active: bool,
+    palette: Palette,
+) -> bool {
+    let handle = ui.canvas(w, h).focusable().aria_label(label).paint(|p| {
+        let response = p.response();
+        let color = if active || response.hovered() || response.focused() {
+            palette.accent
+        } else if visible {
+            palette.border
+        } else {
+            return;
+        };
+        let bounds = if label == "选择整个表格" {
+            Rect::new(4.0, 4.0, (w - 7.0).max(1.0), h - 7.0)
+        } else if horizontal {
+            Rect::new(1.0, h - 4.0, (w - 2.0).max(1.0), 4.0)
+        } else {
+            Rect::new(w - 4.0, 1.0, 4.0, (h - 2.0).max(1.0))
+        };
+        p.rect(bounds, color);
+    });
+    if handle.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+        ui.tooltip(&handle, label);
+    }
+    if handle.clicked() {
+        ui.request_repaint();
+        return true;
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -454,11 +776,11 @@ impl ColumnDrag {
         let mut widths = self.widths.clone();
         let column = widths[self.column];
         let neighbor = widths.get(self.column + 1).copied().filter(|_| adjacent);
-        let mut min = 48.0_f32.min(column) - column;
+        let mut min = 40.0_f32.min(column) - column;
         let mut max = 1800.0_f32.max(column) - column;
         if let Some(neighbor) = neighbor {
             min = min.max(neighbor - 1800.0_f32.max(neighbor));
-            max = max.min(neighbor - 48.0_f32.min(neighbor));
+            max = max.min(neighbor - 40.0_f32.min(neighbor));
         }
         let delta = (x - self.start).clamp(min, max);
         widths[self.column] += delta;
@@ -469,20 +791,22 @@ impl ColumnDrag {
     }
 }
 
-fn column_handle(ui: &mut Ui<'_>, edge: f32, active: bool, palette: crate::Palette) -> bool {
+fn column_handle(ui: &mut Ui<'_>, edge: f32, height: f32, active: bool, palette: Palette) -> bool {
     let response = ui
         .column()
         .w(0)
         .h(0)
         .self_start()
         .justify_self_start()
-        .offset((edge - 6.0).max(0.0), 0)
+        .offset((edge - 4.0).max(0.0), 0)
         .children(|ui| {
-            ui.canvas(8.0, 33.0).aria_label("拖动调整列宽").paint(|p| {
-                if active || p.response().hovered() {
-                    p.rect(Rect::new(5.0, 0.0, 2.0, 33.0), palette.accent);
-                }
-            })
+            ui.canvas(8.0, height)
+                .aria_label("拖动调整列宽")
+                .paint(|p| {
+                    if active || p.response().hovered() {
+                        p.rect(Rect::new(3.0, 0.0, 3.0, height), palette.accent);
+                    }
+                })
         });
     if active || response.hovered() {
         ui.set_cursor(CursorIcon::ResizeHorizontal);
@@ -490,182 +814,175 @@ fn column_handle(ui: &mut Ui<'_>, edge: f32, active: bool, palette: crate::Palet
     response.hovered()
 }
 
-#[derive(Clone)]
-struct CellRect {
-    rows: Range<usize>,
-    columns: Range<usize>,
-}
-
-#[derive(Clone)]
-struct CellSelection {
-    anchor: CellRect,
-    head: CellRect,
-}
-
-impl CellSelection {
-    fn area(&self) -> CellRect {
-        let a = &self.anchor;
-        let b = &self.head;
-        CellRect {
-            rows: a.rows.start.min(b.rows.start)..a.rows.end.max(b.rows.end),
-            columns: a.columns.start.min(b.columns.start)..a.columns.end.max(b.columns.end),
-        }
-    }
-}
-
-fn intersects(a: &CellRect, b: &CellRect) -> bool {
+fn intersects(a: &TableArea, b: &TableArea) -> bool {
     a.rows.start < b.rows.end
         && b.rows.start < a.rows.end
         && a.columns.start < b.columns.end
         && b.columns.start < a.columns.end
 }
 
-fn table_menu(
-    ui: &mut Ui<'_>,
-    selection: &CellSelection,
-    rows: usize,
-    columns: usize,
-) -> Option<TableEdit> {
-    let area = selection.area();
-    let row = selection.head.rows.start;
-    let column = selection.head.columns.start;
-    let multiple = selection.anchor.rows.start != row || selection.anchor.columns.start != column;
-    let merged = selection.head.rows.len() > 1 || selection.head.columns.len() > 1;
-    [
-        ("在上方插入行", TableEdit::InsertRow(area.rows.start), true),
-        ("在下方插入行", TableEdit::InsertRow(area.rows.end), true),
-        ("删除所在行", TableEdit::DeleteRow(row), rows > 1),
-        (
-            "在左侧插入列",
-            TableEdit::InsertColumn(area.columns.start),
-            true,
-        ),
-        (
-            "在右侧插入列",
-            TableEdit::InsertColumn(area.columns.end),
-            true,
-        ),
-        ("删除所在列", TableEdit::DeleteColumn(column), columns > 1),
-        (
-            "合并所选单元格",
-            TableEdit::Merge {
-                rows: area.rows,
-                columns: area.columns,
-            },
-            multiple,
-        ),
-        (
-            "拆分单元格",
-            TableEdit::Split { row, column },
-            merged && !multiple,
-        ),
-    ]
-    .into_iter()
-    .find_map(|(label, operation, enabled)| {
-        ui.menu_item(label)
-            .disabled(!enabled)
-            .clicked()
-            .then_some(operation)
-    })
+fn full_area((rows, columns): (usize, usize)) -> TableArea {
+    TableArea {
+        rows: 0..rows,
+        columns: 0..columns,
+    }
 }
 
+fn complete_axis(boundaries: &[bool], index: usize) -> Range<usize> {
+    let start = (0..=index).rev().find(|&i| boundaries[i]).unwrap_or(0);
+    let end = (index + 1..boundaries.len())
+        .find(|&i| boundaries[i])
+        .unwrap_or(boundaries.len() - 1);
+    start..end
+}
+
+#[derive(Clone)]
 struct Placed {
+    row: usize,
     index: usize,
     col: usize,
     span: usize,
+    row_end: usize,
+}
+
+impl Placed {
+    fn area(&self) -> TableArea {
+        TableArea {
+            rows: self.row..self.row_end,
+            columns: self.col..self.col + self.span,
+        }
+    }
 }
 
 struct Layout {
     rows: Vec<(usize, Vec<Placed>)>,
     widths: Vec<Option<f32>>,
+    row_boundaries: Vec<bool>,
+    column_boundaries: Vec<bool>,
     too_wide: bool,
+    first_column_header: bool,
 }
 
-fn place_rows(rows: &[Value], header_count: usize, start: usize, end: usize) -> Layout {
-    let mut occupied_until = [0; MAX_COLUMNS];
-    let mut widths = vec![None; MAX_COLUMNS];
-    let mut placed = Vec::with_capacity((end - start) + header_count);
-    let mut columns = 1;
-    let mut too_wide = false;
-    for (i, row) in rows.iter().enumerate() {
-        let preview = i < header_count || (start..end).contains(&i);
-        let mut cells = Vec::new();
-        let mut column = 0;
-        for (index, cell) in children(row).iter().enumerate() {
-            let span = cell["attrs"]["colspan"]
-                .as_u64()
-                .unwrap_or(1)
-                .clamp(1, MAX_COLUMNS as u64 + 1) as usize;
-            let row_span = cell["attrs"]["rowspan"]
-                .as_u64()
-                .unwrap_or(1)
-                .clamp(1, 4096) as usize;
-            while column + span <= MAX_COLUMNS
-                && occupied_until[column..column + span]
-                    .iter()
-                    .any(|until| *until > i)
-            {
-                column += 1;
+impl Layout {
+    fn read(rows: &[Value], headers: usize, page: Range<usize>) -> Self {
+        let mut active: Vec<Placed> = Vec::new();
+        let mut widths: Vec<Option<f32>> = Vec::new();
+        let mut row_boundaries = vec![true; rows.len() + 1];
+        let mut column_boundaries = vec![true; MAX_COLUMNS + 1];
+        let mut placed = Vec::with_capacity(page.len() + headers);
+        let mut too_wide = false;
+        let mut first_column_header = true;
+        for (row, value) in rows.iter().enumerate() {
+            active.retain(|cell| cell.row_end > row);
+            let mut occupied = [false; MAX_COLUMNS];
+            for cell in &active {
+                occupied[cell.col..cell.col + cell.span].fill(true);
             }
-            if column + span > MAX_COLUMNS {
-                too_wide = true;
-                break;
-            }
-            occupied_until[column..column + span].fill(i + row_span);
-            if let Some(hints) = cell["attrs"]["colwidth"].as_array() {
-                for (slot, hint) in widths[column..column + span].iter_mut().zip(hints) {
-                    if let Some(width) = hint
-                        .as_f64()
-                        .filter(|width| width.is_finite() && *width > 0.0)
-                    {
-                        let width = width.clamp(20.0, 1800.0) as f32;
-                        *slot = Some(slot.unwrap_or(0.0_f32).max(width));
+            let mut col = 0;
+            for (index, cell) in children(value).iter().enumerate() {
+                let span = cell["attrs"]["colspan"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .clamp(1, MAX_COLUMNS as u64 + 1) as usize;
+                let row_span = cell["attrs"]["rowspan"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .clamp(1, (rows.len() - row) as u64) as usize;
+                while col + span <= MAX_COLUMNS
+                    && occupied[col..col + span].iter().any(|&taken| taken)
+                {
+                    col += 1;
+                }
+                if col + span > MAX_COLUMNS {
+                    too_wide = true;
+                    break;
+                }
+                if widths.len() < col + span {
+                    widths.resize(col + span, None);
+                }
+                if col == 0 && kind(cell) != "tableHeader" {
+                    first_column_header = false;
+                }
+                if let Some(hints) = cell["attrs"]["colwidth"].as_array() {
+                    for (slot, hint) in widths[col..col + span].iter_mut().zip(hints) {
+                        if let Some(width) = hint
+                            .as_f64()
+                            .filter(|width| width.is_finite() && *width > 0.0)
+                        {
+                            *slot = Some(slot.unwrap_or(0.0).max(width.clamp(20.0, 1800.0) as f32));
+                        }
                     }
                 }
-            }
-            if preview {
-                cells.push(Placed {
+                row_boundaries[row + 1..row + row_span].fill(false);
+                column_boundaries[col + 1..col + span].fill(false);
+                active.push(Placed {
+                    row,
                     index,
-                    col: column,
+                    col,
                     span,
+                    row_end: row + row_span,
                 });
+                col += span;
             }
-            column += span;
+            if too_wide {
+                break;
+            }
+            if row < headers || page.contains(&row) {
+                let mut cells = active.clone();
+                cells.sort_unstable_by_key(|cell| cell.col);
+                placed.push((row, cells));
+            }
         }
-        columns = columns.max(column);
-        if preview {
-            placed.push((i, cells));
+        if widths.is_empty() {
+            widths.push(None);
         }
-        if too_wide {
-            break;
+        column_boundaries.truncate(widths.len() + 1);
+        Self {
+            rows: placed,
+            widths,
+            row_boundaries,
+            column_boundaries,
+            too_wide,
+            first_column_header,
         }
     }
-    widths.truncate(columns);
-    Layout {
-        rows: placed,
-        widths,
-        too_wide,
+
+    fn contains(&self, area: &TableArea, rows: usize) -> bool {
+        area.rows.end <= rows && area.columns.end <= self.widths.len()
     }
 }
 
-fn widths(hints: &[Option<f32>], available: f32, col_gap: f32) -> Vec<f32> {
-    let remaining = available
-        - hints.iter().filter_map(|width| *width).sum::<f32>()
-        - col_gap * hints.len().saturating_sub(1) as f32
-        - 2.0;
+fn column_widths(hints: &[Option<f32>], available: f32, gap: f32) -> Vec<f32> {
+    let remaining =
+        available - hints.iter().flatten().sum::<f32>() - gap * (hints.len() + 1) as f32;
     let unset = hints.iter().filter(|width| width.is_none()).count().max(1);
-    let fallback = (remaining / unset as f32).max(68.0);
+    let fallback = (remaining / unset as f32).max(40.0);
     hints.iter().map(|hint| hint.unwrap_or(fallback)).collect()
 }
 
-fn width_for(widths: &[f32], start: usize, end: usize, gap: f32) -> f32 {
-    widths[start..end].iter().sum::<f32>() + (end - start).saturating_sub(1) as f32 * gap
+fn span_width(widths: &[f32], columns: Range<usize>, gap: f32) -> f32 {
+    let inner_gaps = columns.len().saturating_sub(1);
+    widths[columns].iter().sum::<f32>() + inner_gaps as f32 * gap
 }
 
-fn empty_cell(ui: &mut Ui<'_>, width: f32, color: Color, height: f32) {
-    ui.column()
-        .w(width)
-        .min_h(height)
-        .bg(color)
-        .children(|_| {});
+fn persisted_width(width: f32) -> u16 {
+    width.round().clamp(20.0, 1800.0) as u16
+}
+
+fn row_min_height(row: &Value, font: f32) -> f32 {
+    (row["attrs"]["height"]
+        .as_f64()
+        .unwrap_or((font * 1.5 + 16.0).into()) as f32)
+        .clamp(24.0, 10000.0)
+}
+
+fn blank_cell(ui: &mut Ui<'_>, width: f32, height: f32, top: f32, paper: Color) {
+    ui.column().w(width).pt(top).children(|ui| {
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .min_h(height)
+            .bg(paper)
+            .children(|_| {});
+    });
 }
