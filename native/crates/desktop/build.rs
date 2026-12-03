@@ -1,8 +1,11 @@
 #[path = "build/file_icons.rs"]
 mod file_icons;
+#[path = "build/palette.rs"]
+mod palette;
 
 fn main() {
     file_icons::build();
+    palette::build();
     #[cfg(windows)]
     windows_resources();
 }

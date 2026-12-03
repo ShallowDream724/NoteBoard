@@ -4,10 +4,12 @@ use noteboard_settings::{Settings, TypographySettings};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+mod appearance;
 mod autosave;
 mod font_pack;
 mod fonts;
 mod guide;
+mod layout;
 mod pages;
 mod shortcuts;
 mod staging;
@@ -247,94 +249,60 @@ impl Preferences {
         };
         let mut close = !ui.is_dialog_open(DIALOG);
         let mut ignore = None;
-        let body_height = (ui.window_size().1 - 140.).clamp(110., 465.);
-        ui.dialog(DIALOG).title("NoteBoard 设置").children(|ui| {
-            ui.row().gap(10.).children(|ui| {
-                ui.scroll().w(105.).h(body_height).children(|ui| {
-                    ui.column().w_fill().gap(4.).children(|ui| {
-                        for (group, entries) in [
-                            (
-                                "外观",
-                                &[
-                                    (Page::Appearance, "外观主题"),
-                                    (Page::Typography, "排版与字体"),
-                                ][..],
-                            ),
-                            (
-                                "工作方式",
-                                &[
-                                    (Page::Editor, "编辑器"),
-                                    (Page::Shortcuts, "快捷键"),
-                                    (Page::Files, "文件与保存"),
-                                    (Page::Export, "导出"),
-                                ][..],
-                            ),
-                            (
-                                "应用",
-                                &[(Page::Authoring, "AI 编写指南"), (Page::About, "关于")][..],
-                            ),
-                        ] {
-                            ui.text(group).text_size(11).muted();
-                            for &(page, label) in entries {
-                                let button = ui.button(label).w_fill().small();
-                                if (if self.page == page {
-                                    button.outline()
-                                } else {
-                                    button.ghost()
-                                })
-                                .clicked()
-                                {
-                                    self.page = page;
-                                }
-                            }
+        let palette = theme.palette();
+        let height = (ui.window_size().1 - 32.).clamp(0., 660.);
+        ui.dialog(DIALOG)
+            .title("NoteBoard 设置")
+            .frame(880., height)
+            .children(|ui| {
+                close |= layout::header(ui, palette);
+                ui.container(cpui::Style::row().h(1).w_fill().bg(palette.border))
+                    .children(|_| {});
+                let error_height = if draft.error.is_some() { 38. } else { 0. };
+                layout::body(
+                    ui,
+                    theme,
+                    &mut self.page,
+                    (height - 55. - error_height).max(0.),
+                    |ui, page, width| match page {
+                        Page::Appearance => appearance::show(ui, &mut draft.values, theme, width),
+                        Page::Typography => {
+                            pages::typography(ui, &mut draft.values.typography, &mut self.typefaces)
                         }
-                    });
-                });
-                ui.key(self.page as u8, |ui| {
-                    ui.scroll().w_fill().h(body_height).children(|ui| {
-                        ui.column().w_fill().gap(8.).children(|ui| match self.page {
-                            Page::Appearance => appearance_ui(ui, &mut draft.values),
-                            Page::Typography => {
-                                pages::typography(ui, &mut draft.values.typography, &mut self.typefaces)
-                            }
-                            Page::Editor => pages::editor(ui, &mut draft.values.editor),
-                            Page::Files => {
-                                pages::files(ui, &mut draft.values.file);
-                                self.staging
-                                    .ui(ui, &mut draft.values.file.staging_directory);
-                            }
-                            Page::Export => {
-                                self.pandoc.ui(ui, &mut draft.values.export.pandoc_path)
-                            }
-                            Page::Shortcuts => {
-                                draft
-                                    .shortcuts_editor
-                                    .ui(ui, &mut self.values, &mut self.bindings)
-                            }
-                            Page::Authoring => self.guide.content(ui, theme),
-                            Page::About => {
-                                ignore = self.update.ui(
-                                    ui,
-                                    &self.values.updates.ignored_version,
-                                );
-                                self.font_pack.ui(ui);
+                        Page::Editor => pages::editor(ui, &mut draft.values.editor),
+                        Page::Files => {
+                            pages::files(ui, &mut draft.values.file);
+                            self.staging
+                                .ui(ui, &mut draft.values.file.staging_directory);
+                        }
+                        Page::Export => self.pandoc.ui(ui, &mut draft.values.export.pandoc_path),
+                        Page::Shortcuts => {
+                            draft
+                                .shortcuts_editor
+                                .ui(ui, &mut self.values, &mut self.bindings)
+                        }
+                        Page::Authoring => self.guide.content(ui, theme),
+                        Page::About => {
+                            ignore = self.update.ui(ui, &self.values.updates.ignored_version);
+                            self.font_pack.ui(ui);
+                        }
+                    },
+                );
+                if let Some(error) = &draft.error {
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .items_center()
+                        .gap(8.)
+                        .children(|ui| {
+                            let danger = ui.theme().danger;
+                            ui.text(error).text_color(danger);
+                            if ui.button("重试").small().ghost().clicked() {
+                                draft.failed_patch = None;
                             }
                         });
-                    })
-                });
-            });
-            ui.row().w_fill().items_center().gap(8.).children(|ui| {
-                if let Some(error) = &draft.error {
-                    let danger = ui.theme().danger;
-                    ui.text(error).text_color(danger);
-                    if ui.button("重试").small().ghost().clicked() {
-                        draft.failed_patch = None;
-                    }
                 }
-                ui.spacer();
-                close |= ui.button("关闭").ghost().clicked();
             });
-        });
         if let Some(version) = ignore {
             match noteboard_settings::patch(json!({ "updates": { "ignoredVersion": version } })) {
                 Ok(values) => {
@@ -415,31 +383,6 @@ impl Draft {
             staging::prepare_change(path)?;
         }
         noteboard_settings::patch(patch.clone())
-    }
-}
-
-fn appearance_ui(ui: &mut Ui<'_>, settings: &mut Settings) {
-    let mode = &mut settings.appearance.theme_mode;
-    let themes = [
-        ("system", "跟随系统"),
-        SETTING_THEMES[0],
-        SETTING_THEMES[1],
-        SETTING_THEMES[2],
-    ];
-    choice(ui, "主题", mode, &themes);
-    if mode == "system" {
-        choice(
-            ui,
-            "系统浅色时",
-            &mut settings.appearance.system_light_theme,
-            &SETTING_THEMES,
-        );
-        choice(
-            ui,
-            "系统深色时",
-            &mut settings.appearance.system_dark_theme,
-            &SETTING_THEMES,
-        );
     }
 }
 

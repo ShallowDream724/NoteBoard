@@ -268,6 +268,7 @@ impl<'a> Ui<'a> {
             ui: self,
             id: dialog_id(key),
             title: None,
+            frame: None,
         }
     }
 
@@ -548,7 +549,7 @@ impl<'a> Ui<'a> {
         &mut self,
         (place, style, margin): (Place, Style, Option<f32>),
         (title, description): (Option<Range<u32>>, Option<Range<u32>>),
-        (open, shown): (bool, f32),
+        (open, shown, draw_header): (bool, f32, bool),
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id) {
         let t = self.ctx.theme;
@@ -565,7 +566,9 @@ impl<'a> Ui<'a> {
         };
         let outer = std::mem::replace(&mut self.in_modal, true);
         let body = |ui: &mut Ui<'a>| {
-            ui.modal_header(title.clone(), description);
+            if draw_header {
+                ui.modal_header(title.clone(), description);
+            }
             f(ui)
         };
         // With a margin the panel scrolls what does not fit; without, it is a plain column.
@@ -902,9 +905,17 @@ pub struct Dialog<'u, 'a> {
     ui: &'u mut Ui<'a>,
     id: Id,
     title: Option<Range<u32>>,
+    frame: Option<(f32, f32)>,
 }
 
 impl<'a> Dialog<'_, 'a> {
+    /// Gives a dialog with its own header and scrollable panes a bounded, unpadded
+    /// client area. The title still names the dialog for assistive technology.
+    pub fn frame(mut self, width: f32, height: f32) -> Self {
+        self.frame = Some((width, height));
+        self
+    }
+
     /// The title, which also names the dialog for assistive technology.
     ///
     /// # Examples
@@ -945,8 +956,15 @@ impl<'a> Dialog<'_, 'a> {
         if shown <= 0.0 {
             return None;
         }
-        let panel = ui.dialog_panel(DIALOG_WIDTH, shown);
-        let result = ui.modal(panel, (self.title, None), (open, shown), f).0;
+        let width = self.frame.map_or(DIALOG_WIDTH, |(width, _)| width);
+        let mut panel = ui.dialog_panel(width, shown);
+        if let Some((_, height)) = self.frame {
+            let limit = (ui.window_size().1 - DIALOG_MARGIN * 2.0).max(0.0);
+            // The one-pixel frame stays outside custom headers and scroll panes.
+            panel.1 = panel.1.p(1).gap(0).h(height.clamp(0.0, limit)).overflow_hidden();
+            panel.2 = None;
+        }
+        let result = ui.modal(panel, (self.title, None), (open, shown, self.frame.is_none()), f).0;
         open.then_some(result)
     }
 }
@@ -1074,7 +1092,7 @@ impl<'a> Sheet<'_, 'a> {
         });
         let panel = ui.sheet_panel(self.side, size, shown);
         let header = (self.title, self.description);
-        let result = ui.modal(panel, header, (open, shown), f).0;
+        let result = ui.modal(panel, header, (open, shown, true), f).0;
         open.then_some(result)
     }
 }
@@ -1246,7 +1264,7 @@ impl<'a> Drawer<'_, 'a> {
         // The scrim clears as the drawer is dragged away.
         let dim = shown * (1.0 - (drag.down / height.max(1.0)).min(1.0));
         let panel = (Place::Edge(Side::Bottom), style, None);
-        let (result, _) = ui.modal(panel, (None, None), (open, dim), |ui| {
+        let (result, _) = ui.modal(panel, (None, None), (open, dim, true), |ui| {
             let strip = Style::row().w_fill().h(DRAWER_GRIP).center();
             let node = ui.open(strip, crate::element::Content::Box);
             ui.ctx.widgets.push((grip, node));
@@ -1394,7 +1412,7 @@ impl AlertDialog<'_, '_> {
         let header = (Some(self.title.clone()), description);
         let frame = ui.dialog_panel(ALERT_WIDTH, shown);
         let gap = ui.ctx.theme.spacing;
-        let (answer, panel) = ui.modal(frame, header, (open, shown), |ui| {
+        let (answer, panel) = ui.modal(frame, header, (open, shown, true), |ui| {
             ui.row().w_fill().gap(gap).justify_end().children(|ui| {
                 let cancel = ui.button_from(cancel).outline().response();
                 let confirm = ui
