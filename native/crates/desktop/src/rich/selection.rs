@@ -1755,7 +1755,7 @@ mod tests {
                 noteboard_document::TableEdit::ResizeColumns(widths),
             )
             .unwrap();
-        assert!(pane.document.source().contains("\"colwidth\""));
+        assert!(pane.document.source().contains("<!-- noteboard-table "));
         assert!(pane.document.undo());
         assert_eq!(pane.document.source(), original);
     }

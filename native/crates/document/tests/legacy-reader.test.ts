@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { documentParser } from '@/features/editor-md/documentExtensions';
+import { documentParser, parseMarkdownDocument } from '@/features/editor-md/documentExtensions';
 import { parseNativeNode, serializeNativeNode } from '@/features/editor-md/editorDocumentCodec';
 import { decodeNativeFile } from '@/core/nativeDocument';
 import { parseNativeAuthoring } from '@/features/editor-md/nativeAuthoringSource';
@@ -29,5 +29,18 @@ it('agrees on authored annotation identities, anchor marks and stored source', (
   const authored = parseNativeAuthoring(String(metadata.authoring?.source), '');
   expect(authored.diagnostics.filter(item => item.severity === 'error')).toEqual([]);
   expect(schema.nodeFromJSON(authored.document).eq(parsed)).toBe(true);
+});
+
+it('opens a Rust-edited Markdown table with the released Markdown extensions', () => {
+  const source = readFileSync(process.env.NOTEBOARD_TABLE_PROBE_OUTPUT!, 'utf8');
+  const document = parseMarkdownDocument(source);
+  document.check();
+  expect(document.firstChild?.attrs.tableStyle).toBe('three-line');
+  const row = document.child(1).child(1);
+  expect(row.attrs.height).toBe(57);
+  const cell = row.child(0);
+  expect(cell.attrs).toMatchObject({ colwidth: [100, 135], colspan: 2, rowspan: 2, background: '#bfdbfe' });
+  expect(cell.child(0).textContent).toBe('甲');
+  expect(cell.child(1).textContent).toBe('乙');
 });
 

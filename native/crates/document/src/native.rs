@@ -121,6 +121,13 @@ fn canonical(n: &Value) -> Value {
                 ))
                 || (k == "concealed" && val == false)
                 || (k == "indent" && val == 0)
+                || (matches!(ty(n), "tableCell" | "tableHeader")
+                    && ((matches!(&**k, "rowspan" | "colspan") && val == 1)
+                        || (matches!(&**k, "colwidth" | "verticalAlign") && val.is_null())))
+                || (ty(n) == "tableRow" && k == "height" && val.is_null())
+                || (ty(n) == "table"
+                    && matches!(&**k, "captionContent" | "tableAlign")
+                    && val.is_null())
                 || (k == "delimiter"
                     && ((ty(n) == "mathInline" && val == "$")
                         || (ty(n) == "mathBlock" && val == "$$"))))

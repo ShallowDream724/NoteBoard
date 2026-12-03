@@ -1,3 +1,4 @@
+use super::table::markdown_compat as table_markdown;
 use super::{Block, attr, children, display, ty};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use serde_json::{Value, json};
@@ -314,9 +315,13 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
             Event::End(_) => {
                 let f = stack.pop().expect("balanced CommonMark event stream");
                 let r = trim_line_end(source, f.range.clone());
+                let table_cell = matches!(f.tag, Tag::TableCell);
                 let mut values = finish(f, &source[r.clone()]);
                 for n in &mut values {
-                    if matches!(ty(n), "mermaidBlock" | "plantumlBlock" | "infographicBlock") {
+                    if table_cell {
+                        *n = crate::positions::tracked(n.take(), r.clone());
+                    } else if matches!(ty(n), "mermaidBlock" | "plantumlBlock" | "infographicBlock")
+                    {
                         if let Some(at) = source[r.clone()].find('\n') {
                             let start = r.start + at + 1;
                             *n = crate::positions::tracked(n.take(), start..r.end);
@@ -329,10 +334,36 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
                     }
                 }
                 if stack.is_empty() {
-                    for n in values {
-                        blocks.push(display(r.clone(), n));
+                    for mut n in values {
+                        let mut range = r.clone();
+                        if ty(&n) == "table"
+                            && let Some(previous) = blocks.last()
+                            && ty(previous.node.as_ref().unwrap_or(&Value::Null)) == "authoringRaw"
+                            && previous.range.end <= r.start
+                            && source[previous.range.end..r.start].trim().is_empty()
+                            && table_markdown::attach(
+                                &source[previous.range.clone()],
+                                source,
+                                &mut n,
+                                |markdown| table_cell_blocks(markdown, depth + 1),
+                            )
+                        {
+                            range.start = previous.range.start;
+                            blocks.pop();
+                        }
+                        blocks.push(display(range, n));
                     }
                     continue;
+                }
+                if let Some(parent) = stack.last_mut()
+                    && let Some(previous) = parent.children.last()
+                    && ty(previous) == "authoringRaw"
+                    && let Some(table) = values.first_mut().filter(|n| ty(n) == "table")
+                    && table_markdown::attach(&plain(previous), source, table, |markdown| {
+                        table_cell_blocks(markdown, depth + 1)
+                    })
+                {
+                    parent.children.pop();
                 }
                 values
             }
@@ -345,6 +376,11 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
                 &commands,
                 depth,
             ),
+            Event::InlineHtml(s)
+                if &*s == "<br>" && stack.iter().any(|f| matches!(f.tag, Tag::TableCell)) =>
+            {
+                vec![node("hardBreak", vec![])]
+            }
             Event::Html(s) | Event::InlineHtml(s) => {
                 vec![crate::positions::tracked(text(&s), range.clone())]
             }
@@ -383,6 +419,20 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
             }
         }
     }
+}
+
+fn table_cell_blocks(source: &str, depth: usize) -> Vec<Value> {
+    if depth > 32 {
+        return vec![];
+    }
+    parse_at(source, depth)
+        .into_iter()
+        .filter_map(|block| block.node)
+        .map(|mut value| {
+            crate::positions::untrack(&mut value);
+            value
+        })
+        .collect()
 }
 
 fn finish(f: Frame<'_>, source: &str) -> Vec<Value> {
@@ -513,6 +563,7 @@ fn finish(f: Frame<'_>, source: &str) -> Vec<Value> {
         Tag::Strong => return marked(c, json!({"type":"bold"})),
         Tag::Strikethrough => return marked(c, json!({"type":"strike"})),
         Tag::HtmlBlock if source.trim() == LIST_BOUNDARY => return vec![],
+        Tag::HtmlBlock => table_markdown::parse_style(source).unwrap_or_else(|| raw(source)),
         Tag::Link { dest_url, .. } => {
             return marked(c, json!({"type":"link","attrs":{"href":&*dest_url}}));
         }
@@ -714,34 +765,8 @@ pub(crate) fn project(n: &Value) -> String {
             }
             rows.join("\n")
         }
-        "table" => {
-            let mut rows = vec![];
-            for (i, row) in children(n).iter().enumerate() {
-                let mut values = vec![];
-                let mut aligns = vec![];
-                for cell in children(row) {
-                    if children(cell).len() != 1 || ty(&children(cell)[0]) != "paragraph" {
-                        return reserve(n);
-                    }
-                    let cell_src = project(&children(cell)[0]);
-                    if cell_src.contains('\n') {
-                        return reserve(n);
-                    }
-                    values.push(cell_src);
-                    aligns.push(match attr(cell, "align") {
-                        "left" => ":---",
-                        "center" => ":---:",
-                        "right" => "---:",
-                        _ => "---",
-                    });
-                }
-                rows.push(format!("| {} |", values.join(" | ")));
-                if i == 0 {
-                    rows.push(format!("| {} |", aligns.join(" | ")));
-                }
-            }
-            rows.join("\n")
-        }
+        "table" => table_markdown::project(n).unwrap_or_else(|| reserve(n)),
+        "documentPresentation" => table_markdown::project_style(n).unwrap_or_else(|| reserve(n)),
         "mathBlock" => format!("$$\n{}\n$$", attr(n, "latex")),
         "codeBlock" | "mermaidBlock" | "plantumlBlock" | "infographicBlock" => {
             let lang = if ty(n) == "codeBlock" {

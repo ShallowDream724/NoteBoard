@@ -103,7 +103,10 @@ fn deleting_a_selection_through_a_span_keeps_remaining_cells() {
     let blocks = document.blocks();
     let table = blocks[0].node.as_ref().unwrap();
     let row = &table["content"][0];
-    assert_eq!(row["content"][0]["attrs"]["rowspan"], 1);
+    assert_eq!(
+        row["content"][0]["attrs"]["rowspan"].as_u64().unwrap_or(1),
+        1
+    );
     assert_eq!(
         row["content"][0]["content"][0]["content"][0]["text"],
         "上一"
@@ -114,4 +117,87 @@ fn deleting_a_selection_through_a_span_keeps_remaining_cells() {
     );
     assert!(document.undo());
     assert_eq!(document.source(), merged);
+}
+
+const LEGACY: &str = r##"<!-- noteboard-document {"version":1,"tableStyle":"three-line"} -->
+
+<!-- noteboard-table {"widths":[90,135,180],"heights":{"1":57},"grid":true,"rowCount":3,"rows":{"1":{"count":2,"cells":{"0":{"colspan":2,"rowspan":2,"header":false,"column":0},"1":{"colspan":1,"rowspan":1,"header":false,"column":2}}},"2":{"count":1,"cells":{"0":{"colspan":1,"rowspan":1,"header":false,"column":2}}}},"blocks":{"1":{"0":{"markdown":"甲\n\n乙","preview":"甲<br><br>乙"}}},"fills":{"1":{"0":"#bfdbfe"}}} -->
+| 一 | 二 | 三 |
+| --- | --- | --- |
+| 甲<br><br>乙 |  | 右 |
+|  |  | 尾 |"##;
+
+#[test]
+fn legacy_markdown_metadata_roundtrips_through_style_span_and_dimension_edits() {
+    let mut document = Document::open(Format::Markdown, LEGACY);
+    let original = document.blocks();
+    assert_eq!(original.len(), 2);
+    assert_eq!(
+        original[0].node.as_ref().unwrap()["attrs"]["tableStyle"],
+        "three-line"
+    );
+    let table = original[1].node.as_ref().unwrap();
+    let merged = &table["content"][1]["content"][0];
+    assert_eq!(merged["attrs"]["rowspan"], 2);
+    assert_eq!(merged["attrs"]["colspan"], 2);
+    assert_eq!(merged["attrs"]["colwidth"], serde_json::json!([90, 135]));
+    assert_eq!(merged["attrs"]["background"], "#bfdbfe");
+    assert_eq!(merged["content"][1]["content"][0]["text"], "乙");
+    let preview = LEGACY.rfind('乙').unwrap();
+    let anchor = document.semantic_anchor_at(preview).unwrap();
+    assert_eq!(anchor.path, vec![1, 0, 1, 0]);
+    assert_eq!(document.source_byte_at(&anchor), Some(preview));
+    assert_eq!(table["content"][1]["attrs"]["height"], 57);
+    document
+        .edit_table(1, &[], TableEdit::SetDocumentStyle { three_line: false })
+        .unwrap();
+    assert!(!document.source().contains("noteboard-document"));
+    let standard = document.source().to_owned();
+    document
+        .edit_table(0, &[], TableEdit::Split { row: 1, column: 0 })
+        .unwrap();
+    assert!(document.source().starts_with("<!-- noteboard-table "));
+    let split = document.source().to_owned();
+    document
+        .edit_table(0, &[], TableEdit::ResizeColumns(vec![100, 135, 180]))
+        .unwrap();
+    let resized = document.source().to_owned();
+    assert!(resized.starts_with("<!-- noteboard-table "));
+    let reopened = Document::open(Format::Markdown, &resized);
+    let blocks = reopened.blocks();
+    let table = blocks[0].node.as_ref().unwrap();
+    assert_eq!(
+        table["content"][0]["content"][0]["attrs"]["colwidth"],
+        serde_json::json!([100])
+    );
+    let cell = &table["content"][1]["content"][0];
+    assert_eq!(cell["attrs"]["background"], "#bfdbfe");
+    assert_eq!(cell["content"][1]["content"][0]["text"], "乙");
+    assert_eq!(table["content"][1]["attrs"]["height"], 57);
+    assert!(document.undo());
+    assert_eq!(document.source(), split);
+    assert!(document.undo());
+    assert_eq!(document.source(), standard);
+    assert!(document.undo());
+    assert_eq!(document.source(), LEGACY);
+    if let Some(output) = std::env::var_os("NOTEBOARD_TABLE_PROBE_OUTPUT") {
+        document
+            .edit_table(1, &[], TableEdit::ResizeColumns(vec![100, 135, 180]))
+            .unwrap();
+        std::fs::write(output, document.source()).unwrap();
+    }
+}
+
+#[test]
+fn stale_span_metadata_keeps_newly_authored_gfm_cells() {
+    let edited = LEGACY.replace("|  |  | 尾 |", "| 新写入 |  | 尾 |");
+    let document = Document::open(Format::Markdown, &edited);
+    let blocks = document.blocks();
+    let table = blocks[1].node.as_ref().unwrap();
+    assert!(table["content"][1]["content"][0]["attrs"]["rowspan"].is_null());
+    assert_eq!(
+        table["content"][2]["content"][0]["content"][0]["content"][0]["text"],
+        "新写入"
+    );
+    assert_eq!(document.source(), edited);
 }

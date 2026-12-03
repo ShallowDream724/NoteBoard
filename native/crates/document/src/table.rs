@@ -5,6 +5,9 @@ use crate::{
 use serde_json::{Value, json};
 use std::ops::Range;
 
+#[path = "table_markdown.rs"]
+pub(crate) mod markdown_compat;
+
 /// Zero-based coordinates in the visual grid, in which a spanning cell occupies
 /// every coordinate it covers. Insertion takes a boundary between rows or columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
