@@ -563,6 +563,11 @@ impl Draw<'_, '_> {
                         Key::Backspace,
                         Key::Delete,
                     ])
+                    .aria_role(if ready.is_some() {
+                        cpui::accesskit::Role::Button
+                    } else {
+                        cpui::accesskit::Role::Group
+                    })
                     .aria_label(label)
                     .rounded(8)
                     .paint(|_| {});
@@ -1442,6 +1447,9 @@ mod tests {
                 .any(|(_, node)| node.value() == Some(label) || node.label() == Some(label))
         };
         assert!(caption(&context, "First"));
+        assert!(!context.accessibility().nodes.iter().any(|(_, node)| {
+            node.role() == cpui::accesskit::Role::Image && node.label() == Some("First")
+        }));
         let next = button(&context, "下一张图片");
         click(&mut context, &mut target, &mut note, next);
         assert!(caption(&context, "First"));
