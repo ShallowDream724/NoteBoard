@@ -16,6 +16,8 @@ pub use rich_block_move::{RichBlockMove, RichBlockMoveResult};
 #[path = "rich_format.rs"]
 mod rich_format;
 pub use rich_format::{RichFormat, TextAlignment, TextMark};
+#[path = "rich_restore.rs"]
+mod rich_restore;
 
 #[path = "rich_copy.rs"]
 mod rich_copy;
@@ -506,9 +508,18 @@ pub(crate) struct ProjectedEdit {
     source: String,
     pub(crate) blocks: Vec<Block>,
     pub(crate) indices: Vec<usize>,
+    unchanged: Vec<(usize, usize)>,
 }
 
 impl ProjectedEdit {
+    fn unchanged_byte(&self, original: usize) -> usize {
+        let index = self.unchanged.partition_point(|&(old, _)| old <= original);
+        index.checked_sub(1).map_or(original, |index| {
+            let (old, new) = self.unchanged[index];
+            new + (original - old)
+        })
+    }
+
     pub(crate) fn commit(self, document: &mut Document) -> Result<(), EditError> {
         document.set_source(&self.source)?;
         let _ = document.view.set(self.blocks);
@@ -623,6 +634,7 @@ fn project_edits(
     for _ in 0..3 {
         let mut candidate = String::with_capacity(source.len());
         let mut starts = Vec::with_capacity(expected.len());
+        let mut unchanged = Vec::with_capacity(changes.len());
         let mut cursor = 0;
         let mut values = projections.iter();
         for ((range, nodes), definitions) in changes.iter().zip(&definitions) {
@@ -675,6 +687,7 @@ fn project_edits(
                 candidate.push_str(&eol.repeat(missing));
             }
             cursor = range.end;
+            unchanged.push((cursor, candidate.len()));
         }
         candidate.push_str(&source[cursor..]);
         let blocks = markdown::parse(&candidate);
@@ -709,6 +722,7 @@ fn project_edits(
                 source: candidate,
                 blocks,
                 indices: indices.into_iter().flatten().collect(),
+                unchanged,
             });
         }
         for (index, matched) in indices.iter().enumerate() {

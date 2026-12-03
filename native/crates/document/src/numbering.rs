@@ -890,13 +890,22 @@ fn set_mode(list: &mut Value, mode: &str) {
 }
 
 fn segment(list: &Value, from: usize, to: usize) -> Value {
-    let mut copy = list.clone();
-    set_children(&mut copy, children(list)[from..to].to_vec());
-    if from > 0 && ordered(list) {
-        set_start(&mut copy, start_of(list).saturating_add(from as u64));
+    retained_list_segment(list, from, children(list)[from..to].to_vec())
+}
+
+pub(crate) fn retained_list_segment(list: &Value, preceding: usize, items: Vec<Value>) -> Value {
+    let mut copy = Value::Object(
+        list.as_object().into_iter().flatten()
+            .filter(|(key, _)| *key != "content")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    set_children(&mut copy, items);
+    if preceding > 0 && ordered(list) {
+        set_start(&mut copy, start_of(list).saturating_add(preceding as u64));
         set_mode(&mut copy, "continue");
     }
-    if from > 0
+    if preceding > 0
         && let Some(attrs) = copy.get_mut("attrs").and_then(Value::as_object_mut)
     {
         attrs.remove("annotationId");

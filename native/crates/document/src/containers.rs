@@ -477,15 +477,18 @@ fn new_callout(kind: CalloutKind, children: Vec<Value>) -> Value {
 }
 
 pub(crate) fn restored_body(node: &Value) -> Vec<Value> {
-    let mut body = children(node).to_vec();
+    restore_body_parts(node, children(node).to_vec(), true)
+}
+
+pub(crate) fn restore_body_parts(node: &Value, mut body: Vec<Value>, carry: bool) -> Vec<Value> {
     let title = attr(node, "title");
-    if !title.trim().is_empty() {
+    if carry && !title.trim().is_empty() {
         body.insert(0, markdown::node("paragraph", vec![markdown::text(title)]));
     }
     if body.is_empty() {
         body.push(markdown::node("paragraph", vec![]));
     }
-    if let Some(id) = node["attrs"].get("annotationId").filter(|id| !id.is_null()) {
+    if carry && let Some(id) = node["attrs"].get("annotationId").filter(|id| !id.is_null()) {
         if !matches!(
             ty(&body[0]),
             "paragraph" | "heading" | "blockquote" | "githubAlert" | "disclosure"

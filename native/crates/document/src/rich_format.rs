@@ -217,6 +217,9 @@ impl Document {
         head: &SemanticAnchor,
         format: RichFormat,
     ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
+        if format == RichFormat::Paragraph {
+            return self.restore_rich_paragraphs(anchor, head);
+        }
         self.format_selection(anchor, head, format, false)
     }
 
@@ -792,7 +795,7 @@ fn set_paragraph_type(node: &mut Value, level: u8) -> bool {
     true
 }
 
-fn anchor_at(
+pub(super) fn anchor_at(
     block_index: usize,
     path: &[usize],
     mut offset: usize,
