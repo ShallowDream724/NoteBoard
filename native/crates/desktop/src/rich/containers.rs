@@ -1,0 +1,921 @@
+use super::{Draw, RichAction, attr, parse_color, toolbar::swatches};
+use crate::palette::Palette;
+use cpui::{Color, IconName, Rect, Response, Ui};
+use noteboard_document::{
+    CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
+};
+use serde_json::Value;
+
+const EXTRA_ICONS: [(&str, &str, IconName); 7] = [
+    ("success", "完成", IconName::SquareCheck),
+    ("bookmark", "收藏", IconName::Bookmark),
+    ("quote", "摘录", IconName::Quote),
+    ("clock", "时间", IconName::Clock),
+    ("code", "代码", IconName::Code),
+    ("attachment", "附件", IconName::Paperclip),
+    ("target", "目标", IconName::Circle),
+];
+const EMOJI: [&str; 12] = [
+    "💡", "📌", "✨", "🎯", "📝", "✅", "❓", "⚠️", "🔍", "🌱", "❤️", "🚀",
+];
+const TEXT_COLORS: [(u32, &str); 7] = [
+    (0x64748b, "灰色"),
+    (0xdc2626, "红色"),
+    (0xc2410c, "橙色"),
+    (0xa16207, "金色"),
+    (0x15803d, "绿色"),
+    (0x2563eb, "蓝色"),
+    (0x7c3aed, "紫色"),
+];
+const BACKGROUND_COLORS: [(u32, &str); 16] = [
+    (0xf1f5f9, "浅灰"),
+    (0xfecaca, "浅红"),
+    (0xfed7aa, "浅橙"),
+    (0xfef08a, "浅黄"),
+    (0xbbf7d0, "浅绿"),
+    (0xbfdbfe, "浅蓝"),
+    (0xe9d5ff, "浅紫"),
+    (0xcbd5e1, "灰色"),
+    (0x94a3b8, "深灰"),
+    (0xf87171, "红色"),
+    (0xfb923c, "橙色"),
+    (0xfacc15, "黄色"),
+    (0x4ade80, "绿色"),
+    (0x93c5fd, "蓝色"),
+    (0xc4b5fd, "紫色"),
+    (0xffffff, "白色"),
+];
+const RANDOM_BACKGROUNDS: [u32; 7] = [
+    0xf1f5f9, 0xfff1f2, 0xfff7ed, 0xfefce8, 0xf0fdf4, 0xeff6ff, 0xfaf5ff,
+];
+
+impl Draw<'_, '_> {
+    pub(super) fn quote(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let stripe = if palette.dark {
+            0x60a5fa
+        } else if palette.amber {
+            0xd97757
+        } else {
+            0x3b82f6
+        };
+        let (tint, opacity, body_ink) = if palette.dark {
+            (0x60a5fa, 0.10, 0x9ba8ba)
+        } else if palette.amber {
+            (0xd97757, 0.08, 0x6b6860)
+        } else {
+            (0x3b82f6, 0.08, 0x64748b)
+        };
+        let background = parse_color(attr(node, "blockBackground"))
+            .unwrap_or_else(|| palette.paper.mix(Color::hex(tint), opacity));
+        let ink = parse_color(attr(node, "blockTextColor"))
+            .or_else(|| {
+                parse_color(attr(node, "blockBackground"))
+                    .map(|color| readable_ink(color, palette.paper))
+            })
+            .unwrap_or(Color::hex(body_ink));
+        ui.row()
+            .w_fill()
+            .items_stretch()
+            .bg(background)
+            .rounded(4)
+            .children(|ui| {
+                ui.column().w(4).bg(Color::hex(stripe)).children(|_| {});
+                ui.row()
+                    .w_fill()
+                    .gap(0)
+                    .items_start()
+                    .py(8)
+                    .pl(16)
+                    .pr(16)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(16).children(|ui| {
+                            self.container_body(ui, node, depth, ContainerKind::Quote, ink, false);
+                        });
+                        if !self.content.read_only && !self.path.is_empty() {
+                            let anchor = action_button(ui, palette, IconName::Edit, "编辑引用块");
+                            if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Quote) {
+                                self.container_edit(ContainerKind::Quote, edit);
+                            }
+                        }
+                    });
+            });
+    }
+
+    pub(super) fn callout(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let preset = CalloutKind::from_name(attr(node, "kind")).unwrap_or(CalloutKind::Note);
+        let accent = preset_color(preset, palette);
+        let custom_background = parse_color(attr(node, "backgroundColor"));
+        let body_ink = parse_color(attr(node, "textColor"))
+            .or_else(|| custom_background.map(|color| readable_ink(color, palette.paper)));
+        let background = custom_background.unwrap_or_else(|| {
+            palette
+                .paper
+                .mix(accent, if palette.dark { 0.12 } else { 0.05 })
+        });
+        let border = parse_color(attr(node, "borderColor")).unwrap_or_else(|| {
+            if palette.dark {
+                palette.paper.mix(accent, 0.48)
+            } else {
+                accent.alpha(0.24)
+            }
+        });
+        let title = callout_title(node, preset);
+        let color = body_ink.unwrap_or(accent);
+        let size = self.content.presentation.size;
+        let bounds = ui.local("callout-bounds", Rect::default);
+        let visible = ui
+            .input()
+            .pointer
+            .is_some_and(|(x, y)| bounds.contains(x, y))
+            || self.editor.focus_block() == Some(self.index);
+        let (_, frame) = ui
+            .column()
+            .w_fill()
+            .rounded(10)
+            .bg(background)
+            .border(1, border)
+            .px(size)
+            .py(size * 0.8)
+            .gap(size * 0.3)
+            .children_with_response(|ui| {
+                ui.row().w_fill().items_start().gap(7).children(|ui| {
+                    if let Some(edit) =
+                        callout_icon(ui, node, preset, color, size, self.content.read_only)
+                    {
+                        self.container_edit(ContainerKind::Callout, edit);
+                    }
+                    if title.is_empty() {
+                        ui.column().w_fill().gap(7).children(|ui| {
+                            self.container_body(
+                                ui,
+                                node,
+                                depth,
+                                ContainerKind::Callout,
+                                body_ink.unwrap_or(palette.ink),
+                                body_ink.is_some(),
+                            );
+                        });
+                    } else {
+                        ui.column().w_fill().children(|ui| {
+                            if self.content.read_only {
+                                ui.text(title)
+                                    .text_color(color)
+                                    .text_size(size)
+                                    .font_semibold();
+                            } else {
+                                let clear = background.alpha(0.0);
+                                let response = ui
+                                    .button(title)
+                                    .ghost()
+                                    .colors(
+                                        clear,
+                                        color.alpha(0.08),
+                                        color.alpha(0.15),
+                                        color,
+                                        color,
+                                    )
+                                    .metrics(23.0, 1.0, 4.0, size, size)
+                                    .aria_label("编辑提示块标题")
+                                    .tooltip("编辑提示块标题")
+                                    .response();
+                                if let Some(edit) =
+                                    appearance_popover(ui, &response, node, preset, palette)
+                                {
+                                    self.container_edit(ContainerKind::Callout, edit);
+                                }
+                            }
+                        });
+                    }
+                    if !self.content.read_only {
+                        let focused = ui.local("callout-palette-focused", || false);
+                        let anchor = action_button_with_visibility(
+                            ui,
+                            palette,
+                            IconName::Palette,
+                            "提示块外观",
+                            visible || focused,
+                        );
+                        if focused != anchor.focused() {
+                            ui.local_mut(
+                                "callout-palette-focused",
+                                || false,
+                                |state| *state = anchor.focused(),
+                            );
+                            ui.request_repaint();
+                        }
+                        if let Some(edit) = appearance_popover(ui, &anchor, node, preset, palette) {
+                            self.container_edit(ContainerKind::Callout, edit);
+                        }
+                    }
+                });
+                if !title.is_empty() {
+                    ui.column().w_fill().gap(7).children(|ui| {
+                        self.container_body(
+                            ui,
+                            node,
+                            depth,
+                            ContainerKind::Callout,
+                            body_ink.unwrap_or(palette.ink),
+                            body_ink.is_some(),
+                        );
+                    });
+                }
+            });
+        if frame.rect() != bounds {
+            ui.local_mut("callout-bounds", Rect::default, |bounds| {
+                *bounds = frame.rect()
+            });
+            ui.request_repaint();
+        }
+    }
+
+    pub(super) fn disclosure(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let (label, annotation_body) = if super::kind(node) == "annotationBody" {
+            (attr(node, "id"), true)
+        } else {
+            (node["attrs"]["title"].as_str().unwrap_or("更多内容"), false)
+        };
+        let reveal = self
+            .reveal_path
+            .is_some_and(|path| path.len() > self.path.len() && path.starts_with(&self.path));
+        if reveal {
+            self.disclosures.edit(self.slot, &self.path).expanded = Some(true);
+        }
+        let open = self
+            .disclosures
+            .get(self.slot, &self.path)
+            .expanded
+            .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
+        ui.column()
+            .w_fill()
+            .border(1, palette.border)
+            .rounded(8)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(5)
+                    .px(12)
+                    .py(7)
+                    .bg(palette.paper.mix(palette.ink, 0.04))
+                    .children(|ui| {
+                        let toggle = if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        };
+                        let toggle_label = if open { "收起内容" } else { "展开内容" };
+                        if action_button(ui, palette, toggle, toggle_label).clicked() {
+                            self.disclosures.edit(self.slot, &self.path).expanded = Some(!open);
+                            ui.request_repaint();
+                        }
+                        if self.content.read_only || annotation_body {
+                            ui.text(label)
+                                .w_fill()
+                                .font_semibold()
+                                .text_color(palette.ink);
+                        } else {
+                            if let Some(title) = disclosure_title(ui, label) {
+                                self.container_edit(
+                                    ContainerKind::Disclosure,
+                                    ContainerEdit::Title(Some(title)),
+                                );
+                            }
+                            let anchor = action_button(ui, palette, IconName::More, "折叠块操作");
+                            if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Disclosure) {
+                                self.container_edit(ContainerKind::Disclosure, edit);
+                            }
+                        }
+                    });
+                if open {
+                    ui.column()
+                        .h(1)
+                        .w_fill()
+                        .bg(palette.border.alpha(0.8))
+                        .children(|_| {});
+                    ui.column()
+                        .w_fill()
+                        .pl(43)
+                        .pr(20)
+                        .py(16)
+                        .gap(7)
+                        .bg(palette.paper.mix(palette.ink, 0.015))
+                        .children(|ui| {
+                            if annotation_body {
+                                self.nested(ui, node, depth);
+                            } else {
+                                let ink = parse_color(attr(node, "blockTextColor"))
+                                    .unwrap_or(palette.ink);
+                                self.container_body(
+                                    ui,
+                                    node,
+                                    depth,
+                                    ContainerKind::Disclosure,
+                                    ink,
+                                    false,
+                                );
+                            }
+                        });
+                }
+            });
+    }
+
+    fn container_body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        node: &Value,
+        depth: usize,
+        kind: ContainerKind,
+        ink: Color,
+        custom: bool,
+    ) {
+        let palette = self.content.palette;
+        self.content.palette.ink = ink;
+        self.content.palette.heading = ink;
+        if custom {
+            self.content.palette.link = ink;
+            self.content.palette.inline_code_ink = ink;
+        }
+        self.nested(ui, node, depth);
+        self.content.palette = palette;
+        if !self.content.read_only && needs_container_tail(node) {
+            let label = match kind {
+                ContainerKind::Quote => "在引用块末尾继续输入",
+                ContainerKind::Callout => "在提示块末尾继续输入",
+                ContainerKind::Disclosure => "在折叠块末尾继续输入",
+            };
+            if ui
+                .button(label)
+                .icon(IconName::Plus)
+                .ghost()
+                .small()
+                .clicked()
+            {
+                self.container_edit(kind, ContainerEdit::AppendParagraph);
+            }
+        }
+    }
+
+    fn container_edit(&mut self, expected: ContainerKind, operation: ContainerEdit) {
+        *self.action = Some(RichAction::Container {
+            index: self.index,
+            path: self.path.clone(),
+            expected,
+            operation,
+        });
+    }
+}
+
+fn action_button(ui: &mut Ui<'_>, palette: Palette, icon: IconName, label: &str) -> Response {
+    action_button_with_visibility(ui, palette, icon, label, true)
+}
+
+fn action_button_with_visibility(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    icon: IconName,
+    label: &str,
+    visible: bool,
+) -> Response {
+    ui.button(label)
+        .ghost()
+        .icon(icon)
+        .icon_only()
+        .colors(
+            palette.paper.alpha(0.0),
+            palette.hover,
+            palette.active,
+            if visible {
+                palette.muted
+            } else {
+                palette.muted.alpha(0.0)
+            },
+            palette.ink,
+        )
+        .metrics(25.0, 0.0, 6.0, 13.0, 15.0)
+        .w(25)
+        .tooltip(label)
+        .response()
+}
+
+fn disclosure_title(ui: &mut Ui<'_>, label: &str) -> Option<String> {
+    let (mut value, was_focused) =
+        ui.local(("disclosure-title", label), || (label.to_owned(), false));
+    let field = ui
+        .text_input(&mut value)
+        .small()
+        .w_fill()
+        .aria_label("折叠块标题")
+        .placeholder("标题")
+        .max_length(500)
+        .response();
+    let escape = ui.key_pressed_on(&field, cpui::Key::Escape);
+    if escape {
+        value = label.to_owned();
+    }
+    if (field.submitted() || was_focused && !field.focused()) && !escape {
+        let title = value.trim();
+        if title != label {
+            return Some(title.to_owned());
+        }
+    }
+    ui.local_mut(
+        ("disclosure-title", label),
+        || (String::new(), false),
+        |draft| {
+            *draft = (value, field.focused());
+        },
+    );
+    None
+}
+
+fn block_menu(ui: &mut Ui<'_>, anchor: &Response, current: ContainerKind) -> Option<ContainerEdit> {
+    ui.dropdown_menu(anchor)
+        .children(|ui| conversion_items(ui, current))
+        .flatten()
+}
+
+fn conversion_items(ui: &mut Ui<'_>, current: ContainerKind) -> Option<ContainerEdit> {
+    for (target, label, icon) in [
+        (ContainerKind::Quote, "转为引用块", IconName::Quote),
+        (ContainerKind::Callout, "设为提示块", IconName::Info),
+        (
+            ContainerKind::Disclosure,
+            "转为折叠块",
+            IconName::ChevronRight,
+        ),
+    ] {
+        if target != current && ui.menu_item(label).icon(icon).clicked() {
+            return Some(ContainerEdit::Convert(target));
+        }
+    }
+    ui.menu_item("还原为正文")
+        .icon(IconName::AlignLeft)
+        .clicked()
+        .then_some(ContainerEdit::Unwrap)
+}
+
+fn callout_title(node: &Value, preset: CalloutKind) -> &str {
+    node["attrs"]["title"].as_str().unwrap_or(preset.title())
+}
+
+fn callout_icon_name(preset: CalloutKind) -> IconName {
+    match preset {
+        CalloutKind::Note => IconName::Info,
+        CalloutKind::Tip => IconName::Lightbulb,
+        CalloutKind::Important => IconName::MessageSquare,
+        CalloutKind::Warning => IconName::Warning,
+        CalloutKind::Caution => IconName::Flame,
+    }
+}
+
+fn callout_icon(
+    ui: &mut Ui<'_>,
+    node: &Value,
+    preset: CalloutKind,
+    color: Color,
+    size: f32,
+    read_only: bool,
+) -> Option<ContainerEdit> {
+    let icon = attr(node, "icon");
+    let glyph = CalloutKind::from_name(icon)
+        .map(callout_icon_name)
+        .or_else(|| {
+            EXTRA_ICONS
+                .iter()
+                .find(|(id, _, _)| *id == icon)
+                .map(|(_, _, glyph)| *glyph)
+        })
+        .or_else(|| (icon.is_empty() || icon.is_ascii()).then_some(callout_icon_name(preset)));
+    if read_only {
+        if let Some(glyph) = glyph {
+            ui.icon(glyph).size(size * 1.15).text_color(color);
+        } else {
+            ui.text(icon).text_size(size).text_color(color);
+        }
+        return None;
+    }
+    let clear = color.alpha(0.0);
+    let label = "更换提示块图标";
+    let mut button = ui
+        .button(if glyph.is_some() { label } else { icon })
+        .ghost()
+        .aria_label(label)
+        .tooltip(label)
+        .w(size * 1.4)
+        .metrics(23.0, 0.0, 4.0, size, size * 1.15)
+        .colors(clear, color.alpha(0.09), color.alpha(0.16), color, color);
+    if let Some(glyph) = glyph {
+        button = button.icon(glyph).icon_only();
+    }
+    let anchor = button.response();
+    ui.popover(&anchor)
+        .children(|ui| {
+            let mut edit = None;
+            ui.column().w(264).gap(7).children(|ui| {
+                ui.text("提示块图标").text_sm().font_semibold();
+                let mut current = ui.local("emoji-input", String::new);
+                if anchor.clicked() {
+                    current.clear();
+                }
+                ui.row().gap(4).children(|ui| {
+                    for item in CalloutKind::ALL {
+                        if icon_option(
+                            ui,
+                            item.title(),
+                            callout_icon_name(item),
+                            icon == item.name() || icon.is_empty() && preset == item,
+                        ) {
+                            edit = Some(ContainerEdit::Preset(item));
+                        }
+                    }
+                    let (key, label, glyph) = EXTRA_ICONS[0];
+                    if icon_option(ui, label, glyph, icon == key) {
+                        edit = Some(ContainerEdit::Icon(Some(key.to_owned())));
+                    }
+                });
+                ui.row().gap(4).children(|ui| {
+                    for (key, label, glyph) in EXTRA_ICONS.into_iter().skip(1) {
+                        if icon_option(ui, label, glyph, icon == key) {
+                            edit = Some(ContainerEdit::Icon(Some(key.to_owned())));
+                        }
+                    }
+                });
+                for row in EMOJI.chunks(6) {
+                    ui.row().gap(4).children(|ui| {
+                        for &emoji in row {
+                            let button = ui
+                                .button(emoji)
+                                .small()
+                                .w(38)
+                                .aria_label(format!("图标 {emoji}"));
+                            let button = if icon == emoji {
+                                button.outline()
+                            } else {
+                                button.ghost()
+                            };
+                            if button.clicked() {
+                                edit = Some(ContainerEdit::Icon(Some(emoji.to_owned())));
+                            }
+                        }
+                    });
+                }
+                ui.row().items_center().gap(6).children(|ui| {
+                    let field = ui
+                        .text_input(&mut current)
+                        .small()
+                        .w_fill()
+                        .aria_label("输入表情图标")
+                        .placeholder("粘贴一个 emoji")
+                        .max_length(32)
+                        .response();
+                    if (ui
+                        .button("使用")
+                        .small()
+                        .disabled(current.is_empty())
+                        .clicked()
+                        || field.submitted())
+                        && !current.is_empty()
+                    {
+                        edit = Some(ContainerEdit::Icon(Some(current.clone())));
+                    }
+                });
+                ui.local_mut("emoji-input", String::new, |state| *state = current);
+                if ui.button("恢复预设图标").small().ghost().clicked() {
+                    edit = Some(ContainerEdit::Icon(None));
+                }
+            });
+            if edit.is_some() {
+                ui.close_popover();
+            }
+            edit
+        })
+        .flatten()
+}
+
+fn icon_option(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool) -> bool {
+    let button = ui
+        .button(label)
+        .small()
+        .icon(icon)
+        .icon_only()
+        .w(38)
+        .tooltip(label);
+    if active {
+        button.outline().clicked()
+    } else {
+        button.ghost().clicked()
+    }
+}
+
+fn appearance_popover(
+    ui: &mut Ui<'_>,
+    anchor: &Response,
+    node: &Value,
+    preset: CalloutKind,
+    palette: Palette,
+) -> Option<ContainerEdit> {
+    ui.popover(anchor)
+        .children(|ui| {
+            let mut edit = None;
+            ui.column().w(278).gap(7).children(|ui| {
+                ui.text("提示块外观")
+                    .text_color(palette.ink)
+                    .text_sm()
+                    .font_semibold();
+                let label = callout_title(node, preset);
+                let mut title = ui.local(("callout-title", label), || label.to_owned());
+                if anchor.clicked() {
+                    title = label.to_owned();
+                }
+                ui.row().items_center().gap(6).children(|ui| {
+                    ui.text("标题").text_sm();
+                    let field = ui
+                        .text_input(&mut title)
+                        .small()
+                        .w_fill()
+                        .aria_label("提示块标题")
+                        .placeholder("无标题")
+                        .max_length(500)
+                        .response();
+                    if (ui.button("应用").small().disabled(title == label).clicked()
+                        || field.submitted())
+                        && title != label
+                    {
+                        edit = Some(ContainerEdit::Title(Some(title.clone())));
+                    }
+                });
+                ui.local_mut(("callout-title", label), String::new, |draft| {
+                    *draft = title
+                });
+                ui.row().gap(5).children(|ui| {
+                    if ui.button("隐藏标题").small().ghost().clicked() {
+                        edit = Some(ContainerEdit::Title(Some(String::new())));
+                    }
+                    if ui.button("预设标题").small().ghost().clicked() {
+                        edit = Some(ContainerEdit::Title(None));
+                    }
+                });
+                let mut scope = ui.local("color-scope", || CalloutColor::Background);
+                ui.row().gap(5).children(|ui| {
+                    for (field, label) in [
+                        (CalloutColor::Text, "文字"),
+                        (CalloutColor::Border, "边框"),
+                        (CalloutColor::Background, "背景"),
+                    ] {
+                        let button = ui.button(label).small().w_fill();
+                        let button = if scope == field {
+                            button.outline()
+                        } else {
+                            button.ghost()
+                        };
+                        if button.clicked() {
+                            scope = field;
+                        }
+                    }
+                });
+                ui.local_mut(
+                    "color-scope",
+                    || CalloutColor::Background,
+                    |state| *state = scope,
+                );
+                let (label, reset, colors): (_, _, &[_]) = match scope {
+                    CalloutColor::Text => ("文字颜色", "默认", &TEXT_COLORS),
+                    CalloutColor::Border => ("边框颜色", "默认", &TEXT_COLORS),
+                    CalloutColor::Background => ("背景颜色", "默认", &BACKGROUND_COLORS),
+                };
+                if let Some(color) = swatches(ui, label, reset, colors) {
+                    edit = Some(ContainerEdit::Color(scope, color.map(rgb_hex)));
+                }
+                let source = attr(node, scope.field());
+                let mut custom = ui.local(("custom-color", scope.field(), source), || {
+                    parse_color(source).unwrap_or_else(|| {
+                        if scope == CalloutColor::Background {
+                            Color::hex(0xeff6ff)
+                        } else {
+                            Color::hex(0x64748b)
+                        }
+                    })
+                });
+                ui.row().items_center().gap(5).children(|ui| {
+                    ui.text("自定义").text_sm();
+                    ui.color_picker(&mut custom).alpha();
+                    if ui.button("应用颜色").small().clicked() {
+                        edit = Some(ContainerEdit::Color(scope, Some(color_hex(custom))));
+                    }
+                });
+                ui.local_mut(
+                    ("custom-color", scope.field(), source),
+                    || custom,
+                    |state| *state = custom,
+                );
+                ui.row().gap(5).children(|ui| {
+                    if ui
+                        .button("随机背景")
+                        .icon(IconName::Shuffle)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        edit = Some(ContainerEdit::Color(
+                            CalloutColor::Background,
+                            Some(random_background(attr(node, "backgroundColor"))),
+                        ));
+                    }
+                    if ui
+                        .button("重置颜色")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        edit = Some(ContainerEdit::ResetColors);
+                    }
+                });
+                let menu = ui
+                    .button("提示块操作")
+                    .icon(IconName::More)
+                    .small()
+                    .ghost()
+                    .response();
+                if let Some(conversion) = block_menu(ui, &menu, ContainerKind::Callout) {
+                    edit = Some(conversion);
+                }
+            });
+            if edit.is_some() {
+                ui.close_popover();
+            }
+            edit
+        })
+        .flatten()
+}
+
+fn rgb_hex(rgb: u32) -> String {
+    format!("#{rgb:06x}")
+}
+
+fn color_hex(color: Color) -> String {
+    let byte = |component: f32| (component * 255.0).round() as u32;
+    let rgb = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b);
+    if byte(color.a) == 255 {
+        rgb_hex(rgb)
+    } else {
+        format!("#{rgb:06x}{:02x}", byte(color.a))
+    }
+}
+
+fn random_background(previous: &str) -> String {
+    let choices = RANDOM_BACKGROUNDS.map(rgb_hex);
+    let choices: Vec<_> = choices
+        .into_iter()
+        .filter(|color| color != previous)
+        .collect();
+    let value = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    choices[value.subsec_nanos() as usize % choices.len()].clone()
+}
+
+fn preset_color(kind: CalloutKind, palette: Palette) -> Color {
+    let (day, amber, night) = match kind {
+        CalloutKind::Note => (0x0969da, 0x2b6cb0, 0x4493f8),
+        CalloutKind::Tip => (0x1a7f37, 0x276749, 0x3fb950),
+        CalloutKind::Important => (0x8250df, 0x6b46c1, 0xa371f7),
+        CalloutKind::Warning => (0x9a6700, 0x975a16, 0xd29922),
+        CalloutKind::Caution => (0xcf222e, 0xc53030, 0xf85149),
+    };
+    Color::hex(if palette.dark {
+        night
+    } else if palette.amber {
+        amber
+    } else {
+        day
+    })
+}
+
+pub(super) fn readable_ink(background: Color, paper: Color) -> Color {
+    let visible = paper.mix(background.alpha(1.0), background.a);
+    let luminance = |color: Color| {
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        linear(color.r) * 0.2126 + linear(color.g) * 0.7152 + linear(color.b) * 0.0722
+    };
+    let background = luminance(visible);
+    let contrast = |color| {
+        let ink = luminance(color);
+        (ink.max(background) + 0.05) / (ink.min(background) + 0.05)
+    };
+    let choose = |dark, light| {
+        let dark = Color::hex(dark);
+        let light = Color::hex(light);
+        if contrast(dark) >= contrast(light) {
+            dark
+        } else {
+            light
+        }
+    };
+    let soft = choose(0x18202b, 0xf8fafc);
+    if contrast(soft) >= 4.5 {
+        soft
+    } else {
+        choose(0x000000, 0xffffff)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::ThemeName;
+    use crate::rich::RichView;
+    use cpui::{App, Context, Offscreen};
+    use noteboard_document::{Document, Format};
+
+    struct Pane {
+        view: RichView,
+        document: Document,
+        action: Option<RichAction>,
+    }
+
+    impl App for Pane {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(action) = self.view.show(
+                ui,
+                &self.document,
+                self.document.revision(),
+                0,
+                0,
+                ThemeName::ChenGuang.palette(),
+                500.0,
+                None,
+            ) {
+                self.action = Some(action);
+            }
+        }
+    }
+
+    fn click(context: &mut Context, target: &mut Offscreen, pane: &mut Pane, label: &str) {
+        let rect = context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("missing {label}"));
+        context.input.pointer = Some((
+            ((rect.x0 + rect.x1) * 0.5) as f32,
+            ((rect.y0 + rect.y1) * 0.5) as f32,
+        ));
+        context.frame(target, pane);
+        context.input.down = true;
+        context.input.pressed = true;
+        context.frame(target, pane);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(target, pane);
+        context.frame(target, pane);
+    }
+
+    #[test]
+    fn quote_and_callout_controls_target_their_own_block() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, "> > 引用内容\n\n> [!NOTE]\n> 提示内容"),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(710.0, 530.0, 1.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        click(&mut context, &mut target, &mut pane, "编辑引用块");
+        click(&mut context, &mut target, &mut pane, "转为折叠块");
+        assert!(matches!(
+            pane.action.take(),
+            Some(RichAction::Container {
+                index: 0,
+                expected: ContainerKind::Quote,
+                operation: ContainerEdit::Convert(ContainerKind::Disclosure),
+                ..
+            })
+        ));
+        click(&mut context, &mut target, &mut pane, "更换提示块图标");
+        click(&mut context, &mut target, &mut pane, "Tip");
+        assert!(matches!(
+            pane.action.take(),
+            Some(RichAction::Container {
+                index: 1,
+                expected: ContainerKind::Callout,
+                operation: ContainerEdit::Preset(CalloutKind::Tip),
+                ..
+            })
+        ));
+    }
+}

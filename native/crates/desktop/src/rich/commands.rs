@@ -1,7 +1,7 @@
 use super::{AnnotationTarget, RichAction, RichView};
 use crate::Palette;
 use cpui::{Key, Place, Rect, Ui};
-use noteboard_document::{Document, NumberingEdit, RichFormat, SemanticAnchor};
+use noteboard_document::{ContainerKind, Document, NumberingEdit, RichFormat, SemanticAnchor};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -15,7 +15,6 @@ pub(crate) enum InsertKind {
     Collection,
     Mermaid,
     Infographic,
-    Disclosure,
     Link,
 }
 
@@ -28,7 +27,6 @@ impl InsertKind {
             Self::Collection => "图片组合",
             Self::Mermaid => "Mermaid 图表",
             Self::Infographic => "信息图",
-            Self::Disclosure => "折叠块",
             Self::Link => "链接",
         }
     }
@@ -49,7 +47,7 @@ pub(super) enum Command {
     Ordered,
     Bullet,
     Task,
-    Quote,
+    Container(ContainerKind),
     Code,
     Table,
     Rule,
@@ -57,7 +55,7 @@ pub(super) enum Command {
     Insert(InsertKind),
 }
 
-pub(super) const COMMANDS: [(&str, &str, Command); 22] = [
+pub(super) const COMMANDS: [(&str, &str, Command); 23] = [
     (
         "正文段落",
         "paragraph p",
@@ -96,7 +94,16 @@ pub(super) const COMMANDS: [(&str, &str, Command); 22] = [
     ("有序列表", "ordered ol", Command::Ordered),
     ("无序列表", "bullet ul", Command::Bullet),
     ("待办列表", "task todo", Command::Task),
-    ("引用", "quote blockquote", Command::Quote),
+    (
+        "引用",
+        "quote blockquote",
+        Command::Container(ContainerKind::Quote),
+    ),
+    (
+        "提示块",
+        "callout alert highlight",
+        Command::Container(ContainerKind::Callout),
+    ),
     ("代码块", "code pre", Command::Code),
     ("表格", "table", Command::Table),
     ("分割线", "rule hr", Command::Rule),
@@ -133,7 +140,7 @@ pub(super) const COMMANDS: [(&str, &str, Command); 22] = [
     (
         "折叠块",
         "fold disclose disclosure",
-        Command::Insert(InsertKind::Disclosure),
+        Command::Container(ContainerKind::Disclosure),
     ),
     (
         "添加说明",
@@ -163,12 +170,11 @@ impl Command {
                 to,
                 format: RichFormat::TaskList,
             },
+            Self::Container(kind) => RichAction::InsertContainer { anchor: from, kind },
             Self::Insert(kind) => RichAction::BeginInsert { from, to, kind },
             Self::Annotation => RichAction::OpenAnnotation(AnnotationTarget::Selection(from, to)),
             command => {
-                let paragraph = || json!({"type":"paragraph"});
                 let nodes = match command {
-                    Self::Quote => vec![json!({"type":"blockquote","content":[paragraph()]})],
                     Self::Code => vec![json!({"type":"codeBlock"})],
                     Self::Table => vec![table()],
                     Self::Rule => vec![json!({"type":"horizontalRule"})],
@@ -420,16 +426,6 @@ impl InsertDraft {
                                 .placeholder("图注（可选）")
                                 .w_fill();
                         }
-                        InsertKind::Disclosure => {
-                            ui.text_input(&mut self.title)
-                                .placeholder("折叠标题")
-                                .w_fill()
-                                .autofocus();
-                            ui.textarea(&mut self.source)
-                                .placeholder("正文")
-                                .w_fill()
-                                .multiline(4);
-                        }
                         _ => {
                             let label =
                                 if matches!(self.kind, InsertKind::Math | InsertKind::InlineMath) {
@@ -450,10 +446,7 @@ impl InsertDraft {
                         }
                         ui.button("插入")
                             .primary()
-                            .disabled(
-                                self.source.trim().is_empty()
-                                    && !matches!(self.kind, InsertKind::Disclosure),
-                            )
+                            .disabled(self.source.trim().is_empty())
                             .clicked()
                     })
                 })
@@ -550,19 +543,6 @@ impl InsertDraft {
             }
             InsertKind::Mermaid => json!({"type":"mermaidBlock","attrs":{"code":source}}),
             InsertKind::Infographic => json!({"type":"infographicBlock","attrs":{"code":source}}),
-            InsertKind::Disclosure => {
-                let content: Vec<_> = self
-                    .source
-                    .lines()
-                    .map(|line| json!({"type":"paragraph","content":[{"type":"text","text":line}]}))
-                    .collect();
-                let title = if title.is_empty() {
-                    "更多内容"
-                } else {
-                    title
-                };
-                json!({"type":"disclosure","attrs":{"title":title},"content":if content.is_empty() { vec![json!({"type":"paragraph"})] } else { content }})
-            }
             InsertKind::Link => unreachable!("links have their own dialog"),
         };
         vec![node]
