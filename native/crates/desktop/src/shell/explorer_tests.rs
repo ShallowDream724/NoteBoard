@@ -109,3 +109,80 @@ fn empty_explorer_uses_the_legacy_width_and_the_divider_grabs_inside_the_panel()
     harness.frame();
     assert_eq!(harness.app.sidebar_width, 310.0);
 }
+
+#[test]
+fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header() {
+    const ISOLATED: &str = "NOTEBOARD_ISOLATED_EXPLORER_ZOOM_TEST";
+    if std::env::var_os(ISOLATED).is_none() {
+        let settings = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "explorer_control_wheel_updates_persisted_row_size",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .env("APPDATA", settings.path())
+            .env("LOCALAPPDATA", settings.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&[result.stdout, result.stderr].concat())
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    for index in 0..40 {
+        fs::write(root.path().join(format!("{index:02}.txt")), "").unwrap();
+    }
+    let mut harness = fixture(vec![root.path().to_owned()]);
+    harness.wait_until(|app| app.tree.rows.len() == 40);
+    harness.frame();
+    let bounds = |harness: &Harness, text: &str| {
+        harness
+            .context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+            .and_then(|(_, node)| node.bounds())
+            .expect(text)
+    };
+    let title = bounds(&harness, "资源管理器");
+    let toolbar = bounds(&harness, "刷新目录");
+    let row = bounds(&harness, "00.txt");
+    assert_eq!(row.y1 - row.y0, 24.0);
+
+    harness.context.input.pointer = Some((100.0, HEADER + 115.0));
+    let wheel = |harness: &mut Harness, command, delta| {
+        harness.context.input.command = command;
+        harness.context.input.scroll = delta;
+        harness.frame();
+        harness.frame();
+    };
+    wheel(&mut harness, true, -60.0);
+    let values = &harness.app.preferences.values().typography;
+    assert_eq!(
+        (values.explorer_font_size, values.explorer_line_height),
+        (14, 25)
+    );
+    assert_eq!(bounds(&harness, "资源管理器"), title);
+    assert_eq!(bounds(&harness, "刷新目录"), toolbar);
+    let row = bounds(&harness, "00.txt");
+    assert_eq!(row.y1 - row.y0, 25.0);
+
+    for _ in 0..10 {
+        wheel(&mut harness, true, -60.0);
+    }
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(noteboard_settings::app_data_dir().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["typography"]["explorerFontSize"], 22);
+    assert_eq!(saved["typography"]["explorerLineHeight"], 40);
+    assert_eq!(harness.app.tree.scroll, 0.0);
+    wheel(&mut harness, false, 60.0);
+    assert_eq!(harness.app.tree.scroll, 60.0);
+}

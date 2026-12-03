@@ -4,7 +4,10 @@ use cpui::{
 };
 use std::path::{Component, Path, Prefix};
 
-use super::{HEADER, TreeAction, explorer_scroll::ExplorerScroll};
+use super::{
+    HEADER, TreeAction,
+    explorer_scroll::{ExplorerGesture, ExplorerScroll},
+};
 use crate::{
     Palette,
     app::{
@@ -56,7 +59,7 @@ impl Desktop {
                 }
                 return;
             };
-            action = self.explorer_header(ui, width, row_font, palette);
+            action = self.explorer_header(ui, width, palette);
             if let Some(next) = self.explorer_breadcrumb(
                 ui,
                 &root,
@@ -97,7 +100,7 @@ impl Desktop {
             let mut move_start = None;
             let mut fulfilled_focus = false;
             let mut keyboard_focus = false;
-            let (next_scroll, background) = ui.key(("directory", self.tree.generation), |ui| {
+            let (gesture, background) = ui.key(("directory", self.tree.generation), |ui| {
                 viewport.show(
                     ui,
                     width,
@@ -179,21 +182,21 @@ impl Desktop {
                 self.drops.start_move(&root, &path, point);
             }
             drop_layout.explorer = Some(explorer);
-            if !menu_open && let Some(scroll) = next_scroll {
-                self.tree.scroll = scroll;
-                ui.request_repaint();
+            if !menu_open {
+                match gesture {
+                    Some(ExplorerGesture::Scroll(scroll)) => {
+                        self.tree.scroll = scroll;
+                        ui.request_repaint();
+                    }
+                    Some(ExplorerGesture::Zoom(step)) => self.zoom_explorer(ui, step),
+                    None => {}
+                }
             }
         });
         (action, focused, menu_open)
     }
 
-    fn explorer_header(
-        &self,
-        ui: &mut Ui<'_>,
-        width: f32,
-        font: Font,
-        palette: Palette,
-    ) -> Option<TreeAction> {
+    fn explorer_header(&self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> Option<TreeAction> {
         let actions = [
             (
                 "定位当前打开的文件与目录",
@@ -221,7 +224,7 @@ impl Desktop {
         let action_width =
             ACTION_SIZE * actions.len() as f32 + ACTION_GAP * (actions.len() - 1) as f32;
         let title_space = width - 16.0 - 8.0 - action_width;
-        let title_font = Font::new(font.kind, font.size - 1.0).weight(FontWeight::SEMIBOLD);
+        let title_font = Font::new(FontKind::Custom(1), 12.0).weight(FontWeight::SEMIBOLD);
         let title = ["资源管理器", "文件"]
             .into_iter()
             .find(|label| ui.measure_text(title_font, label) <= title_space);
@@ -296,6 +299,28 @@ impl Desktop {
         });
         rule(ui, width, palette.tree_border);
         action
+    }
+
+    fn zoom_explorer(&mut self, ui: &mut Ui<'_>, step: i32) {
+        let previous = self.preferences.values().typography.explorer_font_size;
+        let size = previous.saturating_add_signed(step).clamp(10, 22);
+        if size == previous {
+            return;
+        }
+        let row_height = (18 * size + 5) / 10;
+        let patch = serde_json::json!({
+            "typography": {
+                "explorerFontSize": size,
+                "explorerLineHeight": row_height
+            }
+        });
+        match noteboard_settings::patch(patch) {
+            Ok(values) => {
+                self.preferences.accept_window_settings(values, ui);
+                ui.request_repaint();
+            }
+            Err(error) => self.report(format!("无法保存资源管理器字号：{error}"), true),
+        }
     }
 
     fn explorer_breadcrumb(

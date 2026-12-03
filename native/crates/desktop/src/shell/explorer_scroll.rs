@@ -5,6 +5,11 @@ use crate::{Palette, tree::Tree};
 
 const SCROLLBAR_WIDTH: f32 = 12.0;
 
+pub(super) enum ExplorerGesture {
+    Scroll(f32),
+    Zoom(i32),
+}
+
 /// Window the file tree by row index so locating a file can scroll to an unloaded UI row.
 pub(super) struct ExplorerScroll {
     height: f32,
@@ -57,7 +62,7 @@ impl ExplorerScroll {
         show_bar: bool,
         palette: Palette,
         mut row: impl FnMut(&mut Ui<'_>, usize),
-    ) -> (Option<f32>, Response) {
+    ) -> (Option<ExplorerGesture>, Response) {
         let max_scroll = (self.total - self.height).max(0.0);
         let mut drag = None;
         let (background, viewport) = ui
@@ -111,10 +116,16 @@ impl ExplorerScroll {
                 }
                 background
             });
+        let wheel = ui.input().scroll;
+        if drag.is_none() && viewport.hovered() && ui.input().command && wheel != 0.0 {
+            let step = if wheel < 0.0 { 1 } else { -1 };
+            return (Some(ExplorerGesture::Zoom(step)), background);
+        }
         let next = drag
-            .or_else(|| viewport.hovered().then(|| self.scroll + ui.input().scroll))
+            .or_else(|| viewport.hovered().then(|| self.scroll + wheel))
             .map(|next| next.clamp(0.0, max_scroll))
-            .filter(|next| *next != self.scroll);
+            .filter(|next| *next != self.scroll)
+            .map(ExplorerGesture::Scroll);
         (next, background)
     }
 }
