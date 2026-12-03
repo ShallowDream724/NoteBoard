@@ -1,4 +1,5 @@
 use super::*;
+use crate::format::FileFormat;
 use crate::tab::Tab;
 use cpui::{Context, Offscreen};
 

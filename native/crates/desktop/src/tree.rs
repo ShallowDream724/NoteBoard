@@ -13,6 +13,8 @@ pub(crate) struct Tree {
     pub show_hidden: bool,
     pub scroll: f32,
     pub locate: Option<PathBuf>,
+    pub focus_request: Option<PathBuf>,
+    pub keyboard_focus: bool,
 }
 
 pub(crate) struct TreeRow {
@@ -43,6 +45,8 @@ impl Tree {
             show_hidden: false,
             scroll: 0.0,
             locate: None,
+            focus_request: None,
+            keyboard_focus: false,
         }
     }
 

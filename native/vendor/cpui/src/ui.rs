@@ -1069,6 +1069,11 @@ impl<'a> Ui<'a> {
         &self.ctx.input
     }
 
+    /// Measures the logical width of text painted with the given font.
+    pub fn measure_text(&self, font: crate::Font, text: &str) -> f32 {
+        self.renderer.font_system().measure(font, text)
+    }
+
     /// Shows the tooltip `text` once the pointer rests on the widget of `response`, as
     /// [`Element::tooltip`] does. Use it when the text depends on where the pointer is, such as
     /// the value under it in a chart.

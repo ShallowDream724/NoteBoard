@@ -1,7 +1,9 @@
-use cpui::{Rect, Style, Ui};
+use cpui::{FontKind, Rect, Response, Style, Ui};
 use std::ops::Range;
 
 use crate::{Palette, tree::Tree};
+
+const SCROLLBAR_WIDTH: f32 = 12.0;
 
 /// Window the file tree by row index so locating a file can scroll to an unloaded UI row.
 pub(super) struct ExplorerScroll {
@@ -20,6 +22,11 @@ impl ExplorerScroll {
         Rect::new(0.0, start, width, (end - start).max(0.0))
     }
 
+    pub fn scrollbar_rect(&self, width: f32, top: f32) -> Option<Rect> {
+        (self.total > self.height)
+            .then(|| Rect::new(width - SCROLLBAR_WIDTH, top, SCROLLBAR_WIDTH, self.height))
+    }
+
     pub fn new(tree: &mut Tree, height: f32, row_height: f32) -> Self {
         let count = tree.rows.len();
         let total = count as f32 * row_height;
@@ -31,6 +38,7 @@ impl ExplorerScroll {
             tree.locate = None;
         }
         let scroll = tree.scroll.clamp(0.0, (total - height).max(0.0));
+        tree.scroll = scroll;
         let start = (scroll / row_height).floor() as usize;
         let end = ((scroll + height) / row_height).ceil() as usize;
         Self {
@@ -46,26 +54,34 @@ impl ExplorerScroll {
         &self,
         ui: &mut Ui<'_>,
         width: f32,
+        show_bar: bool,
         palette: Palette,
         mut row: impl FnMut(&mut Ui<'_>, usize),
-    ) -> Option<f32> {
+    ) -> (Option<f32>, Response) {
         let max_scroll = (self.total - self.height).max(0.0);
-        let bar_width = if max_scroll > 0.0 { 8.0 } else { 0.0 };
-        let row_width = (width - bar_width).max(1.0);
         let mut drag = None;
-        let (_, viewport) = ui
-            .container(
-                Style::row()
-                    .items_start()
-                    .size(width, self.height)
-                    .overflow_hidden(),
-            )
+        let (background, viewport) = ui
+            .container(Style::stack().size(width, self.height).overflow_hidden())
             .children_with_response(|ui| {
+                let background = ui
+                    .canvas(width, self.height)
+                    .focusable()
+                    .aria_role(cpui::accesskit::Role::Tree)
+                    .aria_label("文件列表")
+                    .paint(|_| {});
+                if self.rows.is_empty() {
+                    ui.container(Style::column().px(12).py(8)).children(|ui| {
+                        ui.text("空文件夹")
+                            .font(FontKind::Custom(1))
+                            .text_size(12)
+                            .text_color(palette.tree_muted);
+                    });
+                }
                 let offset = self.rows.start as f32 * self.row_height - self.scroll;
-                ui.container(Style::column().w(row_width).offset(0.0, offset))
+                ui.container(Style::column().w(width).offset(0.0, offset))
                     .children(|ui| {
                         for index in self.rows.clone() {
-                            ui.key(index, |ui| row(ui, index));
+                            row(ui, index);
                         }
                     });
                 if max_scroll > 0.0 {
@@ -73,23 +89,32 @@ impl ExplorerScroll {
                         .clamp(12.0_f32.min(self.height), self.height);
                     let travel = (self.height - thumb).max(1.0);
                     let y = self.scroll / max_scroll * travel;
-                    let bar = ui.canvas(bar_width, self.height).paint(|painter| {
-                        painter.rounded(
-                            Rect::new(2.0, y, 4.0, thumb),
-                            2.0,
-                            palette.tree_muted.alpha(0.65),
-                        );
-                    });
+                    let bar = ui
+                        .container(
+                            Style::column()
+                                .size(SCROLLBAR_WIDTH, self.height)
+                                .offset(width - SCROLLBAR_WIDTH, 0.0),
+                        )
+                        .children(|ui| {
+                            ui.canvas(SCROLLBAR_WIDTH, self.height).paint(|painter| {
+                                if show_bar || painter.response().pressed() {
+                                    let color = palette.tree_muted.alpha(0.65);
+                                    painter.rounded(Rect::new(2.0, y, 6.0, thumb), 3.0, color);
+                                }
+                            })
+                        });
                     if (bar.pressed() || bar.clicked())
                         && let Some((_, y)) = ui.input().pointer
                     {
                         drag = Some((y - bar.rect().y - thumb * 0.5) / travel * max_scroll);
                     }
                 }
+                background
             });
         let next = drag
-            .or_else(|| viewport.hovered().then(|| self.scroll + ui.input().scroll))?
-            .clamp(0.0, max_scroll);
-        (next != self.scroll).then_some(next)
+            .or_else(|| viewport.hovered().then(|| self.scroll + ui.input().scroll))
+            .map(|next| next.clamp(0.0, max_scroll))
+            .filter(|next| *next != self.scroll);
+        (next, background)
     }
 }

@@ -40,15 +40,15 @@ mod linked;
 mod external;
 mod source_status;
 pub(crate) mod windows;
-pub(crate) use files::{MOVE_FOLDER, RenameInput};
+pub(crate) use files::{EntryNameIntent, MOVE_FOLDER, RenameInput};
 pub(crate) use source_status::EncodingAction;
 
 pub(crate) const OPEN_FILES: &str = "open-files";
 pub(crate) const OPEN_FOLDER: &str = "open-folder";
 pub(crate) const SAVE_FILE: &str = "save-file";
 pub(crate) const CLOSE_DIALOG: &str = "confirm-close";
-const MIN_SIDEBAR_WIDTH: f32 = 168.0;
-const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+pub(crate) const MAX_SIDEBAR_WIDTH: f32 = 480.0;
 
 pub(crate) struct Desktop {
     startup_paths: Option<Vec<PathBuf>>,
@@ -379,7 +379,7 @@ impl Desktop {
             sidebar_hidden: session.sidebar_hidden,
             sidebar_width: session
                 .sidebar_width
-                .unwrap_or(232.0)
+                .unwrap_or(260.0)
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
             status,
             focus_editor: false,
@@ -668,6 +668,16 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn browse_explorer_directory(&mut self, path: PathBuf, ui: &Ui<'_>) {
+        if self.files.busy {
+            return;
+        }
+        self.tree.reset(path);
+        self.files.selected = None;
+        self.files.rename = None;
+        self.refresh_tree(ui);
+    }
+
     fn open_folder(&mut self, path: PathBuf, ui: &Ui<'_>) {
         if self.files.busy {
             self.report("正在处理文件操作。", false);
@@ -778,6 +788,19 @@ impl Desktop {
             self.suspend_active_preview();
             self.search.found = None;
             self.status = None;
+            let path = self.tab(id).and_then(|tab| tab.path.clone());
+            if path != self.files.selected {
+                self.files.selected = path.filter(|path| {
+                    self.tree.root.as_ref().is_some_and(|root| path.starts_with(root))
+                });
+                if let Some(path) = &self.files.selected {
+                    if !self.tree.rows.iter().any(|row| &row.path == path) {
+                        self.tree.reveal(path);
+                        self.refresh_tree(ui);
+                    }
+                    self.tree.locate = Some(path.clone());
+                }
+            }
         }
         self.active = Some(id);
         self.focus_editor = !self.search.open;
