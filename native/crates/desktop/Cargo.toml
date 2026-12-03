@@ -54,7 +54,7 @@ windows = { version = "0.58", features = ["Win32_UI_Shell_Common"] }
 resvg = { version = "0.47", default-features = false }
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"

@@ -546,17 +546,16 @@ pub(super) struct DrawLine {
 }
 
 fn tone_color(tone: Tone, p: Palette) -> Color {
-    let paired = |dark, light| Color::hex(if p.dark { dark } else { light });
     match tone {
         Tone::Plain => p.ink,
-        Tone::Heading => p.accent,
-        Tone::Marker => p.muted,
-        Tone::Keyword => paired(0xC9A5ED, 0x703991),
-        Tone::String => paired(0xA8CB9A, 0x39622D),
-        Tone::Number => paired(0xEABB80, 0x975618),
-        Tone::Comment => p.muted,
-        Tone::Property => paired(0xE4A7CD, 0x91456F),
-        Tone::Selector => p.accent,
+        Tone::Heading | Tone::Selector => p.syntax_title,
+        Tone::Marker => p.syntax_punctuation,
+        Tone::Keyword => p.syntax_keyword,
+        Tone::Builtin => p.syntax_builtin,
+        Tone::String => p.syntax_string,
+        Tone::Number => p.syntax_number,
+        Tone::Comment => p.syntax_comment,
+        Tone::Property => p.syntax_attr,
     }
 }
 

@@ -8,6 +8,7 @@ pub(crate) struct Presentation {
     pub(super) whitespace: bool,
     pub(super) endings: bool,
     pub(super) guides: bool,
+    pub(super) embedded: bool,
     pub(super) markdown: Option<crate::rich::Presentation>,
     indentation: Indentation,
 }
@@ -25,6 +26,7 @@ impl Presentation {
             whitespace: editor.show_whitespace,
             endings: editor.show_line_endings,
             guides: editor.show_indent_guides,
+            embedded: false,
             markdown: None,
             indentation: Indentation {
                 width: editor.tab_size.clamp(1, 8) as usize,
@@ -39,7 +41,9 @@ impl Presentation {
     }
 
     pub(super) fn top_pad(self) -> f32 {
-        if self.markdown.is_some() {
+        if self.embedded {
+            12.
+        } else if self.markdown.is_some() {
             4.0
         } else {
             TOP_PAD
@@ -56,6 +60,7 @@ impl Default for Presentation {
             whitespace: false,
             endings: false,
             guides: true,
+            embedded: false,
             markdown: None,
             indentation: Indentation::default(),
         }
@@ -63,6 +68,35 @@ impl Default for Presentation {
 }
 
 impl SourceEditor {
+    pub(crate) fn set_fence_language(&mut self, declared: &str, sample: Option<&str>) {
+        self.set_language(declared);
+        if let Some(sample) = sample {
+            self.syntax.infer_snippet(sample);
+        } else {
+            self.syntax.set_language(declared);
+        }
+    }
+
+    pub(crate) fn configure_fence(&mut self, size: f32, wrap: bool, read_only: bool) {
+        let presentation = Presentation {
+            font_size: size,
+            row_height: size * 1.5,
+            guides: false,
+            embedded: true,
+            ..Presentation::default()
+        };
+        self.configure(presentation);
+        self.read_only = read_only;
+        self.set_soft_wrap(wrap);
+    }
+
+    pub(crate) fn fence_height(&self, available: f32) -> f32 {
+        // Normal snippets grow with their lines. Very long blocks use the same
+        // bounded, virtualized viewport as a source file (with continuous scroll).
+        (self.display.len().max(1) as f32 * self.presentation.row_height + 24.)
+            .min(available.max(160.))
+    }
+
     pub(crate) fn configure(&mut self, presentation: Presentation) {
         let previous = self.presentation;
         if previous.row_height != presentation.row_height {

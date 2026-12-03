@@ -74,6 +74,7 @@ struct Heights {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Disclosure {
     pub expanded: Option<bool>,
+    pub code_wrap: Option<bool>,
     pub revealed: bool,
 }
 

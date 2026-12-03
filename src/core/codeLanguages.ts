@@ -1,40 +1,18 @@
 // Pure metadata shared by file viewers, code-block pickers and lazy grammar loaders.
 // Importing this module never initializes or downloads a syntax grammar.
-export const CODE_LANGUAGES = [
-  { value: 'plaintext', label: '纯文本', aliases: ['text', 'txt', 'plain', 'chunwenben', 'wb'], grammar: null },
-  { value: 'javascript', label: 'JavaScript', aliases: ['js', 'jsx', 'node', 'react'], grammar: 'javascript' },
-  { value: 'typescript', label: 'TypeScript', aliases: ['ts', 'tsx'], grammar: 'typescript' },
-  { value: 'python', label: 'Python', aliases: ['py', 'python3', 'py3'], grammar: 'python' },
-  { value: 'java', label: 'Java', aliases: ['jvm'], grammar: 'java' },
-  { value: 'c', label: 'C', aliases: ['clang'], grammar: 'c' },
-  { value: 'cpp', label: 'C++', aliases: ['c++', 'cplusplus', 'cc'], grammar: 'cpp' },
-  { value: 'csharp', label: 'C#', aliases: ['c#', 'cs', 'dotnet', '.net'], grammar: 'csharp' },
-  { value: 'go', label: 'Go', aliases: ['golang'], grammar: 'go' },
-  { value: 'rust', label: 'Rust', aliases: ['rs', 'cargo'], grammar: 'rust' },
-  { value: 'php', label: 'PHP', aliases: [], grammar: 'php' },
-  { value: 'ruby', label: 'Ruby', aliases: ['rb'], grammar: 'ruby' },
-  { value: 'swift', label: 'Swift', aliases: [], grammar: 'swift' },
-  { value: 'kotlin', label: 'Kotlin', aliases: ['kt', 'kts'], grammar: 'kotlin' },
-  { value: 'dart', label: 'Dart', aliases: [], grammar: 'dart' },
-  { value: 'lua', label: 'Lua', aliases: [], grammar: 'lua' },
-  { value: 'r', label: 'R', aliases: ['rscript'], grammar: 'r' },
-  { value: 'matlab', label: 'MATLAB', aliases: ['octave'], grammar: 'matlab' },
-  { value: 'sql', label: 'SQL', aliases: ['mysql', 'postgres', 'postgresql', 'sqlite', 'oracle'], grammar: 'sql' },
-  { value: 'json', label: 'JSON', aliases: [], grammar: 'json' },
-  { value: 'yaml', label: 'YAML', aliases: ['yml'], grammar: 'yaml' },
-  { value: 'toml', label: 'TOML', aliases: [], grammar: 'ini' },
-  { value: 'ini', label: 'INI', aliases: ['cfg', 'conf'], grammar: 'ini' },
-  { value: 'xml', label: 'HTML / XML', aliases: ['html', 'xhtml', 'svg'], grammar: 'xml' },
-  { value: 'markdown', label: 'Markdown', aliases: ['md'], grammar: 'markdown' },
-  { value: 'latex', label: 'LaTeX', aliases: ['tex'], grammar: 'latex' },
-  { value: 'bash', label: 'Bash / Shell', aliases: ['sh', 'shell', 'zsh', 'terminal'], grammar: 'bash' },
-  { value: 'powershell', label: 'PowerShell', aliases: ['ps', 'ps1', 'pwsh'], grammar: 'powershell' },
-  { value: 'dockerfile', label: 'Dockerfile', aliases: ['docker'], grammar: 'dockerfile' },
-  { value: 'css', label: 'CSS', aliases: ['scss', 'less', 'style'], grammar: 'css' },
-] as const;
+import catalog from './codeLanguageCatalog.json';
 
-export type CodeLanguage = (typeof CODE_LANGUAGES)[number];
-export type CodeGrammar = Exclude<CodeLanguage['grammar'], null>;
+type CodeId = keyof typeof catalog;
+export type CodeGrammar = Exclude<CodeId, 'plaintext' | 'toml'>;
+export interface CodeLanguage {
+  value: CodeId;
+  label: string;
+  aliases: readonly string[];
+  grammar: CodeGrammar | null;
+}
+export const CODE_LANGUAGES: readonly CodeLanguage[] = (Object.keys(catalog) as CodeId[]).map(value => ({
+  ...catalog[value], value, grammar: catalog[value].grammar as CodeGrammar | null,
+}));
 
 export const LANGUAGE_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(
   CODE_LANGUAGES.flatMap(language => language.aliases.map(alias => [alias, language.value])),

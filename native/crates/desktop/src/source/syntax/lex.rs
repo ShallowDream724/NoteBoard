@@ -16,6 +16,7 @@ fn words(mode: Mode, text: &str) -> Spans {
     let mut spans = Vec::new();
     let mut at = 0;
     let first_word = text.len() - text.trim_start().len();
+    let mut declaration = false;
     let data = matches!(mode, Mode::Data | Mode::Yaml | Mode::Config);
     let diagrams = matches!(mode, Mode::Mermaid | Mode::PlantUml);
     let slash_comments = matches!(
@@ -87,7 +88,11 @@ fn words(mode: Mode, text: &str) -> Spans {
                 };
                 let len = name_bytes(tail, punctuation);
                 let word = &tail[..len];
-                let role = if field_name(mode, &tail[len..], false) {
+                let role = if declaration {
+                    Tone::Selector
+                } else if mode == Mode::Python && matches!(word, "len" | "print" | "sum" | "int" | "float" | "str" | "list" | "dict" | "set" | "tuple" | "range" | "min" | "max" | "enumerate" | "zip" | "sorted" | "abs" | "open" | "bool" | "type" | "isinstance") && tail[len..].trim_start().starts_with('(') {
+                    Tone::Builtin
+                } else if field_name(mode, &tail[len..], false) {
                     Tone::Property
                 } else if keyword(mode, word) && (mode != Mode::Dockerfile || at == first_word) {
                     Tone::Keyword
@@ -104,6 +109,10 @@ fn words(mode: Mode, text: &str) -> Spans {
             '|' | '<' | '>' if diagrams => (1, Tone::Marker),
             _ => (c.len_utf8(), Tone::Plain),
         });
+        if !c.is_whitespace() {
+            declaration = matches!((mode, &tail[..length]),
+                (Mode::Python, "def" | "class") | (Mode::JavaScript, "function" | "class"));
+        }
         push(&mut spans, at, length, tone);
         at += length;
     }

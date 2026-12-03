@@ -31,139 +31,148 @@ impl RichView {
                 .semantic_anchor_at(source_caret)
                 .map(|caret| (caret.clone(), caret))
         });
-        let context = selection
-            .as_ref()
-            .and_then(|(_, head)| document.numbering_context(head));
-        let mut operation = None;
-        let mut start = ui.local("restart-start", || "1".to_owned());
-        ui.row().items_center().gap(0).children(|ui| {
-            let toggle = toolbar_button(ui, palette, "有序列表", context.is_some())
-                .w(27)
-                .icon(IconName::ListOrdered)
-                .icon_only()
-                .tooltip("切换有序列表 (Ctrl+Shift+7)");
-            if toggle.disabled(selection.is_none()).clicked() {
-                operation = Some(NumberingEdit::Toggle);
-            }
-            let anchor = toolbar_chevron(
-                ui,
-                palette,
-                "有序列表选项",
-                context.is_some(),
-                context.is_none(),
-            );
-            if anchor.clicked() {
-                start = "1".to_owned();
-            }
-            let Some(context) = &context else { return };
-            ui.popover(&anchor).children(|ui| {
-                ui.column().w(210.0).gap(5).children(|ui| {
-                    let next = context.next;
-                    let label = next.map_or_else(
-                        || "继续编号".into(),
-                        |value| format!("继续编号  ·  从 {value} 继续"),
-                    );
-                    let response = ui
-                        .button(label)
-                        .ghost()
-                        .small()
-                        .w_fill()
-                        .disabled(next.is_none())
-                        .response();
-                    if let Some(next) = next {
-                        let previous = context.previous_style.format(next.saturating_sub(1));
-                        let current = context.style.format(next);
-                        ui.tooltip(
-                            &response,
-                            format!(
-                                "{previous} {}\n{current} {}",
-                                context.previous_text, context.current_text
-                            ),
-                        );
-                    }
-                    if response.clicked() {
-                        operation = Some(NumberingEdit::Continue);
-                    }
-                    ui.row().items_center().gap(5).children(|ui| {
-                        ui.text("从").text_sm().text_color(palette.muted);
-                        let field = ui.text_input(&mut start).small().w(100.0).response();
-                        let value = start
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|value| (1..=999_999_999).contains(value));
-                        let applied = ui
-                            .button("重新编号")
-                            .small()
-                            .outline()
-                            .disabled(value.is_none())
-                            .clicked();
-                        if (field.submitted() || applied)
-                            && let Some(value) = value
-                        {
-                            operation = Some(NumberingEdit::Restart(value));
-                        }
-                    });
-                    if !start.is_empty()
-                        && start
-                            .parse::<u64>()
-                            .ok()
-                            .is_none_or(|number| !(1..=999_999_999).contains(&number))
-                    {
-                        ui.text("请输入 1–999,999,999 的整数")
-                            .text_sm()
-                            .text_color(palette.muted);
-                    }
-                    let style = ui
-                        .button(format!("编号样式  {}", context.style.format(1)))
-                        .ghost()
-                        .small()
-                        .w_fill()
-                        .icon(IconName::ChevronRight)
-                        .response();
-                    ui.popover(&style).side(Side::Right).children(|ui| {
-                        ui.column().gap(6).children(|ui| {
-                            for row in STYLES.chunks_exact(3) {
-                                ui.row().gap(6).children(|ui| {
-                                    for &(style, label) in row {
-                                        ui.column().w(90.0).p(4).gap(2).children(|ui| {
-                                            let button = ui.button(label).small().w_fill();
-                                            let button = if style == context.style {
-                                                button.outline()
-                                            } else {
-                                                button.ghost()
-                                            };
-                                            if button.clicked() {
-                                                operation = Some(NumberingEdit::Style(style));
-                                            }
-                                            for value in 1..=3 {
-                                                ui.row().items_center().gap(6).children(|ui| {
-                                                    marker(ui, style, value, 34.0, palette);
-                                                    ui.column()
-                                                        .w(28.0)
-                                                        .h(1)
-                                                        .bg(palette.border)
-                                                        .children(|_| {});
-                                                });
-                                            }
-                                        });
-                                    }
-                                });
-                            }
-                        });
-                        if operation.is_some() {
-                            ui.close_popover();
-                        }
-                    });
-                });
-                if operation.is_some() {
-                    ui.close_popover();
-                }
-            });
-        });
-        ui.local_mut("restart-start", || String::new(), |value| *value = start);
-        let (from, to) = selection?;
-        operation.map(|operation| numbering(from, to, operation))
+        numbering_control(ui, document, selection, palette)
     }
+}
+
+pub(super) fn numbering_control(
+    ui: &mut Ui<'_>,
+    document: &Document,
+    selection: Option<(SemanticAnchor, SemanticAnchor)>,
+    palette: Palette,
+) -> Option<RichAction> {
+    let context = selection
+        .as_ref()
+        .and_then(|(_, head)| document.numbering_context(head));
+    let mut operation = None;
+    let mut start = ui.local("restart-start", || "1".to_owned());
+    ui.row().items_center().gap(0).children(|ui| {
+        let toggle = toolbar_button(ui, palette, "有序列表", context.is_some())
+            .w(27)
+            .icon(IconName::ListOrdered)
+            .icon_only()
+            .tooltip("切换有序列表 (Ctrl+Shift+7)");
+        if toggle.disabled(selection.is_none()).clicked() {
+            operation = Some(NumberingEdit::Toggle);
+        }
+        let anchor = toolbar_chevron(
+            ui,
+            palette,
+            "有序列表选项",
+            context.is_some(),
+            context.is_none(),
+        );
+        if anchor.clicked() {
+            start = "1".to_owned();
+        }
+        let Some(context) = &context else { return };
+        ui.popover(&anchor).children(|ui| {
+            ui.column().w(210.0).gap(5).children(|ui| {
+                let next = context.next;
+                let label = next.map_or_else(
+                    || "继续编号".into(),
+                    |value| format!("继续编号  ·  从 {value} 继续"),
+                );
+                let response = ui
+                    .button(label)
+                    .ghost()
+                    .small()
+                    .w_fill()
+                    .disabled(next.is_none())
+                    .response();
+                if let Some(next) = next {
+                    let previous = context.previous_style.format(next.saturating_sub(1));
+                    let current = context.style.format(next);
+                    ui.tooltip(
+                        &response,
+                        format!(
+                            "{previous} {}\n{current} {}",
+                            context.previous_text, context.current_text
+                        ),
+                    );
+                }
+                if response.clicked() {
+                    operation = Some(NumberingEdit::Continue);
+                }
+                ui.row().items_center().gap(5).children(|ui| {
+                    ui.text("从").text_sm().text_color(palette.muted);
+                    let field = ui.text_input(&mut start).small().w(100.0).response();
+                    let value = start
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|value| (1..=999_999_999).contains(value));
+                    let applied = ui
+                        .button("重新编号")
+                        .small()
+                        .outline()
+                        .disabled(value.is_none())
+                        .clicked();
+                    if (field.submitted() || applied)
+                        && let Some(value) = value
+                    {
+                        operation = Some(NumberingEdit::Restart(value));
+                    }
+                });
+                if !start.is_empty()
+                    && start
+                        .parse::<u64>()
+                        .ok()
+                        .is_none_or(|number| !(1..=999_999_999).contains(&number))
+                {
+                    ui.text("请输入 1–999,999,999 的整数")
+                        .text_sm()
+                        .text_color(palette.muted);
+                }
+                let style = ui
+                    .button(format!("编号样式  {}", context.style.format(1)))
+                    .ghost()
+                    .small()
+                    .w_fill()
+                    .icon(IconName::ChevronRight)
+                    .response();
+                ui.popover(&style).side(Side::Right).children(|ui| {
+                    ui.column().gap(6).children(|ui| {
+                        for row in STYLES.chunks_exact(3) {
+                            ui.row().gap(6).children(|ui| {
+                                for &(style, label) in row {
+                                    ui.column().w(90.0).p(4).gap(2).children(|ui| {
+                                        let button = ui.button(label).small().w_fill();
+                                        let button = if style == context.style {
+                                            button.outline()
+                                        } else {
+                                            button.ghost()
+                                        };
+                                        if button.clicked() {
+                                            operation = Some(NumberingEdit::Style(style));
+                                        }
+                                        for value in 1..=3 {
+                                            ui.row().items_center().gap(6).children(|ui| {
+                                                marker(ui, style, value, 34.0, 16.0, 23.0, palette);
+                                                ui.column()
+                                                    .w(28.0)
+                                                    .h(1)
+                                                    .bg(palette.border)
+                                                    .children(|_| {});
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                    if operation.is_some() {
+                        ui.close_popover();
+                    }
+                });
+            });
+            if operation.is_some() {
+                ui.close_popover();
+            }
+        });
+    });
+    ui.local_mut("restart-start", || String::new(), |value| *value = start);
+    let (from, to) = selection?;
+    operation.map(|operation| numbering(from, to, operation))
 }
 
 fn numbering(from: SemanticAnchor, to: SemanticAnchor, operation: NumberingEdit) -> RichAction {
@@ -174,8 +183,8 @@ fn numbering(from: SemanticAnchor, to: SemanticAnchor, operation: NumberingEdit)
     }
 }
 
-pub(super) fn marker_width(style: NumberingStyle, value: u64) -> f32 {
-    style.format(value).chars().count() as f32 * 12.0 + 5.0
+pub(super) fn marker_width(style: NumberingStyle, value: u64, size: f32) -> f32 {
+    (style.format(value).chars().count() as f32 * 0.72 + 0.3) * size
 }
 
 pub(super) fn marker(
@@ -183,19 +192,21 @@ pub(super) fn marker(
     style: NumberingStyle,
     value: u64,
     width: f32,
+    size: f32,
+    line_height: f32,
     palette: Palette,
 ) {
     let label = style.format(value);
     if matches!(style, NumberingStyle::Circle | NumberingStyle::Box) {
         ui.row()
             .w(width)
-            .h(23.0)
+            .h(line_height)
             .items_center()
             .justify_end()
             .children(|ui| {
                 ui.column()
-                    .min_w(18.0)
-                    .h(18.0)
+                    .min_w(size * 1.125)
+                    .h(size * 1.125)
                     .px(4)
                     .center()
                     .border(1, palette.muted)
@@ -205,13 +216,15 @@ pub(super) fn marker(
                         2
                     })
                     .children(|ui| {
-                        ui.text(label).text_size(12).text_color(palette.muted);
+                        ui.text(label)
+                            .text_size(size * 0.75)
+                            .text_color(palette.ink);
                     });
             });
     } else {
         ui.text(label)
             .w(width)
-            .text_size(16)
+            .text_size(size)
             .text_align(Align::End)
             .text_color(palette.muted);
     }

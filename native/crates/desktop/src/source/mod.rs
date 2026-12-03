@@ -581,7 +581,7 @@ impl SourceEditor {
             .ime()
             .keys(&[Key::PageUp, Key::PageDown, Key::Tab])
             .aria_role(accesskit::Role::MultilineTextInput)
-            .aria_label("源码编辑器")
+            .aria_label(if self.presentation.embedded { "代码内容" } else { "源码编辑器" })
             .paint(|p| {
                 let response = p.response();
                 let actual = p.size();
@@ -1188,7 +1188,12 @@ impl SourceEditor {
             } else {
                 let Visual { line, part } =
                     self.display.at(area.row_at(f64::from(y) + self.view.top));
-                if x < FOLD_WIDTH
+                let fold_gutter = if self.presentation.embedded {
+                    (area.gutter - FOLD_WIDTH..area.gutter).contains(&x)
+                } else {
+                    x < FOLD_WIDTH
+                };
+                if fold_gutter
                     && part == 0
                     && !input.shift
                     && self.toggle_fold(line, false, false)
@@ -1339,7 +1344,7 @@ impl SourceEditor {
             let active = number == caret_line && line.part_at(caret - start) == part;
             let composing =
                 number == composition_line && line.part_at(selection.start - start) == part;
-            if active {
+            if active && !appearance.embedded {
                 p.rect(
                     Rect::new(area.gutter, y, area.track_x - area.gutter, area.row_height),
                     if markdown {
@@ -1532,10 +1537,9 @@ impl SourceEditor {
             Rect::new(0.0, 0.0, area.gutter, area.height),
             if markdown { palette.paper } else { palette.sidebar },
         );
-        p.rect(
-            Rect::new(area.gutter - 1.0, 0.0, 1.0, area.height),
-            palette.border,
-        );
+        if !appearance.embedded {
+            p.rect(Rect::new(area.gutter - 1.0, 0.0, 1.0, area.height), palette.border);
+        }
         for row in visible {
             let Visual { line: number, part } = self.display.at(row);
             if part > 0 {
@@ -1546,16 +1550,17 @@ impl SourceEditor {
             let y = area.y(row, self.view.top) + (area.row_height - size) * 0.5;
             if appearance.numbers {
                 let text = (number + 1).to_string();
-                let x = area.gutter - 10.0 - p.measure(gutter_font, &text);
+                let inset = if appearance.embedded { FOLD_WIDTH + 4.0 } else { 10.0 };
+                let x = area.gutter - inset - p.measure(gutter_font, &text);
                 p.text(gutter_font, (x.max(1.0), y), text,
-                    if number == caret_line { palette.ink } else { palette.muted });
+                    if appearance.embedded { palette.faint } else if number == caret_line { palette.ink } else { palette.muted });
             }
             let folded = self.display.folded(number);
             let line = self.lines.get(&self.buffer, number, p);
             if folded || structure::foldable(&self.syntax, number, line.text()) {
                 p.text(
                     Font::ui(12.0),
-                    (5.0, y),
+                    (if appearance.embedded { area.gutter - FOLD_WIDTH + 2.0 } else { 5.0 }, y),
                     if folded { "▸" } else { "▾" },
                     palette.muted,
                 );

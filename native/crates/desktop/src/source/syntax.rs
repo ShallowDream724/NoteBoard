@@ -66,6 +66,7 @@ pub(super) enum Tone {
     Heading,
     Marker,
     Keyword,
+    Builtin,
     String,
     Number,
     Comment,
@@ -126,7 +127,14 @@ impl Syntax {
     }
 
     pub fn set_language(&mut self, label: &str) {
-        let mode = Mode::from_label(label);
+        self.set_mode(Mode::from_label(label));
+    }
+
+    pub(super) fn infer_snippet(&mut self, sample: &str) {
+        self.set_mode(if sample.len() <= 5000 { detect::infer(sample) } else { Mode::Plain });
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
         if mode != self.mode {
             self.mode = mode;
             self.invalidate_from(0);

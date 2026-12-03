@@ -3,6 +3,7 @@ use noteboard_settings::{NavigationPanelMode, Settings, TableColumnResizeMode};
 #[derive(Clone, Copy)]
 pub(crate) struct Presentation {
     pub(super) size: f32,
+    pub(super) mono_size: f32,
     pub(super) line_height: f32,
     pub(super) font_revision: u64,
     width: Width,
@@ -52,6 +53,7 @@ impl Presentation {
         };
         Self {
             size: typography.content_font_size.clamp(10, 48) as f32,
+            mono_size: typography.mono_font_size.clamp(8, 48) as f32,
             line_height: (typography.content_line_height as f32).clamp(1.0, 3.0),
             font_revision: 0,
             width,

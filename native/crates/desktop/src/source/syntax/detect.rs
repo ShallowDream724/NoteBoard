@@ -81,7 +81,7 @@ static JAVASCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^ *(?:(?:export +)?(?:const|let|var) +[$\w]+ *=|(?:export +)?(?:async +)?function +\w+\([^\n]*\) *\{|console\.(?:log|warn|error)\()").unwrap()
 });
 
-fn infer(sample: &str) -> Mode {
+pub(super) fn infer(sample: &str) -> Mode {
     let source = sample.trim();
     if source.is_empty() {
         return Mode::Plain;

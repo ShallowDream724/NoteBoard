@@ -4,10 +4,28 @@ mod file_icons;
 mod palette;
 
 fn main() {
+    code_languages();
     file_icons::build();
     palette::build();
     #[cfg(windows)]
     windows_resources();
+}
+
+fn code_languages() {
+    use std::{env, fmt::Write, fs, path::PathBuf};
+    const CATALOG: &str = "../../../src/core/codeLanguageCatalog.json";
+    println!("cargo:rerun-if-changed={CATALOG}");
+    let catalog: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(include_str!("../../../src/core/codeLanguageCatalog.json")).expect("code languages");
+    let mut out = String::from("&[\n");
+    for (id, entry) in catalog {
+        let label = entry["label"].as_str().expect("language label");
+        let aliases: Vec<_> = entry["aliases"].as_array().expect("aliases").iter()
+            .map(|v| v.as_str().expect("alias")).collect();
+        writeln!(out, "Language {{ id: {id:?}, label: {label:?}, aliases: &{aliases:?} }},").unwrap();
+    }
+    out.push(']');
+    fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("code_languages.rs"), out).unwrap();
 }
 
 #[cfg(windows)]
