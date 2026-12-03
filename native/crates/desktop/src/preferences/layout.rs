@@ -86,7 +86,6 @@ pub(super) fn body(
                     .h(52)
                     .p(8)
                     .gap(4)
-                    .bg(palette.bar)
                     .children(|ui| {
                         for &(_, entries) in GROUPS {
                             for &(target, label, icon) in entries {
@@ -107,7 +106,6 @@ pub(super) fn body(
                     .px(8)
                     .py(14)
                     .gap(24)
-                    .bg(palette.bar)
                     .children(|ui| {
                         for &(group, entries) in GROUPS {
                             ui.column().w_fill().gap(5).children(|ui| {
@@ -141,7 +139,11 @@ pub(super) fn body(
                     .focus_offscreen()
                     .w(body_width)
                     .h(body_height)
-                    .bg(palette.paper)
+                    .bg(if palette.paper == palette.bar {
+                        palette.paper.alpha(0.)
+                    } else {
+                        palette.paper
+                    })
                     .children(|ui| {
                         ui.column()
                             .w(body_width)
