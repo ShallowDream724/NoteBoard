@@ -1,10 +1,10 @@
 use super::{
-    RichAction, RichView,
+    AnnotationTarget, RichAction, RichView,
     commands::{COMMANDS, Command, InsertKind},
     navigation::NavigationAction,
 };
 use crate::Palette;
-use cpui::{Color, IconName, Key, Rect, Response, Shortcut, Ui};
+use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Response, Shortcut, Ui};
 use noteboard_document::{Document, RichFormat, SemanticAnchor, TextAlignment, TextMark};
 
 const MARKS: [(TextMark, IconName, &str); 5] = [
@@ -139,7 +139,13 @@ impl RichView {
     ) -> Option<RichAction> {
         let target = self.editor.selection().cloned()?;
         let selection = self.editor.selection_rect(body)?;
-        let side = if self.presentation.selection_above {
+        let above = selection.y - body.y;
+        let below = body.y + body.h - selection.y - selection.h;
+        let fits = 41.0;
+        let prefer_above = self.presentation.selection_above;
+        let side = if (prefer_above && (above >= fits || below < fits))
+            || (!prefer_above && below < fits && above >= fits)
+        {
             cpui::Side::Top
         } else {
             cpui::Side::Bottom
@@ -151,35 +157,72 @@ impl RichView {
             target: Some(target),
             action: None,
         };
+        let compact = ui.window_size().0 < 500.0;
+        let mut anchor = selection;
+        if side == cpui::Side::Top {
+            anchor.y -= 4.0;
+        } else {
+            anchor.h += 4.0;
+        }
         ui.key("selected-text-toolbar", |ui| {
             ui.overlay(cpui::Place::Anchored {
-                anchor: selection,
+                anchor,
                 side,
                 align: cpui::Align::End,
             })
-            .p(4)
-            .bg(palette.bar)
+            .px(6)
+            .py(4)
+            .bg(palette.paper)
             .border(1, palette.border)
-            .rounded(7)
+            .rounded(8)
+            .shadow_md()
             .children(|ui| {
-                ui.row().items_center().gap(0).children(|ui| {
-                    for index in 0..4 {
-                        toolbar.mark(ui, index, false);
+                ui.row().items_center().gap(2).children(|ui| {
+                    for index in 0..if compact { 2 } else { 4 } {
+                        toolbar.selection_mark(ui, index);
                     }
                     divider(ui, palette);
-                    toolbar.colors(ui, false);
-                    toolbar.button(
-                        ui,
-                        IconName::Link,
-                        "链接",
-                        Command::Insert(InsertKind::Link),
-                    );
-                    toolbar.button(
-                        ui,
-                        IconName::Eraser,
-                        "清除文字格式",
-                        Command::Format(RichFormat::ClearText),
-                    );
+                    if !compact {
+                        toolbar.selection_mark(ui, 4);
+                    }
+                    toolbar.selection_colors(ui);
+                    if !compact {
+                        toolbar.selection_alignment(ui, false);
+                        toolbar.annotation(ui, false);
+                        toolbar.conceal(ui, false);
+                    }
+                    divider(ui, palette);
+                    if selection_icon(ui, palette, IconName::Link, "设置/修改超链接", false)
+                        .clicked()
+                    {
+                        toolbar.set(Command::Insert(InsertKind::Link));
+                    }
+                    if let Some(href) = toolbar
+                        .target
+                        .as_ref()
+                        .and_then(|(a, b)| document.rich_link_at(a).zip(document.rich_link_at(b)))
+                        .filter(|(left, right)| left == right)
+                        .map(|((href, _, _), _)| href)
+                    {
+                        if selection_icon(ui, palette, IconName::ExternalLink, "打开链接", false)
+                            .clicked()
+                        {
+                            toolbar.action = Some(RichAction::FollowLink(href));
+                        }
+                    }
+                    toolbar.selection_reset(ui);
+                    if compact {
+                        let more =
+                            selection_icon(ui, palette, IconName::More, "更多文字操作", false);
+                        ui.dropdown_menu(&more).children(|ui| {
+                            for index in 2..MARKS.len() {
+                                toolbar.mark(ui, index, true);
+                            }
+                            toolbar.selection_alignment(ui, true);
+                            toolbar.annotation(ui, true);
+                            toolbar.conceal(ui, true);
+                        });
+                    }
                 });
             });
         });
@@ -413,6 +456,235 @@ impl Toolbar<'_> {
         }
     }
 
+    fn selection_mark(&mut self, ui: &mut Ui<'_>, index: usize) {
+        let (mark, icon, label) = MARKS[index];
+        let active = self
+            .head()
+            .is_some_and(|head| self.view.editor.mark_active(self.document, head, mark));
+        if selection_icon(ui, self.palette, icon, label, active).clicked() {
+            self.set(Command::Format(RichFormat::Mark(mark)));
+        }
+    }
+
+    fn selection_colors(&mut self, ui: &mut Ui<'_>) {
+        const APPLY: &str = "应用文字颜色与高亮";
+        let palette = self.palette;
+        let (mut color, mut highlight) =
+            ui.local("selection-color-pair", || (None, Some(0xfef08a)));
+        let fill = highlight.map(Color::hex);
+        let ink = color
+            .map(Color::hex)
+            .or_else(|| fill.map(|fill| super::containers::readable_ink(fill, palette.paper)))
+            .unwrap_or(palette.ink);
+        let mut operation = None;
+        ui.row().items_center().children(|ui| {
+            let response = ui
+                .canvas(32.0, 32.0)
+                .keys(&[Key::Enter, Key::Space])
+                .aria_role(cpui::accesskit::Role::Button)
+                .aria_label(APPLY)
+                .paint(|p| {
+                    if p.response().hovered() || p.response().focused() {
+                        p.rounded(Rect::new(0.0, 0.0, 32.0, 32.0), 6.0, palette.hover);
+                    }
+                    if let Some(fill) = fill {
+                        p.rounded(Rect::new(6.0, 6.0, 20.0, 20.0), 3.0, fill);
+                    }
+                    p.text(Font::ui(16.0), (10.7, 5.0), "A", ink);
+                });
+            if response.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+                ui.tooltip(&response, APPLY);
+            }
+            if response.clicked()
+                || ui.key_pressed_on(&response, Key::Enter)
+                || ui.key_pressed_on(&response, Key::Space)
+            {
+                operation = Some(RichFormat::TextStyle { color, highlight });
+            }
+            let arrow = selection_chevron(ui, palette, "选择文字颜色与高亮");
+            ui.dropdown_menu(&arrow).hover_open(true).children(|ui| {
+                if let Some(value) = swatches(ui, "文字颜色", "默认", &INKS) {
+                    color = value;
+                    operation = Some(RichFormat::TextColor(value));
+                }
+                if let Some(value) = swatches(ui, "高亮", "透明", &FILLS) {
+                    highlight = value;
+                    operation = Some(RichFormat::Highlight(value));
+                }
+                ui.menu_separator();
+                if ui.menu_item("重置文字颜色与高亮").clicked() {
+                    color = None;
+                    highlight = None;
+                    operation = Some(RichFormat::TextStyle { color, highlight });
+                }
+            });
+        });
+        if let Some(format) = operation {
+            ui.local_mut(
+                "selection-color-pair",
+                || (None, Some(0xfef08a)),
+                |pair| *pair = (color, highlight),
+            );
+            self.set(Command::Format(format));
+        }
+    }
+
+    fn selection_alignment(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
+        let align = self
+            .head()
+            .and_then(|head| self.document.rich_alignment_at(head))
+            .unwrap_or("left");
+        let icon = ALIGNMENTS
+            .iter()
+            .find(|(value, _, _)| value.as_attr() == align)
+            .map_or(IconName::AlignLeft, |(_, icon, _)| *icon);
+        let label = "对齐与缩进";
+        let trigger = if in_menu {
+            ui.button(label)
+                .ghost()
+                .small()
+                .icon(icon)
+                .icon_end(IconName::ChevronRight)
+                .response()
+        } else {
+            selection_button(ui, self.palette, "", false)
+                .w(40)
+                .icon(icon)
+                .icon_end(IconName::ChevronDown)
+                .aria_label(label)
+                .tooltip(label)
+                .response()
+        };
+        let menu = ui.dropdown_menu(&trigger).hover_open(true);
+        let menu = if in_menu {
+            menu.side(cpui::Side::Right)
+        } else {
+            menu
+        };
+        menu.children(|ui| {
+            for (value, icon, label) in ALIGNMENTS {
+                if ui
+                    .menu_item(label)
+                    .icon(icon)
+                    .checked(value.as_attr() == align)
+                    .clicked()
+                {
+                    self.set(Command::Format(RichFormat::Alignment(value)));
+                }
+            }
+            ui.menu_separator();
+            for (label, delta) in [("减少缩进", -1), ("增加缩进", 1)] {
+                if ui.menu_item(label).icon(IconName::Indent).clicked() {
+                    self.set(Command::Format(RichFormat::Indent(delta)));
+                }
+            }
+        });
+    }
+
+    fn selection_reset(&mut self, ui: &mut Ui<'_>) {
+        let palette = self.palette;
+        ui.row().items_center().children(|ui| {
+            let label = "清除文字样式";
+            if selection_button(ui, palette, "Tₓ", false)
+                .aria_label(label)
+                .tooltip(label)
+                .clicked()
+            {
+                self.set(Command::Format(RichFormat::ClearText));
+            }
+            let arrow = selection_chevron(ui, palette, "清除与还原选项");
+            ui.dropdown_menu(&arrow).hover_open(true).children(|ui| {
+                for (id, label, icon, format) in [
+                    (
+                        "markdown.clearStyles",
+                        "清除文字样式",
+                        IconName::Eraser,
+                        RichFormat::ClearText,
+                    ),
+                    (
+                        "markdown.heading0",
+                        "还原为正文",
+                        IconName::Type,
+                        RichFormat::Paragraph,
+                    ),
+                ] {
+                    let item = ui.menu_item(label).icon(icon);
+                    let item = match self.view.editor.bindings.first(id) {
+                        Some(shortcut) => item.shortcut(shortcut),
+                        None => item,
+                    };
+                    if item.clicked() {
+                        self.set(Command::Format(format));
+                    }
+                }
+            });
+        });
+    }
+
+    fn conceal(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
+        let active = self.head().is_some_and(|head| {
+            self.view
+                .editor
+                .mark_active(self.document, head, TextMark::Conceal)
+        });
+        let label = if active {
+            "取消模糊"
+        } else {
+            "模糊内容"
+        };
+        let clicked = if in_menu {
+            ui.menu_item(label)
+                .icon(IconName::EyeOff)
+                .checked(active)
+                .clicked()
+        } else {
+            selection_icon(ui, self.palette, IconName::EyeOff, label, active).clicked()
+        };
+        if clicked {
+            self.set(Command::Format(RichFormat::Mark(TextMark::Conceal)));
+        }
+    }
+
+    fn annotation(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
+        let Some((a, b)) = self.target.as_ref() else {
+            return;
+        };
+        let existing = self
+            .view
+            .editor
+            .annotation_at(self.document, a)
+            .filter(|id| self.view.editor.annotation_at(self.document, b) == Some(id))
+            .filter(|id| self.document.rich_annotation(id).is_some());
+        let (icon, label) = if existing.is_some() {
+            (IconName::MessageSquare, "编辑说明")
+        } else {
+            (IconName::Help, "添加说明")
+        };
+        let clicked = if in_menu {
+            ui.menu_item(label).icon(icon).clicked()
+        } else {
+            selection_icon(ui, self.palette, icon, label, existing.is_some()).clicked()
+        };
+        if clicked {
+            let target = existing.map_or_else(
+                || AnnotationTarget::Selection(a.clone(), b.clone()),
+                |id| AnnotationTarget::Existing(id.to_owned()),
+            );
+            self.action = Some(RichAction::OpenAnnotation(target));
+        }
+        if let Some(id) = existing {
+            let remove = if in_menu {
+                ui.menu_item("移除说明").icon(IconName::Close).clicked()
+            } else {
+                selection_icon(ui, self.palette, IconName::Close, "移除说明", false).clicked()
+            };
+            if remove {
+                self.action = Some(RichAction::RemoveAnnotation(id.to_owned()));
+            }
+        }
+    }
+
     fn button(&mut self, ui: &mut Ui<'_>, icon_name: IconName, label: &str, command: Command) {
         if toolbar_icon(
             ui,
@@ -495,14 +767,19 @@ impl Toolbar<'_> {
                     Command::Ordered => IconName::ListOrdered,
                     Command::Bullet => IconName::List,
                     Command::Task => IconName::SquareCheck,
-                    Command::Quote => IconName::Quote,
+                    Command::Container(noteboard_document::ContainerKind::Quote) => IconName::Quote,
+                    Command::Container(noteboard_document::ContainerKind::Callout) => {
+                        IconName::Info
+                    }
+                    Command::Container(noteboard_document::ContainerKind::Disclosure) => {
+                        IconName::ChevronDown
+                    }
                     Command::Code => IconName::Code,
                     Command::Table => IconName::Table,
                     Command::Rule => IconName::Minus,
                     Command::Annotation => IconName::MessageSquare,
                     Command::Insert(InsertKind::Math | InsertKind::InlineMath) => IconName::Sigma,
                     Command::Insert(InsertKind::Image | InsertKind::Collection) => IconName::Image,
-                    Command::Insert(InsertKind::Disclosure) => IconName::ChevronDown,
                     Command::Insert(InsertKind::Mermaid | InsertKind::Infographic) => {
                         IconName::ListTree
                     }
@@ -603,6 +880,53 @@ impl Toolbar<'_> {
             self.set(Command::Format(format));
         }
     }
+}
+
+fn selection_button<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    palette: Palette,
+    text: &str,
+    active: bool,
+) -> cpui::Element<'u, 'a, cpui::Button> {
+    ui.button(text)
+        .ghost()
+        .w(32)
+        .metrics(32.0, 0.0, 6.0, 15.0, 16.0)
+        .colors(
+            if active {
+                palette.selected
+            } else {
+                palette.hover.alpha(0.0)
+            },
+            palette.hover,
+            palette.active,
+            if active { palette.accent } else { palette.ink },
+            palette.ink,
+        )
+}
+
+fn selection_icon(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    icon: IconName,
+    label: &str,
+    active: bool,
+) -> Response {
+    selection_button(ui, palette, label, active)
+        .icon(icon)
+        .icon_only()
+        .tooltip(label)
+        .response()
+}
+
+fn selection_chevron(ui: &mut Ui<'_>, palette: Palette, label: &str) -> Response {
+    selection_button(ui, palette, label, false)
+        .w(16)
+        .metrics(32.0, 0.0, 6.0, 12.0, 11.0)
+        .icon(IconName::ChevronDown)
+        .icon_only()
+        .tooltip(label)
+        .response()
 }
 
 pub(crate) fn toolbar_button<'u, 'a>(

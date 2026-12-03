@@ -166,7 +166,10 @@ impl Draw<'_, '_> {
                         let copied = state
                             .copied
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                        if ui
+                        if self.path.is_empty() && self.block_marker_inset > 0.0 {
+                            ui.row().w(self.block_marker_inset).children(|_| {});
+                        }
+                        let copy = ui
                             .button(if copied { "已复制" } else { "复制" })
                             .icon(if copied {
                                 IconName::Check
@@ -175,10 +178,25 @@ impl Draw<'_, '_> {
                             })
                             .ghost()
                             .metrics(26., 6., 4., 12., 13.)
+                            .colors(
+                                clear,
+                                p.hover,
+                                p.active,
+                                if copied {
+                                    cpui::Color::hex(0x16a34a)
+                                } else {
+                                    p.muted
+                                },
+                                p.ink,
+                            )
                             .aria_label("复制代码内容")
                             .tooltip("复制代码内容")
-                            .clicked()
-                        {
+                            .response();
+                        if self.path.is_empty() {
+                            let rect = copy.rect();
+                            self.code_marker_edge = Some((rect.x, rect.y + rect.h * 0.5));
+                        }
+                        if copy.clicked() {
                             ui.copy_text(code);
                             state.copied = Some(Instant::now());
                             ui.request_repaint_after(Duration::from_secs(2));
@@ -260,13 +278,26 @@ mod tests {
                 }
             }
         }
-        let raw = "前文\r\n\r\n~~~python\r\nprint(3)\r\n~~~\r\n\r\n后文";
+        let raw = "前文\r\n\r\n~~~python\r\nprint(3)\r\n~~~\r\n\r\n::: explain\r\n\r\n代码说明。\r\n\r\n:::\r\n\r\n后文";
         let mut note = Note(RichView::new(), Document::open(Format::Markdown, raw));
         let mut cx = Context::new(ThemeName::ChenGuang.theme());
         let mut image = Offscreen::new(840., 520., 1.).unwrap();
         for _ in 0..5 {
             cx.frame(&mut image, &mut note);
         }
+        let tree = cx.accessibility();
+        let bounds = |label: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap()
+        };
+        let badge = bounds("补充说明");
+        assert!(badge.x0 >= bounds("自动换行").x1 && badge.x1 <= bounds("复制代码内容").x0);
         let click = |cx: &mut Context, image: &mut Offscreen, note: &mut Note, name: &str| {
             let rect = cx
                 .accessibility()

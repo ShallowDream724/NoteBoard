@@ -1,8 +1,9 @@
 use super::{attr, children, kind, text_of};
 use crate::palette::Palette;
 use cpui::Ui;
+use noteboard_document::{ContainerEdit, ContainerKind};
 use noteboard_document::{
-    Block, NumberingEdit, RichFormat, SemanticAnchor, TableEdit, authored_block,
+    Block, BlockEdit, NumberingEdit, RichFormat, SemanticAnchor, TableEdit, authored_block,
 };
 use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
@@ -14,7 +15,18 @@ pub(crate) enum RichAction {
     Edit(Range<usize>),
     MoveSelection(Range<usize>),
     InsertBelow(SemanticAnchor),
+    BlockEdit {
+        range: Range<usize>,
+        operation: BlockEdit,
+    },
+    NestedBlockEdit {
+        parent: SemanticAnchor,
+        range: Range<usize>,
+        operation: BlockEdit,
+        selection: Option<(SemanticAnchor, SemanticAnchor)>,
+    },
     Navigate(super::navigation::NavigationAction),
+    BookmarkBlock(SemanticAnchor),
     FollowLink(String),
     #[cfg(windows)]
     EditImage(crate::app::image_edit::Target),
@@ -39,6 +51,11 @@ pub(crate) enum RichAction {
         range: Range<usize>,
         replacement: String,
     },
+    RewriteBlock {
+        range: Range<usize>,
+        expected: Value,
+        replacement: Option<Value>,
+    },
     ReplaceSelection {
         from: SemanticAnchor,
         to: SemanticAnchor,
@@ -55,6 +72,18 @@ pub(crate) enum RichAction {
         index: usize,
         path: Vec<usize>,
         operation: TableEdit,
+    },
+    InsertContainer { anchor: SemanticAnchor, kind: ContainerKind },
+    WrapBlockInCallout(usize),
+    CompleteCallout {
+        anchor: SemanticAnchor,
+        kind: noteboard_document::CalloutKind,
+    },
+    Container {
+        index: usize,
+        path: Vec<usize>,
+        expected: ContainerKind,
+        operation: ContainerEdit,
     },
     Numbering {
         from: SemanticAnchor,
@@ -90,6 +119,8 @@ enum Fields {
         insert: bool,
         size: VisualSize,
     },
+    ImageDescription(String),
+    FigureCaption(CaptionDraft),
     Caption(CaptionDraft),
     Disclosure(String),
     Collection {
@@ -169,17 +200,7 @@ impl Form {
                 },
             ),
             "image" => Self::image(block, raw, vec![], false),
-            "imageCollection" => Self::new(
-                block,
-                raw,
-                vec![],
-                "编辑图片组合",
-                Fields::Collection {
-                    carousel: attr(root, "layout") == "carousel",
-                    columns: root["attrs"]["columns"].as_u64().unwrap_or(2).to_string(),
-                    size: VisualSize::from_node(root),
-                },
-            ),
+            "imageCollection" => Self::collection(block, raw, vec![]),
             "disclosure" => Self::new(
                 block,
                 raw,
@@ -226,6 +247,33 @@ impl Form {
                 insert,
                 size: VisualSize::from_node(node),
             },
+        )
+    }
+
+    pub(super) fn collection(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
+        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "imageCollection")?;
+        Self::new(
+            block, raw, path, "编辑图片组合",
+            Fields::Collection {
+                carousel: attr(node, "layout") == "carousel",
+                columns: node["attrs"]["columns"].as_u64().unwrap_or(2).to_string(),
+                size: VisualSize::from_node(node),
+            },
+        )
+    }
+
+    pub(super) fn image_description(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
+        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "image")?;
+        Self::new(
+            block, raw, path, "图片描述",
+            Fields::ImageDescription(attr(node, "alt").to_owned()),
+        )
+    }
+
+    pub(super) fn figure_caption(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
+        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "image")?;
+        Self::new(
+            block, raw, path, "编辑图注", Fields::FigureCaption(CaptionDraft::from_node(node)),
         )
     }
 
@@ -289,27 +337,26 @@ impl Form {
                             if ui.button("选择本地图片…").outline().small().clicked() {
                                 ui.show_file_dialog(
                                     "rich-photo",
-                                    cpui::FileDialog::open_file().filter(
-                                        "图片",
-                                        &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"],
-                                    ),
+                                    photo_picker(),
                                 );
                             }
                             if let Some(path) = ui
                                 .file_dialog_result("rich-photo")
                                 .and_then(|paths| paths.first())
                             {
-                                let path = document_path
-                                    .and_then(Path::parent)
-                                    .and_then(|base| path.strip_prefix(base).ok())
-                                    .unwrap_or(path);
-                                *source = path.to_string_lossy().replace('\\', "/");
+                                *source = photo_source(path, document_path);
                             }
                             field(ui, "替代文本", alt, palette, false);
                             caption.show(ui, palette, "图注", false);
                             size.show(ui, palette, false);
                             valid = !source.trim().is_empty() && size.valid(false);
                         }
+                        Fields::ImageDescription(draft) => {
+                            ui.text("用于屏幕阅读器和图片无法显示时。可见图注可在图片下方编辑。")
+                                .text_sm().text_color(palette.muted);
+                            field(ui, "图片描述", draft, palette, true);
+                        }
+                        Fields::FigureCaption(draft) => draft.show(ui, palette, "图注", true),
                         Fields::Caption(draft) => {
                             draft.show(ui, palette, "表注", true);
                         }
@@ -409,7 +456,8 @@ impl Form {
                     target["content"].as_array_mut()?.insert(0, new_image);
                 }
             }
-            Fields::Caption(caption) => caption.apply(target),
+            Fields::ImageDescription(alt) => optional_attr(target, "alt", alt),
+            Fields::FigureCaption(caption) | Fields::Caption(caption) => caption.apply(target),
             Fields::Disclosure(title) => target["attrs"]["title"] = json!(title),
             Fields::Collection {
                 carousel,
@@ -433,7 +481,21 @@ impl Form {
                 }
             }
         }
-        (tree != self.tree).then(|| replacement(self.range.clone(), &tree, self.newline))
+        (tree != self.tree).then(|| {
+            if matches!(
+                self.fields,
+                Fields::Image { .. } | Fields::ImageDescription(_) | Fields::FigureCaption(_)
+                    | Fields::Collection { .. }
+            ) {
+                RichAction::RewriteBlock {
+                    range: self.range.clone(),
+                    expected: self.tree.clone(),
+                    replacement: Some(tree),
+                }
+            } else {
+                replacement(self.range.clone(), &tree, self.newline)
+            }
+        })
     }
 }
 
@@ -636,6 +698,49 @@ fn replacement(range: Range<usize>, node: &Value, newline: &str) -> RichAction {
     RichAction::Replace { range, replacement }
 }
 
+pub(super) fn rewrite_node(
+    block: &Block, path: &[usize], change: impl FnOnce(&mut Value),
+) -> Option<RichAction> {
+    let original = block.node.as_ref()?;
+    let mut tree = original.clone();
+    change(at_mut(&mut tree, path)?);
+    (tree != *original).then(|| RichAction::RewriteBlock {
+        range: block.range.clone(),
+        expected: original.clone(),
+        replacement: Some(tree),
+    })
+}
+
+pub(super) fn remove_node(block: &Block, path: &[usize]) -> Option<RichAction> {
+    let Some((&index, parent)) = path.split_last() else {
+        return Some(RichAction::RewriteBlock {
+            range: block.range.clone(),
+            expected: block.node.clone()?,
+            replacement: None,
+        });
+    };
+    rewrite_node(block, parent, |node| {
+        if let Some(items) = node["content"].as_array_mut().filter(|items| index < items.len()) {
+            items.remove(index);
+        }
+    })
+}
+
+pub(super) fn photo_picker() -> cpui::FileDialog {
+    cpui::FileDialog::open_file().filter(
+        "图片",
+        &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"],
+    )
+}
+
+pub(super) fn photo_source(path: &Path, document_path: Option<&Path>) -> String {
+    let path = document_path
+        .and_then(Path::parent)
+        .and_then(|base| path.strip_prefix(base).ok())
+        .unwrap_or(path);
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn field(ui: &mut Ui<'_>, label: &str, value: &mut String, palette: Palette, focus: bool) {
     ui.text(label).text_sm().text_color(palette.muted);
     let input = ui.text_input(value).w_fill();
@@ -644,7 +749,7 @@ fn field(ui: &mut Ui<'_>, label: &str, value: &mut String, palette: Palette, foc
     }
 }
 
-fn set_text(node: &mut Value, text: &str) {
+pub(super) fn set_text(node: &mut Value, text: &str) {
     if text.is_empty() {
         if let Some(node) = node.as_object_mut() {
             node.remove("content");
@@ -691,10 +796,15 @@ mod tests {
     use noteboard_document::{Document, Format};
 
     fn apply(doc: &mut Document, patch: Option<RichAction>) {
-        let Some(RichAction::Replace { range, replacement }) = patch else {
-            panic!("expected semantic replacement")
-        };
-        doc.replace(range, &replacement).unwrap();
+        match patch {
+            Some(RichAction::Replace { range, replacement }) => {
+                doc.replace(range, &replacement).unwrap();
+            }
+            Some(RichAction::RewriteBlock { range, expected, replacement }) => {
+                doc.rewrite_rich_block(range, &expected, replacement).unwrap();
+            }
+            _ => panic!("expected semantic replacement"),
+        }
     }
 
     #[test]

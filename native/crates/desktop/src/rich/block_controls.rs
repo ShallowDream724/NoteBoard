@@ -309,7 +309,11 @@ impl Controls {
                             let x = (rect.w - 32.0) * 0.5;
                             let y = (rect.h - 14.0) * 0.5;
                             super::containers::quote_symbol(p, x, y, color);
-                            p.icon(IconName::GripVertical, Rect::new(x + 18.0, y, 14.0, 14.0), color);
+                            p.icon(
+                                IconName::GripVertical,
+                                Rect::new(x + 18.0, y, 14.0, 14.0),
+                                color,
+                            );
                         });
                     }
                     response
@@ -480,6 +484,16 @@ fn menu(
                 return None;
             }
         }
+        if matches!(name, "image" | "imageCollection" | "table") && has_caption_styles(node) {
+            let label = if name == "table" {
+                "清除表注文字格式"
+            } else {
+                "清除图注文字格式"
+            };
+            if ui.menu_item(label).icon(IconName::Eraser).clicked() {
+                return super::editing::rewrite_node(block, &anchor.path, clear_caption_styles);
+            }
+        }
         if matches!(name, "image" | "imageCollection" | "table") {
             ui.menu_separator();
         }
@@ -550,14 +564,54 @@ fn menu(
             {
                 return Some(Command::Task.action(target.clone()));
             }
-            if toolbar_icon(ui, palette, IconName::Braces, "代码块", false, !inline).clicked() {
-                return Some(change(BlockEdit::ToggleCode));
+            let (from, to) = current.unwrap_or(target);
+            let quote_code = if name == "blockquote" {
+                let depth = anchor.path.len();
+                from.path
+                    .get(depth)
+                    .copied()
+                    .filter(|slot| current.is_none() || to.path.get(depth) == Some(slot))
+                    .and_then(|slot| {
+                        let child = children(node).get(slot)?;
+                        matches!(kind(child), "paragraph" | "heading" | "codeBlock")
+                            .then_some((slot, kind(child) == "codeBlock"))
+                    })
+            } else {
+                None
+            };
+            if toolbar_icon(
+                ui,
+                palette,
+                IconName::Braces,
+                "代码块",
+                quote_code.is_some_and(|(_, active)| active),
+                !inline && quote_code.is_none(),
+            )
+            .clicked()
+            {
+                return Some(if let Some((slot, _)) = quote_code {
+                    block_edit(
+                        Some(anchor.clone()),
+                        slot..slot + 1,
+                        BlockEdit::ToggleCode,
+                        None,
+                    )
+                } else {
+                    change(BlockEdit::ToggleCode)
+                });
             }
             let quote = ui.stack().w(27).h(27).children(|ui| {
                 let button = toolbar_button(ui, palette, "", name == "blockquote")
-                    .w(27).aria_label("引用").tooltip("引用")
-                    .disabled(!(inline || name == "blockquote")).response();
-                let color = if name == "blockquote" { palette.accent } else { palette.muted };
+                    .w(27)
+                    .aria_label("引用")
+                    .tooltip("引用")
+                    .disabled(!(inline || name == "blockquote"))
+                    .response();
+                let color = if name == "blockquote" {
+                    palette.accent
+                } else {
+                    palette.muted
+                };
                 ui.canvas(27.0, 27.0).decorative().paint(|p| {
                     super::containers::quote_symbol(p, 6.5, 6.5, color);
                 });
@@ -735,6 +789,55 @@ fn menu(
         });
     }
     None
+}
+
+fn has_caption_styles(node: &Value) -> bool {
+    match kind(node) {
+        "image" | "table" => caption_runs_have_styles(&node["attrs"]["captionContent"]),
+        "imageCollection" | "imageSlot" => children(node).iter().any(has_caption_styles),
+        "paragraph" => caption_runs_have_styles(&node["content"]),
+        _ => false,
+    }
+}
+
+fn caption_runs_have_styles(runs: &Value) -> bool {
+    runs.as_array().into_iter().flatten().any(|run| {
+        run["marks"]
+            .as_array()
+            .is_some_and(|marks| marks.iter().any(RichFormat::is_text_style_mark))
+    })
+}
+
+fn clear_caption_styles(node: &mut Value) {
+    let runs = match kind(node) {
+        "image" | "table" => node
+            .get_mut("attrs")
+            .and_then(|attrs| attrs.get_mut("captionContent")),
+        "paragraph" => node.get_mut("content"),
+        "imageCollection" | "imageSlot" => {
+            if let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) {
+                for child in children {
+                    clear_caption_styles(child);
+                }
+            }
+            return;
+        }
+        _ => return,
+    };
+    for run in runs.and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(marks) = run
+            .get_mut("marks")
+            .and_then(Value::as_array_mut)
+            .filter(|marks| marks.iter().any(RichFormat::is_text_style_mark))
+        {
+            RichFormat::ClearText.apply_text_marks(marks, false);
+            if marks.is_empty()
+                && let Some(run) = run.as_object_mut()
+            {
+                run.remove("marks");
+            }
+        }
+    }
 }
 
 fn address(block_index: usize, path: Vec<usize>) -> SemanticAnchor {
@@ -1132,5 +1235,152 @@ mod tests {
         assert_eq!(children(list)[1]["attrs"]["checked"].as_bool(), Some(true));
         assert!(app.document.undo());
         assert_eq!(app.document.source(), source);
+    }
+
+    #[test]
+    fn figure_menu_clears_only_caption_styles_and_preserves_notes_through_undo() {
+        use noteboard_document::authored_block;
+        use serde_json::json;
+
+        let id = "nb-caption-test";
+        let notes = json!({"type":"annotationStore","content":[
+            {"type":"annotationBody","attrs":{"id":id},"content":[
+                {"type":"paragraph","content":[{"type":"text","text":"补充说明"}]}
+            ]}
+        ]});
+        let runs = json!([
+            {"type":"text","text":"带链接的图注","marks":[
+                {"type":"italic"},{"type":"link","attrs":{"href":"chapter.nb"}}
+            ]},
+            {"type":"hardBreak"},
+            {"type":"text","text":"第二行","marks":[{"type":"bold"}]}
+        ]);
+        let cleaned = json!([
+            {"type":"text","text":"带链接的图注","marks":[
+                {"type":"link","attrs":{"href":"chapter.nb"}}
+            ]},
+            {"type":"hardBreak"},
+            {"type":"text","text":"第二行"}
+        ]);
+        let slot_text = json!({"type":"text","text":"宫格图注","marks":[
+            {"type":"underline"},{"type":"annotationReference","attrs":{"id":id}}
+        ]});
+        let image = json!({"type":"image","attrs":{
+            "src":"missing-fixture.png","alt":"替代文本","caption":"带链接的图注\n第二行",
+            "captionContent":runs,"annotationId":id
+        }});
+        let collection = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2,"annotationId":id},"content":[
+            {"type":"imageSlot","content":[
+                {"type":"image","attrs":{"src":"missing-fixture.png","alt":"第一张"}},
+                {"type":"paragraph","content":[slot_text]}
+            ]},
+            {"type":"imageSlot","content":[image.clone()]}
+        ]});
+        let table = json!({"type":"table","attrs":{
+            "caption":"带链接的图注\n第二行","captionContent":runs,"annotationId":id
+        },"content":[
+            {"type":"tableRow","content":[{"type":"tableHeader","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"标题"}]}
+            ]}]},
+            {"type":"tableRow","content":[{"type":"tableCell","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"单元格","marks":[{"type":"bold"}]}]}
+            ]}]}
+        ]});
+        for input in [image, collection, table] {
+            let name = kind(&input);
+            let source = format!("{}\n\n{}", authored_block(&input), authored_block(&notes));
+            let document = Document::open(Format::Markdown, &source);
+            let block = document
+                .block_slice()
+                .iter()
+                .find(|block| block.node.as_ref().is_some_and(|node| kind(node) == name))
+                .expect(name);
+            let original = block.node.clone().unwrap();
+            let original_note = document.rich_annotation(id).cloned().expect("source note");
+            let mut view = RichView::new();
+            let mut settings = noteboard_settings::Settings::default();
+            settings.editor.enable_block_handle = true;
+            view.configure(Presentation::new(&settings));
+            let mut app = Panel {
+                view,
+                document,
+                action: None,
+            };
+            let mut context = Context::new(ThemeName::ChenGuang.theme());
+            let mut target = Offscreen::new(750.0, 410.0, 1.0).unwrap();
+            for _ in 0..4 {
+                context.frame(&mut target, &mut app);
+            }
+            let (_, body) = app.view.block_controls.mounted[0];
+            context.input.pointer = Some((body.x + 5.0, body.y + 5.0));
+            for _ in 0..3 {
+                context.frame(&mut target, &mut app);
+            }
+            let label = if name == "table" {
+                "清除表注文字格式"
+            } else {
+                "清除图注文字格式"
+            };
+            for label in ["内容块操作", label] {
+                let rect = bounds(&context, label).first().copied().expect(label);
+                context.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+                context.input.down = true;
+                context.input.pressed = true;
+                context.frame(&mut target, &mut app);
+                context.input.down = false;
+                context.input.released = true;
+                for _ in 0..2 {
+                    context.frame(&mut target, &mut app);
+                }
+            }
+            let Some(RichAction::RewriteBlock {
+                range,
+                expected,
+                replacement,
+            }) = app.action.take()
+            else {
+                panic!("{name} caption menu must dispatch a semantic rewrite");
+            };
+            app.document
+                .rewrite_rich_block(range, &expected, replacement)
+                .unwrap();
+            let result = app
+                .document
+                .block_slice()
+                .iter()
+                .filter_map(|block| block.node.as_ref())
+                .find(|node| kind(node) == name)
+                .unwrap();
+            assert!(!has_caption_styles(result), "{name}");
+            assert_eq!(
+                result["attrs"]["annotationId"],
+                original["attrs"]["annotationId"]
+            );
+            assert_eq!(
+                app.document.rich_annotation(id),
+                Some(&original_note),
+                "{name}"
+            );
+            if name == "imageCollection" {
+                assert_eq!(
+                    result["content"][0]["content"][1]["content"][0],
+                    json!({
+                        "type":"text","text":"宫格图注",
+                        "marks":[{"type":"annotationReference","attrs":{"id":id}}]
+                    })
+                );
+                assert_eq!(
+                    result["content"][1]["content"][0]["attrs"]["captionContent"],
+                    cleaned
+                );
+            } else {
+                assert_eq!(result["attrs"]["caption"], original["attrs"]["caption"]);
+                assert_eq!(result["attrs"]["captionContent"], cleaned);
+                assert_eq!(children(result), children(&original));
+            }
+            assert!(app.document.undo());
+            assert_eq!(app.document.source(), source);
+            assert!(!app.document.undo());
+        }
     }
 }

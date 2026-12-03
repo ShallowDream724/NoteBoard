@@ -1,6 +1,6 @@
 use super::{assets, attr, children, inline::Style, kind, theme};
 use crate::palette::Palette;
-use cpui::{CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
+use cpui::{Color, CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
 use noteboard_document::{Document, RichFormat, SemanticAnchor, TextMark};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, path::Path, sync::Arc};
@@ -8,13 +8,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichAction,
+    callout_completion::{Completion, KeyAction},
     commands::{Slash, SlashOutcome},
 };
 
 type Selection = (SemanticAnchor, SemanticAnchor);
 
 #[path = "selection_clipboard.rs"]
-mod clipboard;
+pub(super) mod clipboard;
 pub(crate) use clipboard::PreparedPaste;
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ pub(super) struct Editor {
     regions: Vec<Region>,
     input: Option<Input>,
     slash: Option<Slash>,
+    callout_completion: Completion,
     pending_marks: Option<Vec<Value>>,
     dismiss_selection_toolbar: bool,
     annotation_body: bool,
@@ -107,11 +109,12 @@ struct Fragment {
     stops: std::ops::RangeInclusive<usize>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct LayoutKey {
     document: u64,
     width: u32,
     size: u32,
+    colors: [Color; 3],
     line_height: u32,
     font_revision: u64,
     formulas: Vec<(usize, u32, u32)>,
@@ -123,6 +126,10 @@ struct Formula {
 }
 
 impl Editor {
+    pub(super) fn selecting_text(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     pub(super) fn anchor_on_canvas(&self, (x, y): (f32, f32)) -> Option<SemanticAnchor> {
         self.regions.iter().find(|region| region.rect.contains(x, y)).map(|region| region.hit(x, y))
     }
@@ -248,6 +255,18 @@ impl Editor {
             .any(|value| kind(value) == mark.name())
     }
 
+    pub(super) fn annotation_at<'a>(
+        &self,
+        document: &'a Document,
+        anchor: &SemanticAnchor,
+    ) -> Option<&'a str> {
+        node_at(document, anchor)?["marks"]
+            .as_array()?
+            .iter()
+            .find(|mark| kind(mark) == "annotationReference")
+            .map(|mark| attr(mark, "id"))
+    }
+
     pub(super) fn apply_style(
         &mut self,
         document: &Document,
@@ -337,6 +356,7 @@ impl Editor {
             document: document_version,
             width: width.to_bits(),
             size: style.base.size.to_bits(),
+            colors: [style.base.color, palette.link, palette.inline_code_ink],
             line_height: style.line_height().to_bits(),
             font_revision: style.font_revision,
             formulas: formulas
@@ -554,6 +574,17 @@ impl Editor {
                 self.dragging = None;
             }
         }
+        let in_completion = self.callout_completion.under_pointer(ui.input().pointer);
+        let marker_caret = self.selection.as_ref().and_then(|(from, to)| {
+            (from == to
+                && !self.annotation_body
+                && self.slash.is_none()
+                && self.dragging.is_none()
+                && (self.keyboard_block.is_some() || in_completion)
+                && self.input.as_ref().is_none_or(|input| !input.composing))
+                .then_some(to)
+        });
+        self.callout_completion.sync(document, marker_caret);
         let action = self
             .keyboard(ui, document, document_path)
             .or_else(|| clipboard::complete(&mut self.pending_paste, document));
@@ -561,20 +592,17 @@ impl Editor {
             self.selection_changed = false;
             return action;
         }
-        if let Some(slash) = &self.slash
-            && let Some((_, head)) = &self.selection
-            && let Some((region, row, slot)) = self.locate(head)
+        if let Some(rect) = self.selection.as_ref().and_then(|(_, head)| self.caret_rect(head))
+            && (viewport.h <= 0.0 || rect.intersect(viewport).h > 0.0)
         {
-            let region = &self.regions[region];
-            let line = &region.layout.lines[row];
-            let rect = Rect::new(
-                region.rect.x + line.origin + line.stops[slot].x,
-                region.rect.y + row as f32 * region.layout.line_height,
-                1.0,
-                region.layout.line_height,
-            );
-            if let Some(action) = slash.show(ui, rect, palette) {
+            let action = if let Some(slash) = &self.slash {
+                slash.show(ui, rect, palette)
+            } else {
+                self.callout_completion.show(ui, rect, palette)
+            };
+            if let Some(action) = action {
                 self.slash = None;
+                self.selection_changed = false;
                 return Some(action);
             }
         }
@@ -691,6 +719,13 @@ impl Editor {
             return Some(RichAction::InsertBelow(head));
         }
         for key in input.keys {
+            if !input.shift && let Some(action) = self.callout_completion.key(key) {
+                ui.request_repaint();
+                return match action {
+                    KeyAction::Continue => None,
+                    KeyAction::Choose(action) => Some(action),
+                };
+            }
             let next = match key {
                 Key::Escape => {
                     self.dismiss_selection_toolbar = true;
@@ -721,6 +756,12 @@ impl Editor {
                 }
                 Key::Enter if self.annotation_body && !input.shift => {
                     return Some(RichAction::SubmitAnnotation);
+                }
+                Key::Enter if !input.shift && from == to => {
+                    return Some(document.completed_callout_marker(&head).map_or_else(
+                        || replace(from, to, "\n"),
+                        |kind| RichAction::CompleteCallout { anchor: head.clone(), kind },
+                    ));
                 }
                 Key::Enter => return Some(replace(from, to, "\n")),
                 Key::Left => {
@@ -1023,6 +1064,9 @@ impl Region {
         formulas: &[Formula],
         selection: Option<&(SemanticAnchor, SemanticAnchor)>,
     ) {
+        // The legacy Windows WebView blends its text highlight over the content surface.
+        let selection_background = Color::hex(0x0041c5).alpha(0.8);
+        let selection_foreground = Color::hex(0xffffff);
         let height = self.layout.line_height;
         let selected = selection
             .filter(|(anchor, head)| anchor != head)
@@ -1032,70 +1076,90 @@ impl Region {
             .and_then(|(_, head)| self.locate(head));
         for (row, line) in self.layout.lines.iter().enumerate() {
             let y = row as f32 * height;
-            if let Some((from, to)) = selected {
+            let selected_stops = selected.and_then(|(from, to)| {
                 let start = line
                     .stops
                     .iter()
-                    .position(|stop| self.compare(*stop, from) != Ordering::Less);
+                    .position(|stop| self.compare(*stop, from) != Ordering::Less)?;
                 let end = line
                     .stops
                     .iter()
-                    .rposition(|stop| self.compare(*stop, to) != Ordering::Greater);
-                if let (Some(start), Some(end)) = (start, end)
-                    && start <= end
+                    .rposition(|stop| self.compare(*stop, to) != Ordering::Greater)?;
+                let extends = self.compare(*line.stops.last().unwrap(), to) == Ordering::Less;
+                (start <= end).then_some((start, end, extends))
+            });
+            let fragments = line.fragments.iter().map(|fragment| {
+                let node = &nodes[fragment.child];
+                (fragment, node, style.base.with_marks(node, palette))
+            });
+            for (fragment, node, run) in fragments.clone() {
+                if kind(node) != "mathInline"
+                    && let Some(background) = run.background
                 {
-                    let start = line.stops[start].x;
-                    let extends = self.compare(*line.stops.last().unwrap(), to) == Ordering::Less;
-                    let width = line.stops[end].x - start + if extends { 5.0 } else { 0.0 };
-                    if width > 0.0 {
-                        p.rect(
-                            Rect::new(line.origin + start, y, width, height),
-                            palette.accent.alpha(0.24),
-                        );
-                    }
+                    let start = line.stops[*fragment.stops.start()].x;
+                    let end = line.stops[*fragment.stops.end()].x;
+                    p.rounded(
+                        Rect::new(line.origin + start, y, end - start, height - 1.0),
+                        2.0,
+                        background,
+                    );
                 }
             }
-            for fragment in &line.fragments {
-                let node = &nodes[fragment.child];
-                let text = node["text"].as_str().unwrap_or_default();
-                let run = style.base.with_marks(node, palette);
-                let x = line.origin + line.stops[*fragment.stops.start()].x;
-                let w = line.stops[*fragment.stops.end()].x - line.stops[*fragment.stops.start()].x;
+            if let Some((start, end, extends)) = selected_stops {
+                let start = line.stops[start].x;
+                let width = line.stops[end].x - start + if extends { 5.0 } else { 0.0 };
+                if width > 0.0 {
+                    p.rect(
+                        Rect::new(line.origin + start, y, width, height),
+                        selection_background,
+                    );
+                }
+            }
+            for (fragment, node, run) in fragments {
+                let start = *fragment.stops.start();
+                let end = *fragment.stops.end();
+                let (selected_start, selected_end) = selected_stops
+                    .map(|(first, last, _)| (start.max(first), end.min(last)))
+                    .filter(|(first, last)| first < last)
+                    .unwrap_or((end, end));
                 if kind(node) == "mathInline" {
                     if formula(formulas, fragment.child).is_none() {
                         p.text(
                             Font::mono(run.size),
-                            (x, y),
+                            (line.origin + line.stops[start].x, y),
                             attr(node, "latex"),
-                            palette.muted,
+                            if selected_start < selected_end {
+                                selection_foreground
+                            } else {
+                                palette.muted
+                            },
                         );
                     }
                     continue;
                 }
-                if let Some(background) = run.background {
-                    p.rounded(Rect::new(x, y, w, height - 1.0), 2.0, background);
-                }
-                p.text(
-                    font(run),
-                    (x, y),
-                    &text[fragment.start..fragment.end],
-                    run.color,
-                );
-                if run.underline {
-                    p.line(
-                        (x, y + run.size + 1.0),
-                        (x + w, y + run.size + 1.0),
-                        1.0,
-                        run.color,
-                    );
-                }
-                if run.strike {
-                    p.line(
-                        (x, y + run.size * 0.60),
-                        (x + w, y + run.size * 0.60),
-                        1.0,
-                        run.color,
-                    );
+                let text = &node["text"].as_str().unwrap_or_default()[fragment.start..fragment.end];
+                for (first, last, color) in [
+                    (start, selected_start, run.color),
+                    (selected_start, selected_end, selection_foreground),
+                    (selected_end, end, run.color),
+                ] {
+                    if first == last {
+                        continue;
+                    }
+                    let first = line.stops[first];
+                    let last = line.stops[last];
+                    let x = line.origin + first.x;
+                    let end_x = line.origin + last.x;
+                    let bytes = first.byte - fragment.start..last.byte - fragment.start;
+                    p.text(font(run), (x, y), &text[bytes], color);
+                    if run.underline {
+                        let baseline = y + run.size + 1.0;
+                        p.line((x, baseline), (end_x, baseline), 1.0, color);
+                    }
+                    if run.strike {
+                        let strike_y = y + run.size * 0.60;
+                        p.line((x, strike_y), (end_x, strike_y), 1.0, color);
+                    }
                 }
             }
             if let Some((_, slot)) = caret.filter(|(line, _)| *line == row) {
@@ -1719,10 +1783,9 @@ mod tests {
             .expect("visible column edge");
         let x = ((bounds.x0 + bounds.x1) * 0.5) as f32;
         let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
-        let before = pane
-            .view
-            .editor
-            .regions
+        let before = context
+            .accessibility()
+            .nodes
             .iter()
             .filter(|(_, node)| node.label() == Some("选择列"))
             .filter_map(|(_, node)| node.bounds())

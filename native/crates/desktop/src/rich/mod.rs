@@ -2,17 +2,23 @@ mod annotations;
 #[cfg(windows)]
 pub(crate) mod image_canvas;
 mod assets;
+mod code;
+mod block_controls;
+mod callout_completion;
 mod commands;
+mod containers;
 mod editing;
 mod infographic;
 mod diagrams;
 mod viewer;
 mod inline;
 pub(crate) mod links;
+mod media;
 mod markers;
 mod navigation;
 mod numbering;
 mod presentation;
+mod rendered_blocks;
 mod scroll;
 mod selection;
 mod table;
@@ -24,8 +30,7 @@ pub(crate) use welcome::first_run_showcase;
 use crate::palette::Palette;
 pub(crate) use annotations::Target as AnnotationTarget;
 pub(crate) use assets::PENDING_BYTES as DIAGRAM_QUEUE_BYTES;
-use assets::{Flavor, Key as MediaKey, Preview};
-use cpui::{Color, CursorIcon, Font, IconName, Rect, Sizing, Ui};
+use cpui::{Color, IconName, Rect, Ui};
 pub(crate) use diagrams::{DiagramView, standalone_diagram};
 pub(crate) use editing::RichAction;
 use editing::{FORM_DIALOG, Form};
@@ -33,11 +38,9 @@ use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
 pub(crate) use presentation::Presentation;
 use serde_json::Value;
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
-use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 pub(crate) use transactions::handle_rich_action;
 
 const ITEMS_PER_PAGE: usize = 80;
@@ -55,10 +58,12 @@ pub(crate) struct RichView {
     viewer: Option<viewer::Viewer>,
     media_actions: viewer::Actions,
     form: Option<Form>,
+    source_draft: Option<rendered_blocks::Draft>,
     scroll_target: Option<usize>,
     target_end: Option<usize>,
     center: Option<Center>,
     editor: selection::Editor,
+    block_controls: block_controls::Controls,
     insert: Option<commands::InsertDraft>,
     navigation: navigation::Navigation,
     annotation: Option<annotations::Draft>,
@@ -84,6 +89,7 @@ struct Content<'a> {
     path: Option<&'a Path>,
     bookmarks: Option<&'a std::collections::BTreeMap<usize, Vec<navigation::BookmarkMarker>>>,
     three_line_tables: bool,
+    active_block_control: Option<usize>,
     viewport: Rect,
 }
 
@@ -96,15 +102,21 @@ struct Draw<'a, 'view> {
     raw: &'a str,
     path: Vec<usize>,
     ordered_level: usize,
+    bullet_level: usize,
+    checked_paragraph: bool,
     viewer: &'view mut Option<viewer::Viewer>,
     media_actions: &'view mut viewer::Actions,
     form: &'view mut Option<Form>,
+    source_draft: &'view mut Option<rendered_blocks::Draft>,
+    block_marker_inset: f32,
+    code_marker_edge: Option<(f32, f32)>,
     action: &'view mut Option<RichAction>,
     editor: &'view mut selection::Editor,
     disclosures: &'view mut scroll::Disclosures,
     reveal_path: Option<&'view [usize]>,
     caption_source: Option<usize>,
     caption_focus: Option<Rect>,
+    nested_regions: Option<&'view mut Vec<(SemanticAnchor, Rect)>>,
 }
 
 impl RichView {
@@ -133,10 +145,12 @@ impl RichView {
             viewer: None,
             media_actions: viewer::Actions::default(),
             form: None,
+            source_draft: None,
             scroll_target: None,
             target_end: None,
             center: None,
             editor: selection::Editor::default(),
+            block_controls: block_controls::Controls::default(),
             insert: None,
             navigation: navigation::Navigation::default(),
             annotation: None,
@@ -362,6 +376,12 @@ impl RichView {
     ) -> Option<RichAction> {
         let blocks = document.block_slice();
         let changed = self.version != Some(source_version);
+        let block_controls = !self.read_only && !self.annotation_body && self.presentation.block_handle;
+        if changed || !block_controls || self.dialog_open(ui) || self.viewer.is_some() {
+            self.block_controls.reset();
+        }
+        self.block_controls.mounted.clear();
+        self.block_controls.nested.clear();
         let keep_open = changed && self.editor.keyboard_block().is_some();
         let previous_focus = if changed {
             None
@@ -397,6 +417,7 @@ impl RichView {
             self.version = Some(source_version);
             self.center = None;
             self.viewer = None;
+            self.source_draft = None;
             if self.form.take().is_some() {
                 ui.close_dialog(FORM_DIALOG);
             }
@@ -431,10 +452,16 @@ impl RichView {
             bookmarks: (!self.read_only && !self.annotation_body)
                 .then(|| self.navigation.markers(document, source_version)),
             three_line_tables: self.three_line_tables,
+            active_block_control: self.block_controls.active_index(),
             viewport: self.scroll.viewport,
         };
         let shown = &self.visible_blocks;
-        let retained = previous_focus.and_then(|block| shown.binary_search(&block).ok());
+        let retained = self
+            .source_draft
+            .as_ref()
+            .map(|draft| draft.block)
+            .or(previous_focus)
+            .and_then(|block| shown.binary_search(&block).ok());
         let focus = self
             .editor
             .focus_block()
@@ -442,7 +469,8 @@ impl RichView {
         let focus_path = focus
             .filter(|_| keep_open)
             .and_then(|_| self.editor.selection().map(|(_, head)| head.path.clone()));
-        let drag = self.editor.drag_scroll_distance(ui, self.scroll.viewport);
+        let drag = self.editor.drag_scroll_distance(ui, self.scroll.viewport)
+            + self.block_controls.drag_scroll_distance(ui, self.scroll.viewport);
         let (scroll_delta, wake) = self.scroll.drag_scroll(drag, std::time::Instant::now());
         if let Some(wake) = wake {
             ui.request_repaint_after(wake);
@@ -516,26 +544,31 @@ impl RichView {
                                 }
                                 if !self.read_only && blocks.is_empty() {
                                     self.editor.set_band(0);
-                                    self.editor.draw(
-                                        ui,
-                                        source_version,
-                                        0,
-                                        &[],
-                                        &[],
-                                        content.dpi,
-                                        selection::TextStyle {
-                                            base: inline::Style::base(
-                                                presentation.size,
-                                                false,
-                                                palette.ink,
-                                            ),
-                                            alignment: "",
-                                            line_spacing: presentation.line_height,
-                                            render_math: presentation.math,
-                                            font_revision: presentation.font_revision,
-                                        },
-                                        palette,
-                                    );
+                                    let (_, row) = ui.column().w_fill().children_with_response(|ui| {
+                                        self.editor.draw(
+                                            ui,
+                                            source_version,
+                                            0,
+                                            &[],
+                                            &[],
+                                            content.dpi,
+                                            selection::TextStyle {
+                                                base: inline::Style::base(
+                                                    presentation.size,
+                                                    false,
+                                                    palette.ink,
+                                                ),
+                                                alignment: "",
+                                                line_spacing: presentation.line_height,
+                                                render_math: presentation.math,
+                                                font_revision: presentation.font_revision,
+                                            },
+                                            palette,
+                                        );
+                                    });
+                                    if block_controls && row.rect().h > 0.0 {
+                                        self.block_controls.mounted.push((0, row.rect()));
+                                    }
                                 } else if !self.read_only
                                     && shown.is_empty()
                                     && ui.button("开始写作").outline().clicked()
@@ -579,9 +612,14 @@ impl RichView {
                                                     .unwrap_or_default(),
                                                 path: Vec::new(),
                                                 ordered_level: 0,
+                                                bullet_level: 0,
+                                                checked_paragraph: false,
                                                 viewer: &mut self.viewer,
                                                 media_actions: &mut self.media_actions,
                                                 form: &mut self.form,
+                                                source_draft: &mut self.source_draft,
+                                                block_marker_inset: 0.0,
+                                                code_marker_edge: None,
                                                 action: &mut action,
                                                 editor: &mut self.editor,
                                                 disclosures: &mut self.scroll.disclosures,
@@ -594,6 +632,7 @@ impl RichView {
                                                     .as_ref()
                                                     .and_then(|center| center.caption_source),
                                                 caption_focus: None,
+                                                nested_regions: block_controls.then_some(&mut self.block_controls.nested),
                                             };
                                             let gap = scroll::block_gap(shown.get(slot + 1).map(|&i| &blocks[i]));
                                             let rect = ui
@@ -601,6 +640,11 @@ impl RichView {
                                                 .w_fill()
                                                 .pb(gap)
                                                 .children(|ui| draw.block(ui));
+                                            if block_controls && rect.h > 0.0
+                                                && block.node.as_ref().is_some_and(|node| kind(node) != "nativeError")
+                                            {
+                                                self.block_controls.mounted.push((index, rect));
+                                            }
                                             let caption = draw.caption_focus;
                                             let point = caption
                                                 .filter(|target| target.h > 0.0)
@@ -676,10 +720,13 @@ impl RichView {
                 self.annotation = None;
             }
         } else if !self.read_only && action.is_none() && self.viewer.is_none() {
-            action = self
-                .editor
-                .finish(ui, document, palette, document_path, body.rect());
-            if action.is_none() && !self.annotation_body {
+            if block_controls {
+                action = self.block_controls.show(ui, document, &self.editor, body.rect(), content, &mut self.form);
+            }
+            if action.is_none() && self.form.is_none() {
+                action = self.editor.finish(ui, document, palette, document_path, body.rect());
+            }
+            if action.is_none() && self.form.is_none() && !self.annotation_body && !self.block_controls.obscures_selection_toolbar() {
                 action = self.selected_text_toolbar(ui, document, body.rect(), palette);
             }
         }
@@ -757,10 +804,11 @@ impl Draw<'_, '_> {
             && block.node.as_ref().is_none_or(|node| match kind(node) {
                 "paragraph" | "heading" => !selection::supported(children(node)),
                 "orderedList" | "bulletList" | "taskList" | "table" | "blockquote"
-                | "horizontalRule" | "annotationStore" => false,
+                | "horizontalRule" | "annotationStore" | "image" | "imageCollection"
+                | "mathBlock" | "mermaidBlock" | "plantumlBlock" | "infographicBlock"
+                | "githubAlert" | "disclosure" => false,
                 _ => true,
             });
-        let show_handle = !self.content.read_only && self.content.presentation.block_handle;
         let tools_visible = ui.local("block-tools-visible", || false);
         let bounds = ui.local("block-bounds", Rect::default);
         let annotations = ui.local(("annotation-markers", self.version), || {
@@ -777,6 +825,7 @@ impl Draw<'_, '_> {
             .bookmarks
             .and_then(|markers| markers.get(&self.index))
             .map_or(&[][..], Vec::as_slice);
+        self.block_marker_inset = (annotations.len() + bookmarks.len()) as f32 * (markers::SIZE + 4.0);
         let (_, response) = ui.stack().w_fill().children_with_response(|ui| {
             ui.column().w_fill().children(|ui| {
                 if let Some(node) = block.node.as_ref() {
@@ -785,7 +834,10 @@ impl Draw<'_, '_> {
                     self.fallback(ui, block);
                 }
             });
-            if self.content.bookmarks.is_some() && let BlockKind::Heading(level) = block.kind {
+            if self.content.bookmarks.is_some()
+                && self.content.active_block_control != Some(self.index)
+                && let BlockKind::Heading(level) = block.kind
+            {
                 let palette = self.content.palette;
                 let active = self.editor.focus_block() == Some(self.index)
                     || ui.input().pointer.is_some_and(|(x, y)| bounds.contains(x, y));
@@ -803,6 +855,10 @@ impl Draw<'_, '_> {
                     });
             }
             let position = |endpoint: Option<&SemanticAnchor>, slot: usize| {
+                if endpoint.is_none() && let Some((right, center)) = self.code_marker_edge {
+                    return ((right - bounds.x - (markers::SIZE + 4.0) * (slot + 1) as f32).max(0.0),
+                            center - bounds.y - markers::SIZE * 0.5);
+                }
                 let right = bounds.w
                     - (markers::SIZE + 4.0) * (slot + 1) as f32
                     - if needs_form && tools_visible {
@@ -842,31 +898,13 @@ impl Draw<'_, '_> {
                     }
                 });
             }
-            if tools_visible && (needs_form || show_handle) {
+            if tools_visible && needs_form {
                 ui.row()
                     .gap(3)
                     .justify_self_end()
                     .self_start()
-                    .offset(if needs_form { 0 } else { 22 }, 0)
                     .children(|ui| {
-                        if show_handle
-                            && ui
-                                .button("在下方插入段落")
-                                .icon(IconName::Plus)
-                                .icon_only()
-                                .outline()
-                                .small()
-                                .tooltip("在下方插入段落")
-                                .clicked()
-                        {
-                            *self.action = Some(RichAction::InsertBelow(SemanticAnchor {
-                                block_index: self.index,
-                                path: Vec::new(),
-                                byte_in_value: 0,
-                            }));
-                        }
-                        if needs_form
-                            && ui
+                        if ui
                                 .button("编辑此块")
                                 .icon(IconName::Edit)
                                 .icon_only()
@@ -887,15 +925,8 @@ impl Draw<'_, '_> {
                 ui.request_repaint();
             }
         }
-        let expanded = Rect::new(rect.x, rect.y, rect.w + 22.0, rect.h);
-        let hovered = response.hovered()
-            || show_handle
-                && tools_visible
-                && ui
-                    .input()
-                    .pointer
-                    .is_some_and(|(x, y)| expanded.contains(x, y));
-        if (needs_form || show_handle) && hovered != tools_visible {
+        let hovered = response.hovered();
+        if needs_form && hovered != tools_visible {
             ui.local_mut("block-tools-visible", || false, |value| *value = hovered);
             ui.request_repaint();
         }
@@ -933,8 +964,8 @@ impl Draw<'_, '_> {
                     .text_color(palette.heading)
                     .selectable();
             }
-            BlockKind::Code(language) => code_panel(ui, &block.text, language, palette),
-            BlockKind::Math => self.math(ui, &block.text, true, "center"),
+            BlockKind::Code(language) => self.fenced_code(ui, &block.text, language, self.content.read_only),
+            BlockKind::Math => self.math(ui, &block.text, None),
             BlockKind::Diagram(language) => self.diagram(ui, &block.text, language),
             BlockKind::Rule => rule(ui, palette),
             BlockKind::Error => {
@@ -973,7 +1004,6 @@ impl Draw<'_, '_> {
                 .text_sm();
             return;
         }
-        let palette = self.content.palette;
         let name = kind(node);
         if node["attrs"]["concealed"].as_bool() == Some(true) {
             let revealed = self.disclosures.get(self.slot, &self.path).revealed;
@@ -994,6 +1024,33 @@ impl Draw<'_, '_> {
                 return;
             }
         }
+        if matches!(name, "paragraph" | "heading" | "orderedList" | "bulletList" | "taskList") {
+            let foreground = parse_color(attr(node, "blockTextColor"));
+            let background = parse_color(attr(node, "blockBackground"));
+            if foreground.is_some() || background.is_some() {
+                let original = self.content.palette;
+                let ink = foreground
+                    .or_else(|| background.map(|color| containers::readable_ink(color, original.paper)))
+                    .unwrap_or(original.ink);
+                self.content.palette.ink = ink;
+                self.content.palette.heading = ink;
+                if let Some(background) = background {
+                    ui.column().w_fill().bg(background).rounded(3).children(|ui| {
+                        self.node_contents(ui, node, depth);
+                    });
+                } else {
+                    self.node_contents(ui, node, depth);
+                }
+                self.content.palette = original;
+                return;
+            }
+        }
+        self.node_contents(ui, node, depth);
+    }
+
+    fn node_contents(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let palette = self.content.palette;
+        let name = kind(node);
         match name {
             "paragraph" | "heading" => {
                 let level = (name == "heading")
@@ -1021,14 +1078,21 @@ impl Draw<'_, '_> {
                         }
                     });
             }
-            "blockquote" | "githubAlert" => self.quote(ui, node, depth),
+            "blockquote" => self.quote(ui, node, depth),
+            "githubAlert" => self.callout(ui, node, depth),
             "bulletList" | "orderedList" | "taskList" => self.list(ui, node, depth),
             "table" => self.table(ui, node, depth),
-            "image" => self.photo(ui, node, false),
+            "image" => self.photo(ui, node),
             "imageCollection" => self.collection(ui, node, depth),
             "disclosure" => self.disclosure(ui, node, depth),
-            "codeBlock" => code_panel(ui, &text_of(node), attr(node, "language"), palette),
-            "mathBlock" => self.math(ui, attr(node, "latex"), true, attr(node, "textAlign")),
+            "codeBlock" => {
+                let text = match children(node) {
+                    [child] if kind(child) == "text" => std::borrow::Cow::Borrowed(child["text"].as_str().unwrap_or_default()),
+                    _ => std::borrow::Cow::Owned(text_of(node)),
+                };
+                self.fenced_code(ui, &text, attr(node, "language"), self.content.read_only);
+            }
+            "mathBlock" => self.math(ui, attr(node, "latex"), Some(node)),
             "mermaidBlock" => self.diagram(ui, attr(node, "code"), "mermaid"),
             "plantumlBlock" => self.diagram(ui, attr(node, "code"), "plantuml"),
             "infographicBlock" => self.diagram(ui, attr(node, "code"), "infographic"),
@@ -1069,98 +1133,27 @@ impl Draw<'_, '_> {
     }
 
     fn nested(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let body_controls = kind(node) == "disclosure" && self.path.is_empty() && self.nested_regions.is_some();
         for (i, child) in children(node).iter().enumerate() {
             ui.key(i, |ui| {
-                self.at_child(i, |view| view.node(ui, child, depth + 1))
-            });
-        }
-    }
-
-    fn quote(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let palette = self.content.palette;
-        let alert = kind(node) == "githubAlert";
-        let (title, stripe) = match attr(node, "kind") {
-            "tip" => ("提示", Color::hex(0x279b74)),
-            "warning" => ("警告", Color::hex(0xaf731a)),
-            "caution" => ("注意", Color::hex(0xc75d58)),
-            "important" => ("重要", Color::hex(0x8566c7)),
-            _ => ("备注", palette.accent),
-        };
-        let stripe = parse_color(attr(node, "borderColor")).unwrap_or(if alert {
-            stripe
-        } else {
-            palette.border
-        });
-        let paper = parse_color(attr(node, "backgroundColor")).unwrap_or(palette.bar);
-        let title = node["attrs"]["title"].as_str().unwrap_or(title);
-        ui.row().w_fill().items_stretch().children(|ui| {
-            ui.column().w(3).bg(stripe).rounded(2).children(|_| {});
-            ui.column()
-                .w_fill()
-                .p(12)
-                .gap(8)
-                .bg(paper)
-                .rounded(6)
-                .children(|ui| {
-                    if alert && !title.is_empty() {
-                        let icon = attr(node, "icon");
-                        ui.text(if icon.is_empty() || icon.is_ascii() {
-                            title.to_owned()
-                        } else {
-                            format!("{icon}  {title}")
-                        })
-                        .font_semibold()
-                        .text_size(14)
-                        .text_color(parse_color(attr(node, "textColor")).unwrap_or(stripe));
-                    }
-                    self.nested(ui, node, depth);
-                });
-        });
-    }
-
-    fn disclosure(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let palette = self.content.palette;
-        let initial = node["attrs"]["open"].as_bool().unwrap_or(true);
-        let label = if kind(node) == "annotationBody" {
-            attr(node, "id")
-        } else {
-            node["attrs"]["title"].as_str().unwrap_or("更多内容")
-        };
-        let reveal = self
-            .reveal_path
-            .is_some_and(|path| path.len() > self.path.len() && path.starts_with(&self.path));
-        if reveal {
-            self.disclosures.edit(self.slot, &self.path).expanded = Some(true);
-        }
-        let open = self
-            .disclosures
-            .get(self.slot, &self.path)
-            .expanded
-            .unwrap_or(initial);
-        ui.column()
-            .w_fill()
-            .bg(palette.bar)
-            .border(1, palette.border)
-            .rounded(7)
-            .children(|ui| {
-                let icon = if open {
-                    IconName::ChevronDown
+                if body_controls {
+                    let (_, region) = ui.column().w_fill().children_with_response(|ui| {
+                        self.at_child(i, |view| view.node(ui, child, depth + 1));
+                    });
+                    self.mount_nested(i, region.rect());
                 } else {
-                    IconName::ChevronRight
-                };
-                if ui.button(label).icon(icon).ghost().clicked() {
-                    self.disclosures.edit(self.slot, &self.path).expanded = Some(!open);
-                    ui.request_repaint();
-                }
-                if open {
-                    ui.column()
-                        .w_fill()
-                        .px(12)
-                        .pb(12)
-                        .gap(8)
-                        .children(|ui| self.nested(ui, node, depth));
+                    self.at_child(i, |view| view.node(ui, child, depth + 1));
                 }
             });
+        }
+    }
+
+    fn mount_nested(&mut self, slot: usize, rect: Rect) {
+        if rect.h > 0.0 && let Some(regions) = &mut self.nested_regions {
+            let mut path = self.path.clone();
+            path.push(slot);
+            regions.push((SemanticAnchor { block_index: self.index, path, byte_in_value: 0 }, rect));
+        }
     }
 
     fn annotation_store(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
@@ -1192,6 +1185,11 @@ impl Draw<'_, '_> {
         let items = children(node);
         let start = node["attrs"]["start"].as_u64().unwrap_or(1);
         let ordered = kind(node) == "orderedList";
+        let bullet = kind(node) == "bulletList";
+        let task = kind(node) == "taskList";
+        let size = self.content.presentation.size;
+        let line_height = size * self.content.presentation.line_height;
+        self.bullet_level += usize::from(bullet);
         self.ordered_level += usize::from(ordered);
         let number_style = noteboard_document::NumberingStyle::for_level(
             attr(node, "numberStyle"),
@@ -1201,12 +1199,12 @@ impl Draw<'_, '_> {
         let marker_width = if ordered {
             let first = page * ITEMS_PER_PAGE;
             (first..(first + ITEMS_PER_PAGE).min(items.len()))
-                .map(|i| numbering::marker_width(number_style, start.saturating_add(i as u64)))
-                .fold(22.0, f32::max)
+                .map(|i| numbering::marker_width(number_style, start.saturating_add(i as u64), size))
+                .fold(size * 1.35, f32::max)
         } else {
-            20.0
+            size * if self.bullet_level > 1 { 1.15 } else { 1.45 }
         };
-        ui.column().w_fill().pl(10).gap(4).children(|ui| {
+        ui.column().w_fill().gap(size * 0.25).children(|ui| {
             for (i, item) in items
                 .iter()
                 .enumerate()
@@ -1214,13 +1212,13 @@ impl Draw<'_, '_> {
                 .take(ITEMS_PER_PAGE)
             {
                 ui.key(i, |ui| {
-                    ui.row().w_fill().items_start().gap(5).children(|ui| {
+                    let (_, region) = ui.row().w_fill().items_start().gap(size * if task { 0.5 } else { 0.35 }).children_with_response(|ui| {
                         if let Some(mut checked) = item["attrs"]["checked"].as_bool() {
-                            if ui
-                                .checkbox(&mut checked, "")
+                            if ui.row().h(line_height).items_center().children(|ui| ui
+                                .checkbox(&mut checked, "").aria_label("切换完成状态")
                                 .disabled(self.content.read_only)
                                 .tooltip("切换完成状态")
-                                .changed()
+                                .changed())
                             {
                                 let mut path = self.path.clone();
                                 path.push(i);
@@ -1232,23 +1230,36 @@ impl Draw<'_, '_> {
                                 number_style,
                                 start.saturating_add(i as u64),
                                 marker_width,
+                                size,
+                                line_height,
                                 palette,
                             );
                         } else {
-                            ui.text("•")
-                                .w(marker_width)
-                                .text_size(16)
-                                .text_color(palette.muted);
+                            ui.row().w(marker_width).h(line_height).justify_end().items_center().children(|ui| {
+                                ui.text(match self.bullet_level { 1 => "•", 2 => "◦", _ => "▪" })
+                                    .text_size(size).text_color(palette.ink);
+                            });
                         }
                         ui.column()
                             .w_fill()
                             .gap(4)
-                            .children(|ui| self.at_child(i, |view| view.nested(ui, item, depth)));
+                            .children(|ui| self.at_child(i, |view| {
+                                let complete = item["attrs"]["checked"].as_bool() == Some(true);
+                                for (child_index, child) in children(item).iter().enumerate() {
+                                    ui.key(child_index, |ui| view.at_child(child_index, |view| {
+                                        let old = std::mem::replace(&mut view.checked_paragraph, complete && kind(child) == "paragraph");
+                                        view.node(ui, child, depth + 1);
+                                        view.checked_paragraph = old;
+                                    }));
+                                }
+                            }));
                     });
+                    self.mount_nested(i, region.rect());
                 });
             }
         });
         self.ordered_level -= usize::from(ordered);
+        self.bullet_level -= usize::from(bullet);
     }
 
     fn caption(&mut self, ui: &mut Ui<'_>, node: &Value) {
@@ -1289,310 +1300,6 @@ impl Draw<'_, '_> {
         }
     }
 
-    fn photo(&mut self, ui: &mut Ui<'_>, node: &Value, in_grid: bool) {
-        let palette = self.content.palette;
-        let src = attr(node, "src");
-        let alt = attr(node, "alt");
-        let available = ui.available_width().max(1.0);
-        let width = if in_grid {
-            available
-        } else if let Some(width) = node["attrs"]["width"].as_f64() {
-            (width as f32).clamp(1.0, available)
-        } else {
-            authored_width(attr(node, "width"), available)
-        };
-        let label = if alt.is_empty() { "图片" } else { alt };
-        let preview = MediaKey::photo(src, self.content.path);
-        let format = aligned(
-            ui.column().w(width).max_w(available).gap(5),
-            attr(node, "align"),
-        );
-        format.children(|ui| {
-            match preview {
-                Ok(key) => {
-                    let result = assets::request(ui, key.clone(), true);
-                    #[cfg(windows)]
-                    if self.content.edit_images && matches!(&result, assets::Preview::Ready(_))
-                        && ui.button("编辑图片").small().ghost().clicked()
-                    {
-                        *self.action = Some(RichAction::EditImage(crate::app::image_edit::Target {
-                            index: self.index, path: self.path.clone(), source: src.into(),
-                        }));
-                    }
-                    self.preview(
-                        ui,
-                        result,
-                        &key,
-                        label,
-                        width,
-                        if in_grid { 250.0 } else { 520.0 },
-                        None,
-                    );
-                }
-                Err(message) => placeholder(ui, label, message, palette),
-            }
-            self.caption(ui, node);
-        });
-    }
-
-    fn collection(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let palette = self.content.palette;
-        let slots = children(node);
-        if slots.is_empty() {
-            return;
-        }
-        let available = ui.available_width().max(1.0);
-        let width = authored_width(attr(node, "width"), available);
-        aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
-            if attr(node, "layout") == "carousel" {
-                let i = paginated(ui, "carousel-slide", slots.len(), 1, "张", palette);
-                ui.key(i, |ui| {
-                    self.at_child(i, |view| view.slot(ui, &slots[i], false, depth))
-                });
-            } else {
-                let requested =
-                    node["attrs"]["columns"].as_u64().unwrap_or(2).clamp(1, 32) as usize;
-                let columns = requested
-                    .min(slots.len())
-                    .min(((width + 6.0) / 70.0).floor().max(1.0) as usize);
-                let per_page = columns * 8;
-                let page = paginated(ui, "collection-page", slots.len(), per_page, "格", palette);
-                ui.grid_cols(columns as u32).w_fill().gap(6).children(|ui| {
-                    for (i, slot) in slots
-                        .iter()
-                        .enumerate()
-                        .skip(page * per_page)
-                        .take(per_page)
-                    {
-                        ui.key(i, |ui| {
-                            self.at_child(i, |view| view.slot(ui, slot, true, depth))
-                        });
-                    }
-                });
-            }
-            self.caption(ui, node);
-        });
-    }
-
-    fn slot(&mut self, ui: &mut Ui<'_>, slot: &Value, in_grid: bool, depth: usize) {
-        let palette = self.content.palette;
-        ui.column()
-            .w_fill()
-            .min_h(65)
-            .gap(4)
-            .p(4)
-            .rounded(7)
-            .border(1, palette.border)
-            .children(|ui| {
-                if !self.content.read_only
-                    && !children(slot).iter().any(|node| kind(node) == "image")
-                {
-                    ui.column().w_fill().h(62).center().children(|ui| {
-                        if ui
-                            .button("")
-                            .icon(IconName::Image)
-                            .icon_only()
-                            .ghost()
-                            .tooltip("添加图片")
-                            .clicked()
-                        {
-                            self.open_form(
-                                ui,
-                                Form::image(self.block, self.raw, self.path.clone(), true),
-                            );
-                        }
-                    });
-                }
-                for (i, node) in children(slot).iter().enumerate() {
-                    ui.key(i, |ui| {
-                        self.at_child(i, |view| match kind(node) {
-                            "image" => {
-                                let controls = ui.local("slot-image-controls", || false);
-                                let (_, surface) =
-                                    ui.stack().w_fill().children_with_response(|ui| {
-                                        view.photo(ui, node, in_grid);
-                                        if controls && !view.content.read_only {
-                                            ui.row().self_start().justify_self_end().children(
-                                                |ui| {
-                                                    if ui
-                                                        .button("编辑图片")
-                                                        .icon(IconName::Edit)
-                                                        .icon_only()
-                                                        .small()
-                                                        .outline()
-                                                        .tooltip("编辑槽位图片")
-                                                        .clicked()
-                                                    {
-                                                        view.open_form(
-                                                            ui,
-                                                            Form::image(
-                                                                view.block,
-                                                                view.raw,
-                                                                view.path.clone(),
-                                                                false,
-                                                            ),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        }
-                                    });
-                                if !view.content.read_only && controls != surface.hovered() {
-                                    ui.local_mut(
-                                        "slot-image-controls",
-                                        || false,
-                                        |value| *value = surface.hovered(),
-                                    );
-                                    ui.request_repaint();
-                                }
-                            }
-                            "paragraph" => {
-                                view.paragraph(
-                                    ui,
-                                    children(node),
-                                    view.content.presentation.caption_size(),
-                                    false,
-                                    "center",
-                                );
-                            }
-                            _ => view.node(ui, node, depth + 1),
-                        })
-                    });
-                }
-            });
-    }
-
-    fn preview(
-        &mut self,
-        ui: &mut Ui<'_>,
-        preview: Preview,
-        key: &MediaKey,
-        label: &str,
-        width: f32,
-        height: f32,
-        alignment: Option<&str>,
-    ) {
-        let palette = self.content.palette;
-        match preview {
-            Preview::Ready(bitmap) => {
-                let (w, h) = bitmap.logical_size;
-                let scale = (width / w).min(height / h);
-                let scale = if alignment.is_some() {
-                    scale.min(0.75)
-                } else {
-                    scale.min(1.0)
-                };
-                let host = ui.column().w_fill();
-                let host = match alignment.unwrap_or("center") {
-                    "left" => host.items_start(),
-                    "right" => host.items_end(),
-                    _ => host.items_center(),
-                };
-                host.children(|ui| {
-                    let image = ui
-                        .image(&bitmap.bitmap)
-                        .size(w * scale, h * scale)
-                        .alt(label)
-                        .response();
-                    if image.hovered() {
-                        ui.set_cursor(CursorIcon::Pointer);
-                        ui.tooltip(&image, "点击查看大图");
-                    }
-                    let open = key.diagram_stem().is_some_and(|stem| self.media_tools(ui, &bitmap, stem));
-                    if open || image.clicked() {
-                        *self.viewer = Some(viewer::Viewer::new(
-                            bitmap,
-                            label,
-                            key.diagram_stem().unwrap_or("图片"),
-                        ));
-                        ui.request_repaint();
-                    }
-                });
-            }
-            Preview::Pending => placeholder(ui, label, "正在加载…", palette),
-            Preview::Error(message) => {
-                placeholder(ui, label, &message, palette);
-                if ui.button("重试").ghost().small().clicked() {
-                    assets::retry(key);
-                    ui.request_repaint();
-                }
-            }
-            Preview::Disabled => {}
-        }
-    }
-
-    fn media_tools(
-        &mut self,
-        ui: &mut Ui<'_>,
-        bitmap: &Arc<assets::Rendition>,
-        stem: &str,
-    ) -> bool {
-        ui.row().gap(4).items_center().children(|ui| {
-            let open = viewer::enlarge(ui);
-            self.media_actions.buttons(ui, bitmap, stem, self.content.path);
-            open
-        })
-    }
-
-    fn math(&mut self, ui: &mut Ui<'_>, formula: &str, display: bool, alignment: &str) {
-        if !self.content.presentation.math {
-            code_panel(ui, formula, "latex", self.content.palette);
-            return;
-        }
-        let key = MediaKey::Diagram(
-            formula.into(),
-            Flavor::Math,
-            display,
-            theme(self.content.palette),
-            self.content.dpi,
-        );
-        let bitmap = assets::request(ui, key.clone(), true);
-        let width = ui.available_width().max(1.0);
-        if matches!(bitmap, Preview::Error(_)) {
-            ui.text(formula)
-                .text_color(self.content.palette.muted)
-                .mono()
-                .selectable();
-        }
-        self.preview(ui, bitmap, &key, "公式", width, 420.0, Some(alignment));
-    }
-
-    fn diagram(&mut self, ui: &mut Ui<'_>, source: &str, language: &str) {
-        let palette = self.content.palette;
-        let language = language.to_ascii_lowercase();
-        if matches!(language.as_str(), "mermaid" | "mmd") && !self.content.presentation.mermaid {
-            code_panel(ui, source, "mermaid", palette);
-            return;
-        }
-        if matches!(language.as_str(), "infographic" | "ig") {
-            if let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi) {
-                match diagrams::request(ui, &key) {
-                    Preview::Ready(bitmap) => {
-                        if self.media_tools(ui, &bitmap, "infographic") {
-                            *self.viewer = Some(viewer::Viewer::new(bitmap, label, "infographic"));
-                            ui.request_repaint();
-                        }
-                    }
-                    Preview::Error(error) => {
-                        ui.text(format_args!("无法生成整图：{error}")).text_sm().muted();
-                    }
-                    _ => {}
-                }
-            }
-            infographic::show(ui, source, palette);
-            return;
-        }
-        let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi) else {
-            code_panel(ui, source, &language, palette);
-            return;
-        };
-        let result = diagrams::request(ui, &key);
-        if matches!(result, Preview::Error(_) | Preview::Disabled) {
-            code_panel(ui, source, &language, palette);
-        }
-        let available = ui.available_width().max(1.0);
-        self.preview(ui, result, &key, label, available, 520.0, Some("center"));
-    }
 }
 
 fn kind(node: &Value) -> &str {
@@ -1802,130 +1509,10 @@ fn paginated(
     selected
 }
 
-type CodeLine = Vec<(Color, String)>;
-fn code_panel(ui: &mut Ui<'_>, code: &str, language: &str, palette: Palette) {
-    let mut hasher = DefaultHasher::new();
-    (code, language, palette.dark).hash(&mut hasher);
-    let hash = hasher.finish();
-    ui.column()
-        .w_fill()
-        .bg(palette.code)
-        .border(1, palette.border)
-        .rounded(7)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .px(9)
-                .gap(6)
-                .children(|ui| {
-                    if !language.is_empty() {
-                        ui.text(language).mono().text_sm().text_color(palette.muted);
-                    }
-                    ui.spacer();
-                    if ui.button("复制代码").ghost().small().clicked() {
-                        ui.copy_text(code);
-                    }
-                });
-            let count = code.lines().count().max(1);
-            let page = paginated(ui, "code-page", count, 60, "行", palette);
-            let lines = ui.local(("code-style", hash, page), || {
-                Arc::new(highlight(code, language, palette, page))
-            });
-            let available = (ui.available_width() - 26.0).max(1.0);
-            ui.column().w_fill().px(12).pb(10).gap(1).children(|ui| {
-                for line in lines.iter() {
-                    let estimated =
-                        line.iter().map(|(_, s)| s.chars().count()).sum::<usize>() as f32 * 8.0;
-                    if estimated > available {
-                        let content: String =
-                            line.iter().map(|(_, token)| token.as_str()).collect();
-                        ui.text(content)
-                            .text_size(13)
-                            .mono()
-                            .text_color(palette.ink)
-                            .selectable()
-                            .w_fill();
-                    } else {
-                        ui.canvas(Sizing::FILL, 19).paint(|painter| {
-                            let font = Font::mono(13.0);
-                            let mut x = 0.0;
-                            for (color, text) in line {
-                                painter.text(font, (x, 0.0), text, *color);
-                                x += painter.measure(font, text);
-                            }
-                        });
-                    }
-                }
-            });
-        });
-}
-
-fn highlight(code: &str, language: &str, palette: Palette, page: usize) -> Vec<CodeLine> {
-    static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-    static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-    let (start, end) = (page * 60, (page + 1) * 60);
-    let plain = || {
-        code.lines()
-            .skip(start)
-            .take(60)
-            .map(|s| vec![(palette.ink, s.replace('\t', "    "))])
-            .collect()
-    };
-    if language.is_empty() || code.len() > 384 * 1024 {
-        return plain();
-    }
-    let Some(syntax) = SYNTAX.find_syntax_by_token(language) else {
-        return plain();
-    };
-    let theme = if palette.dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    };
-    let Some(theme) = THEMES.themes.get(theme) else {
-        return plain();
-    };
-    let mut highlighter = HighlightLines::new(syntax, theme);
-    code.split_inclusive('\n')
-        .take(end)
-        .enumerate()
-        .filter_map(|(i, line)| {
-            if line.len() > 4096 {
-                return (i >= start).then(|| {
-                    vec![(
-                        palette.ink,
-                        line.trim_end_matches(['\n', '\r']).replace('\t', "    "),
-                    )]
-                });
-            }
-            let spans = highlighter.highlight_line(line, &SYNTAX);
-            (i >= start).then(|| match spans {
-                Ok(spans) => spans
-                    .into_iter()
-                    .filter_map(|(style, text)| {
-                        let text = text.trim_end_matches(['\n', '\r']);
-                        (!text.is_empty()).then(|| {
-                            let c = style.foreground;
-                            let color = Color::hex(
-                                (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
-                            );
-                            (color, text.replace('\t', "    "))
-                        })
-                    })
-                    .collect(),
-                Err(_) => vec![(
-                    palette.ink,
-                    line.trim_end_matches(['\n', '\r']).replace('\t', "    "),
-                )],
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::assets::{Flavor, Key as MediaKey};
     use crate::palette::ThemeName;
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
@@ -2192,24 +1779,23 @@ A --> B
         for _ in 0..4 {
             context.frame(&mut target, &mut example);
         }
-        for label in ["latex", "mermaid"] {
+        for value in ["$$\na^2\n$$", "Mermaid", "flowchart LR\nA --> B"] {
             assert!(
                 context
                     .accessibility()
                     .nodes
                     .iter()
-                    .any(|(_, node)| node.value() == Some(label))
+                    .any(|(_, node)| node.value() == Some(value)),
+                "missing visible text {value:?}"
             );
         }
         assert_eq!(example.document.source(), source);
-        assert_eq!(
+        assert!(
             context
                 .accessibility()
                 .nodes
                 .iter()
-                .filter(|(_, node)| node.label() == Some("复制代码"))
-                .count(),
-            2
+                .any(|(_, node)| node.label() == Some("编辑 Mermaid 图表源码"))
         );
     }
 

@@ -1,6 +1,7 @@
 //! Shared source buffer and v1 persistence for native editor surfaces.
 //! Source and block positions are UTF-8 byte offsets.
 mod annotations;
+mod containers;
 mod directives;
 mod inline;
 mod linked_merge;
@@ -12,11 +13,12 @@ mod positions;
 mod references;
 mod rich_edit;
 mod table;
+pub use containers::{CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail};
 pub use linked_merge::{LinkedMerge, LinkedMergeConflict, LinkedMergeReason, LinkedTextPatch};
 pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
 pub use positions::SemanticAnchor;
 pub use references::{document_directory, has_relative_references, rebase_references};
-pub use rich_edit::{RichFormat, TextAlignment, TextMark};
+pub use rich_edit::{BlockEdit, RichFormat, TextAlignment, TextMark};
 pub use table::{TableArea, TableEdit, TableVerticalAlignment};
 
 use serde_json::Value;
@@ -340,7 +342,8 @@ impl Document {
     }
 }
 
-fn changed_ranges(a: &str, b: &str) -> (Range<usize>, Range<usize>) {
+/// Smallest single UTF-8 replacement spanning the differences in two strings.
+pub fn changed_ranges(a: &str, b: &str) -> (Range<usize>, Range<usize>) {
     let prefix = a
         .chars()
         .zip(b.chars())

@@ -7,6 +7,9 @@ use std::ops::Range;
 
 #[path = "rich_annotation.rs"]
 mod rich_annotation;
+#[path = "rich_block.rs"]
+mod rich_block;
+pub use rich_block::BlockEdit;
 #[path = "rich_format.rs"]
 mod rich_format;
 pub use rich_format::{RichFormat, TextAlignment, TextMark};
@@ -15,6 +18,21 @@ pub use rich_format::{RichFormat, TextAlignment, TextMark};
 mod rich_copy;
 
 impl Document {
+    /// Rewrite a previously selected block and its authored extensions as one edit.
+    pub fn rewrite_rich_block(
+        &mut self,
+        range: Range<usize>,
+        expected: &Value,
+        replacement: Option<Value>,
+    ) -> Result<(), EditError> {
+        let block = self
+            .block_slice()
+            .iter()
+            .find(|block| block.range == range && block.node.as_ref() == Some(expected))
+            .ok_or_else(selection_error)?;
+        project_change(self, block.edit_range(), replacement.as_slice())?.commit(self)
+    }
+
     /// Replace a visual selection with plain text. Newlines create paragraphs.
     /// Code blocks receive the literal text, including newlines.
     pub fn replace_rich_selection(

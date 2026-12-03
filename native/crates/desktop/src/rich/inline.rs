@@ -83,10 +83,15 @@ impl Draw<'_, '_> {
         bold: bool,
         alignment: &str,
     ) {
+        let mut style = Style::base(size, bold, self.content.palette.ink);
+        if self.checked_paragraph {
+            style.color = self.content.palette.faint;
+            style.strike = true;
+        }
         self.draw_paragraph(
             ui,
             nodes,
-            Style::base(size, bold, self.content.palette.ink),
+            style,
             self.content.presentation.line_height,
             alignment,
         );
@@ -99,6 +104,20 @@ impl Draw<'_, '_> {
             Style::base(size, true, self.content.palette.heading),
             1.25,
             alignment,
+        );
+    }
+
+    pub(super) fn image_slot_caption(&mut self, ui: &mut Ui<'_>, nodes: &[Value]) {
+        self.draw_paragraph(
+            ui,
+            nodes,
+            Style::base(
+                self.content.presentation.caption_size(),
+                false,
+                self.content.palette.muted,
+            ),
+            self.content.presentation.line_height,
+            "center",
         );
     }
 
@@ -188,7 +207,7 @@ impl Draw<'_, '_> {
                     return;
                 }
                 "image" => {
-                    self.photo(ui, node, false);
+                    self.photo(ui, node);
                     return;
                 }
                 _ => {}
@@ -220,7 +239,7 @@ impl Draw<'_, '_> {
         ui.column().w_fill().gap(2).children(|ui| {
             for (index, segment) in segments.into_iter().enumerate() {
                 ui.key(index, |ui| match segment {
-                    Segment::Image(node) => self.photo(ui, node, false),
+                    Segment::Image(node) => self.photo(ui, node),
                     Segment::Line(line) => {
                         let width = ui.available_width().max(1.0);
                         let row = ui

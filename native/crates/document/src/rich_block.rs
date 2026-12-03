@@ -130,11 +130,11 @@ impl Document {
         let mut root = block.node.clone().ok_or_else(selection_error)?;
         let container = node_at_mut(&mut root, &parent.path).ok_or_else(selection_error)?;
         let name = ty(container).to_owned();
-        if !matches!(
+        let can_edit_children = matches!(
             name.as_str(),
             "orderedList" | "bulletList" | "taskList" | "disclosure"
-        ) || range.is_empty()
-            || range.end > children(container).len()
+        ) || name == "blockquote" && matches!(operation, BlockEdit::ToggleCode);
+        if !can_edit_children || range.is_empty() || range.end > children(container).len()
         {
             return Err(selection_error());
         }

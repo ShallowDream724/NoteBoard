@@ -14,6 +14,7 @@ pub enum TextMark {
     Underline,
     Strike,
     Code,
+    Conceal,
 }
 
 impl TextMark {
@@ -24,6 +25,7 @@ impl TextMark {
             Self::Underline => "underline",
             Self::Strike => "strike",
             Self::Code => "code",
+            Self::Conceal => "conceal",
         }
     }
 }
@@ -36,8 +38,13 @@ pub enum RichFormat {
     BulletList,
     TaskList,
     Alignment(TextAlignment),
+    Indent(i8),
     TextColor(Option<u32>),
     Highlight(Option<u32>),
+    TextStyle {
+        color: Option<u32>,
+        highlight: Option<u32>,
+    },
     Link(Option<String>),
     ClearText,
 }
@@ -62,14 +69,41 @@ impl TextAlignment {
 }
 
 impl RichFormat {
+    pub fn is_text_style_mark(mark: &Value) -> bool {
+        matches!(
+            ty(mark),
+            "bold"
+                | "italic"
+                | "underline"
+                | "strike"
+                | "code"
+                | "highlight"
+                | "textColor"
+                | "subscript"
+                | "superscript"
+                | "conceal"
+                | "textStyle"
+                | "fontSize"
+        )
+    }
+
     pub fn is_typing_style(&self) -> bool {
         matches!(
             self,
-            Self::Mark(_) | Self::TextColor(_) | Self::Highlight(_) | Self::ClearText
+            Self::Mark(_)
+                | Self::TextColor(_)
+                | Self::Highlight(_)
+                | Self::TextStyle { .. }
+                | Self::ClearText
         )
     }
 
     pub fn apply_text_marks(&self, marks: &mut Vec<Value>, remove: bool) {
+        if let Self::TextStyle { color, highlight } = self {
+            Self::TextColor(*color).apply_text_marks(marks, false);
+            Self::Highlight(*highlight).apply_text_marks(marks, false);
+            return;
+        }
         let (name, mark) = match self {
             Self::Mark(mark) => (mark.name(), (!remove).then(|| json!({"type":mark.name()}))),
             Self::TextColor(rgb) | Self::Highlight(rgb) => {
@@ -86,7 +120,7 @@ impl RichFormat {
                     .map(|href| json!({"type":"link","attrs":{"href":href}})),
             ),
             Self::ClearText => {
-                marks.retain(|mark| matches!(ty(mark), "link" | "annotationReference"));
+                marks.retain(|mark| !Self::is_text_style_mark(mark));
                 return;
             }
             _ => return,
@@ -638,13 +672,33 @@ fn update(
             RichFormat::Paragraph => set_paragraph_type(node, 0),
             RichFormat::Heading(level) => set_paragraph_type(node, *level),
             RichFormat::Alignment(align) => set_alignment(node, *align),
+            RichFormat::Indent(delta) => {
+                let previous = node["attrs"]["indent"].as_u64().unwrap_or_default().min(8) as i8;
+                let indent = previous.saturating_add(*delta).clamp(0, 8);
+                if indent == previous {
+                    false
+                } else {
+                    if indent == 0 {
+                        if let Some(attrs) = node["attrs"].as_object_mut() {
+                            attrs.remove("indent");
+                        }
+                    } else {
+                        node["attrs"]["indent"] = json!(indent);
+                    }
+                    true
+                }
+            }
             RichFormat::Mark(_)
             | RichFormat::TextColor(_)
             | RichFormat::Highlight(_)
+            | RichFormat::TextStyle { .. }
             | RichFormat::Link(_)
             | RichFormat::ClearText
                 if !selection.is_empty() =>
             {
+                let cleared_attrs = matches!(format, RichFormat::ClearText)
+                    && selection == (0..length)
+                    && super::rich_block::clear_text_attrs(node);
                 let mut content = slice(node, 0..selection.start);
                 let mut middle = slice(node, selection.clone());
                 for leaf in &mut middle {
@@ -661,7 +715,7 @@ fn update(
                 content.extend(middle);
                 content.extend(slice(node, selection.end..length));
                 if children(node) == content {
-                    return false;
+                    return cleared_attrs;
                 }
                 set_children(node, content);
                 true
@@ -669,6 +723,7 @@ fn update(
             RichFormat::Mark(_)
             | RichFormat::TextColor(_)
             | RichFormat::Highlight(_)
+            | RichFormat::TextStyle { .. }
             | RichFormat::Link(_)
             | RichFormat::ClearText => false,
             RichFormat::BulletList | RichFormat::TaskList => unreachable!(),

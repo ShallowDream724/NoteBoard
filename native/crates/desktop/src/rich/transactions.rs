@@ -34,6 +34,18 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
             }
             return Ok(());
         }
+        RichAction::BookmarkBlock(at) => {
+            if let Some(note) = &mut loaded.note
+                && let Some(block) = note.document.block_slice().get(at.block_index)
+            {
+                let command = super::navigation::NavigationAction::Bookmark;
+                let range = note.document.rich_subtree_text_range(&at)
+                    .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b)))
+                    .map_or_else(|| block.range.clone(), |(a, b)| a..b);
+                note.view.navigate(command, range, &note.document);
+            }
+            return Ok(());
+        }
         RichAction::BeginInsert { from, to, kind } => {
             if let Some(note) = &mut loaded.note {
                 note.view.queue_insert(&note.document, from, to, kind);
@@ -96,6 +108,7 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
     let selected = match &action {
         RichAction::PreparedPaste(paste) => paste.selection,
+        RichAction::NestedBlockEdit { selection: Some((from, to)), .. } => note.document.source_byte_at(from).zip(note.document.source_byte_at(to)),
         RichAction::ReplaceSelection { from, to, .. }
         | RichAction::PasteSelection { from, to, .. }
         | RichAction::Numbering { from, to, .. }
@@ -114,6 +127,20 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .document
             .insert_rich_paragraph_after(&anchor)
             .map(collapse),
+        RichAction::BlockEdit { range, operation } => note
+            .document
+            .edit_rich_blocks(range, operation)
+            .map(|caret| caret.and_then(collapse)),
+        RichAction::NestedBlockEdit { parent, range, operation, selection } => note.document
+            .edit_rich_children(&parent, range, operation, selection.as_ref()),
+        RichAction::RewriteBlock {
+            range,
+            expected,
+            replacement,
+        } => note
+            .document
+            .rewrite_rich_block(range, &expected, replacement)
+            .map(|()| None),
         RichAction::ReplaceSelection { from, to, text } => note
             .document
             .replace_rich_selection(&from, &to, &text)
@@ -138,6 +165,27 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .document
             .edit_table(index, &path, operation)
             .map(|()| None),
+        RichAction::InsertContainer { anchor, kind } => note
+            .document
+            .insert_rich_container(&anchor, kind)
+            .map(collapse),
+        RichAction::WrapBlockInCallout(index) => note
+            .document
+            .wrap_block_in_callout(index)
+            .map(|()| None),
+        RichAction::CompleteCallout { anchor, kind } => note
+            .document
+            .complete_callout_marker(&anchor, kind)
+            .map(collapse),
+        RichAction::Container {
+            index,
+            path,
+            expected,
+            operation,
+        } => note
+            .document
+            .edit_container(index, &path, expected, operation)
+            .map(|caret| caret.and_then(collapse)),
         RichAction::Numbering {
             from,
             to,
