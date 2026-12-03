@@ -1,4 +1,4 @@
-use super::{Indentation, ROW_HEIGHT, SourceEditor};
+use super::{Indentation, ROW_HEIGHT, SourceEditor, TOP_PAD};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Presentation {
@@ -8,6 +8,7 @@ pub(crate) struct Presentation {
     pub(super) whitespace: bool,
     pub(super) endings: bool,
     pub(super) guides: bool,
+    pub(super) markdown: Option<crate::rich::Presentation>,
     indentation: Indentation,
 }
 
@@ -24,10 +25,24 @@ impl Presentation {
             whitespace: editor.show_whitespace,
             endings: editor.show_line_endings,
             guides: editor.show_indent_guides,
+            markdown: None,
             indentation: Indentation {
                 width: editor.tab_size.clamp(1, 8) as usize,
                 spaces: editor.insert_spaces,
             },
+        }
+    }
+
+    pub(crate) fn for_markdown(mut self, presentation: crate::rich::Presentation) -> Self {
+        self.markdown = Some(presentation);
+        self
+    }
+
+    pub(super) fn top_pad(self) -> f32 {
+        if self.markdown.is_some() {
+            4.0
+        } else {
+            TOP_PAD
         }
     }
 }
@@ -41,6 +56,7 @@ impl Default for Presentation {
             whitespace: false,
             endings: false,
             guides: true,
+            markdown: None,
             indentation: Indentation::default(),
         }
     }

@@ -11,7 +11,7 @@ use crate::{
 use cpui::{IconName, Rect, Style, Ui};
 use noteboard_workspace::Encoding;
 
-const TOOLS: f32 = 40.0;
+const TOOLS: f32 = 36.0;
 
 impl Desktop {
     pub(super) fn editor_area(
@@ -196,7 +196,11 @@ impl Desktop {
                             });
                     }
                     TabContent::Ready(loaded) => {
-                        loaded.source.configure(source_presentation);
+                        loaded.source.configure(if kind == Some(FileKind::Markdown) {
+                            source_presentation.for_markdown(rich_presentation)
+                        } else {
+                            source_presentation
+                        });
                         if let Some(block) = &mut loaded.block {
                             block.source.configure(source_presentation);
                             block.source.set_shortcuts(&bindings, true);
@@ -446,20 +450,36 @@ impl Desktop {
         let history = [self.can_replay_history(false), self.can_replay_history(true)];
         let action = ui
             .container(
-                Style::row()
-                    .items_center()
+                Style::column()
                     .size(width, TOOLS)
-                    .px(10)
-                    .gap(2)
                     .overflow_hidden()
                     .bg(palette.bar),
             )
             .disabled(saving)
             .children(|ui| {
-                ui.key(("rich-format", id), |ui| {
-                    note.view
-                        .formatting_toolbar(ui, &note.document, loaded.source.caret(), palette, history)
-                })
+                let action = ui
+                    .container(
+                        Style::row()
+                            .items_center()
+                            .size(width, TOOLS - 1.0)
+                            .pl(10)
+                            .pr(8)
+                            .gap(2),
+                    )
+                    .children(|ui| {
+                        ui.key(("rich-format", id), |ui| {
+                            note.view.formatting_toolbar(
+                                ui,
+                                &note.document,
+                                loaded.source.caret(),
+                                palette,
+                                history,
+                            )
+                        })
+                    });
+                ui.canvas(width, 1.0)
+                    .paint(|p| p.rect(Rect::new(0.0, 0.0, width, 1.0), palette.border));
+                action
             });
         if let Some(crate::rich::RichAction::History { redo }) = action {
             self.history(redo, ui);

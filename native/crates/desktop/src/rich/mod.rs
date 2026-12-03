@@ -454,13 +454,18 @@ impl RichView {
             .children_with_response(|ui| {
                 ui.key("rich-scroll", |ui| {
                     let available = ui.available_width();
-                    let width = if self.annotation_body {
-                        available
+                    let (width, top, bottom) = if self.annotation_body {
+                        ((available - 48.0).max(1.0), 38.0, 72.0)
+                    } else if self.read_only {
+                        let padding = (available * 0.05).clamp(12.0, 32.0) * 2.0;
+                        ((presentation.width(available) - padding).max(1.0), 20.0, 48.0)
                     } else {
-                        presentation.width(available)
+                        presentation.page(available)
                     };
                     let layout = scroll::Layout {
                         width,
+                        top,
+                        bottom,
                         font_size: presentation.size,
                         line_height: presentation.line_height,
                         font_revision: presentation.font_revision,
@@ -500,9 +505,8 @@ impl RichView {
                             .w_fill()
                             .max_w(width)
                             .self_center()
-                            .px(24)
-                            .pt(scroll::TOP)
-                            .pb(scroll::BOTTOM)
+                            .pt(top)
+                            .pb(bottom)
                             .text_color(palette.ink)
                             .children(|ui| {
                                 if reflow {
@@ -589,10 +593,11 @@ impl RichView {
                                                     .and_then(|center| center.caption_source),
                                                 caption_focus: None,
                                             };
+                                            let gap = scroll::block_gap(shown.get(slot + 1).map(|&i| &blocks[i]));
                                             let rect = ui
                                                 .column()
                                                 .w_fill()
-                                                .pb(scroll::GAP)
+                                                .pb(gap)
                                                 .children(|ui| draw.block(ui));
                                             let caption = draw.caption_focus;
                                             let point = caption
@@ -632,7 +637,9 @@ impl RichView {
                                                     ui.request_repaint();
                                                 }
                                             }
-                                            if !reflow && self.scroll.measure(&window, slot, rect.h)
+                                            if !reflow
+                                                && rect.h > 0.0
+                                                && self.scroll.measure(&window, slot, rect.h + gap)
                                             {
                                                 ui.request_repaint();
                                             }
@@ -776,6 +783,23 @@ impl Draw<'_, '_> {
                     self.fallback(ui, block);
                 }
             });
+            if self.content.bookmarks.is_some() && let BlockKind::Heading(level) = block.kind {
+                let palette = self.content.palette;
+                let active = self.editor.focus_block() == Some(self.index)
+                    || ui.input().pointer.is_some_and(|(x, y)| bounds.contains(x, y));
+                let size = heading_size(u64::from(level)) * self.content.presentation.size / 16.0;
+                ui.row()
+                    .w(22)
+                    .justify_end()
+                    .offset(if active { -43 } else { -44 }, size * 0.28)
+                    .children(|ui| {
+                        ui.text(format_args!("H{level}"))
+                            .mono()
+                            .text_size(11)
+                            .font_semibold()
+                            .text_color(if active { palette.accent } else { palette.faint.alpha(0.55) });
+                    });
+            }
             let position = |endpoint: Option<&SemanticAnchor>, slot: usize| {
                 let right = bounds.w
                     - (markers::SIZE + 4.0) * (slot + 1) as f32
@@ -903,8 +927,8 @@ impl Draw<'_, '_> {
                     .text_size(
                         heading_size(u64::from(*level)) * self.content.presentation.size / 16.0,
                     )
-                    .font_bold()
-                    .text_color(palette.ink)
+                    .font_semibold()
+                    .text_color(palette.heading)
                     .selectable();
             }
             BlockKind::Code(language) => code_panel(ui, &block.text, language, palette),
@@ -970,22 +994,29 @@ impl Draw<'_, '_> {
         }
         match name {
             "paragraph" | "heading" => {
-                let heading = name == "heading";
-                let size = if heading {
-                    heading_size(node["attrs"]["level"].as_u64().unwrap_or(1))
-                        * self.content.presentation.size
-                        / 16.0
-                } else {
-                    self.content.presentation.size
-                };
+                let level = (name == "heading")
+                    .then(|| node["attrs"]["level"].as_u64().unwrap_or(1));
+                let size = self.content.presentation.size;
                 let indent =
                     node["attrs"]["indent"].as_u64().unwrap_or_default().min(8) as f32 * 14.0;
                 ui.column()
                     .w_fill()
                     .pl(indent)
-                    .pt(if heading { 6 } else { 0 })
                     .children(|ui| {
-                        self.paragraph(ui, children(node), size, heading, attr(node, "textAlign"));
+                        let alignment = attr(node, "textAlign");
+                        if let Some(level) = level {
+                            let heading_size = heading_size(level) * size / 16.0;
+                            self.heading(ui, children(node), heading_size, alignment);
+                            if level <= 2 {
+                                let width = ui.available_width();
+                                let padding = heading_size * 0.3;
+                                ui.canvas(width, padding + 1.0).paint(|p| {
+                                    p.rect(Rect::new(0.0, padding, width, 1.0), palette.border);
+                                });
+                            }
+                        } else {
+                            self.paragraph(ui, children(node), size, false, alignment);
+                        }
                     });
             }
             "blockquote" | "githubAlert" => self.quote(ui, node, depth),
@@ -1606,10 +1637,11 @@ fn text_of(node: &Value) -> String {
 
 fn heading_size(level: u64) -> f32 {
     match level {
-        1 => 34.0,
-        2 => 27.0,
-        3 => 22.0,
-        4 => 18.0,
+        1 => 28.0,
+        2 => 24.8,
+        3 => 22.08,
+        4 => 20.0,
+        5 => 18.08,
         _ => 16.0,
     }
 }
@@ -1775,7 +1807,7 @@ fn code_panel(ui: &mut Ui<'_>, code: &str, language: &str, palette: Palette) {
     let hash = hasher.finish();
     ui.column()
         .w_fill()
-        .bg(palette.bar)
+        .bg(palette.code)
         .border(1, palette.border)
         .rounded(7)
         .children(|ui| {
@@ -2079,7 +2111,8 @@ mod tests {
             .editor
             .caret_rect(marks[0].endpoint.as_ref().unwrap())
             .unwrap();
-        assert!(caret.h >= 40.0);
+        let body = Presentation::default();
+        assert!(caret.h > body.size * body.line_height);
         let snapshot = image.snapshot();
         let tinted = |x: usize, y: usize| {
             let paper = palette.paper;

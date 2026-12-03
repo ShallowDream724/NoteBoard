@@ -6,13 +6,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const TOP: f32 = 38.0;
-pub(super) const BOTTOM: f32 = 72.0;
-pub(super) const GAP: f32 = 12.0;
+pub(super) fn block_gap(next: Option<&Block>) -> f32 {
+    match next.map(|block| &block.kind) {
+        Some(BlockKind::Heading(_)) => 24.0,
+        Some(_) => 16.0,
+        None => 0.0,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Layout {
     pub width: f32,
+    pub top: f32,
+    pub bottom: f32,
     pub font_size: f32,
     pub line_height: f32,
     pub font_revision: u64,
@@ -194,8 +200,9 @@ impl Scroll {
         if self.layout == Some(layout) && self.revision == Some(revision) {
             return (offset as f32, false);
         }
-        let previous = self.heights.slot(offset - f64::from(TOP));
-        let shift = offset - (f64::from(TOP) + self.heights.before(previous));
+        let top = self.layout.map_or(layout.top, |old| old.top);
+        let previous = self.heights.slot(offset - f64::from(top));
+        let shift = offset - (f64::from(top) + self.heights.before(previous));
         let stamps: Vec<_> = shown
             .iter()
             .map(|&index| Stamp::new(&blocks[index]))
@@ -233,7 +240,8 @@ impl Scroll {
                 {
                     self.heights.rows[old]
                 } else {
-                    f64::from(estimate(&blocks[index], layout))
+                    let next = shown.get(slot + 1).map(|&next| &blocks[next]);
+                    f64::from(estimate(&blocks[index], layout) + block_gap(next))
                 }
             })
             .collect();
@@ -242,7 +250,7 @@ impl Scroll {
         self.revision = Some(revision);
         self.stamps = stamps;
         self.source_len = source_len;
-        if self.heights.rows.is_empty() {
+        if self.heights.rows.is_empty() || offset == 0.0 {
             return (0.0, true);
         }
         let slot = if previous >= old_tail && suffix > 0 {
@@ -250,20 +258,21 @@ impl Scroll {
         } else {
             previous.min(new_tail.min(self.heights.rows.len() - 1))
         };
-        let within = shift.clamp(-f64::from(TOP), self.heights.rows[slot] - 1.0);
+        let within = shift.clamp(-f64::from(layout.top), self.heights.rows[slot] - 1.0);
         (
-            (self.heights.before(slot) + f64::from(TOP) + within).max(0.0) as f32,
+            (self.heights.before(slot) + f64::from(layout.top) + within).max(0.0) as f32,
             true,
         )
     }
 
     pub(super) fn centered(&self, slot: usize, within: Option<f32>, viewport: f32) -> f32 {
         let y = within.map_or(self.heights.rows[slot] * 0.5, f64::from);
-        (self.heights.before(slot) + f64::from(TOP - viewport * 0.5) + y) as f32
+        let top = self.layout.map_or(0.0, |layout| layout.top);
+        (self.heights.before(slot) + f64::from(top - viewport * 0.5) + y) as f32
     }
 
     pub(super) fn reveal(&self, offset: f32, viewport: f32, slot: usize) -> f32 {
-        let top = self.heights.before(slot) as f32 + TOP;
+        let top = self.heights.before(slot) as f32 + self.layout.map_or(0.0, |layout| layout.top);
         let height = self.heights.rows[slot] as f32;
         if top > offset + viewport || top + height < offset {
             top - viewport * 0.25
@@ -273,7 +282,8 @@ impl Scroll {
     }
 
     pub(super) fn clamp(&self, offset: f32, viewport: f32) -> f32 {
-        let content = self.heights.before(self.heights.rows.len()) as f32 + TOP + BOTTOM;
+        let padding = self.layout.map_or(0.0, |layout| layout.top + layout.bottom);
+        let content = self.heights.before(self.heights.rows.len()) as f32 + padding;
         offset.clamp(0.0, (content - viewport).max(0.0))
     }
 
@@ -285,7 +295,7 @@ impl Scroll {
                 anchor: 0,
             };
         }
-        let top = f64::from(scrolling - TOP);
+        let top = f64::from(scrolling - self.layout.map_or(0.0, |layout| layout.top));
         let margin = f64::from(viewport * 0.65);
         let first = self.heights.slot(top - margin);
         let end = self.heights.slot(top + f64::from(viewport) + margin) + 1;
@@ -322,7 +332,7 @@ impl Scroll {
         if !height.is_finite() || height <= 0.0 {
             return false;
         }
-        let delta = self.heights.set(slot, f64::from(height + GAP));
+        let delta = self.heights.set(slot, f64::from(height));
         if slot < window.anchor {
             self.correction += delta;
         }
@@ -347,12 +357,13 @@ impl Scroll {
 
 fn estimate(block: &Block, layout: Layout) -> f32 {
     let line = (layout.line_height * layout.font_size).max(16.0);
-    let columns = ((layout.width - 48.0) / (layout.font_size * 0.55)).max(14.0);
+    let columns = (layout.width / (layout.font_size * 0.55)).max(14.0);
     let rows = (block.text.len() as f32 / columns).ceil().clamp(1.0, 48.0);
-    GAP + match block.kind {
+    match block.kind {
         BlockKind::Paragraph => rows * line,
         BlockKind::Heading(level) => {
-            (1.0 + f32::from(7 - level.clamp(1, 6)) * 0.15) * rows * line + 6.0
+            let size = super::heading_size(u64::from(level)) * layout.font_size / 16.0;
+            rows * size * 1.25 + if level <= 2 { size * 0.3 + 1.0 } else { 0.0 }
         }
         BlockKind::Rule => 16.0,
         BlockKind::Image | BlockKind::Diagram(_) => (layout.width * 0.34).clamp(85.0, 360.0),
@@ -377,6 +388,8 @@ mod tests {
     fn a_late_measurement_above_the_view_keeps_the_same_reading_position() {
         let layout = Layout {
             width: 700.,
+            top: 51.2,
+            bottom: 108.8,
             font_size: 16.,
             line_height: 1.7,
             font_revision: 1,
@@ -388,14 +401,14 @@ mod tests {
             revision: Some(0),
             ..Scroll::default()
         };
-        let offset = 30. * 40. + TOP + 8.;
+        let offset = 30. * 40. + layout.top + 8.;
         let window = scroll.window(offset, 500.);
         assert!(window.rows.contains(&28));
         assert_eq!(window.anchor, 30);
         assert!(scroll.measure(&window, 28, 180.));
         let (corrected, rebuilt) = scroll.update(offset, layout, 0, &[], &[], 0);
         assert!(!rebuilt);
-        assert_eq!(corrected, offset + 152.);
+        assert_eq!(corrected, offset + (180. - 40.));
         assert_eq!(scroll.window(corrected, 500.).anchor, 30);
     }
 }

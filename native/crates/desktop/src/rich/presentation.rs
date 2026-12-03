@@ -64,12 +64,23 @@ impl Presentation {
         }
     }
 
-    pub(super) fn width(self, available: f32) -> f32 {
+    pub(crate) fn width(self, available: f32) -> f32 {
         let width = match self.width {
             Width::Ratio(ratio) => available * ratio,
             Width::Pixels(px) => px,
         };
         width.clamp(1.0, available.max(1.0))
+    }
+
+    pub(super) fn page(self, available: f32) -> (f32, f32, f32) {
+        let compact = available <= 720.0;
+        let margin = if compact { 64.0_f32 } else { 80.0 }.min(available / 5.0);
+        (
+            self.width(available)
+                .min((available - margin * 2.0).max(1.0)),
+            self.size * if compact { 2.8 } else { 3.2 },
+            self.size * self.line_height * 4.0,
+        )
     }
 
     pub(super) fn caption_size(self) -> f32 {

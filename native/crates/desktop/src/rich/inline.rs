@@ -38,13 +38,14 @@ impl<'a> Style<'a> {
     }
 
     pub(super) fn with_marks(mut self, node: &'a Value, palette: crate::Palette) -> Self {
+        let base_color = self.color;
         for mark in node["marks"].as_array().into_iter().flatten() {
             match kind(mark) {
                 "bold" => self.bold = true,
                 "italic" => self.italic = true,
                 "code" => {
                     self.mono = true;
-                    self.background = Some(palette.bar);
+                    self.background = Some(palette.inline_code_bg);
                 }
                 "underline" => self.underline = true,
                 "annotationReference" => self.underline = true,
@@ -53,7 +54,7 @@ impl<'a> Style<'a> {
                 "link" => {
                     self.link = Some(attr(mark, "href"));
                     self.underline = true;
-                    self.color = palette.accent;
+                    self.color = palette.link;
                 }
                 "textColor" => {
                     self.color = parse_color(attr(mark, "color")).unwrap_or(self.color);
@@ -65,6 +66,9 @@ impl<'a> Style<'a> {
                 }
                 _ => {}
             }
+        }
+        if self.mono && self.color == base_color {
+            self.color = palette.inline_code_ink;
         }
         self
     }
@@ -79,6 +83,33 @@ impl Draw<'_, '_> {
         bold: bool,
         alignment: &str,
     ) {
+        self.draw_paragraph(
+            ui,
+            nodes,
+            Style::base(size, bold, self.content.palette.ink),
+            self.content.presentation.line_height,
+            alignment,
+        );
+    }
+
+    pub(super) fn heading(&mut self, ui: &mut Ui<'_>, nodes: &[Value], size: f32, alignment: &str) {
+        self.draw_paragraph(
+            ui,
+            nodes,
+            Style::base(size, true, self.content.palette.heading),
+            1.25,
+            alignment,
+        );
+    }
+
+    fn draw_paragraph(
+        &mut self,
+        ui: &mut Ui<'_>,
+        nodes: &[Value],
+        style: Style<'_>,
+        line_spacing: f32,
+        alignment: &str,
+    ) {
         let palette = self.content.palette;
         if !self.content.read_only && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
@@ -90,9 +121,9 @@ impl Draw<'_, '_> {
                     nodes,
                     self.content.dpi,
                     super::selection::TextStyle {
-                        base: Style::base(size, bold, palette.ink),
+                        base: style,
                         alignment,
-                        line_spacing: self.content.presentation.line_height,
+                        line_spacing,
                         render_math: self.content.presentation.math,
                         font_revision: self.content.presentation.font_revision,
                     },
@@ -125,7 +156,7 @@ impl Draw<'_, '_> {
                 }
             });
         } else {
-            self.inlines(ui, nodes, size, bold, alignment, palette.ink);
+            self.inlines(ui, nodes, style.size, style.bold, alignment, style.color);
         }
     }
 

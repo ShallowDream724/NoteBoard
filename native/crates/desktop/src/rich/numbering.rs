@@ -1,4 +1,7 @@
-use super::{RichAction, RichView};
+use super::{
+    RichAction, RichView,
+    toolbar::{toolbar_button, toolbar_chevron},
+};
 use crate::Palette;
 use cpui::{Align, IconName, Side, Ui};
 use noteboard_document::{Document, NumberingEdit, NumberingStyle, SemanticAnchor};
@@ -34,35 +37,27 @@ impl RichView {
         let mut operation = None;
         let mut start = ui.local("restart-start", || "1".to_owned());
         ui.row().items_center().gap(0).children(|ui| {
-            let toggle = ui
-                .button("有序列表")
+            let toggle = toolbar_button(ui, palette, "有序列表", context.is_some())
+                .w(27)
                 .icon(IconName::ListOrdered)
                 .icon_only()
-                .small()
                 .tooltip("切换有序列表 (Ctrl+Shift+7)");
-            let toggle = if context.is_some() {
-                toggle.outline()
-            } else {
-                toggle.ghost()
-            };
             if toggle.disabled(selection.is_none()).clicked() {
                 operation = Some(NumberingEdit::Toggle);
             }
-            let anchor = ui
-                .button("有序列表选项")
-                .icon(IconName::ChevronDown)
-                .icon_only()
-                .ghost()
-                .small()
-                .tooltip("有序列表选项")
-                .disabled(context.is_none())
-                .response();
+            let anchor = toolbar_chevron(
+                ui,
+                palette,
+                "有序列表选项",
+                context.is_some(),
+                context.is_none(),
+            );
             if anchor.clicked() {
                 start = "1".to_owned();
             }
             let Some(context) = &context else { return };
             ui.popover(&anchor).children(|ui| {
-                ui.column().w(248.0).gap(5).children(|ui| {
+                ui.column().w(210.0).gap(5).children(|ui| {
                     let next = context.next;
                     let label = next.map_or_else(
                         || "继续编号".into(),

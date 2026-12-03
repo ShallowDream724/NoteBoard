@@ -24,19 +24,19 @@ const LISTS: [(IconName, &str, Command); 2] = [
     (IconName::List, "无序列表", Command::Bullet),
     (IconName::SquareCheck, "待办列表", Command::Task),
 ];
-const EXTRAS: [(IconName, &str, Command); 3] = [
+const MEDIA: [(IconName, &str, Command); 2] = [
     (IconName::Link, "链接", Command::Insert(InsertKind::Link)),
     (
         IconName::Image,
         "插入图片",
         Command::Insert(InsertKind::Image),
     ),
-    (
-        IconName::Eraser,
-        "清除文字格式",
-        Command::Format(RichFormat::ClearText),
-    ),
 ];
+const CLEAR_TEXT: (IconName, &str, Command) = (
+    IconName::Eraser,
+    "清除文字格式",
+    Command::Format(RichFormat::ClearText),
+);
 const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
     (IconName::Search, "查找正文", NavigationAction::Find),
     (IconName::Bookmark, "添加书签", NavigationAction::Bookmark),
@@ -124,6 +124,7 @@ pub(super) fn shortcut(
 struct Toolbar<'a> {
     view: &'a RichView,
     document: &'a Document,
+    palette: Palette,
     target: Option<(SemanticAnchor, SemanticAnchor)>,
     action: Option<RichAction>,
 }
@@ -146,6 +147,7 @@ impl RichView {
         let mut toolbar = Toolbar {
             view: self,
             document,
+            palette,
             target: Some(target),
             action: None,
         };
@@ -164,7 +166,7 @@ impl RichView {
                     for index in 0..4 {
                         toolbar.mark(ui, index, false);
                     }
-                    divider(ui);
+                    divider(ui, palette);
                     toolbar.colors(ui, false);
                     toolbar.button(
                         ui,
@@ -195,26 +197,34 @@ impl RichView {
         let mut toolbar = Toolbar {
             view: self,
             document,
+            palette,
             target: self.authoring_target(document, source_caret),
             action: None,
         };
         let width = ui.available_width();
-        let full = width >= 664.0;
-        let basic = width >= 410.0;
+        let full = width >= 800.0;
+        let basic = width >= 530.0;
+        let compact = width < 240.0;
         let history_visible = width >= 292.0;
-        let lists_visible = full && !self.annotation_body;
-        let marks_visible = if full {
+        let lists_visible = width >= 610.0 && !self.annotation_body;
+        let navigation_visible = width >= 664.0 && !self.annotation_body;
+        let marks_visible = if width >= 730.0 {
             MARKS.len()
         } else if basic {
             3
+        } else if compact {
+            0
         } else {
             1
         };
         if history_visible {
             toolbar.history(ui, history);
-            divider(ui);
+            divider(ui, palette);
         }
-        toolbar.heading(ui);
+        toolbar.heading(ui, basic);
+        if !compact {
+            divider(ui, palette);
+        }
         for index in 0..marks_visible {
             toolbar.mark(ui, index, false);
         }
@@ -225,7 +235,9 @@ impl RichView {
             }
         }
         if !self.annotation_body {
-            divider(ui);
+            if !compact {
+                divider(ui, palette);
+            }
             if lists_visible {
                 toolbar.button(ui, IconName::List, "无序列表", Command::Bullet);
             }
@@ -236,22 +248,18 @@ impl RichView {
                 toolbar.button(ui, IconName::SquareCheck, "待办列表", Command::Task);
             }
         }
-        divider(ui);
+        if !compact {
+            divider(ui, palette);
+        }
         toolbar.insert(ui, basic);
         if full {
-            for (icon, label, command) in EXTRAS {
+            for (icon, label, command) in MEDIA {
                 toolbar.button(ui, icon, label, command);
             }
-            if !self.annotation_body {
-                ui.spacer();
-                for (icon_name, label, command) in NAVIGATION {
-                    if icon(ui, icon_name, label, false, false).clicked() {
-                        toolbar.action = Some(RichAction::Navigate(command));
-                    }
-                }
-            }
+            divider(ui, palette);
+            toolbar.reset(ui);
         } else {
-            let overflow = icon(ui, IconName::More, "更多正文操作", false, false);
+            let overflow = toolbar_icon(ui, palette, IconName::More, "更多正文操作", false, false);
             ui.dropdown_menu(&overflow).children(|ui| {
                 if !history_visible {
                     ui.row().gap(2).children(|ui| toolbar.history(ui, history));
@@ -265,21 +273,33 @@ impl RichView {
                         toolbar.alignment(ui, true);
                     }
                 }
-                for (icon, label, command) in EXTRAS {
+                for (icon, label, command) in MEDIA.into_iter().chain([CLEAR_TEXT]) {
                     toolbar.menu(ui, icon, label, command);
                 }
-                if !self.annotation_body {
+                if !self.annotation_body && (!lists_visible || !navigation_visible) {
                     ui.menu_separator();
-                    for (icon, label, command) in LISTS {
-                        toolbar.menu(ui, icon, label, command);
+                    if !lists_visible {
+                        for (icon, label, command) in LISTS {
+                            toolbar.menu(ui, icon, label, command);
+                        }
                     }
-                    for (icon, label, command) in NAVIGATION {
-                        if ui.menu_item(label).icon(icon).clicked() {
-                            toolbar.action = Some(RichAction::Navigate(command));
+                    if !navigation_visible {
+                        for (icon, label, command) in NAVIGATION {
+                            if ui.menu_item(label).icon(icon).clicked() {
+                                toolbar.action = Some(RichAction::Navigate(command));
+                            }
                         }
                     }
                 }
             });
+        }
+        if navigation_visible {
+            ui.spacer();
+            for (icon_name, label, command) in NAVIGATION {
+                if toolbar_icon(ui, palette, icon_name, label, false, false).clicked() {
+                    toolbar.action = Some(RichAction::Navigate(command));
+                }
+            }
         }
         toolbar.action
     }
@@ -301,13 +321,13 @@ impl Toolbar<'_> {
             (IconName::Undo, "撤销 (Ctrl+Z)", undo, false),
             (IconName::Redo, "重做 (Ctrl+Y)", redo, true),
         ] {
-            if icon(ui, icon_name, label, false, !enabled).clicked() {
+            if toolbar_icon(ui, self.palette, icon_name, label, false, !enabled).clicked() {
                 self.action = Some(RichAction::History { redo });
             }
         }
     }
 
-    fn heading(&mut self, ui: &mut Ui<'_>) {
+    fn heading(&mut self, ui: &mut Ui<'_>, show_label: bool) {
         let level = self
             .head()
             .and_then(|head| self.document.rich_paragraph_level(head))
@@ -317,22 +337,34 @@ impl Toolbar<'_> {
         } else {
             format!("H{level}")
         };
-        let button = ui.button(title);
-        let button = if level == 0 {
-            button.icon(IconName::Type)
-        } else {
-            button
+        let icon = match level {
+            0 | 4..=u8::MAX => IconName::Type,
+            1 => IconName::Heading1,
+            2 => IconName::Heading2,
+            3 => IconName::Heading3,
         };
+        let show_title = (show_label && level == 0) || level >= 4;
+        let button = toolbar_button(
+            ui,
+            self.palette,
+            if show_title { &title } else { "" },
+            level != 0,
+        );
+        let button = if show_label {
+            button
+        } else {
+            button.metrics(28.0, 4.0, 5.0, 12.0, 15.0)
+        };
+        let button = if level < 4 { button.icon(icon) } else { button };
         let anchor = button
             .icon_end(IconName::ChevronDown)
-            .small()
-            .ghost()
+            .aria_label("标题等级")
             .tooltip("标题等级")
             .disabled(self.target.is_none())
             .response();
         ui.dropdown_menu(&anchor).children(|ui| {
             if ui
-                .menu_item("正文")
+                .menu_item("还原为正文")
                 .icon(IconName::Type)
                 .checked(level == 0)
                 .shortcut(Shortcut::command('0'))
@@ -340,8 +372,8 @@ impl Toolbar<'_> {
             {
                 self.set(Command::Format(RichFormat::Paragraph));
             }
-            for heading in 1..=6 {
-                let label = format!("标题 {heading}");
+            for (heading, number) in (1..=6).zip(["一", "二", "三", "四", "五", "六"]) {
+                let label = format!("{number}级标题 (H{heading})");
                 let key = char::from(b'0' + heading);
                 if ui
                     .menu_item(label)
@@ -374,7 +406,7 @@ impl Toolbar<'_> {
                 TextMark::Underline => "下划线 (Ctrl+U)",
                 _ => label,
             };
-            icon(ui, icon_name, tooltip, active, disabled).clicked()
+            toolbar_icon(ui, self.palette, icon_name, tooltip, active, disabled).clicked()
         };
         if clicked {
             self.set(Command::Format(RichFormat::Mark(mark)));
@@ -382,7 +414,16 @@ impl Toolbar<'_> {
     }
 
     fn button(&mut self, ui: &mut Ui<'_>, icon_name: IconName, label: &str, command: Command) {
-        if icon(ui, icon_name, label, false, self.target.is_none()).clicked() {
+        if toolbar_icon(
+            ui,
+            self.palette,
+            icon_name,
+            label,
+            false,
+            self.target.is_none(),
+        )
+        .clicked()
+        {
             self.set(command);
         }
     }
@@ -398,23 +439,45 @@ impl Toolbar<'_> {
         }
     }
 
+    fn reset(&mut self, ui: &mut Ui<'_>) {
+        let (icon, label, command) = CLEAR_TEXT;
+        ui.row().items_center().children(|ui| {
+            self.button(ui, icon, label, command.clone());
+            let anchor = toolbar_chevron(
+                ui,
+                self.palette,
+                "清除与还原选项",
+                false,
+                self.target.is_none(),
+            );
+            ui.dropdown_menu(&anchor).children(|ui| {
+                self.menu(ui, icon, label, command);
+                self.menu(
+                    ui,
+                    IconName::Type,
+                    "还原为正文",
+                    Command::Format(RichFormat::Paragraph),
+                );
+            });
+        });
+    }
+
     fn insert(&mut self, ui: &mut Ui<'_>, show_label: bool) {
         let insert = if show_label {
-            ui.button("插入")
+            toolbar_button(ui, self.palette, "插入", false)
                 .icon(IconName::PlusCircle)
                 .icon_end(IconName::ChevronDown)
-                .ghost()
-                .small()
                 .disabled(self.target.is_none())
                 .response()
         } else {
-            icon(
-                ui,
-                IconName::PlusCircle,
-                "插入",
-                false,
-                self.target.is_none(),
-            )
+            toolbar_button(ui, self.palette, "", false)
+                .metrics(28.0, 4.0, 5.0, 12.0, 15.0)
+                .icon(IconName::PlusCircle)
+                .icon_end(IconName::ChevronDown)
+                .aria_label("插入")
+                .tooltip("插入")
+                .disabled(self.target.is_none())
+                .response()
         };
         ui.dropdown_menu(&insert).children(|ui| {
             self.menu(
@@ -428,9 +491,24 @@ impl Toolbar<'_> {
                 if self.view.annotation_body && matches!(command, Command::Annotation) {
                     continue;
                 }
-                if ui.menu_item(label).clicked() {
-                    self.set(command.clone());
-                }
+                let icon = match command {
+                    Command::Ordered => IconName::ListOrdered,
+                    Command::Bullet => IconName::List,
+                    Command::Task => IconName::SquareCheck,
+                    Command::Quote => IconName::Quote,
+                    Command::Code => IconName::Code,
+                    Command::Table => IconName::Table,
+                    Command::Rule => IconName::Minus,
+                    Command::Annotation => IconName::MessageSquare,
+                    Command::Insert(InsertKind::Math | InsertKind::InlineMath) => IconName::Sigma,
+                    Command::Insert(InsertKind::Image | InsertKind::Collection) => IconName::Image,
+                    Command::Insert(InsertKind::Disclosure) => IconName::ChevronDown,
+                    Command::Insert(InsertKind::Mermaid | InsertKind::Infographic) => {
+                        IconName::ListTree
+                    }
+                    _ => IconName::PlusCircle,
+                };
+                self.menu(ui, icon, label, command.clone());
             }
         });
     }
@@ -454,7 +532,14 @@ impl Toolbar<'_> {
                 .disabled(self.target.is_none())
                 .response()
         } else {
-            icon(ui, *icon_name, "段落对齐", false, self.target.is_none())
+            toolbar_icon(
+                ui,
+                self.palette,
+                *icon_name,
+                "段落对齐",
+                false,
+                self.target.is_none(),
+            )
         };
         let selected = ui
             .dropdown_menu(&anchor)
@@ -489,8 +574,9 @@ impl Toolbar<'_> {
                 .disabled(self.target.is_none())
                 .response()
         } else {
-            icon(
+            toolbar_icon(
                 ui,
+                self.palette,
                 IconName::Palette,
                 "文字颜色与高亮",
                 false,
@@ -519,25 +605,68 @@ impl Toolbar<'_> {
     }
 }
 
-fn icon(ui: &mut Ui<'_>, icon: IconName, label: &str, active: bool, disabled: bool) -> Response {
-    let button = ui
-        .button(label)
-        .icon(icon)
-        .icon_only()
-        .small()
-        .tooltip(label)
-        .disabled(disabled);
+pub(super) fn toolbar_button<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    palette: Palette,
+    label: &str,
+    active: bool,
+) -> cpui::Element<'u, 'a, cpui::Button> {
+    let button = ui.button(label).metrics(28.0, 8.0, 5.0, 12.0, 15.0);
     if active {
-        button.outline()
+        button.outline().colors(
+            palette.selected,
+            palette.selected,
+            palette.active,
+            palette.accent,
+            palette.accent,
+        )
     } else {
-        button.ghost()
+        button.ghost().colors(
+            palette.hover.alpha(0.0),
+            palette.hover,
+            palette.active,
+            palette.muted,
+            palette.ink,
+        )
     }
-    .response()
 }
 
-fn divider(ui: &mut Ui<'_>) {
+pub(super) fn toolbar_chevron(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    label: &str,
+    active: bool,
+    disabled: bool,
+) -> Response {
+    toolbar_button(ui, palette, label, active)
+        .w(16)
+        .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
+        .icon(IconName::ChevronDown)
+        .icon_only()
+        .tooltip(label)
+        .disabled(disabled)
+        .response()
+}
+
+fn toolbar_icon(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    icon: IconName,
+    label: &str,
+    active: bool,
+    disabled: bool,
+) -> Response {
+    toolbar_button(ui, palette, label, active)
+        .icon(icon)
+        .icon_only()
+        .tooltip(label)
+        .disabled(disabled)
+        .response()
+}
+
+fn divider(ui: &mut Ui<'_>, palette: Palette) {
     ui.canvas(5.0, 16.0).paint(|p| {
-        p.line((2.0, 0.0), (2.0, 16.0), 1.0, p.theme().border);
+        p.rect(Rect::new(2.0, 0.0, 1.0, 16.0), palette.border);
     });
 }
 

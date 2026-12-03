@@ -364,7 +364,8 @@ impl SourceEditor {
     }
 
     fn reading_top_byte(&self) -> usize {
-        let top = ((self.view.top - f64::from(TOP_PAD)).max(0.) / f64::from(self.presentation.row_height)) as usize;
+        let top = ((self.view.top - f64::from(self.presentation.top_pad())).max(0.)
+            / f64::from(self.presentation.row_height)) as usize;
         let visual = self.display.at(top);
         let line = visual.line.min(self.buffer.line_count() - 1);
         (self.buffer.line_start(line) + self.lines.part_start(line, visual.part).unwrap_or_default())
@@ -856,11 +857,12 @@ impl SourceEditor {
         area.rows = self.display.len();
         let first = self.display.first(line);
         let row_height = area.row_height;
-        let top_of = |row: usize| f64::from(TOP_PAD) + row as f64 * f64::from(row_height);
+        let top_pad = area.top_pad;
+        let top_of = |row: usize| f64::from(top_pad) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
-        if row_top < self.view.top + f64::from(TOP_PAD) {
-            self.view.top = (row_top - f64::from(TOP_PAD)).max(0.0);
-        } else if row_top + f64::from(row_height + TOP_PAD) > self.view.top + f64::from(area.height)
+        if row_top < self.view.top + f64::from(top_pad) {
+            self.view.top = (row_top - f64::from(top_pad)).max(0.0);
+        } else if row_top + f64::from(row_height + top_pad) > self.view.top + f64::from(area.height)
         {
             if self.wraps() {
                 // Unmeasured wrapping above a distant target would otherwise move it again.
@@ -869,7 +871,7 @@ impl SourceEditor {
                 area.rows = self.display.len();
                 row_top = top_of(self.display.first(line) + part);
             }
-            self.view.top = (row_top + f64::from(row_height + TOP_PAD - area.height))
+            self.view.top = (row_top + f64::from(row_height + top_pad - area.height))
                 .clamp(0.0, area.max_top());
         }
         if self.wraps() {
@@ -1287,7 +1289,7 @@ impl SourceEditor {
             + self
                 .lines
                 .get(&self.buffer, line, p)
-                .byte_in_part(part, x - area.text_left + self.view.left)
+                .byte_in_part(part, x.min(area.text_right) - area.text_left + self.view.left)
     }
 
     fn paint(
@@ -1309,6 +1311,7 @@ impl SourceEditor {
         let composition_line = self.buffer.line(selection.start);
         let cell = self.lines.cell;
         let appearance = self.presentation;
+        let markdown = appearance.markdown.is_some();
         let font = Font::mono(appearance.font_size);
         let glyph_top = (area.row_height - appearance.font_size) * 0.5;
         let guide = if appearance.guides { cell * self.buffer.indentation.width as f32 } else { 0.0 };
@@ -1338,10 +1341,14 @@ impl SourceEditor {
             if active {
                 p.rect(
                     Rect::new(area.gutter, y, area.track_x - area.gutter, area.row_height),
-                    palette.hover,
+                    if markdown {
+                        palette.paper.mix(palette.accent, if palette.dark { 0.08 } else { 0.05 })
+                    } else {
+                        palette.hover
+                    },
                 );
             }
-            let clipped = area.text_left..area.track_x;
+            let clipped = area.text_left..area.text_right;
             let visual_start = start + bytes.start;
             let visual_end = start + bytes.end;
             let last_part = visual_end == end;
@@ -1426,7 +1433,7 @@ impl SourceEditor {
                         guide,
                     },
                 );
-                if x + width > area.text_left && x < area.track_x {
+                if x + width > area.text_left && x < area.text_right {
                     p.text(font, (x, glyph_y), composed, palette.ink);
                     fill_horizontal(
                         p,
@@ -1471,7 +1478,7 @@ impl SourceEditor {
             }
             if appearance.endings && last_part && selection_end > end && !(composing && composition.is_some()) {
                 let x = origin + line.x(end - start) + 2.0;
-                if area.text_left <= x && x < area.track_x {
+                if area.text_left <= x && x < area.text_right {
                     p.text(font, (x, glyph_y), "↵", palette.muted.alpha(0.6));
                 }
             }
@@ -1481,14 +1488,14 @@ impl SourceEditor {
                     let byte = cursor.head - start;
                     if line.part_at(byte) == part {
                         let x = origin + line.x(byte);
-                        if x >= area.text_left && x < area.track_x {
+                        if x >= area.text_left && x < area.text_right {
                             p.rect(Rect::new(x, y + 2.0, 1.5, area.row_height - 4.0), palette.accent);
                         }
                     }
                 }
             }
             if p.response().focused() && show_caret {
-                let max_x = (area.track_x - 1.5).max(area.text_left);
+                let max_x = (area.text_right - 1.5).max(area.text_left);
                 p.ime_caret(Rect::new(
                     caret_rect.x.clamp(area.text_left, max_x),
                     caret_rect.y,
@@ -1504,10 +1511,25 @@ impl SourceEditor {
             }
         }
 
-        // The gutter and scrollbar mask any glyph clipped at the inner edges.
+        // Mask partially visible glyphs at the edges of the text lane.
+        if markdown {
+            p.rect(
+                Rect::new(area.gutter, 0.0, area.text_left - area.gutter, area.height),
+                palette.paper,
+            );
+            p.rect(
+                Rect::new(
+                    area.text_right,
+                    0.0,
+                    area.track_x - area.text_right,
+                    area.height,
+                ),
+                palette.paper,
+            );
+        }
         p.rect(
             Rect::new(0.0, 0.0, area.gutter, area.height),
-            palette.sidebar,
+            if markdown { palette.paper } else { palette.sidebar },
         );
         p.rect(
             Rect::new(area.gutter - 1.0, 0.0, 1.0, area.height),
@@ -1568,11 +1590,11 @@ fn paint_suggestions(
 ) -> Option<Rect> {
     let shown = suggestions.choices.len().min(6);
     let measured = shown as f32 * SUGGESTION_HEIGHT;
-    let width = (area.track_x - area.text_left).min(280.0);
+    let width = area.text_width().min(280.0);
     if width < 65.0 || measured >= area.height {
         return None;
     }
-    let x = caret.x.clamp(area.text_left, area.track_x - width);
+    let x = caret.x.clamp(area.text_left, area.text_right - width);
     let y = if caret.y + caret.h + measured + 4.0 < area.height {
         caret.y + caret.h + 2.0
     } else {
@@ -1609,7 +1631,9 @@ struct Area {
     rows: usize,
     gutter: f32,
     text_left: f32,
+    text_right: f32,
     track_x: f32,
+    top_pad: f32,
     row_height: f32,
 }
 
@@ -1619,24 +1643,34 @@ impl Area {
         let digits = (line_count.ilog10() + 1).max(2) as f32;
         let gutter = (if presentation.numbers { digits * cell + 26.0 } else { FOLD_WIDTH }).min(width * 0.42);
         let track_x = (width - SCROLL_WIDTH).max(gutter);
-        let text_left = (gutter + TEXT_PAD).min(track_x);
+        let mut text_left = (gutter + TEXT_PAD).min(track_x);
+        let mut text_right = track_x;
+        if let Some(markdown) = presentation.markdown {
+            let available = (track_x - gutter).max(1.0);
+            let lane = markdown.width(available);
+            let margin = (available - lane) * 0.5;
+            text_left = (gutter + margin + 6.0).min(track_x);
+            text_right = (track_x - margin).max(text_left);
+        }
         Self {
             width,
             height: height.max(1.0),
             rows,
             gutter,
             text_left,
+            text_right,
             track_x,
+            top_pad: presentation.top_pad(),
             row_height: presentation.row_height,
         }
     }
 
     fn text_width(&self) -> f32 {
-        (self.track_x - self.text_left).max(1.0)
+        (self.text_right - self.text_left).max(1.0)
     }
 
     fn extent(&self) -> f64 {
-        self.rows as f64 * f64::from(self.row_height) + 2.0 * f64::from(TOP_PAD)
+        self.rows as f64 * f64::from(self.row_height) + 2.0 * f64::from(self.top_pad)
     }
 
     fn max_top(&self) -> f64 {
@@ -1644,7 +1678,7 @@ impl Area {
     }
 
     fn row_at(&self, document_y: f64) -> usize {
-        (((document_y - f64::from(TOP_PAD)).max(0.0) / f64::from(self.row_height)) as usize)
+        (((document_y - f64::from(self.top_pad)).max(0.0) / f64::from(self.row_height)) as usize)
             .min(self.rows - 1)
     }
 
@@ -1655,7 +1689,7 @@ impl Area {
     }
 
     fn y(&self, row: usize, top: f64) -> f32 {
-        (f64::from(TOP_PAD) + row as f64 * f64::from(self.row_height) - top) as f32
+        (f64::from(self.top_pad) + row as f64 * f64::from(self.row_height) - top) as f32
     }
 
     fn bar(&self, view: &View) -> Option<Rect> {
