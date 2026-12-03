@@ -1,0 +1,648 @@
+use std::ops::Range;
+
+use cpui::{
+    Button, Color, CursorIcon, Element, Font, IconName, Key, Painter, Rect, Response, Style, Ui,
+};
+
+use super::{Command, HEADER};
+use crate::{
+    Palette,
+    app::{CloseTarget, Desktop, display_path},
+    navigation::Mode,
+    reference::ReferencePane,
+    tab::{Tab, TabContent},
+};
+
+const ACTION: f32 = 28.0;
+const GROUP_GAP: f32 = 8.0;
+const GROUP_PADDING: f32 = 4.0;
+const DRAG_MIN: f32 = 32.0;
+const TAB_EDGE: f32 = 12.0;
+const TAB_GAP: f32 = 4.0;
+const TAB_MIN: f32 = 80.0;
+const TAB_MAX: f32 = 200.0;
+const TAB_HEIGHT: f32 = 32.0;
+const TAB_CLOSE: f32 = 20.0;
+const TAB_FONT: f32 = 13.0;
+const TAB_ICON: f32 = 14.0;
+const TAB_TITLE_PADDING: f32 = 12.0;
+const TAB_LEFT: f32 = 10.0;
+const TAB_RIGHT: f32 = 5.0;
+const TAB_CONTENT_GAP: f32 = 6.0;
+const NEW_WIDTH: f32 = ACTION + 12.0;
+
+pub(super) const fn group_width(entries: usize) -> f32 {
+    2.0 * GROUP_PADDING + entries as f32 * ACTION + entries.saturating_sub(1) as f32 * GROUP_GAP
+}
+
+pub(super) fn action_group() -> Style {
+    Style::row().h(HEADER).px(GROUP_PADDING).gap(GROUP_GAP)
+}
+
+fn hover(palette: Palette) -> Color {
+    palette.titlebar.mix(palette.accent, 0.14)
+}
+
+fn ink(palette: Palette) -> Color {
+    palette.muted.mix(palette.ink, 0.3)
+}
+
+pub(super) fn action<'ui, 'frame>(
+    ui: &'ui mut Ui<'frame>,
+    label: &str,
+    icon: IconName,
+    palette: Palette,
+) -> Element<'ui, 'frame, Button> {
+    ui.button(label)
+        .icon(icon)
+        .icon_only()
+        .ghost()
+        .metrics(ACTION, 0.0, 6.0, TAB_FONT, 15.0)
+        .colors(
+            palette.titlebar.alpha(0.0),
+            hover(palette),
+            hover(palette).mix(palette.ink, 0.06),
+            ink(palette),
+            palette.ink,
+        )
+        .tooltip(label)
+}
+
+impl Desktop {
+    pub(super) fn header(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+        let mut command = None;
+        let mut menu_open = false;
+        #[cfg(windows)]
+        let chrome =
+            crate::platform::window_handle().and_then(super::window_chrome::WindowChrome::attach);
+        #[cfg(windows)]
+        let caption_width = chrome.map_or(0.0, |_| group_width(3));
+        #[cfg(not(windows))]
+        let caption_width = 0.0;
+
+        let saved = self.active_tab().filter(|tab| !tab.parked).and_then(|tab| {
+            tab.ready().map(|loaded| {
+                (
+                    self.saving.contains(&tab.id),
+                    loaded.save_error.clone(),
+                    tab.dirty() || tab.path.is_none(),
+                )
+            })
+        });
+        let has_tabs = !self.tabs.is_empty();
+        let external = self.external_action().map(|(_, html, dirty)| (html, dirty));
+        #[cfg(windows)]
+        let export = self
+            .active_tab()
+            .is_some_and(|tab| tab.format.kind.note().is_some());
+        #[cfg(not(windows))]
+        let export = false;
+        #[cfg(windows)]
+        let waiting_width = if self.specialties.closing_window {
+            66.0
+        } else {
+            0.0
+        };
+        #[cfg(not(windows))]
+        let waiting_width = 0.0;
+
+        let documents_width = ACTION
+            + if saved.is_some() { ACTION + 2.0 } else { 0.0 }
+            + if has_tabs { 12.0 } else { 0.0 };
+        let utility_width = group_width(2 + usize::from(export) + usize::from(external.is_some()));
+        let strip_width = width
+            - 36.0
+            - documents_width
+            - DRAG_MIN
+            - utility_width
+            - waiting_width
+            - caption_width;
+        ui.container(Style::row().size(width, HEADER).bg(palette.titlebar))
+            .children(|ui| {
+                ui.container(Style::row().center().size(36.0, HEADER))
+                    .children(|ui| {
+                        let label = if self.sidebar_hidden {
+                            "展开左侧栏"
+                        } else {
+                            "收起左侧栏"
+                        };
+                        if action(ui, label, IconName::Sidebar, palette)
+                            .metrics(ACTION, 0.0, 6.0, TAB_FONT, 17.0)
+                            .tooltip(format!("{label}  Ctrl+Shift+B"))
+                            .clicked()
+                        {
+                            command = Some(Command::ToggleSidebar);
+                        }
+                    });
+                ui.container(Style::row().size(documents_width, HEADER).gap(2.0))
+                    .children(|ui| {
+                        if action(ui, "回到主界面", IconName::Home, palette).clicked() {
+                            command = Some(Command::Home);
+                        }
+                        if let Some((saving, error, dirty)) = saved.as_ref() {
+                            let (saving, dirty) = (*saving, *dirty);
+                            let description = if saving {
+                                "正在保存".to_owned()
+                            } else if let Some(error) = error {
+                                format!("保存失败 · 点击重试：{error}")
+                            } else if dirty {
+                                "保存当前文档 · 未保存".to_owned()
+                            } else {
+                                "保存当前文档 · 已保存".to_owned()
+                            };
+                            let tone = save_tone(palette, error.is_some(), dirty);
+                            let button = action(ui, "保存当前文档", IconName::Save, palette);
+                            let button = if saving {
+                                button.colors(
+                                    palette.titlebar.alpha(0.0),
+                                    hover(palette),
+                                    hover(palette),
+                                    palette.accent,
+                                    palette.accent,
+                                )
+                            } else if let Some(tone) = tone {
+                                button.colors(
+                                    tone.alpha(0.12),
+                                    tone.alpha(0.2),
+                                    tone.alpha(0.28),
+                                    tone,
+                                    tone,
+                                )
+                            } else {
+                                button
+                            };
+                            if button
+                                .loading(saving)
+                                .disabled(saving || self.files.busy)
+                                .tooltip(format!("{description}  Ctrl+S"))
+                                .clicked()
+                            {
+                                command = Some(Command::Save);
+                            }
+                        }
+                    });
+
+                let (strip_menu_open, used_strip_width) = self.tab_strip(ui, strip_width, palette);
+                menu_open |= strip_menu_open;
+                ui.container(Style::row().w_fill().min_w(DRAG_MIN).h(HEADER))
+                    .children(|_| ());
+                #[cfg(windows)]
+                if let Some(chrome) = chrome {
+                    let left = 36.0 + documents_width + used_strip_width;
+                    let right = width - utility_width - waiting_width - caption_width;
+                    chrome.set_drag_region(
+                        (!menu_open
+                            && !self.preferences.is_open(ui)
+                            && self.pending_close.is_none()
+                            && right > left)
+                            .then(|| Rect::new(left, 0.0, right - left, HEADER)),
+                    );
+                }
+                #[cfg(not(windows))]
+                let _ = used_strip_width;
+
+                #[cfg(windows)]
+                if self.specialties.closing_window
+                    && ui
+                        .button("取消退出")
+                        .ghost()
+                        .small()
+                        .w(waiting_width)
+                        .clicked()
+                {
+                    self.specialties.closing_window = false;
+                    self.specialties.waiting_for = None;
+                    self.preferences.cancel_update_close();
+                }
+                ui.container(action_group()).children(|ui| {
+                    if let Some((html, dirty)) = external {
+                        let (label, icon) = if html {
+                            ("在浏览器中打开", IconName::Globe)
+                        } else {
+                            ("用系统默认应用打开", IconName::ExternalLink)
+                        };
+                        let tooltip = if dirty {
+                            format!("{label}（打开磁盘上的版本）")
+                        } else {
+                            label.to_owned()
+                        };
+                        if action(ui, label, icon, palette).tooltip(tooltip).clicked() {
+                            command = Some(Command::OpenExternal);
+                        }
+                    }
+                    if action(ui, "快速打开文件或运行命令", IconName::Search, palette)
+                        .tooltip("快速打开文件或运行命令  Ctrl+Alt+P")
+                        .clicked()
+                    {
+                        command = Some(Command::QuickAccess(Mode::Files));
+                    }
+                    #[cfg(windows)]
+                    if export
+                        && action(ui, "导出", IconName::FileOpen, palette)
+                            .disabled(!self.can_export_document())
+                            .tooltip("导出  Ctrl+E")
+                            .clicked()
+                    {
+                        command = Some(Command::Export(crate::app::export::ExportIntent::Document));
+                    }
+                    if action(ui, "设置", IconName::Gear, palette).clicked() {
+                        command = Some(Command::Settings);
+                    }
+                });
+                #[cfg(windows)]
+                if chrome.is_some_and(|chrome| chrome.controls(ui, palette)) {
+                    command = Some(Command::Quit);
+                }
+            });
+        if let Some(command) = command {
+            self.command(command, ui);
+        }
+        menu_open
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> (bool, f32) {
+        let width = width.max(NEW_WIDTH);
+        let track_budget = width - NEW_WIDTH;
+        let reference = self.reference.active();
+        let font_size = ui.theme().font_size;
+        let mut widths = Vec::with_capacity(self.tabs.len());
+        if !self.tabs.is_empty() {
+            ui.canvas(0, 0).decorative().paint(|p| {
+                widths.extend(self.tabs.iter().map(|tab| {
+                    let details = if tab.dirty() {
+                        6.0 + TAB_CONTENT_GAP
+                    } else {
+                        0.0
+                    } + if reference == Some(tab.id) {
+                        12.0 + TAB_CONTENT_GAP
+                    } else {
+                        0.0
+                    };
+                    (p.measure(Font::ui(font_size), &tab.title) + tab_fixed_width() + details)
+                        .ceil()
+                        .clamp(TAB_MIN, TAB_MAX)
+                }));
+            });
+        }
+        let active = self.tabs.iter().position(|tab| Some(tab.id) == self.active);
+        let overflow = !widths.is_empty() && track_width(&widths) > track_budget;
+        let layout = if overflow {
+            let budget = (track_budget - ACTION - TAB_GAP - 2.0 * TAB_EDGE).max(0.0);
+            for width in &mut widths {
+                *width = width.min(budget);
+            }
+            if budget >= TAB_MIN {
+                visible_tabs(&widths, budget, active.unwrap_or(0))
+            } else {
+                0..0
+            }
+        } else {
+            0..widths.len()
+        };
+        let mut activated = None;
+        let mut closed = None;
+        let mut command = None;
+        let mut new_action = None;
+        let mut menu_open = false;
+        let mut used_width = NEW_WIDTH + if overflow { ACTION } else { 0.0 };
+        ui.container(Style::row().h(HEADER)).children(|ui| {
+            if !layout.is_empty() {
+                let visible_widths = &widths[layout.clone()];
+                let track_width = track_width(visible_widths);
+                used_width += track_width;
+                ui.container(Style::stack().size(track_width, HEADER))
+                    .children(|ui| {
+                        if let Some(active) = active.filter(|active| layout.contains(active)) {
+                            let relative_index = active - layout.start;
+                            let left = visible_widths[..relative_index].iter().sum::<f32>()
+                                + TAB_GAP * relative_index as f32;
+                            ui.canvas(track_width, HEADER).decorative().paint(|p| {
+                                paint_selected_tab(
+                                    p,
+                                    left,
+                                    visible_widths[relative_index],
+                                    palette.paper,
+                                );
+                            });
+                        }
+                        ui.container(Style::row().size(track_width, HEADER).px(TAB_EDGE))
+                            .children(|ui| {
+                                for index in layout.clone() {
+                                    let tab = &self.tabs[index];
+                                    let selected = Some(index) == active;
+                                    if index > layout.start {
+                                        ui.canvas(TAB_GAP, HEADER).decorative().paint(|p| {
+                                            if !selected && Some(index - 1) != active {
+                                                p.rect(
+                                                    Rect::new(1.0, 12.0, 1.0, 12.0),
+                                                    palette.border,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    ui.key(("tab", tab.id), |ui| {
+                                        let (tap, close) = document_tab(
+                                            ui,
+                                            tab,
+                                            widths[index],
+                                            selected,
+                                            reference == Some(tab.id),
+                                            self.external_tab_notice(tab.id),
+                                            palette,
+                                        );
+                                        if close.clicked() {
+                                            closed = Some(tab.id);
+                                        } else if tap.clicked()
+                                            || (tap.focused()
+                                                && ui.input().keys.iter().any(|key| {
+                                                    matches!(key, Key::Enter | Key::Space)
+                                                }))
+                                        {
+                                            activated = Some(tab.id);
+                                        }
+                                        menu_open |= ui
+                                            .context_menu(&tap)
+                                            .children(|ui| {
+                                                if ui
+                                                    .menu_item("在右侧打开")
+                                                    .disabled(!ReferencePane::supports(tab))
+                                                    .clicked()
+                                                {
+                                                    command = Some(Command::OpenReference(tab.id));
+                                                }
+                                                if ui
+                                                    .menu_item("在独立新窗口中打开")
+                                                    .disabled(!self.can_separate(tab.id))
+                                                    .clicked()
+                                                {
+                                                    command = Some(Command::Separate(tab.id));
+                                                }
+                                            })
+                                            .is_some();
+                                    });
+                                }
+                            });
+                    });
+            }
+            if overflow {
+                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette).response();
+                menu_open |= ui
+                    .dropdown_menu(&anchor)
+                    .children(|ui| {
+                        for tab in &self.tabs {
+                            if ui
+                                .menu_item(&tab.title)
+                                .checked(Some(tab.id) == self.active)
+                                .clicked()
+                            {
+                                activated = Some(tab.id);
+                            }
+                        }
+                    })
+                    .is_some();
+            }
+            ui.container(Style::row().size(NEW_WIDTH, HEADER).pl(4.0))
+                .children(|ui| {
+                    let trigger = action(ui, "新建或打开", IconName::Plus, palette)
+                        .metrics(ACTION, 0.0, ACTION / 2.0, TAB_FONT, 16.0)
+                        .response();
+                    menu_open |= ui
+                        .dropdown_menu(&trigger)
+                        .children(|ui| {
+                            new_action = self.new_document_menu(ui);
+                        })
+                        .is_some();
+                });
+        });
+        if let Some(id) = activated {
+            self.activate(id, ui);
+        }
+        if let Some(id) = closed {
+            self.request_close(CloseTarget::Tab(id), ui);
+        }
+        if let Some(command) = command {
+            self.command(command, ui);
+        }
+        if let Some(action) = new_action {
+            self.home_action(action, ui);
+        }
+        (menu_open, used_width)
+    }
+}
+
+fn save_tone(palette: Palette, failed: bool, dirty: bool) -> Option<Color> {
+    if failed {
+        Some(palette.save_error)
+    } else if dirty {
+        Some(palette.save_pending)
+    } else {
+        None
+    }
+}
+
+fn tab_fixed_width() -> f32 {
+    TAB_LEFT + TAB_ICON + 2.0 * TAB_CONTENT_GAP + TAB_TITLE_PADDING + TAB_CLOSE + TAB_RIGHT
+}
+
+fn track_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + TAB_GAP * widths.len().saturating_sub(1) as f32 + 2.0 * TAB_EDGE
+}
+
+fn visible_tabs(widths: &[f32], budget: f32, active: usize) -> Range<usize> {
+    let mut start = 0;
+    let mut used = 0.0;
+    for (index, &width) in widths.iter().enumerate() {
+        if index > start {
+            used += TAB_GAP;
+        }
+        used += width;
+        while used > budget && index <= active && start < index {
+            used -= widths[start] + TAB_GAP;
+            start += 1;
+        }
+        if used > budget {
+            return start..index;
+        }
+    }
+    start..widths.len()
+}
+
+fn document_tab(
+    ui: &mut Ui<'_>,
+    tab: &Tab,
+    width: f32,
+    selected: bool,
+    reference: bool,
+    notice: Option<(&str, bool)>,
+    palette: Palette,
+) -> (Response, Response) {
+    let dirty = tab.dirty();
+    let font_size = ui.theme().font_size;
+    let tone = if selected { palette.ink } else { ink(palette) };
+    let details = if dirty { 6.0 + TAB_CONTENT_GAP } else { 0.0 }
+        + if reference {
+            12.0 + TAB_CONTENT_GAP
+        } else {
+            0.0
+        };
+    let mut close = None;
+    let (tap, _) = ui
+        .container(Style::stack().size(width, ACTION))
+        .children_with_response(|ui| {
+            let tap = ui
+                .canvas(width, ACTION)
+                .keys(&[Key::Enter, Key::Space])
+                .aria_role(cpui::accesskit::Role::Tab)
+                .aria_label(&tab.title)
+                .paint(|p| {
+                    if p.response().hovered() && !selected {
+                        p.rounded(Rect::new(0.0, 0.0, width, ACTION), 10.0, hover(palette));
+                    }
+                });
+            ui.container(
+                Style::row()
+                    .size(width, ACTION)
+                    .pl(TAB_LEFT)
+                    .pr(TAB_RIGHT)
+                    .gap(TAB_CONTENT_GAP),
+            )
+            .children(|ui| {
+                if dirty {
+                    let dot = if palette.dark {
+                        0x60a5fa
+                    } else if palette.amber {
+                        0xc4623e
+                    } else {
+                        0x2563eb
+                    };
+                    ui.container(Style::row().size(6, 6).rounded(3).bg(Color::hex(dot)))
+                        .children(|_| ());
+                }
+                if let Some((_, lost)) = notice {
+                    let (icon, color) = if lost {
+                        (IconName::Unlink, palette.save_error)
+                    } else {
+                        (IconName::Warning, palette.save_pending)
+                    };
+                    ui.icon(icon).size(TAB_ICON).text_color(color);
+                } else if matches!(tab.content, TabContent::Comparison(_)) {
+                    ui.icon(IconName::Compare)
+                        .size(TAB_ICON)
+                        .text_color(Color::hex(0x10b981));
+                } else if tab.path.is_none() && tab.title.rsplit_once('.').is_none() {
+                    ui.icon(tab.format.kind.icon())
+                        .size(TAB_ICON)
+                        .text_color(palette.accent);
+                } else {
+                    ui.image(crate::file_icons::bitmap(
+                        &tab.title,
+                        false,
+                        false,
+                        palette.dark,
+                    ))
+                    .size(TAB_ICON, TAB_ICON);
+                }
+                ui.text(&tab.title)
+                    .text_size(font_size)
+                    .text_color(tone)
+                    .truncate()
+                    .w((width - tab_fixed_width() - details + TAB_TITLE_PADDING).max(0.0));
+                if reference {
+                    ui.icon(IconName::PanelRight)
+                        .size(12)
+                        .text_color(palette.accent);
+                }
+                close = Some(
+                    action(ui, "关闭标签", IconName::Close, palette)
+                        .metrics(TAB_CLOSE, 0.0, TAB_CLOSE / 2.0, TAB_FONT, 12.0)
+                        .colors(
+                            tone.alpha(0.0),
+                            palette.ink.alpha(0.1),
+                            palette.ink.alpha(0.16),
+                            tone,
+                            palette.ink,
+                        )
+                        .response(),
+                );
+            });
+            if tap.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            tap
+        });
+    let path = tab
+        .path
+        .as_deref()
+        .map_or_else(|| tab.title.clone(), display_path);
+    ui.tooltip(
+        &tap,
+        notice.map_or(path.clone(), |(message, _)| format!("{path} · {message}")),
+    );
+    (
+        tap,
+        close.expect("a document tab always has a close button"),
+    )
+}
+
+fn paint_selected_tab(p: &mut Painter<'_>, left: f32, width: f32, color: Color) {
+    // The concave shoulder meets both the upright edge and workspace tangentially.
+    let top = HEADER - TAB_HEIGHT;
+    let radius: f32 = 10.0;
+    p.rounded(
+        Rect::new(left + TAB_EDGE, top, width, 2.0 * radius),
+        radius,
+        color,
+    );
+    p.rect(
+        Rect::new(left + TAB_EDGE, top + radius, width, TAB_HEIGHT - radius),
+        color,
+    );
+    for line in 0..(TAB_EDGE as usize * 2) {
+        let y = line as f32 / 2.0;
+        let inset = (TAB_EDGE * TAB_EDGE - (y + 0.25).powi(2)).sqrt();
+        p.rect(
+            Rect::new(left + inset, HEADER - TAB_EDGE + y, TAB_EDGE - inset, 0.5),
+            color,
+        );
+        p.rect(
+            Rect::new(
+                left + TAB_EDGE + width,
+                HEADER - TAB_EDGE + y,
+                TAB_EDGE - inset,
+                0.5,
+            ),
+            color,
+        );
+    }
+}
+
+pub(super) fn workspace_frame(ui: &mut Ui<'_>, width: f32, height: f32, palette: Palette) {
+    let corner = 12.0_f32.min(width / 2.0).min(height);
+    ui.canvas(width, height).decorative().paint(|p| {
+        p.rect(
+            Rect::new(corner, 0.0, width - 2.0 * corner, 1.0),
+            palette.border,
+        );
+        p.rect(Rect::new(0.0, corner, 1.0, height - corner), palette.border);
+        p.rect(
+            Rect::new(width - 1.0, corner, 1.0, height - corner),
+            palette.border,
+        );
+        for row in 0..(corner * 2.0) as usize {
+            let y = row as f32 / 2.0;
+            let distance = corner - y - 0.25;
+            let inset = corner - (corner * corner - distance * distance).sqrt();
+            let inner = ((corner - 1.0).powi(2) - distance * distance)
+                .max(0.0)
+                .sqrt();
+            let border = (corner - inset - inner).max(1.0);
+            p.rect(Rect::new(0.0, y, inset, 0.5), palette.titlebar);
+            p.rect(Rect::new(width - inset, y, inset, 0.5), palette.titlebar);
+            p.rect(Rect::new(inset, y, border, 0.5), palette.border);
+            p.rect(
+                Rect::new(width - inset - border, y, border, 0.5),
+                palette.border,
+            );
+        }
+    });
+}

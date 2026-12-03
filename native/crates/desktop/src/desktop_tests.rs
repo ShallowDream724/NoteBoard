@@ -9,6 +9,8 @@ use std::{
 mod home_tests;
 #[path = "shell/file_drop_tests.rs"]
 mod file_drop_tests;
+#[path = "shell/explorer_tests.rs"]
+mod explorer_tests;
 #[path = "shell/navigation/document_tests.rs"]
 mod document_navigation_tests;
 
@@ -70,6 +72,23 @@ impl Harness {
         );
     }
 
+    fn click_tab(&mut self, label: &str) {
+        let bounds = self
+            .context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == cpui::accesskit::Role::Tab && node.label() == Some(label)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("missing document tab {label}"));
+        self.click(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+    }
+
     fn click_tree_row(&mut self, index: usize) {
         let row = &self.app.tree.rows[index];
         let path = row.path.clone();
@@ -125,13 +144,44 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
     };
     harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
     for index in 0..count - 1 {
-        harness.click(169.0 + 207.0 * index as f32, HEADER / 2.0);
+        harness.click_tab(&format!("文档-{index}.txt"));
         harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
     }
     for tab in &mut harness.app.tabs[..2] {
         tab.ready_mut().unwrap().source.replace(0..0, "changed ");
     }
     (temp, paths, harness)
+}
+
+#[test]
+fn titlebar_home_keeps_open_tabs_and_document_close_targets_the_clicked_tab() {
+    let (_temp, _, mut harness) = close_fixture(2);
+    harness.click_label("回到主界面");
+    assert!(harness.app.active.is_none());
+    assert_eq!(harness.app.tabs.len(), 2);
+    let nodes = harness.context.accessibility().nodes;
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("保存当前文档"))
+    );
+    let close = nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("关闭标签"))
+        .filter_map(|(_, node)| node.bounds())
+        .min_by(|left, right| left.x0.total_cmp(&right.x0))
+        .expect("close control in each document tab");
+    harness.click(
+        ((close.x0 + close.x1) * 0.5) as f32,
+        ((close.y0 + close.y1) * 0.5) as f32,
+    );
+    assert_eq!(
+        harness.app.pending_close.as_ref().unwrap().documents[0].id,
+        harness.app.tabs[0].id
+    );
+    harness.click_label("取消");
+    harness.click_tab("文档-1.txt");
+    assert_eq!(harness.app.active, Some(harness.app.tabs[1].id));
 }
 
 #[test]
@@ -271,7 +321,7 @@ fn breadcrumb_drills_through_folders_with_the_sidebar_hidden() {
         target: Offscreen::new(1000.0, 720.0, 1.0).unwrap(),
     };
     harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
-    harness.click_label("切换文件树");
+    harness.click_label("收起左侧栏");
     assert!(harness.app.sidebar_hidden);
     harness.click_label("项目");
     harness.wait_until(|app| {

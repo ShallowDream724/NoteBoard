@@ -20,7 +20,7 @@ enum Target {
     OpenTab(TabId),
     File(PathBuf),
     Command(Command),
-    DataFormat(TabId, DataAction),
+    DataFormat(TabId, DataAction, DataScope),
     Document(DocumentScope, DocumentCommand),
 }
 
@@ -283,8 +283,8 @@ impl Desktop {
                 Target::OpenTab(id) => self.activate(id, ui),
                 Target::File(path) => self.open_file(&path, ui),
                 Target::Command(command) => self.command(command, ui),
-                Target::DataFormat(id, action) => {
-                    self.request_source_data_format(id, action, DataScope::Selection, ui)
+                Target::DataFormat(id, action, scope) => {
+                    self.request_source_data_format(id, action, scope, ui)
                 }
                 Target::Document(scope, command) => self.apply_document_navigation(scope, command, ui),
             }
@@ -403,6 +403,26 @@ impl Desktop {
         add("file.save", "", Command::Save, save);
         add("file.saveAs", "", Command::SaveAs, save);
         add("tab.close", "", Command::Close, active.is_some());
+        add(
+            "window.new",
+            "新建窗口",
+            Command::NewWindow,
+            self.managed_window(),
+        );
+        if let Some(tab) = active {
+            add(
+                "",
+                "在独立新窗口中打开",
+                Command::Separate(tab.id),
+                self.can_separate(tab.id),
+            );
+            add(
+                "",
+                "在右侧打开",
+                Command::OpenReference(tab.id),
+                crate::reference::ReferencePane::supports(tab),
+            );
+        }
         add("layout.explorer", "", Command::ToggleSidebar, true);
         add("search.find", "", Command::Find, editor);
         add("search.replace", "", Command::Replace, editor);
@@ -446,7 +466,12 @@ impl Desktop {
         #[cfg(windows)]
         if self.can_export_document() {
             use crate::app::export::ExportIntent;
-            add("file.export", "", Command::Export(ExportIntent::Document), true);
+            add(
+                "file.export",
+                "",
+                Command::Export(ExportIntent::Document),
+                true,
+            );
             add("file.print", "", Command::Export(ExportIntent::Print), true);
         }
         add(
@@ -467,7 +492,19 @@ impl Desktop {
                         Choice {
                             label: label.into(),
                             detail: detail.into(),
-                            target: Target::DataFormat(id, action),
+                            target: Target::DataFormat(id, action, DataScope::Selection),
+                        },
+                    ));
+                }
+                let label = action.label();
+                let detail = "整个文件";
+                if let Some(score) = score(&terms, label, detail) {
+                    choices.push((
+                        score,
+                        Choice {
+                            label: label.into(),
+                            detail: detail.into(),
+                            target: Target::DataFormat(id, action, DataScope::Document),
                         },
                     ));
                 }
@@ -497,23 +534,29 @@ impl Desktop {
     }
 
     pub(super) fn footer_path(&mut self, ui: &mut Ui<'_>, width: f32) -> bool {
-        let path = match self.active_tab() {
-            Some(tab) => tab.path.clone(),
-            None => self.tree.root.clone(),
-        };
+        let font_size = super::statusbar::font_size(ui);
+        let path = self
+            .active_tab()
+            .filter(|tab| {
+                !self
+                    .external_tab_notice(tab.id)
+                    .is_some_and(|(_, lost)| lost)
+            })
+            .and_then(|tab| tab.path.clone());
         let Some(path) = path else {
+            self.navigation.browser = None;
             ui.text(
                 self.active_tab()
                     .map_or("NoteBoard", |tab| tab.title.as_str()),
             )
             .muted()
-            .text_sm()
+            .text_size(font_size)
             .truncate()
             .w(width);
             return false;
         };
         let root = self.tree.root.as_deref();
-        let crumbs = crumbs(&path, root, self.active.is_some());
+        let crumbs = crumbs(&path, root);
         let hidden = self.preferences.values().file.show_hidden_files;
         let mut action = None;
         let mut open = false;
@@ -525,18 +568,36 @@ impl Desktop {
                 .overflow_hidden(),
         )
         .children(|ui| {
-            let visible = visible_crumbs(&crumbs, width);
-            let budget = width / visible.len().max(1) as f32;
+            let mut natural = Vec::new();
+            ui.canvas(0, 0).decorative().paint(|p| {
+                natural.extend(
+                    crumbs
+                        .iter()
+                        .map(|crumb| p.measure(cpui::Font::ui(font_size), &crumb.label) + 10.0),
+                );
+            });
+            let visible = visible_crumbs(&natural, width);
+            let all_fit = natural.iter().sum::<f32>() + (natural.len() - 1) as f32 * 14.0 <= width;
+            let compact_budget = width - natural[natural.len() - 1] - 49.0;
+            let compact = visible.len() == 3 && visible[1].is_none();
+            let muted = ui.theme().muted_foreground;
             for (index, crumb) in visible.into_iter().enumerate() {
                 if index > 0 {
-                    ui.icon(IconName::ChevronRight).size(12);
+                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
                 }
+                let Some(crumb) = crumb.map(|index| &crumbs[index]) else {
+                    ui.text("…").text_size(font_size).muted();
+                    continue;
+                };
                 ui.key(&crumb.target, |ui| {
-                    let label = shortened(&crumb.label, (budget - 21.0).max(21.0));
-                    let anchor = ui
-                        .button(label)
-                        .ghost()
-                        .small()
+                    let label = if all_fit || index > 0 {
+                        crumb.label.clone()
+                    } else if compact {
+                        shortened(&crumb.label, compact_budget)
+                    } else {
+                        shortened(&file_name(&crumb.target), (width - 10.0).max(0.0))
+                    };
+                    let anchor = super::statusbar::button_with_padding(ui, &label, 5.0)
                         .tooltip(display_path(&crumb.target))
                         .response();
                     open |= ui
@@ -685,8 +746,9 @@ fn folder_contents(
     picked
 }
 
-fn crumbs(path: &Path, root: Option<&Path>, active_file: bool) -> Vec<Crumb> {
-    let mut paths: Vec<PathBuf> = if let Some(root) = root.filter(|root| path.starts_with(root)) {
+fn crumbs(path: &Path, root: Option<&Path>) -> Vec<Crumb> {
+    let workspace = root.filter(|root| path.starts_with(root));
+    let mut paths: Vec<PathBuf> = if let Some(root) = workspace {
         path.ancestors()
             .take_while(|part| part.starts_with(root))
             .map(Path::to_path_buf)
@@ -698,13 +760,17 @@ fn crumbs(path: &Path, root: Option<&Path>, active_file: bool) -> Vec<Crumb> {
     paths
         .into_iter()
         .map(|target| {
-            let folder = if active_file && target == path {
+            let folder = if target == path {
                 target.parent().unwrap_or(&target).to_path_buf()
             } else {
                 target.clone()
             };
             Crumb {
-                label: file_name(&target),
+                label: if workspace.is_none() {
+                    display_path(&target)
+                } else {
+                    file_name(&target)
+                },
                 target,
                 folder,
             }
@@ -712,16 +778,17 @@ fn crumbs(path: &Path, root: Option<&Path>, active_file: bool) -> Vec<Crumb> {
         .collect()
 }
 
-fn visible_crumbs(crumbs: &[Crumb], width: f32) -> Vec<&Crumb> {
-    let max = ((width / 64.0) as usize).clamp(2, 6);
-    if crumbs.len() <= max {
-        return crumbs.iter().collect();
+fn visible_crumbs(widths: &[f32], width: f32) -> Vec<Option<usize>> {
+    let Some(last) = widths.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    if widths.iter().sum::<f32>() + last as f32 * 14.0 <= width {
+        return (0..widths.len()).map(Some).collect();
     }
-    crumbs
-        .iter()
-        .take(1)
-        .chain(&crumbs[crumbs.len() - max + 1..])
-        .collect()
+    if last >= 2 && width >= widths[last] + 14.0 * 2.0 + 25.0 + 24.0 {
+        return vec![Some(0), None, Some(last)];
+    }
+    vec![Some(last)]
 }
 
 fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool, width: f32) -> bool {

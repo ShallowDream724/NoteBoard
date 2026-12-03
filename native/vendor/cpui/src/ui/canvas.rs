@@ -38,9 +38,11 @@ impl<'a> Ui<'a> {
             width: width.into(),
             height: height.into(),
             focusable: false,
+            decorative: false,
             keys: KeySet::of(&[]),
             ime: false,
             radius: 0.0,
+            outline_focus: true,
             role: None,
             label: None,
             value: None,
@@ -121,11 +123,13 @@ pub struct Canvas<'u, 'a> {
     width: Sizing,
     height: Sizing,
     focusable: bool,
+    decorative: bool,
     /// Taken from the rest of the window while it has focus.
     keys: KeySet,
     /// Takes text through the keyboard and the input method while it has focus.
     ime: bool,
     radius: f32,
+    outline_focus: bool,
     /// How it is described to assistive technology; not at all unless one of these is set.
     role: Option<accesskit::Role>,
     label: Option<Range<u32>>,
@@ -134,6 +138,13 @@ pub struct Canvas<'u, 'a> {
 }
 
 impl Canvas<'_, '_> {
+    /// A purely visual canvas that lets the pointer reach the controls behind it.
+    /// For [`Painter::size`], pass explicit dimensions to [`Ui::canvas`].
+    pub fn decorative(mut self) -> Self {
+        self.decorative = true;
+        self
+    }
+
     /// Takes keyboard focus: it is a Tab stop, a press focuses it, and while focused from the
     /// keyboard it shows the theme's focus ring around its box. [`Response::focused`] tells
     /// whether it has focus. Disabled, it takes none.
@@ -301,6 +312,13 @@ impl Canvas<'_, '_> {
         self
     }
 
+    /// Controls the default focus outline. Turn it off when the canvas paints an equivalent focus
+    /// indicator. The keyboard focus and the response's focus ring strength remain available.
+    pub fn outline_focus(mut self, shown: bool) -> Self {
+        self.outline_focus = shown;
+        self
+    }
+
     /// Places the canvas and returns its interaction result. `draw` runs immediately and records
     /// drawing commands with a [`Painter`], which are drawn at the canvas's position after
     /// layout.
@@ -329,10 +347,19 @@ impl Canvas<'_, '_> {
         let ui = self.ui;
         let id = ui.next_id(Kind::Canvas);
         let mut response = ui.respond(id);
-        if self.focusable {
+        let focusable = self.focusable && !self.decorative;
+        if focusable {
             (response.focused, response.ring) = ui.take_focus(id, self.keys);
         }
-        let size = ui.ctx.full_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
+        let fixed = |sizing| match sizing {
+            Sizing::Fixed(value) => value,
+            _ => 0.0,
+        };
+        let size = if self.decorative {
+            (fixed(self.width), fixed(self.height))
+        } else {
+            ui.ctx.full_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h))
+        };
         let start = ui.ctx.cmds.len() as u32;
         let ctx = &mut *ui.ctx;
         let (cmds, strings, theme) = (&mut ctx.cmds, &mut ctx.strings, &ctx.theme);
@@ -352,11 +379,20 @@ impl Canvas<'_, '_> {
         let (opaque, caret) = (painter.opaque, painter.caret);
         let cmds = start..ui.ctx.cmds.len() as u32;
         let theme = ui.ctx.theme;
-        let style = Style::default().w(self.width).h(self.height).rounded(self.radius);
-        let style = style.focus_ring(&theme, response.ring);
+        let style = Style::default()
+            .w(self.width)
+            .h(self.height)
+            .rounded(self.radius);
+        let style = if self.outline_focus {
+            style.focus_ring(&theme, response.ring)
+        } else {
+            style
+        };
         let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size });
-        ui.ctx.widgets.push((id, node));
-        if self.focusable && !ui.disabled {
+        if !self.decorative {
+            ui.ctx.widgets.push((id, node));
+        }
+        if focusable && !ui.disabled {
             ui.focus_order(id, node);
         }
         if ime {
@@ -368,7 +404,7 @@ impl Canvas<'_, '_> {
             || self.label.is_some()
             || self.value.is_some()
             || self.range.is_some();
-        if described {
+        if described && !self.decorative {
             let role = self.role.unwrap_or(accesskit::Role::Image);
             let disabled = ui.disabled;
             let access = ui.describe(id, node, role);

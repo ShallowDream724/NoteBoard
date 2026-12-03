@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::ops::Range;
 
 use super::{Element, IconName, Kind, Response, Size, Ui, Widget};
+use crate::Color;
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
 use crate::input::{KeySet, Shortcut};
@@ -64,8 +65,28 @@ pub struct Button {
     icon_end: Option<IconName>,
     icon_only: bool,
     loading: bool,
+    metrics: Option<ButtonMetrics>,
+    colors: Option<ButtonColors>,
     /// The action triggered on click and its first key.
     action: Option<(ActionKey, Option<Shortcut>)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ButtonMetrics {
+    height: f32,
+    padding: f32,
+    radius: f32,
+    text_size: f32,
+    icon_size: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ButtonColors {
+    background: Color,
+    hover: Color,
+    pressed: Color,
+    foreground: Color,
+    hover_foreground: Color,
 }
 
 impl<'a> Ui<'a> {
@@ -98,6 +119,8 @@ impl<'a> Ui<'a> {
             icon_end: None,
             icon_only: false,
             loading: false,
+            metrics: None,
+            colors: None,
             action: None,
         };
         Element::new(self, button)
@@ -105,6 +128,47 @@ impl<'a> Ui<'a> {
 }
 
 impl Element<'_, '_, Button> {
+    /// Sets the control's logical-pixel height, horizontal padding, radius and glyph sizes.
+    /// An icon-only button with custom metrics accepts a fixed width via [`Self::w`].
+    pub fn metrics(
+        self,
+        height: f32,
+        padding: f32,
+        radius: f32,
+        text_size: f32,
+        icon_size: f32,
+    ) -> Self {
+        self.with(|b| {
+            b.metrics = Some(ButtonMetrics {
+                height,
+                padding,
+                radius,
+                text_size,
+                icon_size,
+            })
+        })
+    }
+
+    /// Sets the idle, hover and pressed backgrounds, and the idle and hover foregrounds.
+    pub fn colors(
+        self,
+        background: Color,
+        hover: Color,
+        pressed: Color,
+        foreground: Color,
+        hover_foreground: Color,
+    ) -> Self {
+        self.with(|b| {
+            b.colors = Some(ButtonColors {
+                background,
+                hover,
+                pressed,
+                foreground,
+                hover_foreground,
+            })
+        })
+    }
+
     /// The look.
     ///
     /// # Examples
@@ -337,7 +401,8 @@ impl Element<'_, '_, Button> {
             self.tooltip = Some(self.spec().text.clone());
         }
         self.tooltip_key = key;
-        self.with(|b| b.action = Some((action, key))).disabled(!enabled)
+        self.with(|b| b.action = Some((action, key)))
+            .disabled(!enabled)
     }
 }
 
@@ -354,7 +419,9 @@ impl Widget for Button {
             ui.ctx.trigger(action);
         }
         let t = ui.ctx.theme;
-        let hover = ui.ctx.animate(id, 0, if response.hovered { 1.0 } else { 0.0 });
+        let hover = ui
+            .ctx
+            .animate(id, 0, if response.hovered { 1.0 } else { 0.0 });
         let clear = t.muted.alpha(0.0);
         // (background, hover, pressed, text, border).
         let (bg, over, down, text, border) = match self.variant {
@@ -401,6 +468,17 @@ impl Widget for Button {
                 None,
             ),
         };
+        let (bg, over, down, text, border) =
+            self.colors
+                .map_or((bg, over, down, text, border), |colors| {
+                    (
+                        colors.background,
+                        colors.hover,
+                        colors.pressed,
+                        colors.foreground.mix(colors.hover_foreground, hover),
+                        border,
+                    )
+                });
         let background = if response.pressed {
             down
         } else {
@@ -416,11 +494,18 @@ impl Widget for Button {
         } else {
             px
         };
+        let metrics = self.metrics.unwrap_or(ButtonMetrics {
+            height,
+            padding: px,
+            radius: t.radius,
+            text_size: size,
+            icon_size: size + 2.0,
+        });
         let mut style = Style::row()
             .w(self.width)
-            .h(height)
-            .px(px)
-            .rounded(t.radius)
+            .h(metrics.height)
+            .px(metrics.padding)
+            .rounded(metrics.radius)
             .bg(background)
             .center();
         if let Some(border) = border {
@@ -428,7 +513,7 @@ impl Widget for Button {
         }
         style = style.dimmed(&t, disabled && !self.loading);
         style = style.focus_ring(&t, ring);
-        let icon_size = size + 2.0;
+        let icon_size = metrics.icon_size;
         let icon = if self.loading { None } else { self.icon };
         let has_icon = self.loading || icon.is_some();
         let icon_only = self.icon_only && has_icon;
@@ -437,7 +522,10 @@ impl Widget for Button {
             "an icon-only button needs a tooltip"
         );
         if icon_only {
-            style = style.w(height).p(0);
+            if self.metrics.is_none() || self.width == Sizing::Fit {
+                style = style.w(metrics.height);
+            }
+            style = style.p(0);
         } else if has_icon || self.icon_end.is_some() {
             style = style.gap(t.spacing * 0.75);
         }
@@ -449,7 +537,7 @@ impl Widget for Button {
             ui.icon_leaf(icon, icon_size, text);
         }
         if !icon_only {
-            ui.text_leaf_range(self.text.clone(), size, text, false);
+            ui.text_leaf_range(self.text.clone(), metrics.text_size, text, false);
             if let Some(icon) = self.icon_end {
                 ui.icon_leaf(icon, icon_size, text);
             }

@@ -1,6 +1,8 @@
 use cpui::{Align, Side, Ui};
 use noteboard_workspace::Encoding;
 
+use super::statusbar;
+
 use crate::{
     app::{Desktop, EncodingAction},
     format::FileKind,
@@ -95,10 +97,8 @@ fn code_controls(ui: &mut Ui<'_>, tab: &Tab, busy: bool) -> (bool, Option<Source
         .find(|(id, _)| *id == language)
         .map_or(language, |(_, label)| *label);
     let mut picked = None;
-    let trigger = ui
-        .button(label)
-        .small()
-        .ghost()
+    statusbar::divider(ui);
+    let trigger = statusbar::button(ui, label)
         .disabled(busy)
         .tooltip("语法高亮语言")
         .response();
@@ -133,10 +133,8 @@ fn code_controls(ui: &mut Ui<'_>, tab: &Tab, busy: bool) -> (bool, Option<Source
         if indent.spaces { "空格" } else { "Tab" },
         indent.width
     );
-    let trigger = ui
-        .button(label)
-        .small()
-        .ghost()
+    statusbar::divider(ui);
+    let trigger = statusbar::button(ui, &label)
         .disabled(busy)
         .tooltip("缩进设置")
         .response();
@@ -199,37 +197,37 @@ pub(super) fn status(
     let Some(loaded) = tab.ready() else {
         return (false, None);
     };
-    let (mut open, mut picked) = if source_mode {
-        code_controls(ui, tab, busy)
-    } else {
-        (false, None)
-    };
-    if source_mode
-        && tab.format.kind.note().is_none()
-        && let Some(active) = loaded.source.reading_status()
-        && ui
-            .button(if active {
-                "结束阅读"
-            } else {
-                "长行阅读"
-            })
-            .small()
-            .ghost()
-            .disabled(busy)
-            .tooltip(if active {
-                "恢复当前文件的编辑布局"
-            } else {
-                "展开当前文件的长行，仅改变显示"
-            })
-            .clicked()
-    {
-        picked = Some(SourceAction::Reading);
-    }
+    let mut picked = None;
+    let encoding = loaded
+        .file
+        .as_ref()
+        .map_or("UTF-8", |file| file.encoding_label());
+    statusbar::divider(ui);
+    let trigger = statusbar::button(ui, encoding)
+        .disabled(busy)
+        .tooltip("文件编码")
+        .response();
+    let mut open = ui
+        .dropdown_menu(&trigger)
+        .side(Side::Top)
+        .align(Align::End)
+        .children(|ui| {
+            if ui
+                .menu_item("通过编码重新打开…")
+                .disabled(tab.path.is_none())
+                .clicked()
+            {
+                picked = Some(SourceAction::Encoding(EncodingAction::Reopen));
+            }
+            if ui.menu_item("通过编码保存…").clicked() {
+                picked = Some(SourceAction::Encoding(EncodingAction::Save));
+            }
+        })
+        .is_some();
+
     let ending = loaded.source.line_ending();
-    let trigger = ui
-        .button(ending.label())
-        .small()
-        .ghost()
+    statusbar::divider(ui);
+    let trigger = statusbar::button(ui, ending.label())
         .disabled(busy)
         .tooltip("行尾符")
         .response();
@@ -249,35 +247,34 @@ pub(super) fn status(
             }
         })
         .is_some();
-
-    let encoding = loaded
-        .file
-        .as_ref()
-        .map_or("UTF-8", |file| file.encoding_label());
-    let trigger = ui
-        .button(encoding)
-        .small()
-        .ghost()
-        .disabled(busy)
-        .tooltip("文件编码")
-        .response();
-    open |= ui
-        .dropdown_menu(&trigger)
-        .side(Side::Top)
-        .align(Align::End)
-        .children(|ui| {
-            if ui
-                .menu_item("通过编码重新打开…")
-                .disabled(tab.path.is_none())
-                .clicked()
-            {
-                picked = Some(SourceAction::Encoding(EncodingAction::Reopen));
-            }
-            if ui.menu_item("通过编码保存…").clicked() {
-                picked = Some(SourceAction::Encoding(EncodingAction::Save));
-            }
-        })
-        .is_some();
+    if source_mode
+        && tab.format.kind.note().is_none()
+        && let Some(active) = loaded.source.reading_status()
+    {
+        statusbar::divider(ui);
+        let label = if active {
+            "结束阅读"
+        } else {
+            "长行阅读"
+        };
+        let tooltip = if active {
+            "恢复当前文件的编辑布局"
+        } else {
+            "展开当前文件的长行，仅改变显示"
+        };
+        if statusbar::button(ui, label)
+            .disabled(busy)
+            .tooltip(tooltip)
+            .clicked()
+        {
+            picked = Some(SourceAction::Reading);
+        }
+    }
+    if source_mode {
+        let (code_open, code_action) = code_controls(ui, tab, busy);
+        open |= code_open;
+        picked = code_action.or(picked);
+    }
     (open, picked)
 }
 

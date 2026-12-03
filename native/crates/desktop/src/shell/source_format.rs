@@ -35,33 +35,6 @@ impl Desktop {
         ))
     }
 
-    pub(super) fn source_data_menu(&mut self, ui: &mut Ui<'_>) {
-        let Some((id, actions)) = self.active_source_actions() else {
-            return;
-        };
-        let busy = self.files.busy || self.saving.contains(&id) || self.save_dialog.is_some();
-        let mut shown = false;
-        let mut selected = None;
-        for (action, shortcut) in actions {
-            shown = true;
-            let item = ui.menu_item(action.label()).disabled(busy);
-            let item = if let Some(binding) = self.preferences.bindings().first(shortcut) {
-                item.shortcut(binding)
-            } else {
-                item
-            };
-            if item.clicked() {
-                selected = Some(action);
-            }
-        }
-        if shown {
-            ui.menu_separator();
-        }
-        if let Some(action) = selected {
-            self.request_source_data_format(id, action, DataScope::Document, ui);
-        }
-    }
-
     pub(super) fn source_data_shortcuts(&mut self, ui: &mut Ui<'_>) -> bool {
         if self.files.focused || (self.search.open && self.search.focused) {
             return false;
@@ -138,7 +111,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpui::{Context, Offscreen, Shortcut, accesskit::Role};
+    use cpui::{Context, Offscreen, Shortcut};
     use std::time::{Duration, Instant};
 
     use crate::{
@@ -230,29 +203,15 @@ mod tests {
         let mut context = Context::new(ThemeName::ChenGuang.theme());
         let mut offscreen = Offscreen::new(1000.0, 720.0, 1.0).unwrap();
         context.frame(&mut offscreen, &mut desktop);
-        let click =
-            |context: &mut Context, target: &mut Offscreen, desktop: &mut Desktop, label: &str| {
-                let tree = context.accessibility();
-                let rect = tree
-                    .nodes
-                    .iter()
-                    .find_map(|(_, node)| {
-                        (node.label() == Some(label)
-                            && matches!(node.role(), Role::Button | Role::MenuItem))
-                        .then(|| node.bounds())
-                        .flatten()
-                    })
-                    .unwrap_or_else(|| panic!("could not find {label}"));
-                context.input.pointer = Some((
-                    ((rect.x0 + rect.x1) * 0.5) as f32,
-                    ((rect.y0 + rect.y1) * 0.5) as f32,
-                ));
-                context.input.pressed = true;
-                context.input.down = true;
+        let run_command =
+            |context: &mut Context, target: &mut Offscreen, desktop: &mut Desktop, query: &str| {
+                context.input.shortcuts.push(Shortcut::command('p').shift());
                 context.frame(target, desktop);
-                context.input.down = false;
-                context.input.released = true;
                 context.frame(target, desktop);
+                context.input.text.push_str(query);
+                context.frame(target, desktop);
+                context.frame(target, desktop);
+                context.input.keys.push(cpui::Key::Enter);
                 context.frame(target, desktop);
             };
         let wait_for_format =
@@ -269,8 +228,7 @@ mod tests {
                 }
             };
 
-        click(&mut context, &mut offscreen, &mut desktop, "更多操作");
-        click(&mut context, &mut offscreen, &mut desktop, "格式化 JSON");
+        run_command(&mut context, &mut offscreen, &mut desktop, "格式化 JSON 整个文件");
         wait_for_format(&mut context, &mut offscreen, &mut desktop);
         let source = &mut desktop.tab_mut(1).unwrap().ready_mut().unwrap().source;
         let pretty = source.text();
@@ -298,14 +256,7 @@ mod tests {
         source.replace(0..pretty.len(), &before);
         source.select_range(7..7 + fragment.len());
         desktop.status = None;
-        context.input.shortcuts.push(Shortcut::command('p').shift());
-        context.frame(&mut offscreen, &mut desktop);
-        context.frame(&mut offscreen, &mut desktop);
-        context.input.text.push_str("格式化选中的 XML");
-        context.frame(&mut offscreen, &mut desktop);
-        context.frame(&mut offscreen, &mut desktop);
-        context.input.keys.push(cpui::Key::Enter);
-        context.frame(&mut offscreen, &mut desktop);
+        run_command(&mut context, &mut offscreen, &mut desktop, "格式化选中的 XML");
         wait_for_format(&mut context, &mut offscreen, &mut desktop);
         let source = &mut desktop.tab_mut(1).unwrap().ready_mut().unwrap().source;
         assert_eq!(

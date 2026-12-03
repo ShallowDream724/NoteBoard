@@ -1,6 +1,9 @@
 use std::{cell::RefCell, collections::HashMap};
 
+use crate::Palette;
 use cpui::{IconName, Rect, Ui};
+
+use super::titlebar::{action, action_group};
 
 const SUBCLASS_ID: usize = 1;
 const GWL_STYLE: i32 = -16;
@@ -19,8 +22,6 @@ const SW_MAXIMIZE: i32 = 3;
 const SW_MINIMIZE: i32 = 6;
 const SW_RESTORE: i32 = 9;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
-const CONTROL_WIDTH: f32 = 34.0;
-pub(super) const CONTROLS_WIDTH: f32 = 3.0 * (CONTROL_WIDTH + 3.0);
 
 #[repr(C)]
 struct Point {
@@ -106,38 +107,33 @@ impl WindowChrome {
         });
     }
 
-    pub fn controls(self, ui: &mut Ui<'_>) -> bool {
+    pub fn controls(self, ui: &mut Ui<'_>, palette: Palette) -> bool {
         let maximized = unsafe { IsZoomed(self.0) != 0 };
-        let (label, icon, action) = if maximized {
-            ("还原", IconName::Copy, SW_RESTORE)
+        let (label, icon, show) = if maximized {
+            ("向下还原", IconName::WindowRestore, SW_RESTORE)
         } else {
-            ("最大化", IconName::Expand, SW_MAXIMIZE)
+            ("最大化", IconName::WindowMaximize, SW_MAXIMIZE)
         };
-        for (label, icon, action) in [
-            ("最小化", IconName::Minus, SW_MINIMIZE),
-            (label, icon, action),
-        ] {
-            if ui
-                .button(label)
-                .icon(icon)
-                .icon_only()
-                .ghost()
-                .small()
-                .w(CONTROL_WIDTH)
-                .tooltip(label)
-                .clicked()
-            {
-                unsafe { ShowWindow(self.0, action) };
+        ui.container(action_group()).children(|ui| {
+            for (label, icon, show) in [
+                ("最小化", IconName::Minus, SW_MINIMIZE),
+                (label, icon, show),
+            ] {
+                if action(ui, label, icon, palette).clicked() {
+                    unsafe { ShowWindow(self.0, show) };
+                }
             }
-        }
-        ui.button("关闭窗口")
-            .icon(IconName::Close)
-            .icon_only()
-            .ghost()
-            .small()
-            .w(CONTROL_WIDTH)
-            .tooltip("关闭")
-            .clicked()
+            action(ui, "关闭窗口", IconName::Close, palette)
+                .colors(
+                    palette.titlebar.alpha(0.0),
+                    cpui::Color::hex(0xe81123),
+                    cpui::Color::hex(0xc4101e),
+                    palette.muted.mix(palette.ink, 0.3),
+                    cpui::Color::hex(0xffffff),
+                )
+                .tooltip("关闭")
+                .clicked()
+        })
     }
 }
 
@@ -192,7 +188,8 @@ unsafe extern "system" fn subclass(
     let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     if message == WM_NCHITTEST
         && result == HTCLIENT
-        && let Some(rect) = DRAG_REGIONS.with_borrow(|regions| regions.get(&hwnd).copied().flatten())
+        && let Some(rect) =
+            DRAG_REGIONS.with_borrow(|regions| regions.get(&hwnd).copied().flatten())
     {
         let mut point = Point {
             x: i32::from(lparam as i16),

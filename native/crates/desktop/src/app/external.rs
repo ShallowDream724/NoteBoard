@@ -154,6 +154,14 @@ impl External {
 }
 
 impl Desktop {
+    pub(crate) fn external_tab_notice(&self, id: TabId) -> Option<(&'static str, bool)> {
+        self.external.issues.get(&id).map(|issue| match issue {
+            Issue::Modified(_) => ("磁盘文件已被外部修改", false),
+            Issue::Deleted => ("磁盘文件已移除", true),
+            Issue::Unreadable(_) => ("无法读取磁盘文件", true),
+        })
+    }
+
     fn external_review_stale(&self, id: TabId, current: &TextFile) -> bool {
         self.external.reviewed.get(&id).is_some_and(|reviewed| {
             !reviewed.version.same_saved_version(current)
