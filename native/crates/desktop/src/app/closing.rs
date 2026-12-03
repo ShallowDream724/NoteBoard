@@ -59,6 +59,8 @@ impl Desktop {
         {
             return false;
         }
+        let edited = match target { CloseTarget::Tab(id) => Some(id), CloseTarget::Window => self.active };
+        if let Some(id) = edited && !self.commit_numbering_input(id) { return false; }
         let documents = self.dirty_documents(target);
         if documents.is_empty() {
             if matches!(target, CloseTarget::Window) {

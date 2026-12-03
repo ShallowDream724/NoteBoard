@@ -1,5 +1,5 @@
 use crate::{
-    Document, EditError, SemanticAnchor, attr, children, markdown, node_at, node_at_mut,
+    Block, Document, EditError, SemanticAnchor, attr, children, markdown, node_at, node_at_mut,
     rich_edit::project_changes, set_children, ty, visible,
 };
 use serde_json::Value;
@@ -159,6 +159,35 @@ pub struct NumberingContext {
     pub current_text: String,
 }
 
+/// Number labels affected by a pending restart. A restart touches one sibling
+/// scope, and only the continuing ordered lists after that item.
+pub struct NumberingPreview {
+    parent: Option<(usize, Vec<usize>)>,
+    runs: Vec<(usize, usize, u64)>,
+}
+
+impl NumberingPreview {
+    pub fn run(&self, block: usize, path: &[usize]) -> Option<(usize, u64)> {
+        let slot = match &self.parent {
+            None if path.is_empty() => block,
+            Some((owner, parent)) if block == *owner => {
+                let (&last, rest) = path.split_last()?;
+                if rest != parent {
+                    return None;
+                }
+                last
+            }
+            _ => return None,
+        };
+        let index = self
+            .runs
+            .binary_search_by_key(&slot, |entry| entry.0)
+            .ok()?;
+        let (_, first, number) = self.runs[index];
+        Some((first, number))
+    }
+}
+
 fn numbering_error() -> EditError {
     EditError("此选区无法进行编号操作。".into())
 }
@@ -262,6 +291,138 @@ impl<'a> Scope<'a> {
 type Changes = BTreeMap<usize, Vec<Value>>;
 
 impl Document {
+    pub fn ordered_block_selection(&self, blocks: &[SemanticAnchor]) -> Option<bool> {
+        if blocks.is_empty() {
+            return None;
+        }
+        blocks.iter().try_fold(true, |all_ordered, at| {
+            let node = self.rich_subtree_node(at)?;
+            let numbered = match ty(node) {
+                "listItem" | "taskItem" => ordered(self.rich_subtree_node(&parent_of(at)?)?),
+                "orderedList" => true,
+                "paragraph" | "heading" | "bulletList" | "taskList" => false,
+                "blockquote" if numberable_quote(node) => false,
+                _ => return None,
+            };
+            Some(all_ordered && numbered)
+        })
+    }
+
+    /// Use the menu's logical blocks for structure and its original text
+    /// anchors for the caret, including when the user selected backwards.
+    pub fn toggle_ordered_blocks(
+        &mut self,
+        blocks: &[SemanticAnchor],
+        selection: &(SemanticAnchor, SemanticAnchor),
+    ) -> Result<Option<(SemanticAnchor, SemanticAnchor)>, EditError> {
+        let remove = self
+            .ordered_block_selection(blocks)
+            .ok_or_else(numbering_error)?;
+        let first = document_leaf(self.block_slice(), &selection.0).ok_or_else(numbering_error)?;
+        let last = document_leaf(self.block_slice(), &selection.1).ok_or_else(numbering_error)?;
+        let mut runs: Vec<NumberingRun> = Vec::new();
+        for at in blocks {
+            let node = self.rich_subtree_node(at).ok_or_else(numbering_error)?;
+            let (kind, from, to) = match ty(node) {
+                "orderedList" | "bulletList" | "taskList" => {
+                    if ordered(node) != remove || children(node).is_empty() {
+                        continue;
+                    }
+                    let child = |slot| {
+                        let mut at = at.clone();
+                        at.path.push(slot);
+                        at
+                    };
+                    (RunKind::Rows, child(0), child(children(node).len() - 1))
+                }
+                "listItem" | "taskItem" => {
+                    let parent = parent_of(at).ok_or_else(numbering_error)?;
+                    if self.rich_subtree_node(&parent).is_some_and(ordered) != remove {
+                        continue;
+                    }
+                    (RunKind::Rows, at.clone(), at.clone())
+                }
+                "blockquote" => (RunKind::Quote, at.clone(), at.clone()),
+                _ => (RunKind::Text, at.clone(), at.clone()),
+            };
+            if let Some(run) = runs.last_mut().filter(|run| {
+                kind == run.kind && kind != RunKind::Quote && adjacent(&run.to, &from)
+            }) {
+                run.to = to;
+            } else {
+                runs.push(NumberingRun { kind, from, to });
+            }
+        }
+        // Rewriting later siblings first keeps the earlier structural addresses
+        // valid. The original receives the complete result as one edit.
+        let mut staged = Document::from_markdown_source(self.source().to_owned());
+        for run in runs.into_iter().rev() {
+            if run.kind == RunKind::Quote {
+                staged.wrap_numbered_quote(&run.from)?;
+                continue;
+            }
+            let from = staged
+                .rich_subtree_text_range(&run.from)
+                .ok_or_else(numbering_error)?
+                .0;
+            let to = staged
+                .rich_subtree_text_range(&run.to)
+                .ok_or_else(numbering_error)?
+                .0;
+            if run.kind == RunKind::Text {
+                staged.wrap_numbered_paragraphs(&from, &to)?;
+            } else {
+                staged.edit_numbering(&from, &to, NumberingEdit::Toggle)?;
+            }
+        }
+        if staged.source() == self.source() {
+            return Ok(None);
+        }
+        let from = document_anchor(staged.block_slice(), first, selection.0.byte_in_value)
+            .ok_or_else(numbering_error)?;
+        let to = document_anchor(staged.block_slice(), last, selection.1.byte_in_value)
+            .ok_or_else(numbering_error)?;
+        if staged.source_byte_at(&from).is_none() || staged.source_byte_at(&to).is_none() {
+            return Err(numbering_error());
+        }
+        self.adopt_projected_edit(self.revision(), staged)?;
+        Ok(Some((from, to)))
+    }
+
+    pub fn numbering_selection_context(
+        &self,
+        from: &SemanticAnchor,
+        to: &SemanticAnchor,
+    ) -> Option<NumberingContext> {
+        self.numbering_context(ordered_selection(from, to).0)
+    }
+
+    pub fn preview_numbering_restart(
+        &self,
+        from: &SemanticAnchor,
+        to: &SemanticAnchor,
+        first: u64,
+    ) -> Option<NumberingPreview> {
+        if !(1..=999_999_999).contains(&first) {
+            return None;
+        }
+        let target = Target::read(self, ordered_selection(from, to).0, true)?;
+        let scope = Scope::new(self, target.block, &target.path)?;
+        let mut runs = vec![(scope.slot, target.item, first)];
+        let mut next = first + (children(scope.at(scope.slot)?).len() - target.item) as u64;
+        for (slot, list) in scope
+            .next(scope.slot)
+            .take_while(|(_, list)| continues(list))
+        {
+            runs.push((slot, 0, next));
+            next = next.saturating_add(children(list).len() as u64);
+        }
+        Some(NumberingPreview {
+            parent: scope.nested.map(|_| (scope.block, scope.parent)),
+            runs,
+        })
+    }
+
     pub fn numbering_context(&self, anchor: &SemanticAnchor) -> Option<NumberingContext> {
         let target = Target::read(self, anchor, true)?;
         let scope = Scope::new(self, target.block, &target.path)?;
@@ -349,15 +510,15 @@ impl Document {
                     cursor.segment += content_index;
                     cursor.path.extend_from_slice(rest.get(1..).unwrap_or(&[]));
                     for item in &children(original)[target.item..limit] {
-                        fragments.extend_from_slice(children(item));
+                        let mut content = children(item).to_vec();
+                        carry_numbering_note(item, &mut content)?;
+                        fragments.extend(content);
+                    }
+                    if target.item == 0 && limit == children(original).len() {
+                        carry_numbering_note(original, &mut fragments)?;
                     }
                 } else {
-                    fragments.push(make_ordered(
-                        children(original)[target.item..limit]
-                            .iter()
-                            .map(convert_item)
-                            .collect(),
-                    ));
+                    fragments.push(convert_list(original, target.item, limit));
                     cursor.path.push(0);
                     cursor.path.extend_from_slice(rest);
                 }
@@ -372,6 +533,11 @@ impl Document {
                         if retained == 0 {
                             set_mode(&mut suffix, attr(original, "numbering"));
                         }
+                    }
+                    if retained == 0
+                        && let Some(id) = original["attrs"]["annotationId"].as_str()
+                    {
+                        suffix["attrs"]["annotationId"] = id.into();
                     }
                     fragments.push(suffix);
                 }
@@ -437,9 +603,9 @@ impl Document {
         for slot in scope.slot..=last.slot {
             let n = scope
                 .at(slot)
-                .filter(|n| ty(n) == "paragraph")
+                .filter(|n| matches!(ty(n), "paragraph" | "heading"))
                 .ok_or_else(numbering_error)?;
-            items.push(markdown::node("listItem", vec![n.clone()]));
+            items.push(numbered_paragraph(n));
         }
         let mut edits = Changes::new();
         edits.insert(scope.slot, vec![make_ordered(items)]);
@@ -456,6 +622,15 @@ impl Document {
         };
         let plan = plan_scope(&scope, edits, cursor, start)?;
         plan.commit(self)
+    }
+
+    fn wrap_numbered_quote(&mut self, at: &SemanticAnchor) -> Result<(), EditError> {
+        let quote = self.rich_subtree_node(at).ok_or_else(numbering_error)?;
+        let node = number_quote(quote)?;
+        let block = &self.block_slice()[at.block_index];
+        let mut root = block.node.clone().ok_or_else(numbering_error)?;
+        *node_at_mut(&mut root, &at.path).ok_or_else(numbering_error)? = node;
+        project_changes(self, &[(block.edit_range(), &[root])])?.commit(self)
     }
 
     fn style_numbered_selection(
@@ -516,6 +691,153 @@ impl Document {
 
 fn ordered(n: &Value) -> bool {
     ty(n) == "orderedList"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Text,
+    Rows,
+    Quote,
+}
+
+struct NumberingRun {
+    kind: RunKind,
+    from: SemanticAnchor,
+    to: SemanticAnchor,
+}
+
+fn parent_of(at: &SemanticAnchor) -> Option<SemanticAnchor> {
+    let (_, path) = at.path.split_last()?;
+    Some(SemanticAnchor {
+        block_index: at.block_index,
+        path: path.to_vec(),
+        byte_in_value: 0,
+    })
+}
+
+fn adjacent(left: &SemanticAnchor, right: &SemanticAnchor) -> bool {
+    match (left.path.split_last(), right.path.split_last()) {
+        (None, None) => left.block_index + 1 == right.block_index,
+        (Some((&a, parent_a)), Some((&b, parent_b))) => {
+            left.block_index == right.block_index && parent_a == parent_b && a + 1 == b
+        }
+        _ => false,
+    }
+}
+
+fn numbered_paragraph(node: &Value) -> Value {
+    let mut node = node.clone();
+    if ty(&node) == "heading" {
+        node["type"] = "paragraph".into();
+        if let Some(attrs) = node["attrs"].as_object_mut() {
+            attrs.remove("level");
+        }
+    }
+    markdown::node("listItem", vec![node])
+}
+
+fn convert_list(list: &Value, from: usize, to: usize) -> Value {
+    let mut result = list.clone();
+    result["type"] = "orderedList".into();
+    if let Some(attrs) = result["attrs"].as_object_mut() {
+        for name in ["start", "numbering", "numberStyle"] {
+            attrs.remove(name);
+        }
+        if from > 0 || to < children(list).len() {
+            attrs.remove("annotationId");
+        }
+    }
+    set_children(
+        &mut result,
+        children(list)[from..to].iter().map(convert_item).collect(),
+    );
+    result
+}
+
+fn carry_numbering_note(from: &Value, into: &mut [Value]) -> Result<(), EditError> {
+    if let Some(id) = from["attrs"]["annotationId"].as_str() {
+        let node = into
+            .iter_mut()
+            .find(|node| {
+                matches!(ty(node), "paragraph" | "heading")
+                    && node["attrs"]["annotationId"].is_null()
+            })
+            .ok_or_else(numbering_error)?;
+        node["attrs"]["annotationId"] = id.into();
+    }
+    Ok(())
+}
+
+fn numberable_quote(quote: &Value) -> bool {
+    children(quote).iter().all(|node| match ty(node) {
+        "paragraph" | "heading" | "orderedList" | "bulletList" | "taskList" => true,
+        "blockquote" => numberable_quote(node),
+        _ => false,
+    })
+}
+
+fn number_quote(quote: &Value) -> Result<Value, EditError> {
+    let mut output = Vec::new();
+    let text = |node: &Value| matches!(ty(node), "paragraph" | "heading");
+    for group in children(quote).chunk_by(|a, b| text(a) == text(b)) {
+        if text(&group[0]) {
+            output.push(make_ordered(group.iter().map(numbered_paragraph).collect()));
+            continue;
+        }
+        for node in group {
+            output.push(match ty(node) {
+                "blockquote" => number_quote(node)?,
+                "bulletList" | "taskList" => convert_list(node, 0, children(node).len()),
+                "orderedList" => node.clone(),
+                _ => return Err(numbering_error()),
+            });
+        }
+    }
+    let mut result = quote.clone();
+    set_children(&mut result, output);
+    Ok(result)
+}
+
+fn document_leaf(blocks: &[Block], at: &SemanticAnchor) -> Option<usize> {
+    let mut ordinal = 0;
+    for (index, block) in blocks.iter().enumerate().take(at.block_index + 1) {
+        let Some(node) = block
+            .node
+            .as_ref()
+            .filter(|node| !matches!(ty(node), "annotationStore" | "documentPresentation"))
+        else {
+            continue;
+        };
+        let target = if index == at.block_index {
+            at.path.as_slice()
+        } else {
+            &[usize::MAX]
+        };
+        if let Some(found) = leaf_ordinal(node, target, &mut ordinal, &mut Vec::new()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn document_anchor(blocks: &[Block], mut ordinal: usize, byte: usize) -> Option<SemanticAnchor> {
+    for (index, block) in blocks.iter().enumerate() {
+        let Some(node) = block
+            .node
+            .as_ref()
+            .filter(|node| !matches!(ty(node), "annotationStore" | "documentPresentation"))
+        else {
+            continue;
+        };
+        if let Some(path) = leaf_path(node, &mut ordinal, &mut Vec::new()) {
+            return Some(SemanticAnchor {
+                block_index: index,
+                path,
+                byte_in_value: byte,
+            });
+        }
+    }
+    None
 }
 fn continues(n: &Value) -> bool {
     attr(n, "numbering") == "continue"
@@ -604,7 +926,9 @@ fn paragraph_path<'a>(document: &Document, anchor: &'a SemanticAnchor) -> Option
     (0..=anchor.path.len())
         .rev()
         .map(|depth| &anchor.path[..depth])
-        .find(|path| node_at(root, path).is_some_and(|node| ty(node) == "paragraph"))
+        .find(|path| {
+            node_at(root, path).is_some_and(|node| matches!(ty(node), "paragraph" | "heading"))
+        })
 }
 
 fn style_group(scope: &Scope<'_>, style: NumberingStyle, edits: &mut Changes) {

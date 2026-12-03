@@ -10,6 +10,9 @@ mod rich_annotation;
 #[path = "rich_block.rs"]
 mod rich_block;
 pub use rich_block::BlockEdit;
+#[path = "rich_block_move.rs"]
+mod rich_block_move;
+pub use rich_block_move::{RichBlockMove, RichBlockMoveResult};
 #[path = "rich_format.rs"]
 mod rich_format;
 pub use rich_format::{RichFormat, TextAlignment, TextMark};
@@ -543,6 +546,24 @@ fn project_changes_with_annotation_policy(
     annotation_bodies: &[Value],
     remove_annotation: Option<&str>,
 ) -> Result<ProjectedEdit, EditError> {
+    project_edits(document, changes, annotation_bodies, remove_annotation, None)
+}
+
+fn project_block_move(
+    document: &Document,
+    changes: &[(Range<usize>, &[Value])],
+    list_boundaries: &[usize],
+) -> Result<ProjectedEdit, EditError> {
+    project_edits(document, changes, &[], None, Some(list_boundaries))
+}
+
+fn project_edits(
+    document: &Document,
+    changes: &[(Range<usize>, &[Value])],
+    annotation_bodies: &[Value],
+    remove_annotation: Option<&str>,
+    list_boundaries: Option<&[usize]>,
+) -> Result<ProjectedEdit, EditError> {
     let source = document.source();
     let eol = if source
         .find('\n')
@@ -606,8 +627,21 @@ fn project_changes_with_annotation_policy(
         let mut values = projections.iter();
         for ((range, nodes), definitions) in changes.iter().zip(&definitions) {
             candidate.push_str(&source[cursor..range.start]);
-            if !candidate.is_empty() && !candidate.ends_with('\n') && range.is_empty() {
+            let structural_insert = list_boundaries.is_some() && range.is_empty() && !nodes.is_empty();
+            if structural_insert && !candidate.is_empty() {
+                let missing = if let Some(prefix) = candidate.strip_suffix(eol) {
+                    usize::from(!prefix.ends_with(eol))
+                } else {
+                    2
+                };
+                candidate.push_str(&eol.repeat(missing));
+            } else if !candidate.is_empty() && !candidate.ends_with('\n') && range.is_empty() {
                 candidate.push_str(eol);
+            }
+            if list_boundaries.is_some_and(|boundaries| boundaries.binary_search(&range.start).is_ok())
+                && nodes.is_empty()
+            {
+                candidate.push_str(markdown::LIST_BOUNDARY);
             }
             for (index, (node, block)) in nodes
                 .iter()
@@ -630,6 +664,15 @@ fn project_changes_with_annotation_policy(
                 candidate.push_str(eol);
                 candidate.push_str(eol);
                 push_source(&mut candidate, definitions, eol);
+            }
+            let suffix = &source[range.end..];
+            if structural_insert && !suffix.is_empty() {
+                let missing = if let Some(suffix) = suffix.strip_prefix(eol) {
+                    usize::from(!suffix.starts_with(eol))
+                } else {
+                    2
+                };
+                candidate.push_str(&eol.repeat(missing));
             }
             cursor = range.end;
         }

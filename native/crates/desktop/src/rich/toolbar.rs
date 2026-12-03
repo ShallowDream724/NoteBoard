@@ -37,6 +37,7 @@ const CLEAR_TEXT: (IconName, &str, Command) = (
     "清除文字格式",
     Command::Format(RichFormat::ClearText),
 );
+const DEFAULT_TEXT_COLORS: (Option<u32>, Option<u32>) = (None, Some(0xfef08a));
 const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
     (IconName::Search, "查找正文", NavigationAction::Find),
     (IconName::Bookmark, "添加书签", NavigationAction::Bookmark),
@@ -245,6 +246,7 @@ impl RichView {
             action: None,
         };
         let width = ui.available_width();
+        let mut text_colors = ui.local("toolbar-text-colors", || DEFAULT_TEXT_COLORS);
         let full = width >= 800.0;
         let basic = width >= 530.0;
         let compact = width < 240.0;
@@ -272,7 +274,7 @@ impl RichView {
             toolbar.mark(ui, index, false);
         }
         if basic {
-            toolbar.colors(ui, false);
+            toolbar.colors(ui, false, &mut text_colors);
             if !self.annotation_body {
                 toolbar.alignment(ui, false);
             }
@@ -311,7 +313,7 @@ impl RichView {
                     toolbar.mark(ui, index, true);
                 }
                 if !basic {
-                    toolbar.colors(ui, true);
+                    toolbar.colors(ui, true, &mut text_colors);
                     if !self.annotation_body {
                         toolbar.alignment(ui, true);
                     }
@@ -344,6 +346,13 @@ impl RichView {
                 }
             }
         }
+        ui.local_mut(
+            "toolbar-text-colors",
+            || DEFAULT_TEXT_COLORS,
+            |colors| {
+                *colors = text_colors;
+            },
+        );
         toolbar.action
     }
 }
@@ -840,46 +849,111 @@ impl Toolbar<'_> {
         }
     }
 
-    fn colors(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
-        let anchor = if in_menu {
-            ui.button("文字颜色与高亮")
-                .icon(IconName::Palette)
-                .icon_end(IconName::ChevronRight)
-                .ghost()
-                .small()
-                .w_fill()
-                .disabled(self.target.is_none())
-                .response()
-        } else {
-            toolbar_icon(
-                ui,
-                self.palette,
-                IconName::Palette,
-                "文字颜色与高亮",
-                false,
-                self.target.is_none(),
-            )
-        };
-        let format = ui
-            .popover(&anchor)
-            .side(if in_menu {
-                cpui::Side::Right
+    fn colors(&mut self, ui: &mut Ui<'_>, in_menu: bool, colors: &mut (Option<u32>, Option<u32>)) {
+        const CHOOSE: &str = "选择文字颜色与高亮";
+        let disabled = self.target.is_none();
+        let palette = self.palette;
+        ui.row().items_center().children(|ui| {
+            if toolbar_color_preview(ui, palette, *colors, disabled) {
+                let (color, highlight) = *colors;
+                self.set(Command::Format(RichFormat::TextStyle { color, highlight }));
+            }
+            let open = ui.local("text-colors-open", || false);
+            let icon = if in_menu {
+                IconName::ChevronRight
+            } else if open {
+                IconName::ChevronUp
             } else {
-                cpui::Side::Bottom
-            })
-            .children(|ui| {
-                ui.column().w(278.0).gap(6).children(|ui| {
-                    let ink = swatches(ui, "文字颜色", "默认", &INKS).map(RichFormat::TextColor);
-                    let fill = swatches(ui, "高亮", "透明", &FILLS).map(RichFormat::Highlight);
-                    ink.or(fill)
+                IconName::ChevronDown
+            };
+            let arrow = toolbar_button(ui, palette, CHOOSE, false)
+                .w(22)
+                .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
+                .icon(icon)
+                .icon_only()
+                .tooltip(CHOOSE)
+                .disabled(disabled)
+                .response();
+            let menu = ui.dropdown_menu(&arrow).hover_open(!disabled);
+            let menu = if in_menu {
+                menu.side(cpui::Side::Right)
+            } else {
+                menu
+            };
+            let open = menu
+                .children(|ui| {
+                    ui.column().w(278.0).gap(6).children(|ui| {
+                        if let Some(value) = swatches(ui, "文字颜色", "默认", &INKS) {
+                            colors.0 = value;
+                            self.set(Command::Format(RichFormat::TextColor(value)));
+                        }
+                        if let Some(value) = swatches(ui, "高亮", "透明", &FILLS) {
+                            colors.1 = value;
+                            self.set(Command::Format(RichFormat::Highlight(value)));
+                        }
+                        if ui.button("重置文字颜色与高亮").ghost().small().clicked() {
+                            *colors = (None, None);
+                            self.set(Command::Format(RichFormat::TextStyle {
+                                color: None,
+                                highlight: None,
+                            }));
+                        }
+                    });
                 })
-            })
-            .flatten();
-        if let Some(format) = format {
-            ui.close_popover();
-            self.set(Command::Format(format));
-        }
+                .is_some();
+            ui.local_mut("text-colors-open", || false, |state| *state = open);
+        });
     }
+}
+
+fn toolbar_color_preview(
+    ui: &mut Ui<'_>,
+    palette: Palette,
+    (color, highlight): (Option<u32>, Option<u32>),
+    disabled: bool,
+) -> bool {
+    const APPLY: &str = "应用文字颜色与高亮";
+    let fill = highlight.map(Color::hex);
+    let ink = color
+        .map(Color::hex)
+        .or_else(|| fill.map(|fill| super::containers::readable_ink(fill, palette.paper)))
+        .unwrap_or(palette.ink);
+    let canvas = ui.canvas(25.0, 28.0);
+    let canvas = if disabled {
+        canvas.decorative()
+    } else {
+        canvas
+            .keys(&[Key::Enter, Key::Space])
+            .aria_role(cpui::accesskit::Role::Button)
+            .aria_label(APPLY)
+    };
+    let response = canvas.paint(|p| {
+        let bounds = Rect::new(0.0, 0.0, 25.0, 28.0);
+        if p.response().pressed() {
+            p.rounded(bounds, 5.0, palette.active);
+        } else if p.response().hovered() || p.response().focused() {
+            p.rounded(bounds, 5.0, palette.hover);
+        }
+        let opacity = if disabled { 0.4 } else { 1.0 };
+        if let Some(fill) = fill {
+            p.rounded(Rect::new(3.5, 4.5, 18.0, 19.0), 2.0, fill.alpha(opacity));
+        }
+        let font = Font::ui(17.0);
+        p.text(
+            font,
+            ((25.0 - p.measure(font, "A")) * 0.5, 3.5),
+            "A",
+            ink.alpha(opacity),
+        );
+    });
+    if response.hovered() && !disabled {
+        ui.set_cursor(CursorIcon::Pointer);
+        ui.tooltip(&response, APPLY);
+    }
+    !disabled
+        && (response.clicked()
+            || ui.key_pressed_on(&response, Key::Enter)
+            || ui.key_pressed_on(&response, Key::Space))
 }
 
 fn selection_button<'u, 'a>(
@@ -1080,6 +1154,81 @@ mod tests {
         }
     }
 
+    fn button(ctx: &Context, label: &str) -> cpui::accesskit::Rect {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut Panel, label: &str) {
+        let bounds = button(ctx, label);
+        ctx.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        ));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(target, app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, app);
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn split_color_tool_remembers_and_reapplies_both_colors() {
+        let document = Document::open(Format::Markdown, "正文 选中");
+        let mut start = document.semantic_anchor_at(0).unwrap();
+        start.byte_in_value = "正文 ".len();
+        let end = SemanticAnchor {
+            byte_in_value: "正文 选中".len(),
+            ..start.clone()
+        };
+        let mut app = Panel {
+            document,
+            view: RichView::new(),
+            action: None,
+        };
+        app.view.restore_selection(0, (start.clone(), end.clone()));
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(900.0, 490.0, 1.0).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+
+        for (label, expected) in [
+            (
+                "应用文字颜色与高亮",
+                Some(RichFormat::TextStyle {
+                    color: None,
+                    highlight: Some(0xfef08a),
+                }),
+            ),
+            ("选择文字颜色与高亮", None),
+            ("金色", Some(RichFormat::TextColor(Some(0xa16207)))),
+            ("浅蓝", Some(RichFormat::Highlight(Some(0xbfdbfe)))),
+            (
+                "应用文字颜色与高亮",
+                Some(RichFormat::TextStyle {
+                    color: Some(0xa16207),
+                    highlight: Some(0xbfdbfe),
+                }),
+            ),
+        ] {
+            click(&mut ctx, &mut target, &mut app, label);
+            match (app.action.take(), expected) {
+                (Some(RichAction::FormatSelection { from, to, format }), Some(expected)) => {
+                    assert_eq!((from, to, format), (start.clone(), end.clone(), expected));
+                }
+                (None, None) => {}
+                _ => panic!("unexpected formatting action from {label}"),
+            }
+        }
+    }
+
     #[test]
     fn narrow_toolbar_keeps_numbering_and_the_original_link_range() {
         let document = Document::open(Format::Markdown, "正文 选中");
@@ -1100,30 +1249,8 @@ mod tests {
         for _ in 0..3 {
             context.frame(&mut target, &mut app);
         }
-        let button = |ctx: &Context, label| {
-            ctx.accessibility()
-                .nodes
-                .iter()
-                .find(|(_, node)| node.label() == Some(label))
-                .and_then(|(_, node)| node.bounds())
-                .unwrap_or_else(|| panic!("missing {label}"))
-        };
         let bounds = button(&context, "有序列表选项");
         assert!(bounds.x1 < 350.0, "numbering stays in the toolbar");
-        let click = |ctx: &mut Context, target: &mut Offscreen, app: &mut Panel, label| {
-            let bounds = button(ctx, label);
-            ctx.input.pointer = Some((
-                ((bounds.x0 + bounds.x1) * 0.5) as f32,
-                ((bounds.y0 + bounds.y1) * 0.5) as f32,
-            ));
-            ctx.input.down = true;
-            ctx.input.pressed = true;
-            ctx.frame(target, app);
-            ctx.input.down = false;
-            ctx.input.released = true;
-            ctx.frame(target, app);
-            ctx.frame(target, app);
-        };
         click(&mut context, &mut target, &mut app, "更多正文操作");
         click(&mut context, &mut target, &mut app, "链接");
         let Some(RichAction::BeginInsert {

@@ -13,7 +13,7 @@ use crate::context::touch::{EditCommand, move_end};
 use crate::edit::{self, Affinity, Cursor};
 use crate::element::Content;
 use crate::id::Id;
-use crate::input::Key;
+use crate::input::{Key, Shortcut};
 use crate::ui::{Response, Ui};
 use crate::wrap::Wrapped;
 
@@ -521,7 +521,7 @@ impl Editor<'_, '_> {
 
     /// Applies what was typed and the keys pressed this frame, and records a change or a
     /// submission in `response`.
-    pub(super) fn keys(&mut self, ctx: &mut Context, response: &mut Response) {
+    pub(super) fn keys(&mut self, ctx: &mut Context, response: &mut Response, command_enter: bool) {
         let (multiline, read_only, password) =
             (self.multiline, self.read_only, self.layout.password);
         let mut changed = false;
@@ -529,9 +529,18 @@ impl Editor<'_, '_> {
             changed = true;
             self.relayout();
         }
+        let composing = command_enter && !ctx.input.preedit.is_empty();
+        let submit = command_enter && ctx.input.shortcuts.contains(&Shortcut::command(Key::Enter));
+        response.submitted |= submit && !composing;
         let shift = ctx.input.shift;
         for i in 0..ctx.input.keys.len() {
             let key = ctx.input.keys[i];
+            if (key == Key::Enter && submit)
+                || (composing
+                    && matches!(key, Key::Enter | Key::Escape | Key::Backspace | Key::Delete))
+            {
+                continue;
+            }
             let edited = match key {
                 Key::Backspace | Key::Delete | Key::Cut if read_only => false,
                 Key::Enter if multiline && read_only => false,

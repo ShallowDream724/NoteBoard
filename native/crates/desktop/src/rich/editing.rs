@@ -3,7 +3,8 @@ use crate::palette::Palette;
 use cpui::Ui;
 use noteboard_document::{ContainerEdit, ContainerKind};
 use noteboard_document::{
-    Block, BlockEdit, NumberingEdit, RichFormat, SemanticAnchor, TableEdit, authored_block,
+    Block, BlockEdit, NumberingEdit, RichBlockMove, RichFormat, SemanticAnchor, TableEdit,
+    authored_block,
 };
 use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
@@ -25,8 +26,18 @@ pub(crate) enum RichAction {
         operation: BlockEdit,
         selection: Option<(SemanticAnchor, SemanticAnchor)>,
     },
+    MoveBlocks {
+        plan: RichBlockMove,
+        target: SemanticAnchor,
+        after: bool,
+    },
     Navigate(super::navigation::NavigationAction),
     BookmarkBlock(SemanticAnchor),
+    ToggleSelectionBookmark(Range<usize>),
+    ToggleOrderedBlocks {
+        blocks: Vec<SemanticAnchor>,
+        selection: (SemanticAnchor, SemanticAnchor),
+    },
     FollowLink(String),
     #[cfg(windows)]
     EditImage(crate::app::image_edit::Target),
@@ -74,7 +85,7 @@ pub(crate) enum RichAction {
         operation: TableEdit,
     },
     InsertContainer { anchor: SemanticAnchor, kind: ContainerKind },
-    WrapBlockInCallout(usize),
+    WrapBlockInCallout(SemanticAnchor),
     CompleteCallout {
         anchor: SemanticAnchor,
         kind: noteboard_document::CalloutKind,
@@ -151,20 +162,6 @@ struct VisualSize {
 }
 
 impl Form {
-    pub(super) fn inline_math(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
-        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "mathInline")?;
-        Self::new(
-            block,
-            raw,
-            path,
-            "编辑行内公式",
-            Fields::Code {
-                text: attr(node, "latex").into(),
-                field: Some("latex"),
-            },
-        )
-    }
-
     pub fn for_block(block: &Block, raw: &str) -> Option<Self> {
         let root = block.node.as_ref()?;
         match kind(root) {
@@ -834,13 +831,8 @@ mod tests {
             .position(|node| kind(node) == "mathInline")
             .unwrap();
         let block = &doc.block_slice()[1];
-        let mut formula =
-            Form::inline_math(block, &doc.source()[block.range.clone()], vec![inline]).unwrap();
-        let Fields::Code { text, .. } = &mut formula.fields else {
-            panic!("expected an editable LaTeX field");
-        };
-        *text = "x^3".into();
-        apply(&mut doc, formula.patch());
+        let formula = rewrite_node(block, &[inline], |node| node["attrs"]["latex"] = json!("x^3"));
+        apply(&mut doc, formula);
         let edited = doc.block_slice()[1].node.as_ref().unwrap();
         assert_eq!(children(edited)[inline]["attrs"]["latex"], "x^3");
         assert!(

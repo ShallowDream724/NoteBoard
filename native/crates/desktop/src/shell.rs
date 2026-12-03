@@ -732,7 +732,7 @@ impl Desktop {
             })
             .collect();
         if let Some(id) = self.preferences.autosave_due(ui, &candidates) {
-            self.save(id, None, ui);
+            self.save_committed_revision(id, None, ui);
         }
     }
 

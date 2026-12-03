@@ -74,7 +74,7 @@ fn stamped_gap(next: Option<&Stamp>) -> f32 {
 }
 
 #[derive(Default)]
-struct Heights {
+pub(super) struct Heights {
     rows: Vec<f64>,
     sums: Vec<f64>,
 }
@@ -129,7 +129,7 @@ impl Disclosures {
 }
 
 impl Heights {
-    fn new(rows: Vec<f64>) -> Self {
+    pub(super) fn new(rows: Vec<f64>) -> Self {
         let mut sums = Vec::with_capacity(rows.len() + 1);
         sums.push(0.0);
         sums.extend_from_slice(&rows);
@@ -142,7 +142,11 @@ impl Heights {
         Self { rows, sums }
     }
 
-    fn set(&mut self, slot: usize, height: f64) -> f64 {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn set(&mut self, slot: usize, height: f64) -> f64 {
         let old = self.rows[slot];
         let change = height - old;
         if change.abs() <= 0.25 {
@@ -157,7 +161,7 @@ impl Heights {
         change
     }
 
-    fn before(&self, mut slot: usize) -> f64 {
+    pub(super) fn before(&self, mut slot: usize) -> f64 {
         let mut offset = 0.0;
         while slot > 0 {
             offset += self.sums[slot];
@@ -166,7 +170,7 @@ impl Heights {
         offset
     }
 
-    fn slot(&self, mut offset: f64) -> usize {
+    pub(super) fn slot(&self, mut offset: f64) -> usize {
         let mut slot = 0;
         let mut step = self.rows.len().next_power_of_two();
         while step > 0 {
@@ -178,6 +182,25 @@ impl Heights {
             step /= 2;
         }
         slot.min(self.rows.len().saturating_sub(1))
+    }
+}
+
+pub(super) fn merge_ranges(
+    visible: Range<usize>,
+    retained: Option<Range<usize>>,
+) -> [Range<usize>; 2] {
+    let Some(retained) = retained else {
+        return [visible, 0..0];
+    };
+    if retained.end < visible.start {
+        [retained, visible]
+    } else if visible.end < retained.start {
+        [visible, retained]
+    } else {
+        [
+            visible.start.min(retained.start)..visible.end.max(retained.end),
+            0..0,
+        ]
     }
 }
 
@@ -200,6 +223,7 @@ pub(super) struct Scroll {
 pub(super) struct Window {
     pub rows: Range<usize>,
     anchor: usize,
+    at_end: bool,
 }
 
 impl Scroll {
@@ -314,6 +338,7 @@ impl Scroll {
             return Window {
                 rows: 0..0,
                 anchor: 0,
+                at_end: false,
             };
         }
         let top = f64::from(scrolling - self.layout.map_or(0.0, |layout| layout.top));
@@ -323,25 +348,21 @@ impl Scroll {
         Window {
             rows: first..end,
             anchor: self.heights.slot(top),
+            at_end: scrolling > 0.0 && scrolling >= self.clamp(f32::MAX, viewport) - 0.25,
         }
     }
 
     /// Keep the focused editor and its adjacent blocks active during passive scrolling.
     pub(super) fn mounted(&self, window: &Window, focused: Option<usize>) -> [Range<usize>; 2] {
-        let visible = window.rows.clone();
-        let Some(focused) = focused else {
-            return [visible, 0..0];
-        };
-        let caret = focused.saturating_sub(2)..(focused + 3).min(self.stamps.len());
-        if caret.end < visible.start {
-            [caret, visible]
-        } else if visible.end < caret.start {
-            [visible, caret]
-        } else {
-            [
-                visible.start.min(caret.start)..visible.end.max(caret.end),
-                0..0,
-            ]
+        merge_ranges(
+            window.rows.clone(),
+            focused.map(|slot| slot.saturating_sub(2)..(slot + 3).min(self.stamps.len())),
+        )
+    }
+
+    pub(super) fn correct_inside(&mut self, window: &Window, slot: usize, delta: f64) {
+        if slot == window.anchor && !window.at_end {
+            self.correction += delta;
         }
     }
 
@@ -354,7 +375,11 @@ impl Scroll {
             return false;
         }
         let delta = self.heights.set(slot, f64::from(height));
-        if slot < window.anchor {
+        if window.at_end {
+            // The scroll area already clamps a shrinking extent. New content at
+            // the end needs the offset to advance so the last row stays visible.
+            self.correction += delta.max(0.0);
+        } else if slot < window.anchor {
             self.correction += delta;
         }
         delta != 0.0
@@ -379,14 +404,21 @@ impl Scroll {
         {
             return (0.0, Some(next - now));
         }
-        let elapsed = self.drag_at
-            .map_or(INTERVAL, |next| now.saturating_duration_since(next - INTERVAL))
+        let elapsed = self
+            .drag_at
+            .map_or(INTERVAL, |next| {
+                now.saturating_duration_since(next - INTERVAL)
+            })
             .min(Duration::from_millis(32))
             .as_secs_f32();
         self.drag_at = Some(now + INTERVAL);
-        self.block_drag_speed += (target_speed - self.block_drag_speed) * (1.0 - (-elapsed / 0.09).exp());
+        self.block_drag_speed +=
+            (target_speed - self.block_drag_speed) * (1.0 - (-elapsed / 0.09).exp());
         let block_delta = self.block_drag_speed * elapsed;
-        (distance.clamp(-48.0, 48.0) * 0.65 + block_delta, Some(INTERVAL))
+        (
+            distance.clamp(-48.0, 48.0) * 0.65 + block_delta,
+            Some(INTERVAL),
+        )
     }
 }
 
@@ -403,14 +435,21 @@ fn estimate(block: &Block, layout: Layout) -> f32 {
         BlockKind::Rule => 16.0,
         BlockKind::Image | BlockKind::Diagram(_) => (layout.width * 0.34).clamp(85.0, 360.0),
         BlockKind::Math => line * 2.4,
-        BlockKind::Table => {
-            (block
-                .node
-                .as_ref()
-                .map_or(2, |node| super::children(node).len())
-                .clamp(1, 48) as f32)
-                * (line + 13.0)
-        }
+        BlockKind::List => block.node.as_ref().map_or((rows + 2.0) * line, |node| {
+            let items = super::children(node);
+            items
+                .iter()
+                .map(|item| super::virtual_rows::list_item_height(item, line))
+                .sum::<f32>()
+                + items.len().saturating_sub(1) as f32 * layout.font_size * 0.25
+        }),
+        BlockKind::Table => block.node.as_ref().map_or(2.0 * (line + 13.0), |node| {
+            super::children(node)
+                .iter()
+                .map(|row| super::table::row_min_height(row, layout.font_size) + 1.0)
+                .sum::<f32>()
+                + 24.0
+        }),
         _ => (rows + 2.0) * line,
     }
 }

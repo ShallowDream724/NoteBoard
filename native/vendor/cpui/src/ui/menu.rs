@@ -64,6 +64,11 @@ pub(super) fn check_mark(ui: &mut Ui<'_>) {
 }
 
 impl<'a> Ui<'a> {
+    /// Accept a custom control in the currently declared menu, as a menu item would.
+    pub fn accept_menu_choice(&mut self) {
+        self.chosen = true;
+    }
+
     /// A menu item for [`Ui::context_menu`] and [`Ui::popover`]. The up and down arrows move
     /// between items and Enter chooses one. Choosing an item closes the menu.
     ///

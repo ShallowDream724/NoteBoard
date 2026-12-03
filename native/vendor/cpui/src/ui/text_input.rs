@@ -33,6 +33,8 @@ pub struct TextInput<'v> {
     placeholder: Range<u32>,
     width: Sizing,
     rows: Option<u32>,
+    auto_height: Option<(f32, f32)>,
+    command_enter: bool,
     autofocus: bool,
     /// No frame or padding: the editable part of a combobox, which draws the frame.
     bare: bool,
@@ -85,6 +87,8 @@ impl<'a> Ui<'a> {
             placeholder: 0..0,
             width: Sizing::FILL,
             rows: None,
+            auto_height: None,
+            command_enter: false,
             autofocus: false,
             bare: false,
             password: false,
@@ -193,6 +197,17 @@ impl Element<'_, '_, TextInput<'_>> {
     /// ```
     pub fn multiline(self, rows: u32) -> Self {
         self.with(|i| i.rows = Some(rows.max(1)))
+    }
+
+    /// Grows a multiline field to fit wrapped content up to `maximum` logical pixels,
+    /// keeping the configured rows and `minimum` logical pixels visible.
+    pub fn auto_height(self, minimum: f32, maximum: f32) -> Self {
+        self.with(|i| i.auto_height = Some((minimum, maximum)))
+    }
+
+    /// Reports Command/Ctrl+Enter as submission without inserting a newline.
+    pub fn submit_on_command_enter(self) -> Self {
+        self.with(|i| i.command_enter = true)
     }
 
     /// Takes the focus when first shown.
@@ -338,6 +353,8 @@ impl Widget for TextInput<'_> {
             placeholder,
             width,
             rows,
+            auto_height,
+            command_enter,
             autofocus,
             bare,
             password,
@@ -471,7 +488,7 @@ impl Widget for TextInput<'_> {
             editor.cursor = Cursor::all(editor.value);
         }
         if focused {
-            editor.keys(ctx, &mut response);
+            editor.keys(ctx, &mut response, command_enter);
         }
 
         let caret_point = editor.caret_point();
@@ -511,7 +528,16 @@ impl Widget for TextInput<'_> {
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         let invalid = ui.invalid;
         let advance = editor.layout.advance;
-        let height = line + advance * (rows.unwrap_or(1) - 1) as f32;
+        let minimum = line + advance * (rows.unwrap_or(1) - 1) as f32;
+        let height = match auto_height.filter(|_| multiline) {
+            Some((requested, maximum)) => {
+                let content = line + advance * editor.lines.len().saturating_sub(1) as f32;
+                content
+                    .clamp(minimum, (maximum - 2.0 * pad.1).max(minimum))
+                    .max(requested - 2.0 * pad.1)
+            }
+            None => minimum,
+        };
         let framed = |base: Style| {
             base.w(width)
                 .h(height + 2.0 * pad.1)

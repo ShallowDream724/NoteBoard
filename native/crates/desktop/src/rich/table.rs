@@ -1,4 +1,4 @@
-use super::{Draw, RichAction, attr, children, editing::Form, kind, paginated, parse_color};
+use super::{Draw, RichAction, attr, children, editing::Form, kind, parse_color};
 use crate::Palette;
 use cpui::{Color, CursorIcon, IconName, Key, Rect, Response, Ui};
 use noteboard_document::{TableArea, TableEdit};
@@ -13,9 +13,20 @@ pub(super) use controls::block_actions;
 #[path = "table_tests.rs"]
 mod tests;
 
-const ROWS_PER_PAGE: usize = 48;
 const MAX_COLUMNS: usize = 256;
 const RAIL: f32 = 16.0;
+
+pub(super) fn drag_scroll_distance(ui: &Ui<'_>, viewport: Rect) -> f32 {
+    let input = ui.input();
+    let Some((_, y)) = input
+        .pointer
+        .filter(|_| input.down && !input.cancel && viewport.h > 0.0)
+    else {
+        return 0.0;
+    };
+    let margin = 30.0_f32.min(viewport.h * 0.25);
+    y - y.clamp(viewport.y + margin, viewport.bottom() - margin)
+}
 
 impl Draw<'_, '_> {
     pub(super) fn table(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
@@ -32,20 +43,9 @@ impl Draw<'_, '_> {
                 !children(row).is_empty()
                     && children(row).iter().all(|cell| kind(cell) == "tableHeader")
             })
-            .take(8)
             .count();
-        let page = paginated(
-            ui,
-            "table-page",
-            rows.len() - header_count,
-            ROWS_PER_PAGE,
-            "行",
-            palette,
-        );
-        let start = header_count + page * ROWS_PER_PAGE;
-        let end = (start + ROWS_PER_PAGE).min(rows.len());
-        let layout = ui.local(("table-layout", self.version, page), || {
-            Arc::new(Layout::read(rows, header_count, start..end))
+        let layout = ui.local(("table-layout", self.version), || {
+            Arc::new(Layout::read(rows))
         });
         if layout.too_wide {
             super::placeholder(
@@ -57,10 +57,10 @@ impl Draw<'_, '_> {
             return;
         }
 
-        let mut state = ui.local(("table-interaction", page), Interaction::default);
-        let resize_key = ("table-column-drag", self.version, page);
+        let mut state = ui.local("table-interaction", Interaction::default);
+        let resize_key = ("table-column-drag", self.version);
         let mut resize: Option<ColumnDrag> = ui.local(resize_key, || None);
-        let row_drag_key = ("table-row-drag", self.version, page);
+        let row_drag_key = ("table-row-drag", self.version);
         let mut row_drag: Option<RowDrag> = ui.local(row_drag_key, || None);
         let input = ui.input();
         let pointer = input.pointer;
@@ -108,6 +108,37 @@ impl Draw<'_, '_> {
         });
         let mut geometry = Geometry::default();
         let font_size = self.content.presentation.size;
+        let top_rule = |row| {
+            if !three_line {
+                1.0
+            } else if row == 0 {
+                2.0
+            } else if row == header_count {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let widths_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::hash::DefaultHasher::new();
+            three_line.hash(&mut hash);
+            editable.hash(&mut hash);
+            for width in &base_widths {
+                width.to_bits().hash(&mut hash);
+            }
+            hash.finish()
+        };
+        let mut virtual_rows =
+            self.windowed_rows(available, rows.len(), widths_key, "table", |row| {
+                row_min_height(&rows[row], font_size) + top_rule(row)
+            });
+        let window = virtual_rows
+            .as_ref()
+            .map(|rows| self.row_window(rows, rail, self.retained_row()));
+        let ranges = window
+            .as_ref()
+            .map_or([0..rows.len(), 0..0], |window| window.ranges.clone());
         let (_, response) = ui.column().w_fill().children_with_response(|ui| {
             let mut draw = |ui: &mut Ui<'_>| {
                 let table = super::aligned(ui.column().w(width + rail), alignment);
@@ -164,113 +195,135 @@ impl Draw<'_, '_> {
                     }
                     let (_, grid) = ui.stack().w_fill().children_with_response(|ui| {
                         ui.column().w_fill().children(|ui| {
-                            for (row, cells) in &layout.rows {
-                                let row = *row;
-                                let (_, response) = ui.key(row, |ui| {
-                                    let min_height = row_drag
+                            let mut written = 0;
+                            for range in
+                                ranges.clone().into_iter().filter(|range| !range.is_empty())
+                            {
+                                if let Some(rows) = &virtual_rows {
+                                    let space = rows.space(written, range.start);
+                                    if space > 0.0 {
+                                        ui.column().h(space);
+                                    }
+                                }
+                                written = range.end;
+                                for row in range {
+                                    let cells = &layout.rows[row];
+                                    let inset = virtual_rows
                                         .as_ref()
-                                        .zip(pointer)
-                                        .filter(|(drag, (_, y))| drag.row == row && drag.moved(*y))
-                                        .map_or_else(
-                                            || row_min_height(&rows[row], font_size),
-                                            |(drag, (_, y))| drag.height_at(y),
-                                        );
-                                    let top_rule = if three_line {
-                                        if row == 0 || (header_count == 0 && row == start) {
-                                            2.0
-                                        } else if row == 1 && header_count > 0 {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        }
-                                    } else {
-                                        1.0
-                                    };
-                                    let line_color = if three_line {
-                                        palette.muted
-                                    } else {
-                                        palette.border
-                                    };
-                                    ui.row()
-                                        .w_fill()
-                                        .items_stretch()
-                                        .children_with_response(|ui| {
-                                            if editable {
-                                                let active = state.selection.as_ref().is_some_and(
-                                                    |selection| {
-                                                        selection.kind == Selection::Row
-                                                            && selection.area().rows.contains(&row)
-                                                    },
+                                        .zip(window.as_ref())
+                                        .map_or(self.row_inset + rail, |(rows, window)| {
+                                            window.inset + rows.space(0, row)
+                                        });
+                                    let (_, response) = self.with_row_inset(inset, |view| {
+                                        ui.key(row, |ui| {
+                                            let min_height = row_drag
+                                                .as_ref()
+                                                .zip(pointer)
+                                                .filter(|(drag, (_, y))| {
+                                                    drag.row == row && drag.moved(*y)
+                                                })
+                                                .map_or_else(
+                                                    || row_min_height(&rows[row], font_size),
+                                                    |(drag, (_, y))| drag.height_at(y),
                                                 );
-                                                let rail_height = state
-                                                    .row_heights
-                                                    .binary_search_by_key(&row, |&(row, _)| row)
-                                                    .ok()
-                                                    .map_or(min_height + top_rule, |i| {
-                                                        state.row_heights[i].1
-                                                    });
-                                                ui.column().w(RAIL).h(0).children(|ui| {
-                                                    if selection_handle(
-                                                        ui,
-                                                        "选择行",
-                                                        RAIL,
-                                                        rail_height,
-                                                        false,
-                                                        state.hovered_row == Some(row),
-                                                        active,
-                                                        palette,
-                                                    ) {
-                                                        let rows = complete_axis(
-                                                            &layout.row_boundaries,
-                                                            row,
-                                                        );
-                                                        state.select(
-                                                            Selection::Row,
-                                                            TableArea {
-                                                                rows,
-                                                                columns: 0..widths.len(),
-                                                            },
-                                                            shift,
-                                                        );
-                                                    }
-                                                });
-                                            }
+                                            let top_rule = top_rule(row);
+                                            let line_color = if three_line {
+                                                palette.muted
+                                            } else {
+                                                palette.border
+                                            };
                                             ui.row()
-                                                .w(width)
-                                                .gap(gap)
-                                                .px(gap)
+                                                .w_fill()
                                                 .items_stretch()
-                                                .bg(line_color)
-                                                .children(|ui| {
-                                                    let mut column = 0;
-                                                    for placed in cells {
-                                                        if placed.col > column {
-                                                            blank_cell(
-                                                                ui,
-                                                                span_width(
-                                                                    widths,
-                                                                    column..placed.col,
-                                                                    gap,
-                                                                ),
-                                                                min_height,
-                                                                top_rule,
-                                                                palette.paper,
-                                                            );
-                                                        }
-                                                        column = placed.col + placed.span;
-                                                        let cell = &children(&rows[placed.row])
-                                                            [placed.index];
-                                                        let area = placed.area();
-                                                        let selected = state
+                                                .children_with_response(|ui| {
+                                                    if editable {
+                                                        let active = state
                                                             .selection
                                                             .as_ref()
                                                             .is_some_and(|selection| {
-                                                                intersects(&selection.area(), &area)
+                                                                selection.kind == Selection::Row
+                                                                    && selection
+                                                                        .area()
+                                                                        .rows
+                                                                        .contains(&row)
                                                             });
-                                                        let response = ui.key(
-                                                            (placed.row, placed.index),
-                                                            |ui| {
-                                                                self.draw_table_cell(
+                                                        let rail_height = state
+                                                            .row_heights
+                                                            .binary_search_by_key(
+                                                                &row,
+                                                                |&(row, _)| row,
+                                                            )
+                                                            .ok()
+                                                            .map_or(min_height + top_rule, |i| {
+                                                                state.row_heights[i].1
+                                                            });
+                                                        ui.column().w(RAIL).h(0).children(|ui| {
+                                                            if selection_handle(
+                                                                ui,
+                                                                "选择行",
+                                                                RAIL,
+                                                                rail_height,
+                                                                false,
+                                                                state.hovered_row == Some(row),
+                                                                active,
+                                                                palette,
+                                                            ) {
+                                                                let rows = complete_axis(
+                                                                    &layout.row_boundaries,
+                                                                    row,
+                                                                );
+                                                                state.select(
+                                                                    Selection::Row,
+                                                                    TableArea {
+                                                                        rows,
+                                                                        columns: 0..widths.len(),
+                                                                    },
+                                                                    shift,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                    ui.row()
+                                                        .w(width)
+                                                        .gap(gap)
+                                                        .px(gap)
+                                                        .items_stretch()
+                                                        .bg(line_color)
+                                                        .children(|ui| {
+                                                            let mut column = 0;
+                                                            for placed in cells {
+                                                                if placed.col > column {
+                                                                    blank_cell(
+                                                                        ui,
+                                                                        span_width(
+                                                                            widths,
+                                                                            column..placed.col,
+                                                                            gap,
+                                                                        ),
+                                                                        min_height,
+                                                                        top_rule,
+                                                                        palette.paper,
+                                                                    );
+                                                                }
+                                                                column = placed.col + placed.span;
+                                                                let cell =
+                                                                    &children(&rows[placed.row])
+                                                                        [placed.index];
+                                                                let area = placed.area();
+                                                                let selected = state
+                                                                    .selection
+                                                                    .as_ref()
+                                                                    .is_some_and(|selection| {
+                                                                        intersects(
+                                                                            &selection.area(),
+                                                                            &area,
+                                                                        )
+                                                                    });
+                                                                let response =
+                                                                    ui.key(
+                                                                        (placed.row, placed.index),
+                                                                        |ui| {
+                                                                            view.draw_table_cell(
                                                                     ui,
                                                                     cell,
                                                                     placed,
@@ -295,32 +348,47 @@ impl Draw<'_, '_> {
                                                                         selected,
                                                                     },
                                                                 )
-                                                            },
-                                                        );
-                                                        geometry.cells.push(VisibleCell {
-                                                            area,
-                                                            origin: (placed.row, placed.index),
-                                                            continuation: placed.row != row,
-                                                            response,
+                                                                        },
+                                                                    );
+                                                                geometry.cells.push(VisibleCell {
+                                                                    area,
+                                                                    origin: (
+                                                                        placed.row,
+                                                                        placed.index,
+                                                                    ),
+                                                                    continuation: placed.row != row,
+                                                                    response,
+                                                                });
+                                                            }
+                                                            if column < widths.len() {
+                                                                blank_cell(
+                                                                    ui,
+                                                                    span_width(
+                                                                        widths,
+                                                                        column..widths.len(),
+                                                                        gap,
+                                                                    ),
+                                                                    min_height,
+                                                                    top_rule,
+                                                                    palette.paper,
+                                                                );
+                                                            }
                                                         });
-                                                    }
-                                                    if column < widths.len() {
-                                                        blank_cell(
-                                                            ui,
-                                                            span_width(
-                                                                widths,
-                                                                column..widths.len(),
-                                                                gap,
-                                                            ),
-                                                            min_height,
-                                                            top_rule,
-                                                            palette.paper,
-                                                        );
-                                                    }
-                                                });
+                                                })
                                         })
-                                });
-                                geometry.rows.push((row, response.rect()));
+                                    });
+                                    geometry.rows.push((row, response.rect()));
+                                    if let (Some(rows), Some(window)) = (&mut virtual_rows, &window)
+                                    {
+                                        self.measure_row(ui, rows, window, row, response.rect().h);
+                                    }
+                                }
+                            }
+                            if let Some(virtual_rows) = &virtual_rows {
+                                let trailing = virtual_rows.space(written, rows.len());
+                                if trailing > 0.0 {
+                                    ui.column().h(trailing);
+                                }
                             }
                             ui.row().children(|ui| {
                                 ui.column().w(rail).children(|_| {});
@@ -336,7 +404,7 @@ impl Draw<'_, '_> {
                             });
                         });
                         if editable {
-                            if let Some((_, first)) = geometry.rows.first() {
+                            if state.grid.h > 0.0 {
                                 for &(row, rect) in &geometry.rows {
                                     if rect.h < 1.0 {
                                         continue;
@@ -348,7 +416,7 @@ impl Draw<'_, '_> {
                                             ui,
                                             rail,
                                             width,
-                                            rect.bottom() - first.y,
+                                            rect.bottom() - state.grid.y,
                                             active,
                                         ) && pressed
                                             && row_drag.is_none()
@@ -372,7 +440,7 @@ impl Draw<'_, '_> {
                                 ui.key(("resize-column", column), |ui| {
                                     let active =
                                         resize.as_ref().is_some_and(|drag| drag.column == column);
-                                    let height = state.grid_height.max(33.0);
+                                    let height = state.grid.h.max(33.0);
                                     if column_handle(ui, edge, height, active, palette)
                                         && pressed
                                         && resize.is_none()
@@ -396,23 +464,34 @@ impl Draw<'_, '_> {
                 });
             };
             if width + rail > available + 0.5 {
-                let height = (layout.rows.len() as f32 * 43.0).clamp(74.0, 420.0);
-                ui.scroll()
-                    .flex_row()
-                    .w_fill()
-                    .h(height + 10.0)
-                    .children(|ui| {
-                        ui.scroll().w(width + rail).h(height).children(&mut draw);
-                    });
+                ui.scroll().flex_row().w_fill().pb(10).children(&mut draw);
             } else {
                 draw(ui);
             }
             super::aligned(ui.column().w(width.min(available)).pt(8), alignment)
                 .children(|ui| self.caption(ui, node));
         });
+        if let Some(rows) = virtual_rows {
+            self.cache_rows(ui, rows, geometry.grid);
+        }
         let frame = self.content.viewport;
         let clip = frame.intersect(response.rect());
-        let point = pointer.filter(|&(x, y)| clip.contains(x, y));
+        if geometry.grid.h > 0.0 {
+            self.mount_handle_anchor(super::block_handle_view::Anchor {
+                left: (geometry.grid.x + rail).max(clip.x) - 22.0,
+                top: geometry.grid.y.max(response.rect().y),
+                first_line_height: None,
+            });
+        }
+        let point = pointer
+            .map(|(x, y)| {
+                if state.cell_drag && !pressed && clip.h > 2.0 {
+                    (x, y.clamp(clip.y + 1.0, clip.bottom() - 1.0))
+                } else {
+                    (x, y)
+                }
+            })
+            .filter(|&(x, y)| clip.contains(x, y));
         let hovered_cell = point.and_then(|(x, y)| {
             geometry
                 .cells
@@ -467,6 +546,7 @@ impl Draw<'_, '_> {
         if released {
             state.cell_drag = false;
         }
+        *self.table_cell_drag |= state.cell_drag && down;
         if editable
             && !state.dismissed
             && !state.cell_drag
@@ -579,10 +659,10 @@ impl Draw<'_, '_> {
         state.hovered_column = hovered_column;
         state.row_heights = row_heights;
         state.bounds = response.rect();
-        state.grid_height = geometry.grid.h;
+        state.grid = geometry.grid;
         ui.local_mut(resize_key, || None, |value| *value = resize);
         ui.local_mut(row_drag_key, || None, |value| *value = row_drag);
-        ui.local_mut(("table-interaction", page), Interaction::default, |value| {
+        ui.local_mut("table-interaction", Interaction::default, |value| {
             *value = state
         });
     }
@@ -754,7 +834,7 @@ struct Interaction {
     popup: bool,
     bounds: Rect,
     toolbar: Rect,
-    grid_height: f32,
+    grid: Rect,
 }
 
 impl Interaction {
@@ -992,7 +1072,7 @@ impl Placed {
 }
 
 struct Layout {
-    rows: Vec<(usize, Vec<Placed>)>,
+    rows: Vec<Vec<Placed>>,
     widths: Vec<Option<f32>>,
     row_boundaries: Vec<bool>,
     column_boundaries: Vec<bool>,
@@ -1001,12 +1081,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn read(rows: &[Value], headers: usize, page: Range<usize>) -> Self {
+    fn read(rows: &[Value]) -> Self {
         let mut active: Vec<Placed> = Vec::new();
         let mut widths: Vec<Option<f32>> = Vec::new();
         let mut row_boundaries = vec![true; rows.len() + 1];
         let mut column_boundaries = vec![true; MAX_COLUMNS + 1];
-        let mut placed = Vec::with_capacity(page.len() + headers);
+        let mut placed = Vec::with_capacity(rows.len());
         let mut too_wide = false;
         let mut first_column_header = true;
         for (row, value) in rows.iter().enumerate() {
@@ -1064,11 +1144,9 @@ impl Layout {
             if too_wide {
                 break;
             }
-            if row < headers || page.contains(&row) {
-                let mut cells = active.clone();
-                cells.sort_unstable_by_key(|cell| cell.col);
-                placed.push((row, cells));
-            }
+            let mut cells = active.clone();
+            cells.sort_unstable_by_key(|cell| cell.col);
+            placed.push(cells);
         }
         if widths.is_empty() {
             widths.push(None);
@@ -1086,6 +1164,14 @@ impl Layout {
 
     fn contains(&self, area: &TableArea, rows: usize) -> bool {
         area.rows.end <= rows && area.columns.end <= self.widths.len()
+    }
+
+    fn cells_in<'a>(&'a self, area: &'a TableArea) -> impl Iterator<Item = &'a Placed> {
+        area.rows.clone().flat_map(move |row| {
+            self.rows[row].iter().filter(move |cell| {
+                (row == area.rows.start || cell.row == row) && intersects(&cell.area(), area)
+            })
+        })
     }
 }
 
@@ -1106,7 +1192,7 @@ fn persisted_width(width: f32) -> u16 {
     width.round().clamp(20.0, 1800.0) as u16
 }
 
-fn row_min_height(row: &Value, font: f32) -> f32 {
+pub(super) fn row_min_height(row: &Value, font: f32) -> f32 {
     (row["attrs"]["height"]
         .as_f64()
         .unwrap_or((font * 1.5 + 16.0).into()) as f32)

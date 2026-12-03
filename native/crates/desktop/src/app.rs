@@ -785,6 +785,9 @@ impl Desktop {
             self.specialties.waiting_for = None;
         }
         if self.active != Some(id) {
+            if let Some(previous) = self.active && !self.commit_numbering_input(previous) {
+                return;
+            }
             self.suspend_active_preview();
             self.search.found = None;
             self.status = None;
@@ -1039,7 +1042,7 @@ impl Desktop {
 
     pub fn set_view(&mut self, view: View) {
         let Some(id) = self.active else { return };
-        if self.saving.contains(&id) {
+        if self.saving.contains(&id) || !self.commit_numbering_input(id) {
             return;
         }
         let Some(tab) = self.tab_mut(id) else { return };
@@ -1091,11 +1094,26 @@ impl Desktop {
     }
 
     pub fn save(&mut self, id: TabId, target: Option<PathBuf>, ui: &mut Ui<'_>) -> bool {
+        self.commit_numbering_input(id) && self.save_committed_revision(id, target, ui)
+    }
+
+    pub(crate) fn save_committed_revision(&mut self, id: TabId, target: Option<PathBuf>, ui: &mut Ui<'_>) -> bool {
         if self.tab(id).is_some_and(Tab::pending_annotation) {
             self.report("请先保存或取消说明草稿。", false);
             return false;
         }
         self.save_text_with_encoding(id, target, None, ui)
+    }
+
+    fn commit_numbering_input(&mut self, id: TabId) -> bool {
+        let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else {return true;};
+        if let Some(action) = loaded.note.as_ref().and_then(|note| note.view.finish_numbering_preview(note.document.revision()))
+            && let Err(error) = crate::rich::handle_rich_action(loaded, action)
+        {
+            self.report(error, true);
+            return false;
+        }
+        true
     }
 
     fn save_text_with_encoding(

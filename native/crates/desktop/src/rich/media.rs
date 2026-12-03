@@ -93,8 +93,9 @@ impl Draw<'_, '_> {
             available * f32::from(width.percent) / 100.
         });
         let handle = aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
-            let (_, handle) =
+            let (frame, handle) =
                 self.photo_frame(ui, node, width, None, true, resizing.is_some(), None);
+            self.mount_handle_anchor(super::block_handle_view::Anchor::block(frame.rect()));
             self.caption(ui, node);
             handle
         });
@@ -206,6 +207,7 @@ impl Draw<'_, '_> {
                 }
                 self.caption(ui, node);
             });
+        self.mount_handle_anchor(super::block_handle_view::Anchor::block(surface.rect()));
         let hovered = ui
             .input()
             .pointer

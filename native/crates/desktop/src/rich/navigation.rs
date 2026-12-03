@@ -54,6 +54,7 @@ pub(super) struct Navigation {
 pub(super) struct BookmarkMarker {
     pub index: usize,
     pub endpoint: Option<SemanticAnchor>,
+    pub range: Option<Range<usize>>,
 }
 
 struct Entry {
@@ -152,6 +153,22 @@ impl RichView {
 }
 
 impl Navigation {
+    pub(super) fn toggle_range_bookmark(&mut self, document: &Document, range: Range<usize>) {
+        if let Some(index) = self.bookmarks.entries.iter().position(|entry| {
+            entry.explicit_range && entry.resolve(document.source()).as_ref() == Some(&range)
+        }) {
+            self.bookmarks.entries.remove(index);
+            self.selected_bookmark = None;
+            self.marker_revision = None;
+            self.quick_for = None;
+            if let Err(error) = self.bookmarks.save() {
+                self.error = Some(error.to_string());
+            }
+        } else {
+            self.command(NavigationAction::Bookmark, Some(range), document);
+        }
+    }
+
     fn update_outline(&mut self, document: &Document, version: u64) {
         if self.outline_for != Some(version) {
             self.outline = outlines(document);
@@ -240,7 +257,11 @@ impl Navigation {
                 self.markers
                     .entry(block)
                     .or_default()
-                    .push(BookmarkMarker { index, endpoint });
+                    .push(BookmarkMarker {
+                        index,
+                        endpoint,
+                        range: bookmark.explicit_range.then_some(range),
+                    });
             }
             self.marker_revision = Some(revision);
         }

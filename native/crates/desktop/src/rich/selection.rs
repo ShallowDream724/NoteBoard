@@ -3,7 +3,7 @@ use crate::palette::Palette;
 use cpui::{Color, CursorIcon, Font, Key, Painter, Rect, Shortcut, Sizing, Ui};
 use noteboard_document::{Document, RichFormat, SemanticAnchor, TextMark};
 use serde_json::{Value, json};
-use std::{cmp::Ordering, path::Path, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, path::Path, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
@@ -17,6 +17,10 @@ type Selection = (SemanticAnchor, SemanticAnchor);
 #[path = "selection_clipboard.rs"]
 pub(super) mod clipboard;
 pub(crate) use clipboard::PreparedPaste;
+
+#[path = "selection_formula.rs"]
+mod formula_source;
+pub(super) use formula_source::FormulaEditor;
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -36,6 +40,7 @@ pub(super) struct Editor {
     dismiss_selection_toolbar: bool,
     annotation_body: bool,
     pending_paste: Option<clipboard::PendingPaste>,
+    completed_formula: Option<SemanticAnchor>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +54,8 @@ pub(super) struct TextStyle<'a> {
 
 pub(super) enum InlineClick {
     EditFormula(usize),
+    FinishFormula { close: bool, remove: bool },
+    FormulaHistory,
     EditLink(usize),
     FollowLink(String),
 }
@@ -118,6 +125,7 @@ struct LayoutKey {
     line_height: u32,
     font_revision: u64,
     formulas: Vec<(usize, u32, u32)>,
+    formula_source: Option<(usize, String)>,
 }
 
 struct Formula {
@@ -146,6 +154,18 @@ impl Editor {
         self.focus = false;
     }
 
+    pub(super) fn leave_block_formula(&mut self, block_index: usize, path: Vec<usize>) {
+        self.completed_formula = Some(SemanticAnchor {
+            block_index,
+            path,
+            byte_in_value: 0,
+        });
+    }
+
+    pub(super) fn formula_history_pressed(&self, ui: &Ui<'_>) -> bool {
+        self.bindings.pressed(ui, "edit.undo") || self.bindings.pressed(ui, "edit.redo")
+    }
+
     pub(super) fn caret_rect(&self, anchor: &SemanticAnchor) -> Option<Rect> {
         let (region, row, slot) = self.locate(anchor)?;
         let region = &self.regions[region];
@@ -156,6 +176,20 @@ impl Editor {
             region.rect.y + row as f32 * height,
             1.0,
             height,
+        ))
+    }
+
+    pub(super) fn last_first_line(&self, block: usize, path: &[usize]) -> Option<Rect> {
+        let region = self.regions.last()?;
+        if region.block != block || region.path != path {
+            return None;
+        }
+        let line = region.layout.lines.first()?;
+        Some(Rect::new(
+            region.rect.x + line.origin,
+            region.rect.y,
+            line.width,
+            region.layout.line_height,
         ))
     }
 
@@ -331,7 +365,41 @@ impl Editor {
         style: TextStyle<'_>,
         palette: Palette,
     ) -> Option<InlineClick> {
+        self.draw_with_source(
+            ui,
+            document_version,
+            block,
+            path,
+            nodes,
+            dpi,
+            style,
+            palette,
+            None,
+        )
+    }
+
+    pub(super) fn draw_with_source(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document_version: u64,
+        block: usize,
+        path: &[usize],
+        nodes: &[Value],
+        dpi: u16,
+        style: TextStyle<'_>,
+        palette: Palette,
+        mut draft: Option<(&mut super::rendered_blocks::Draft, Rect)>,
+    ) -> Option<InlineClick> {
         let width = ui.available_width().max(1.0);
+        let mut displayed = Cow::Borrowed(nodes);
+        let source = draft.as_mut().and_then(|(draft, _)| {
+            let child = *draft.path.last()?;
+            let node = nodes.get(child).filter(|node| kind(node) == "mathInline")?;
+            let (source, replacement) = formula_source::InlineSource::new(child, node, &draft.text);
+            displayed.to_mut()[child] = replacement;
+            Some(source)
+        });
+        let nodes = displayed.as_ref();
         let formulas = nodes
             .iter()
             .enumerate()
@@ -366,6 +434,9 @@ impl Editor {
                     (formula.child, w.to_bits(), h.to_bits())
                 })
                 .collect(),
+            formula_source: source
+                .as_ref()
+                .map(|source| (source.child, source.text.clone())),
         };
         let cached: Option<(LayoutKey, Arc<Layout>)> = ui.local("rich-text-layout", || None);
         let cached = cached
@@ -374,85 +445,116 @@ impl Editor {
         let height = cached.as_ref().map_or(style.line_height(), |layout| {
             layout.lines.len() as f32 * layout.line_height
         });
-        let (pointer, pressed, shift, command) = {
+        let (pointer, pressed, down, shift, command) = {
             let input = ui.input();
-            (input.pointer, input.pressed, input.shift, input.command)
+            (
+                input.pointer,
+                input.pressed,
+                input.down,
+                input.shift,
+                input.command,
+            )
         };
         let mut next_layout = None;
         let mut click = None;
         if let Some(layout) = &cached {
             layout.draw_formulas(ui, &formulas, nodes);
         }
-        let response = ui
+        let canvas = ui
             .canvas(Sizing::FILL, height)
             .ime()
             .keys(&[Key::Escape])
             .aria_role(cpui::accesskit::Role::MultilineTextInput)
-            .aria_label("正文段落")
-            .paint(|p| {
-                let layout = cached.clone().unwrap_or_else(|| {
-                    let layout =
-                        Arc::new(Layout::measure(p, nodes, style, palette, width, &formulas));
-                    next_layout = Some(Arc::clone(&layout));
-                    layout
-                });
-                let rect = p.response().rect();
-                if rect.w <= 0.0 {
-                    return;
-                }
-                let region = Region {
-                    block,
-                    band: self.band,
-                    path: path.to_owned(),
-                    rect,
-                    layout,
-                };
-                if pressed
-                    && !command
-                    && p.response().hovered()
-                    && let Some((x, y)) = pointer
-                {
-                    let caret = region.hit(x, y);
-                    self.move_to(caret, shift);
-                    self.dragging = Some((x, y));
-                }
-                if p.response().double_clicked()
-                    && !command
-                    && let Some((x, y)) = pointer
-                {
-                    let caret = region.hit(x, y);
-                    if let Some(child) = region.child_at(x, y)
-                        && kind(&nodes[child]) == "mathInline"
-                    {
-                        click = Some(InlineClick::EditFormula(child));
-                        self.dragging = None;
-                    } else if let Some(child) = caret.path.get(path.len()).copied()
-                        && let Some(text) = nodes[child]["text"].as_str()
-                        && let Some((start, word)) =
-                            text.split_word_bound_indices().find(|(start, word)| {
-                                (*start..start + word.len()).contains(&caret.byte_in_value)
-                                    || caret.byte_in_value == text.len()
-                                        && start + word.len() == text.len()
-                            })
-                    {
-                        let mut anchor = caret.clone();
-                        let mut head = caret;
-                        anchor.byte_in_value = start;
-                        head.byte_in_value = start + word.len();
-                        self.selection = Some((anchor, head));
-                        self.selection_changed = true;
-                        self.dragging = None;
+            .aria_label(if source.is_some() {
+                "行内公式源码"
+            } else {
+                "正文段落"
+            });
+        let canvas = if let Some((draft, _)) = &draft {
+            canvas.aria_value(&draft.text)
+        } else {
+            canvas
+        };
+        let response = canvas.paint(|p| {
+            let layout = cached.clone().unwrap_or_else(|| {
+                let layout = Arc::new(Layout::measure(p, nodes, style, palette, width, &formulas));
+                next_layout = Some(Arc::clone(&layout));
+                layout
+            });
+            let rect = p.response().rect();
+            if rect.w <= 0.0 {
+                return;
+            }
+            let region = Region {
+                block,
+                band: self.band,
+                path: path.to_owned(),
+                rect,
+                layout,
+            };
+            if let Some((source, (draft, _))) = source.as_ref().zip(draft.as_mut()) {
+                let edit = draft.inline.as_mut().unwrap();
+                if let Some((x, y)) = pointer.filter(|_| p.response().hovered() || down) {
+                    let inside =
+                        p.response().hovered() && region.child_at(x, y) == Some(source.child);
+                    if pressed && p.response().hovered() {
+                        edit.blur_to = (!inside).then(|| region.hit(x, y));
+                    }
+                    if !(pressed && !inside) {
+                        edit.point(
+                            source.hit(&region, x, y, draft.text.len()),
+                            pressed,
+                            shift,
+                            down,
+                        );
                     }
                 }
-                if p.response().focused()
-                    && self.selection.is_none()
-                    && let Some(caret) = region.edge(&region.layout.lines[0], false)
-                {
-                    self.set_caret(caret);
-                }
-                region.paint(p, nodes, style, palette, &formulas, self.selection.as_ref());
+                let selected = edit.selection(source, &region);
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected));
                 self.regions.push(region);
-            });
+                return;
+            }
+            if pressed
+                && !command
+                && p.response().hovered()
+                && let Some((x, y)) = pointer
+            {
+                let caret = region.hit(x, y);
+                self.move_to(caret, shift);
+                self.dragging = Some((x, y));
+            }
+            if p.response().double_clicked()
+                && !command
+                && let Some((x, y)) = pointer
+            {
+                let caret = region.hit(x, y);
+                if let Some(child) = caret.path.get(path.len()).copied()
+                    && let Some(text) = nodes[child]["text"].as_str()
+                    && let Some((start, word)) =
+                        text.split_word_bound_indices().find(|(start, word)| {
+                            (*start..start + word.len()).contains(&caret.byte_in_value)
+                                || caret.byte_in_value == text.len()
+                                    && start + word.len() == text.len()
+                        })
+                {
+                    let mut anchor = caret.clone();
+                    let mut head = caret;
+                    anchor.byte_in_value = start;
+                    head.byte_in_value = start + word.len();
+                    self.selection = Some((anchor, head));
+                    self.selection_changed = true;
+                    self.dragging = None;
+                }
+            }
+            if p.response().focused()
+                && self.selection.is_none()
+                && let Some(caret) = region.edge(&region.layout.lines[0], false)
+            {
+                self.set_caret(caret);
+            }
+            region.paint(p, nodes, style, palette, &formulas, self.selection.as_ref());
+            self.regions.push(region);
+        });
         if let Some(layout) = next_layout {
             ui.local_mut(
                 "rich-text-layout",
@@ -462,6 +564,77 @@ impl Editor {
                 },
             );
             ui.request_repaint();
+        }
+        if let Some((source, (draft, viewport))) = source.as_ref().zip(draft) {
+            let composing = !ui.input().preedit.is_empty();
+            if !draft.was_focused {
+                ui.focus(&response);
+                ui.request_repaint();
+            } else if !response.focused() && !composing {
+                return Some(InlineClick::FinishFormula {
+                    close: true,
+                    remove: false,
+                });
+            }
+            draft.was_focused |= response.focused();
+            if response.focused() && self.formula_history_pressed(ui) {
+                return Some(InlineClick::FormulaHistory);
+            }
+            if let Some(region) = self
+                .regions
+                .last()
+                .filter(|region| region.rect == response.rect())
+            {
+                let old = draft.text.clone();
+                use formula_source::Outcome;
+                let result = if response.focused() {
+                    draft
+                        .inline
+                        .as_mut()
+                        .unwrap()
+                        .input(ui, &mut draft.text, source, region)
+                } else {
+                    Outcome::Continue
+                };
+                match result {
+                    Outcome::Continue => {}
+                    Outcome::Finish | Outcome::Remove => {
+                        let byte = if matches!(result, Outcome::Remove) {
+                            0
+                        } else {
+                            draft.text.len().max(1)
+                        };
+                        let mut caret = source.anchor(region, 0);
+                        caret.byte_in_value = byte;
+                        self.set_caret(caret);
+                        return Some(InlineClick::FinishFormula {
+                            close: true,
+                            remove: matches!(result, Outcome::Remove),
+                        });
+                    }
+                }
+                if !composing && let Some(caret) = draft.inline.as_mut().unwrap().blur_to.take() {
+                    self.set_caret(caret);
+                    return Some(InlineClick::FinishFormula { close: true, remove: false });
+                }
+                formula_source::preview(
+                    ui,
+                    source,
+                    region,
+                    viewport,
+                    &draft.text,
+                    style,
+                    palette,
+                    dpi,
+                );
+                if draft.text != old {
+                    return Some(InlineClick::FinishFormula {
+                        close: false,
+                        remove: false,
+                    });
+                }
+            }
+            return None;
         }
         if self.focus
             && self
@@ -480,7 +653,16 @@ impl Editor {
                 .filter(|region| region.rect == response.rect())
                 .zip(pointer)
                 .and_then(|(region, (x, y))| region.child_at(x, y));
-            if let Some((child, link)) = child.and_then(|child| {
+            if let Some(child) =
+                child.filter(|&child| kind(&nodes[child]) == "mathInline" && !command)
+            {
+                ui.set_cursor(CursorIcon::Pointer);
+                ui.tooltip(&response, "点击编辑公式");
+                if response.clicked() && !shift {
+                    click = Some(InlineClick::EditFormula(child));
+                    self.dragging = None;
+                }
+            } else if let Some((child, link)) = child.and_then(|child| {
                 style
                     .base
                     .with_marks(&nodes[child], palette)
@@ -503,9 +685,6 @@ impl Editor {
                 }
             } else {
                 ui.set_cursor(CursorIcon::Text);
-                if child.is_some_and(|child| kind(&nodes[child]) == "mathInline") {
-                    ui.tooltip(&response, "双击编辑行内公式");
-                }
             }
         }
         if let Some(ime) = ui.ime_on(&response) {
@@ -532,6 +711,31 @@ impl Editor {
         document_path: Option<&Path>,
         viewport: Rect,
     ) -> Option<RichAction> {
+        if let Some(formula) = self.completed_formula.take() {
+            let next = self.regions.iter().find_map(|region| {
+                ((region.block, &region.path) > (formula.block_index, &formula.path))
+                    .then(|| region.edge(region.layout.lines.first()?, false))
+                    .flatten()
+            });
+            if let Some(caret) = next {
+                self.set_caret(caret);
+                ui.request_repaint();
+            } else if formula.path.is_empty()
+                && document
+                    .block_slice()
+                    .get(formula.block_index + 1..)
+                    .is_some_and(|blocks| {
+                        blocks.iter().all(|block| {
+                            block.node.as_ref().is_some_and(|node| {
+                                matches!(kind(node), "annotationStore" | "documentPresentation")
+                            })
+                        })
+                    })
+            {
+                return Some(RichAction::InsertBelow(formula));
+            }
+            return None;
+        }
         if self.dragging.is_some() {
             let (cancel, down, released, pressed, pointer) = {
                 let input = ui.input();
@@ -1165,7 +1369,10 @@ impl Region {
             if let Some((_, slot)) = caret.filter(|(line, _)| *line == row) {
                 let mut x = line.origin + line.stops[slot].x;
                 if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
-                    let f = font(style.base);
+                    let f = line.stops[slot].child.map_or_else(
+                        || font(style.base),
+                        |child| font(style.base.with_marks(&nodes[child], palette)),
+                    );
                     let preedit = ime.preedit();
                     let w = p.measure(f, preedit);
                     p.rect(Rect::new(x, y, w, height), palette.paper);
@@ -1245,6 +1452,22 @@ impl Layout {
                     line.wrap(&mut lines);
                 }
                 for grapheme in word.graphemes(true) {
+                    if grapheme == "\n" {
+                        if line
+                            .stops
+                            .last()
+                            .is_none_or(|stop| stop.child != Some(child))
+                        {
+                            line.stops.push(Stop {
+                                child: Some(child),
+                                byte: offset,
+                                x: line.width,
+                            });
+                        }
+                        lines.push(std::mem::take(&mut line));
+                        offset += grapheme.len();
+                        continue;
+                    }
                     let advance = p.measure(f, grapheme).max(0.0);
                     if line.width > 0.0 && line.width + advance > width {
                         line.wrap(&mut lines);

@@ -4,7 +4,7 @@ use super::{
     attr, diagrams, editing, infographic, parse_color, theme, viewer,
 };
 use crate::{Palette, diagram_templates};
-use cpui::{CursorIcon, IconName, Key as InputKey, Shortcut, Ui};
+use cpui::{CursorIcon, IconName, Key as InputKey, Ui};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -12,9 +12,67 @@ const HEADER: f32 = 34.0;
 
 pub(super) struct Draft {
     pub(super) block: usize,
-    path: Vec<usize>,
-    text: String,
-    was_focused: bool,
+    pub(super) path: Vec<usize>,
+    pub(super) text: String,
+    pub(super) inline: Option<super::selection::FormulaEditor>,
+    pub(super) was_focused: bool,
+    pending: Option<(usize, bool)>,
+    height: f32,
+    resize: Option<(f32, f32)>,
+}
+
+impl Draft {
+    // Markdown may normalize default attributes on a successful rewrite. Resolve the same
+    // positioned formula and verify the committed source rather than the serialized tree.
+    pub(super) fn acknowledge(&mut self, blocks: &[noteboard_document::Block]) -> bool {
+        let Some((start, history)) = self.pending.take() else {
+            return false;
+        };
+        let expected = if self.inline.is_some() {
+            "mathInline"
+        } else {
+            "mathBlock"
+        };
+        let Some(node) = blocks
+            .get(self.block)
+            .filter(|block| block.range.start == start)
+            .and_then(|block| block.node.as_ref())
+            .and_then(|root| {
+                self.path
+                    .iter()
+                    .try_fold(root, |node, &i| super::children(node).get(i))
+            })
+            .filter(|node| super::kind(node) == expected)
+        else {
+            return false;
+        };
+        let source = attr(node, "latex");
+        if history && self.text != source {
+            self.text = source.into();
+            if let Some(editor) = &mut self.inline {
+                *editor = super::selection::FormulaEditor::new(source);
+            }
+        }
+        self.text == source
+    }
+
+    pub(super) fn publish(&mut self, block: &noteboard_document::Block) -> Option<RichAction> {
+        let action = self.rewrite(block, "latex")?;
+        self.pending = Some((block.range.start, false));
+        Some(action)
+    }
+
+    pub(super) fn track_history(&mut self, block: &noteboard_document::Block) {
+        self.pending = Some((block.range.start, true));
+    }
+
+    fn rewrite(&self, block: &noteboard_document::Block, field: &str) -> Option<RichAction> {
+        editing::rewrite_node(block, &self.path, |node| {
+            if attr(node, field) != self.text {
+                node["attrs"][field] = json!(self.text);
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +121,7 @@ impl Draw<'_, '_> {
         } else {
             block
         };
-        let (image_clicked, block) = block.children_with_response(|ui| {
+        let (image_response, block) = block.children_with_response(|ui| {
             if editing {
                 self.edit_source(ui, Source::Math);
             }
@@ -88,13 +146,13 @@ impl Draw<'_, '_> {
                     if self.content.read_only {
                         latex.selectable();
                     }
-                    return false;
+                    return None;
                 }
                 if source.trim().is_empty() {
                     if !editing && !self.content.read_only {
                         ui.text("点击编辑公式").muted().text_sm();
                     }
-                    return false;
+                    return None;
                 }
                 let key = Key::Diagram(
                     source.into(),
@@ -104,10 +162,10 @@ impl Draw<'_, '_> {
                     self.content.dpi,
                 );
                 match assets::request(ui, key, true) {
-                    Preview::Ready(bitmap) => image(ui, &bitmap, source, 420.0, 0.75).clicked(),
+                    Preview::Ready(bitmap) => Some(image(ui, &bitmap, source, 420.0, 0.75)),
                     Preview::Pending => {
                         ui.text("正在渲染…").muted().text_sm();
-                        false
+                        None
                     }
                     Preview::Error(error) => {
                         ui.text(&error).text_color(palette.save_error).text_sm();
@@ -115,18 +173,21 @@ impl Draw<'_, '_> {
                         if self.content.read_only {
                             latex.selectable();
                         }
-                        false
+                        None
                     }
-                    Preview::Disabled => false,
+                    Preview::Disabled => None,
                 }
             })
         });
+        if let Some(response) = &image_response {
+            self.mount_handle_anchor(super::block_handle_view::Anchor::block(response.rect()));
+        }
         if !editing && !self.content.read_only {
             if block.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
                 ui.tooltip(&block, "点击编辑公式");
             }
-            if block.clicked() || image_clicked {
+            if block.clicked() || image_response.is_some_and(|response| response.clicked()) {
                 self.begin_source(ui, formula);
             }
         }
@@ -267,6 +328,26 @@ impl Draw<'_, '_> {
     }
 
     fn begin_source(&mut self, ui: &mut Ui<'_>, source: &str) {
+        self.begin_source_at(ui, self.path.clone(), source, None);
+    }
+
+    pub(super) fn begin_inline_formula(&mut self, ui: &mut Ui<'_>, child: usize, source: &str) {
+        let path = self.path.iter().copied().chain([child]).collect();
+        self.begin_source_at(
+            ui,
+            path,
+            source,
+            Some(super::selection::FormulaEditor::new(source)),
+        );
+    }
+
+    fn begin_source_at(
+        &mut self,
+        ui: &mut Ui<'_>,
+        path: Vec<usize>,
+        source: &str,
+        inline: Option<super::selection::FormulaEditor>,
+    ) {
         if self.content.read_only {
             return;
         }
@@ -281,9 +362,13 @@ impl Draw<'_, '_> {
         self.editor.defer_focus();
         *self.source_draft = Some(Draft {
             block: self.index,
-            path: self.path.clone(),
+            path,
             text: source.to_owned(),
+            inline,
             was_focused: false,
+            pending: None,
+            height: 0.0,
+            resize: None,
         });
         ui.request_repaint();
     }
@@ -325,11 +410,9 @@ impl Draw<'_, '_> {
             (false, false)
         };
         let composing = !ui.input().preedit.is_empty();
-        let finish = !composing
-            && ui
-                .input()
-                .shortcuts
-                .contains(&Shortcut::command(InputKey::Enter));
+        let empty = draft.text.trim().is_empty();
+        let viewport = ui.window_size().1;
+        let maximum = (viewport * 0.4).clamp(120.0, 480.0);
         let editor = ui
             .column()
             .w_fill()
@@ -344,26 +427,50 @@ impl Draw<'_, '_> {
                     } else {
                         "块公式源码"
                     })
-                    .autofocus();
-                // The multiline control also receives Enter from this shortcut.
-                if finish { editor.read_only() } else { editor }.response()
+                    .autofocus()
+                    .submit_on_command_enter();
+                let editor = if diagram {
+                    editor
+                } else {
+                    editor.auto_height(draft.height.min(viewport * 0.75), maximum)
+                };
+                editor.response()
             });
-        if !diagram {
-            ui.text("Enter 换行 · Ctrl+Enter 完成")
-                .text_size(11)
-                .text_color(palette.muted);
-        }
-        let escape = editor.focused() && !composing && ui.key_pressed(InputKey::Escape);
-        let apply = editor.focused() && finish;
-        let formula_blurred = !diagram && draft.was_focused && !editor.focused() && !composing;
+        let resize = !diagram && formula_resize(ui, draft, &editor, palette, viewport);
+        let escape = editor.focused() && !composing && ui.input().keys.contains(&InputKey::Escape);
+        let apply = editor.focused() && editor.submitted();
+        let formula_blurred =
+            !diagram && draft.was_focused && !editor.focused() && !composing && !resize;
         draft.was_focused |= editor.focused();
-        if save || apply || formula_blurred || (escape && !diagram) {
-            let field = kind.field();
-            if let Some(action) = editing::rewrite_node(self.block, &draft.path, |node| {
-                if attr(node, field) != draft.text {
-                    node["attrs"][field] = json!(draft.text);
+        if !diagram {
+            let remove = editor.focused()
+                && !composing
+                && empty
+                && draft.text.trim().is_empty()
+                && (ui.input().keys.contains(&InputKey::Backspace)
+                    || ui.input().keys.contains(&InputKey::Delete));
+            if let Some(action) = if remove {
+                editing::remove_node(self.block, &draft.path)
+            } else if editor.changed() {
+                draft.publish(self.block)
+            } else {
+                if editor.focused() && self.editor.formula_history_pressed(ui) {
+                    draft.track_history(self.block);
                 }
-            }) {
+                None
+            } {
+                *self.action = Some(action);
+                ui.request_repaint();
+            }
+            if !remove && !apply && !escape && !formula_blurred {
+                return;
+            }
+            if apply || escape {
+                self.editor
+                    .leave_block_formula(self.index, self.path.clone());
+            }
+        } else if save || apply {
+            if let Some(action) = draft.rewrite(self.block, kind.field()) {
                 *self.action = Some(action);
             }
         } else if !cancel && !escape {
@@ -372,6 +479,56 @@ impl Draw<'_, '_> {
         self.source_draft.take();
         ui.request_repaint();
     }
+}
+
+fn formula_resize(
+    ui: &mut Ui<'_>,
+    draft: &mut Draft,
+    editor: &cpui::Response,
+    palette: Palette,
+    viewport: f32,
+) -> bool {
+    let grip = ui
+        .row()
+        .w_fill()
+        .justify_between()
+        .items_center()
+        .children(|ui| {
+            ui.text("Enter 换行 · Ctrl+Enter 完成")
+                .text_size(11)
+                .text_color(palette.muted);
+            ui.canvas(14.0, 13.0).paint(|p| {
+                p.line((5.0, 9.0), (11.0, 3.0), 1.0, palette.muted);
+                p.line((8.0, 10.0), (12.0, 6.0), 1.0, palette.muted);
+            })
+        });
+    let input = ui.input();
+    if grip.hovered()
+        && input.pressed
+        && let Some((_, y)) = input.pointer
+    {
+        draft.resize = Some((y, editor.rect().h));
+    }
+    let resizing = draft.resize.is_some();
+    if grip.hovered() || resizing {
+        ui.set_cursor(CursorIcon::ResizeVertical);
+    }
+    if let Some((from, original)) = draft.resize {
+        let input = ui.input();
+        if input.cancel || !(input.down || input.released) {
+            draft.resize = None;
+        } else if let Some((_, y)) = input.pointer {
+            draft.height = (original + y - from).clamp(0.0, viewport * 0.75);
+            if input.released {
+                draft.resize = None;
+            }
+            ui.request_repaint();
+        }
+        if !editor.focused() {
+            ui.focus(editor);
+        }
+    }
+    resizing
 }
 
 fn templates(ui: &mut Ui<'_>, text: &mut String) {
@@ -475,47 +632,63 @@ fn diagram_error(ui: &mut Ui<'_>, source: &str, error: &str, palette: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{palette::ThemeName, rich::RichView};
-    use cpui::{App, Context, Offscreen};
-    use noteboard_document::{Document, Format, authored_block};
+    use crate::{
+        format::{FileFormat, FileKind},
+        palette::ThemeName,
+        rich::handle_rich_action,
+        tab::{Note, Tab},
+    };
+    use cpui::{App, Context, Offscreen, Shortcut};
+    use noteboard_document::authored_block;
     use std::time::{Duration, Instant};
 
     struct Pane {
-        document: Document,
-        view: RichView,
+        tab: Tab,
         version: u64,
     }
 
     impl Pane {
         fn new(source: &str) -> Self {
-            Self {
-                document: Document::open(Format::Markdown, source),
-                view: RichView::new(),
-                version: 0,
-            }
+            let mut tab = Tab::draft(1, FileFormat::draft(FileKind::Markdown));
+            let loaded = tab.ready_mut().unwrap();
+            loaded.source.replace(0..0, source);
+            loaded.sync_note().unwrap();
+            Self { tab, version: 0 }
+        }
+
+        fn note(&self) -> &Note {
+            self.tab.ready().unwrap().note.as_ref().unwrap()
         }
     }
 
     impl App for Pane {
         fn ui(&mut self, ui: &mut Ui<'_>) {
-            if let Some(RichAction::RewriteBlock {
-                range,
-                expected,
-                replacement,
-            }) = self.view.show(
+            let loaded = self.tab.ready_mut().unwrap();
+            let note = loaded.note.as_mut().unwrap();
+            let revision = loaded.source.revision();
+            let action = note.view.show(
                 ui,
-                &self.document,
-                self.version,
+                &note.document,
+                revision,
                 0,
                 0,
                 ThemeName::ChenGuang.palette(),
                 620.,
                 None,
-            ) {
-                self.document
-                    .rewrite_rich_block(range, &expected, replacement)
-                    .unwrap();
-                self.version += 1;
+            );
+            let bindings = &note.view.editor.bindings;
+            let action = action.or_else(|| {
+                if bindings.pressed(ui, "edit.redo") {
+                    Some(RichAction::History { redo: true })
+                } else if bindings.pressed(ui, "edit.undo") {
+                    Some(RichAction::History { redo: false })
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                handle_rich_action(loaded, action).unwrap();
+                self.version += u64::from(loaded.source.revision() != revision);
                 ui.request_repaint();
             }
         }
@@ -533,6 +706,18 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.label() == Some(label))
+    }
+
+    fn control_height(cx: &Context, label: &str) -> f64 {
+        cx.accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .map_or(0., |bounds| bounds.y1 - bounds.y0)
     }
 
     fn click(cx: &mut Context, surface: &mut Offscreen, app: &mut Pane, name: &str) {
@@ -581,7 +766,7 @@ mod tests {
 
         click(&mut cx, &mut surface, &mut app, "编辑信息图源码");
         assert!(
-            app.view.source_draft.is_some(),
+            app.note().view.source_draft.is_some(),
             "click should open source draft"
         );
         assert!(has_control(&cx, "载入预设模板"));
@@ -589,7 +774,7 @@ mod tests {
         cx.input.keys.push(InputKey::Escape);
         cx.frame(&mut surface, &mut app);
         cx.frame(&mut surface, &mut app);
-        assert_eq!(app.document.source(), source);
+        assert_eq!(app.note().document.source(), source);
         assert!(!has_control(&cx, "载入预设模板"));
 
         click(&mut cx, &mut surface, &mut app, "编辑信息图源码");
@@ -598,10 +783,10 @@ mod tests {
         cx.input.keys.push(InputKey::Enter);
         cx.input.shortcuts.push(Shortcut::command(InputKey::Enter));
         cx.frame(&mut surface, &mut app);
-        let block = app.document.block_slice()[0].node.as_ref().unwrap();
+        let block = app.note().document.block_slice()[0].node.as_ref().unwrap();
         assert_eq!(attr(block, "code"), valid);
         assert_eq!(attr(block, "background"), "#ffffff");
-        assert!(app.document.source().ends_with("保留相邻段落。"));
+        assert!(app.note().document.source().ends_with("保留相邻段落。"));
         assert_eq!(app.version, 1);
 
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -626,7 +811,7 @@ mod tests {
             "type":"mathBlock",
             "attrs":{"latex":"x^2","delimiter":"\\[","textAlign":"right","background":"#eeeeee"}
         });
-        let source = authored_block(&node);
+        let source = format!("{}\n\n后续正文。", authored_block(&node));
         let mut app = Pane::new(&source);
         let mut cx = Context::new(ThemeName::ChenGuang.theme());
         let mut surface = Offscreen::new(800., 620., 1.).unwrap();
@@ -638,14 +823,142 @@ mod tests {
         }
         click(&mut cx, &mut surface, &mut app, "x^2");
         assert!(has_control(&cx, "块公式源码"));
-        enter(&mut cx, &mut surface, &mut app, "x^3 + 1");
+        let minimum = control_height(&cx, "块公式源码");
+        let latex = "x^3 + 1\na\nb\nc\nd\ne\nf";
+        enter(&mut cx, &mut surface, &mut app, latex);
+        cx.frame(&mut surface, &mut app);
+        assert!(control_height(&cx, "块公式源码") > minimum);
+        assert!(
+            app.note().view.source_draft.is_some(),
+            "a source write must keep the editor open"
+        );
+        assert_eq!(
+            attr(
+                app.note().document.block_slice()[0].node.as_ref().unwrap(),
+                "latex"
+            ),
+            latex
+        );
+        cx.input.preedit = "zhong".into();
+        cx.input.keys.push(InputKey::Enter);
+        cx.input.shortcuts.push(Shortcut::command(InputKey::Enter));
+        cx.frame(&mut surface, &mut app);
+        assert!(app.note().view.source_draft.is_some());
+        assert_eq!(app.version, 1);
+        cx.input.preedit.clear();
+        cx.input.text = "中".into();
+        cx.frame(&mut surface, &mut app);
         cx.input.keys.push(InputKey::Escape);
         cx.frame(&mut surface, &mut app);
-        let block = app.document.block_slice()[0].node.as_ref().unwrap();
-        assert_eq!(attr(block, "latex"), "x^3 + 1");
+        cx.frame(&mut surface, &mut app);
+        let block = app.note().document.block_slice()[0].node.as_ref().unwrap();
+        assert_eq!(attr(block, "latex"), format!("{latex}中"));
         assert_eq!(attr(block, "delimiter"), "\\[");
         assert_eq!(attr(block, "textAlign"), "right");
         assert_eq!(attr(block, "background"), "#eeeeee");
-        assert_eq!(app.version, 1);
+        assert_eq!(app.version, 2);
+        assert!(!has_control(&cx, "块公式源码"));
+        cx.input.text = "续写".into();
+        cx.frame(&mut surface, &mut app);
+        assert!(app.note().document.source().ends_with("续写后续正文。"));
+        let loaded = app.tab.ready_mut().unwrap();
+        assert!(loaded.source.undo());
+        assert!(loaded.source.undo());
+        loaded.sync_note().unwrap();
+        assert_eq!(
+            attr(
+                app.note().document.block_slice()[0].node.as_ref().unwrap(),
+                "latex"
+            ),
+            latex
+        );
+    }
+
+    #[test]
+    fn inline_formula_accepts_consecutive_writes_and_exits_without_a_dialog() {
+        let mut app = Pane::new("前文 \\(x^2\\) 后文。\n\n另一段。");
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !has_control(&cx, "x^2") {
+            assert!(Instant::now() < deadline, "行内公式位图未就绪");
+            cx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut cx, &mut surface, &mut app, "x^2");
+        assert!(has_control(&cx, "行内公式源码"));
+        cx.input.text = "+y".into();
+        cx.frame(&mut surface, &mut app);
+        cx.input.text = "+z".into();
+        cx.frame(&mut surface, &mut app);
+        assert!(has_control(&cx, "行内公式源码"));
+        cx.input.shortcuts.push(Shortcut::command('z'));
+        cx.frame(&mut surface, &mut app);
+        cx.frame(&mut surface, &mut app);
+        assert!(has_control(&cx, "行内公式源码"));
+        assert!(has_text(&cx, "x^2+y"));
+        cx.input.shortcuts.push(Shortcut::command('z').shift());
+        cx.frame(&mut surface, &mut app);
+        cx.frame(&mut surface, &mut app);
+        assert!(has_text(&cx, "x^2+y+z"));
+        let paragraph = cx
+            .accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("行内公式源码"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap();
+        cx.input.pointer = Some((
+            paragraph.x0 as f32 + 1.0,
+            (paragraph.y0 + paragraph.y1) as f32 * 0.5,
+        ));
+        cx.input.pressed = true;
+        cx.input.down = true;
+        cx.frame(&mut surface, &mut app);
+        cx.input.released = true;
+        cx.input.down = false;
+        cx.frame(&mut surface, &mut app);
+        assert!(!has_control(&cx, "行内公式源码"));
+        cx.input.text = "续写".into();
+        cx.frame(&mut surface, &mut app);
+        while !has_control(&cx, "x^2+y+z") {
+            assert!(Instant::now() < deadline, "修改后的行内公式位图未就绪");
+            cx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut cx, &mut surface, &mut app, "x^2+y+z");
+        assert!(has_control(&cx, "行内公式源码"));
+        cx.input.shift = true;
+        cx.input.keys.push(InputKey::Enter);
+        cx.frame(&mut surface, &mut app);
+        cx.input.keys.push(InputKey::Enter);
+        cx.frame(&mut surface, &mut app);
+        cx.input.shift = false;
+        cx.input.text = "+1".into();
+        cx.frame(&mut surface, &mut app);
+        cx.input.keys.push(InputKey::Right);
+        cx.frame(&mut surface, &mut app);
+        cx.frame(&mut surface, &mut app);
+        assert!(!has_control(&cx, "行内公式源码"));
+        let node = app.note().document.block_slice()[0].node.as_ref().unwrap();
+        let nodes = super::super::children(node);
+        let formula = nodes
+            .iter()
+            .position(|node| node["type"] == "mathInline")
+            .unwrap();
+        let text = |nodes: &[Value]| {
+            nodes
+                .iter()
+                .filter_map(|node| node["text"].as_str())
+                .collect::<String>()
+        };
+        assert_eq!(text(&nodes[..formula]), "续写前文 ");
+        assert_eq!(attr(&nodes[formula], "delimiter"), "\\(");
+        assert_eq!(attr(&nodes[formula], "latex"), "x^2+y+z\n\n+1");
+        assert_eq!(text(&nodes[formula + 1..]), " 后文。");
+        assert!(app.note().document.source().ends_with("另一段。"));
     }
 }

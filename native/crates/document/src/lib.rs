@@ -15,10 +15,10 @@ mod rich_edit;
 mod table;
 pub use containers::{CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail};
 pub use linked_merge::{LinkedMerge, LinkedMergeConflict, LinkedMergeReason, LinkedTextPatch};
-pub use numbering::{NumberingContext, NumberingEdit, NumberingStyle};
+pub use numbering::{NumberingContext, NumberingEdit, NumberingPreview, NumberingStyle};
 pub use positions::SemanticAnchor;
 pub use references::{document_directory, has_relative_references, rebase_references};
-pub use rich_edit::{BlockEdit, RichFormat, TextAlignment, TextMark};
+pub use rich_edit::{BlockEdit, RichBlockMove, RichBlockMoveResult, RichFormat, TextAlignment, TextMark};
 pub use table::{TableArea, TableEdit, TableVerticalAlignment};
 
 use serde_json::Value;
@@ -98,12 +98,20 @@ struct Patch {
 }
 
 #[derive(Debug)]
+struct SourceEdit {
+    before: u64,
+    range: Range<usize>,
+    inserted: usize,
+}
+
+#[derive(Debug)]
 pub struct Document {
     source: String,
     view: OnceCell<Vec<Block>>,
     native: Option<native::NativeFile>,
     undo: Vec<Patch>,
     redo: Vec<Patch>,
+    source_edit: Option<SourceEdit>,
     revision: u64,
     next_revision: u64,
     saved: u64,
@@ -143,6 +151,7 @@ impl Document {
             undo: vec![],
             redo: vec![],
             revision: 0,
+            source_edit: None,
             next_revision: 1,
             saved: 0,
         }
@@ -194,6 +203,25 @@ impl Document {
         (byte <= range.end && self.source.is_char_boundary(byte)).then_some(byte)
     }
 
+    /// Track an unchanged source byte through the latest edit. Insertions at
+    /// the byte move it to the right, following the previous text.
+    pub fn rebase_source_byte(&self, revision: u64, byte: usize) -> Option<usize> {
+        if self.revision == revision {
+            return Some(byte);
+        }
+        let edit = self
+            .source_edit
+            .as_ref()
+            .filter(|edit| edit.before == revision)?;
+        if byte < edit.range.start {
+            Some(byte)
+        } else if byte >= edit.range.end {
+            (byte - edit.range.len()).checked_add(edit.inserted)
+        } else {
+            None
+        }
+    }
+
     /// Local edit. History stores only removed and inserted bytes. No frame parsing.
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<(), EditError> {
         let removed = self
@@ -210,6 +238,11 @@ impl Document {
             before: self.revision,
             after: self.next_revision,
         };
+        self.source_edit = Some(SourceEdit {
+            before: self.revision,
+            range: range.clone(),
+            inserted: text.len(),
+        });
         self.source.replace_range(range, text);
         self.view.take();
         self.revision = self.next_revision;
@@ -244,6 +277,11 @@ impl Document {
         if a.is_empty() && b.is_empty() {
             return Ok(());
         }
+        self.source_edit = Some(SourceEdit {
+            before: self.revision,
+            range: a.clone(),
+            inserted: b.len(),
+        });
         self.source.replace_range(a, &source[b]);
         self.view.take();
         self.undo.clear();
@@ -257,6 +295,11 @@ impl Document {
         let Some(patch) = self.undo.pop() else {
             return false;
         };
+        self.source_edit = Some(SourceEdit {
+            before: self.revision,
+            range: patch.start..patch.start + patch.inserted.len(),
+            inserted: patch.removed.len(),
+        });
         self.source.replace_range(
             patch.start..patch.start + patch.inserted.len(),
             &patch.removed,
@@ -271,6 +314,11 @@ impl Document {
         let Some(patch) = self.redo.pop() else {
             return false;
         };
+        self.source_edit = Some(SourceEdit {
+            before: self.revision,
+            range: patch.start..patch.start + patch.removed.len(),
+            inserted: patch.inserted.len(),
+        });
         self.source.replace_range(
             patch.start..patch.start + patch.removed.len(),
             &patch.inserted,

@@ -1,0 +1,266 @@
+use super::super::{Presentation, RichAction, RichView};
+use crate::palette::ThemeName;
+use cpui::{App, Context, Offscreen, Rect, Ui};
+use noteboard_document::{Document, Format, TableArea, TableEdit};
+use std::time::Duration;
+
+const HEIGHT: f32 = 420.0;
+const COUNT: usize = 360;
+
+struct Pane {
+    view: RichView,
+    document: Document,
+    action: Option<RichAction>,
+}
+
+impl App for Pane {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(action) = self.view.show(
+            ui,
+            &self.document,
+            self.document.revision(),
+            0,
+            0,
+            ThemeName::ChenGuang.palette(),
+            HEIGHT,
+            None,
+        ) && !matches!(action, RichAction::MoveSelection(_))
+        {
+            self.action = Some(action);
+        }
+    }
+}
+
+fn harness(source: &str) -> (Context, Offscreen, Pane) {
+    let mut settings = noteboard_settings::Settings::default();
+    settings.editor.enable_block_handle = true;
+    let mut view = RichView::new();
+    view.configure(Presentation::new(&settings));
+    let mut pane = Pane {
+        view,
+        document: Document::open(Format::Markdown, source),
+        action: None,
+    };
+    let mut context = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(760.0, HEIGHT, 1.0).unwrap();
+    frames(&mut context, &mut target, &mut pane);
+    (context, target, pane)
+}
+
+fn frames(context: &mut Context, target: &mut Offscreen, pane: &mut Pane) {
+    for _ in 0..6 {
+        context.frame(target, pane);
+    }
+}
+
+fn bounds(context: &Context, label: &str) -> Vec<Rect> {
+    context
+        .accessibility()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            (node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .map(|rect| {
+            Rect::new(
+                rect.x0 as f32,
+                rect.y0 as f32,
+                rect.width() as f32,
+                rect.height() as f32,
+            )
+        })
+        .collect()
+}
+
+fn middle(rect: Rect) -> (f32, f32) {
+    (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+fn assert_continuous(context: &Context, row_label: &str, max: usize) {
+    assert!(
+        (5..=max).contains(&bounds(context, row_label).len()),
+        "bounded mounted rows for {row_label}"
+    );
+    assert!(bounds(context, "上一页").is_empty());
+    assert!(bounds(context, "下一页").is_empty());
+}
+
+#[test]
+fn large_task_list_keeps_logical_rows_and_accepts_drag_after_scrolling() {
+    let source = (0..COUNT)
+        .map(|i| {
+            let detail = if i % 17 == 0 {
+                " plus a paragraph that wraps".repeat(12)
+            } else {
+                String::new()
+            };
+            format!("- [ ] Task {i:03}{detail}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut context, mut target, mut pane) = harness(&source);
+    assert_continuous(&context, "切换完成状态", 48);
+    let byte = source.find("Task 143").unwrap() + 3;
+    let anchor = pane.document.semantic_anchor_at(byte).unwrap();
+    pane.view.scroll_to_source(byte);
+    frames(&mut context, &mut target, &mut pane);
+    let text = pane.view.editor.caret_rect(&anchor).unwrap_or_else(|| {
+        panic!(
+            "missing list anchor {anchor:?}, offset {}, selection {:?}",
+            pane.view.scroll.offset,
+            pane.view.editor.selection()
+        )
+    });
+    assert!((text.y - HEIGHT * 0.5).abs() < 32.0);
+    assert_continuous(&context, "切换完成状态", 52);
+
+    context.input.pointer = Some((text.x + 6.0, text.y + text.h * 0.5));
+    frames(&mut context, &mut target, &mut pane);
+    let handle = bounds(&context, "编辑列表项")[0];
+    context.input.pointer = Some(middle(handle));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut pane);
+    let initial = pane.view.scroll.offset;
+    context.input.pointer = Some((text.x + 6.0, HEIGHT - 1.0));
+    for _ in 0..35 {
+        std::thread::sleep(Duration::from_millis(18));
+        context.frame(&mut target, &mut pane);
+    }
+    assert!(
+        pane.view.scroll.offset > initial + HEIGHT,
+        "stationary edge drag crossed a viewport"
+    );
+    context.input.pointer = Some((text.x + 6.0, HEIGHT * 0.5));
+    frames(&mut context, &mut target, &mut pane);
+    let (destination, rect) = pane
+        .view
+        .block_controls
+        .nested
+        .iter()
+        .find(|(at, rect)| {
+            at.path.len() == 1 && at.path[0] > 153 && rect.y > 120.0 && rect.bottom() < 320.0
+        })
+        .cloned()
+        .unwrap();
+    context.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.8));
+    context.frame(&mut target, &mut pane);
+    context.input.down = false;
+    context.input.released = true;
+    context.frame(&mut target, &mut pane);
+    let Some(RichAction::MoveBlocks {
+        target: actual,
+        after,
+        ..
+    }) = pane.action.take()
+    else {
+        panic!("drag across the list window must resolve to a sibling item");
+    };
+    assert_eq!(actual.block_index, destination.block_index);
+    assert_eq!(actual.path.len(), 1);
+    assert_eq!(actual.path[0] + usize::from(after), destination.path[0] + 1);
+
+    context.input.pointer = Some((730.0, 260.0));
+    context.input.scroll = 15_000.0;
+    frames(&mut context, &mut target, &mut pane);
+    assert!(
+        pane.view
+            .block_controls
+            .nested
+            .iter()
+            .any(|(at, rect)| { at.path == [COUNT - 1] && rect.y > 0.0 && rect.bottom() < HEIGHT }),
+        "offset {}, last rows {:?}",
+        pane.view.scroll.offset,
+        pane.view
+            .block_controls
+            .nested
+            .iter()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    assert_continuous(&context, "切换完成状态", 52);
+}
+
+#[test]
+fn large_table_drag_extends_one_selection_across_row_windows() {
+    let mut source = String::from("| Key | Status |\n| --- | --- |\n");
+    for i in 1..COUNT {
+        let detail = if i % 19 == 0 {
+            " Long detail".repeat(18)
+        } else {
+            String::new()
+        };
+        source.push_str(&format!("| Row {i:03}{detail} | Ready |\n"));
+    }
+    let (mut context, mut target, mut pane) = harness(&source);
+    assert_continuous(&context, "选择行", 32);
+    let byte = source.find("Row 137").unwrap() + 2;
+    let mut anchor = pane.document.semantic_anchor_at(byte).unwrap();
+    anchor.byte_in_value = 0;
+    pane.view.scroll_to_source(byte);
+    frames(&mut context, &mut target, &mut pane);
+    let caret = pane.view.editor.caret_rect(&anchor).unwrap_or_else(|| {
+        panic!(
+            "missing table anchor {anchor:?}, offset {}, selection {:?}",
+            pane.view.scroll.offset,
+            pane.view.editor.selection()
+        )
+    });
+    assert!((caret.y - HEIGHT * 0.5).abs() < 32.0);
+    assert_continuous(&context, "选择行", 32);
+    assert!(
+        bounds(&context, "选择整个表格")
+            .iter()
+            .all(|rect| rect.bottom() < 0.0),
+        "header controls scroll with the table"
+    );
+
+    context.input.pointer = Some((caret.x - 8.0, caret.y + 4.0));
+    context.frame(&mut target, &mut pane);
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut pane);
+    let initial = pane.view.scroll.offset;
+    context.input.scroll = 3_700.0;
+    frames(&mut context, &mut target, &mut pane);
+    assert!(pane.view.scroll.offset > initial + HEIGHT * 4.0);
+    let (row, caret) = (179..COUNT)
+        .find_map(|row| {
+            let byte = source.find(&format!("Row {row:03}"))?;
+            let at = pane.document.semantic_anchor_at(byte)?;
+            let caret = pane.view.editor.caret_rect(&at)?;
+            (caret.y > 100.0 && caret.y < 290.0).then_some((row, caret))
+        })
+        .unwrap();
+    context.input.pointer = Some((caret.x - 8.0, caret.y + 4.0));
+    context.frame(&mut target, &mut pane);
+    context.input.down = false;
+    context.input.released = true;
+    frames(&mut context, &mut target, &mut pane);
+
+    let clear = bounds(&context, "清空选中单元格")[0];
+    context.input.pointer = Some(middle(clear));
+    context.input.down = true;
+    context.input.pressed = true;
+    context.frame(&mut target, &mut pane);
+    context.input.down = false;
+    context.input.released = true;
+    context.frame(&mut target, &mut pane);
+    assert!(matches!(&pane.action, Some(RichAction::Table {
+        operation: TableEdit::Clear(TableArea { rows, columns }), ..
+    }) if *rows == (137..row + 1) && *columns == (0..1)));
+
+    context.input.pointer = Some((730.0, 260.0));
+    context.input.scroll = 25_000.0;
+    frames(&mut context, &mut target, &mut pane);
+    let end = pane
+        .document
+        .semantic_anchor_at(source.find("Row 359").unwrap())
+        .unwrap();
+    let caret = pane.view.editor.caret_rect(&end).unwrap();
+    assert!(caret.y > 0.0 && caret.y < HEIGHT);
+    assert_continuous(&context, "选择行", 32);
+}

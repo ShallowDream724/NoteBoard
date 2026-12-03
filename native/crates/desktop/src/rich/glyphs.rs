@@ -8,6 +8,8 @@ use std::{
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum Glyph {
+    OrderedList,
+    ListRestart,
     WrapText,
     Expanded,
     Collapsed,
@@ -37,6 +39,8 @@ pub(super) enum Glyph {
 impl Glyph {
     fn paths(self) -> &'static str {
         match self {
+            Self::ListRestart => r#"<path d="M21 6H3M7 12H3M7 18H3M12 18a5 5 0 0 0 9-3 4.5 4.5 0 0 0-4.5-4.5c-1.33 0-2.54.54-3.41 1.41L11 14M11 10v4h4"/>"#,
+            Self::OrderedList => r#"<path d="M2.8 4.4 4.6 3v7M2.8 10h3.8M2.2 15.5c.15-1.15 1.1-1.85 2.25-1.85 1.35 0 2.3.85 2.3 2 0 .8-.45 1.4-1.3 2.1L2.4 21h4.5" stroke-width="1.55"/><path d="M11 6.5h10M11 17.5h10" stroke-width="1.8"/>"#,
             Self::WrapText => r#"<path d="M3 6h18M3 12h15a3 3 0 1 1 0 6h-4m2-2-2 2 2 2M3 18h7"/>"#,
             Self::Expanded => r#"<path d="M21 6 12 18 3 6Z" fill="currentColor" stroke="none"/>"#,
             Self::Collapsed => r#"<path d="M6 3 18 12 6 21Z" fill="currentColor" stroke="none"/>"#,

@@ -168,25 +168,30 @@ impl Document {
         })
     }
 
-    pub fn wrap_block_in_callout(&mut self, index: usize) -> Result<(), EditError> {
-        let block = self.block_slice().get(index).ok_or_else(container_error)?;
-        let target = block
-            .node
-            .as_ref()
-            .filter(|node| {
-                matches!(
-                    ty(node),
-                    "paragraph"
-                        | "heading"
-                        | "blockquote"
-                        | "bulletList"
-                        | "orderedList"
-                        | "taskList"
-                )
-            })
-            .ok_or_else(container_error)?;
-        let callout = new_callout(CalloutKind::Note, vec![target.clone()]);
-        crate::rich_edit::project_change(self, block.edit_range(), &[callout])?.commit(self)
+    pub fn can_wrap_block_in_callout(&self, anchor: &SemanticAnchor) -> bool {
+        let Some(root) = self.block_slice().get(anchor.block_index).and_then(|block| block.node.as_ref()) else {
+            return false;
+        };
+        if let Some((&0, parent)) = anchor.path.split_last()
+            && node_at(root, parent).is_some_and(|node| matches!(ty(node), "listItem" | "taskItem"))
+        {
+            return false; // List items require a leading paragraph.
+        }
+        node_at(root, &anchor.path).is_some_and(|node|
+            matches!(ty(node), "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList" | "taskList"))
+    }
+
+    pub fn wrap_block_in_callout(&mut self, anchor: &SemanticAnchor) -> Result<SemanticAnchor, EditError> {
+        if !self.can_wrap_block_in_callout(anchor) {
+            return Err(container_error());
+        }
+        let block = &self.block_slice()[anchor.block_index];
+        let range = block.edit_range();
+        let mut root = block.node.clone().ok_or_else(container_error)?;
+        let target = node_at_mut(&mut root, &anchor.path).ok_or_else(container_error)?;
+        *target = new_callout(CalloutKind::Note, vec![target.take()]);
+        crate::rich_edit::project_change(self, range, &[root])?.commit(self)?;
+        Ok(self.rich_subtree_text_range(anchor).map(|(first, _)| first).unwrap_or_else(|| anchor.clone()))
     }
 
     pub fn callout_marker_choices(&self, anchor: &SemanticAnchor) -> Vec<CalloutKind> {
@@ -556,6 +561,26 @@ fn container_error() -> EditError {
 mod tests {
     use super::*;
     use crate::Format;
+
+    #[test]
+    fn wrapping_a_nested_block_preserves_its_siblings_and_undo() {
+        let disclosure = markdown::node("disclosure", vec![
+            markdown::node("paragraph", vec![json!({"type":"text","text":"一"})]),
+            markdown::node("paragraph", vec![json!({"type":"text","text":"二"})]),
+        ]);
+        let source = crate::authored_block(&disclosure);
+        let mut document = Document::open(Format::Markdown, &source);
+        let address = SemanticAnchor { block_index: 0, path: vec![1], byte_in_value: 0 };
+        let root = document.block_slice()[0].node.clone().unwrap();
+        let caret = document.wrap_block_in_callout(&address).unwrap();
+        let content = children(document.block_slice()[0].node.as_ref().unwrap());
+        assert_eq!(&content[0], &children(&root)[0]);
+        assert_eq!(ty(&content[1]), "githubAlert");
+        assert_eq!(&children(&content[1])[0], &children(&root)[1]);
+        assert!(caret.path.starts_with(&[1, 0]));
+        assert!(document.undo());
+        assert_eq!(document.source(), source);
+    }
 
     #[test]
     fn appearance_and_conversion_preserve_body_and_are_discrete() {

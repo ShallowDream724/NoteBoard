@@ -108,3 +108,76 @@ fn toggle_uses_target_items_and_keeps_the_deleted_group_start() {
         .unwrap();
     assert_eq!(node(&doc, 1)["type"], "orderedList");
 }
+
+fn text_point(document: &Document, label: &str, byte: usize) -> SemanticAnchor {
+    document
+        .semantic_anchor_at(document.source().find(label).unwrap() + byte)
+        .unwrap()
+}
+
+#[test]
+fn mixed_block_selection_numbers_only_selected_units_and_keeps_its_direction() {
+    let source =
+        "_保留前文_\n\n7. 原编号\n\n## 待编号标题\n\n- 选中甲\n- 选中乙\n- 保留条目\n\n_保留后文_";
+    let mut document = Document::open(Format::Markdown, source);
+    let from = text_point(&document, "原编号", "原".len());
+    let to = text_point(&document, "保留条目", 0);
+    let selected = document.rich_move_selection(&to, &from);
+    assert_eq!(document.ordered_block_selection(&selected), Some(false));
+    let (to, from) = document
+        .toggle_ordered_blocks(&selected, &(to, from))
+        .unwrap()
+        .unwrap();
+    assert_eq!(document.numbering_context(&from).unwrap().start, 7);
+    assert_eq!(
+        document
+            .numbering_context(&text_point(&document, "待编号标题", 0))
+            .unwrap()
+            .start,
+        1
+    );
+    assert!(
+        document
+            .numbering_context(&text_point(&document, "选中乙", 0))
+            .is_some()
+    );
+    assert!(document.numbering_context(&to).is_none());
+    assert!(document.source_byte_at(&to) > document.source_byte_at(&from));
+    assert!(document.source().contains("_保留前文_") && document.source().contains("_保留后文_"));
+    let updated = document.source().to_owned();
+    assert!(document.undo());
+    assert_eq!(document.source(), source);
+    assert!(!document.undo());
+    assert!(document.redo());
+    assert_eq!(document.source(), updated);
+}
+
+#[test]
+fn an_all_numbered_selection_lifts_rows_across_lists_without_losing_list_notes() {
+    let source = "2. 保留甲\n3. 去除甲\n\n::: explain\n第一组说明\n:::\n\n8. 去除乙\n9. 保留乙";
+    let mut document = Document::open(Format::Markdown, source);
+    let from = text_point(&document, "去除甲", 0);
+    let to = text_point(&document, "保留乙", 0);
+    let selected = document.rich_move_selection(&from, &to);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(document.ordered_block_selection(&selected), Some(true));
+    document
+        .toggle_ordered_blocks(&selected, &(from, to))
+        .unwrap()
+        .unwrap();
+    for text in ["去除甲", "去除乙"] {
+        assert!(
+            document
+                .numbering_context(&text_point(&document, text, 0))
+                .is_none()
+        );
+    }
+    let left = text_point(&document, "保留甲", 0);
+    let right = text_point(&document, "保留乙", 0);
+    assert_eq!(document.numbering_context(&left).unwrap().start, 2);
+    assert_eq!(document.numbering_context(&right).unwrap().start, 8);
+    assert!(node(&document, left.block_index)["attrs"]["annotationId"].is_string());
+    assert!(document.source().contains("第一组说明"));
+    assert!(document.undo());
+    assert_eq!(document.source(), source);
+}

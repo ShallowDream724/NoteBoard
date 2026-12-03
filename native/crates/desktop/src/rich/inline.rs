@@ -47,6 +47,10 @@ impl<'a> Style<'a> {
                     self.mono = true;
                     self.background = Some(palette.inline_code_bg);
                 }
+                "mathSource" => {
+                    self.mono = true;
+                    self.color = palette.accent;
+                }
                 "underline" => self.underline = true,
                 "annotationReference" => self.underline = true,
                 "strike" => self.strike = true,
@@ -132,7 +136,15 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         if !self.content.read_only && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
-                let click = self.editor.draw(
+                let active = self.source_draft.as_mut().filter(|draft| {
+                    draft.block == self.index
+                        && draft
+                            .path
+                            .split_last()
+                            .is_some_and(|(_, path)| path == self.path)
+                        && draft.inline.is_some()
+                });
+                let click = self.editor.draw_with_source(
                     ui,
                     self.version,
                     self.index,
@@ -147,14 +159,34 @@ impl Draw<'_, '_> {
                         font_revision: self.content.presentation.font_revision,
                     },
                     palette,
+                    active.map(|draft| (draft, self.content.viewport)),
                 );
                 match click {
                     Some(InlineClick::EditFormula(child)) => {
-                        let path = self.path.iter().copied().chain([child]).collect();
-                        self.open_form(
-                            ui,
-                            super::editing::Form::inline_math(self.block, self.raw, path),
-                        );
+                        self.begin_inline_formula(ui, child, attr(&nodes[child], "latex"));
+                    }
+                    Some(InlineClick::FinishFormula { close, remove }) => {
+                        let Some(draft) = self.source_draft.as_mut() else {
+                            return;
+                        };
+                        if remove {
+                            if let Some(action) =
+                                super::editing::remove_node(self.block, &draft.path)
+                            {
+                                *self.action = Some(action);
+                            }
+                        } else if let Some(action) = draft.publish(self.block) {
+                            *self.action = Some(action);
+                        }
+                        if close {
+                            self.source_draft.take();
+                        }
+                        ui.request_repaint();
+                    }
+                    Some(InlineClick::FormulaHistory) => {
+                        if let Some(draft) = self.source_draft.as_mut() {
+                            draft.track_history(self.block);
+                        }
                     }
                     Some(InlineClick::EditLink(child)) => {
                         let anchor = SemanticAnchor {

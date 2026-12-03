@@ -256,11 +256,11 @@ impl Draw<'_, '_> {
             .get(self.block.range.start, &self.path)
             .expanded
             .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
-        ui.column()
+        let (_, region) = ui.column()
             .w_fill()
             .border(1, palette.border)
             .rounded(8)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -328,6 +328,11 @@ impl Draw<'_, '_> {
                         });
                 }
             });
+        if self.has_disclosure_ancestor()
+            && let Some(blocked) = &mut self.blocked_handle_regions
+        {
+            blocked.push(region.rect());
+        }
     }
 
     fn container_body(

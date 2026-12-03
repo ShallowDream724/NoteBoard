@@ -1,6 +1,4 @@
-use super::{
-    Layout, RichAction, Selection, full_area, intersects, persisted_width, row_min_height,
-};
+use super::{Layout, RichAction, Selection, full_area, persisted_width, row_min_height};
 use crate::Palette;
 use cpui::{Align, Color, Font, IconName, Place, Rect, Response, Ui};
 use noteboard_document::{
@@ -259,10 +257,7 @@ pub(super) fn show(
 impl Target<'_> {
     fn cells(&self) -> impl Iterator<Item = &Value> {
         self.layout
-            .rows
-            .iter()
-            .flat_map(|(row, cells)| cells.iter().filter(move |cell| cell.row == *row))
-            .filter(|cell| intersects(&cell.area(), &self.area))
+            .cells_in(&self.area)
             .map(|cell| &super::children(&self.rows[cell.row])[cell.index])
     }
     fn average_rows(&self) -> u16 {
@@ -307,17 +302,7 @@ impl Target<'_> {
     }
 
     fn span_controls(&self) -> (bool, bool) {
-        let mut matches = self
-            .layout
-            .rows
-            .iter()
-            .flat_map(|(row, cells)| {
-                cells
-                    .iter()
-                    .filter(move |cell| cell.row == *row)
-                    .map(super::Placed::area)
-            })
-            .filter(|cell| intersects(cell, &self.area));
+        let mut matches = self.layout.cells_in(&self.area).map(super::Placed::area);
         let Some(first) = matches.next() else {
             return (false, false);
         };

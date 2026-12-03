@@ -723,7 +723,17 @@ impl<'a> Ui<'a> {
 
     /// Draws a styled floating box without taking pointer input from the content below.
     pub fn decorative_overlay(&mut self, place: Place, style: Style) {
-        self.float_layer(place, style, false, |_| {});
+        self.decorative_overlay_with(place, style, |_| {});
+    }
+
+    /// Draws a styled floating box containing decorative elements such as a decorative canvas.
+    pub fn decorative_overlay_with(
+        &mut self,
+        place: Place,
+        style: Style,
+        draw: impl FnOnce(&mut Ui<'a>),
+    ) {
+        self.float_layer(place, style, false, draw);
     }
 
     /// A floating panel with a scrolling body, at least `margin` from the window's top and bottom.
@@ -776,6 +786,11 @@ impl<'a> Ui<'a> {
         }
         self.ctx.measured.push((id, node));
         self.ctx.widths.get(&id).map_or(window, |&(width, _)| width)
+    }
+
+    /// Returns the current responding container's last laid-out rectangle, if available.
+    pub fn container_rect(&self) -> Option<crate::Rect> {
+        self.ctx.full_rect_of(self.parent)
     }
 
     /// Adds space that takes the rest of the container.
