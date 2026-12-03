@@ -249,11 +249,11 @@ impl Draw<'_, '_> {
             .reveal_path
             .is_some_and(|path| path.len() > self.path.len() && path.starts_with(&self.path));
         if reveal {
-            self.disclosures.edit(self.slot, &self.path).expanded = Some(true);
+            self.disclosures.edit(self.block.range.start, &self.path).expanded = Some(true);
         }
         let open = self
             .disclosures
-            .get(self.slot, &self.path)
+            .get(self.block.range.start, &self.path)
             .expanded
             .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
         ui.column()
@@ -276,7 +276,7 @@ impl Draw<'_, '_> {
                         };
                         let toggle_label = if open { "收起内容" } else { "展开内容" };
                         if action_button(ui, palette, toggle, toggle_label).clicked() {
-                            self.disclosures.edit(self.slot, &self.path).expanded = Some(!open);
+                            self.disclosures.edit(self.block.range.start, &self.path).expanded = Some(!open);
                             ui.request_repaint();
                         }
                         if self.content.read_only || annotation_body {

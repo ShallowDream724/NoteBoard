@@ -80,14 +80,33 @@ impl Document {
     }
 
     pub fn rich_block_copy(&self, index: usize) -> Result<(String, Vec<Value>), EditError> {
-        let block = content_block(self, index)?;
-        let node = block.node.as_ref().ok_or_else(selection_error)?;
-        let text = self
-            .rich_block_text_range(index)
-            .and_then(|(from, to)| self.rich_selection_text(&from, &to).ok())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| self.source()[block.range.clone()].to_owned());
-        Ok((text, self.with_rich_annotation_bodies(vec![node.clone()])))
+        self.rich_blocks_copy(index..index + 1)
+    }
+
+    pub fn rich_blocks_copy(&self, range: Range<usize>) -> Result<(String, Vec<Value>), EditError> {
+        let mut nodes = Vec::new();
+        let mut text = Vec::new();
+        for index in range {
+            let block = self.block_slice().get(index).ok_or_else(selection_error)?;
+            if block.node.as_ref().is_some_and(document_metadata) {
+                continue;
+            }
+            let node = content_block(self, index)?
+                .node
+                .as_ref()
+                .ok_or_else(selection_error)?;
+            nodes.push(node.clone());
+            text.push(
+                self.rich_block_text_range(index)
+                    .and_then(|(from, to)| self.rich_selection_text(&from, &to).ok())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| self.source()[block.range.clone()].to_owned()),
+            );
+        }
+        if nodes.is_empty() {
+            return Err(selection_error());
+        }
+        Ok((text.join("\n\n"), self.with_rich_annotation_bodies(nodes)))
     }
 
     pub fn rich_child_copy(
@@ -235,7 +254,16 @@ impl Document {
         }
         let source = first.edit_range().start..last.edit_range().end;
         if let BlockEdit::Delete = operation {
-            project_change(self, source, &[])?.commit(self)?;
+            let changes = self.block_slice()[range.clone()]
+                .split(|block| block.node.as_ref().is_some_and(document_metadata))
+                .filter_map(|blocks| {
+                    Some((
+                        blocks.first()?.edit_range().start..blocks.last()?.edit_range().end,
+                        &[][..],
+                    ))
+                })
+                .collect::<Vec<_>>();
+            project_changes(self, &changes)?.commit(self)?;
             return Ok(self.block_slice().is_empty().then_some(SemanticAnchor {
                 block_index: 0,
                 path: vec![],
@@ -275,15 +303,64 @@ impl Document {
             edit.commit(self)?;
             return Ok(self.rich_block_text_range(index).map(|(start, _)| start));
         }
-        if range.len() != 1 {
+        if range.len() == 1 {
+            let node = first.node.clone().ok_or_else(selection_error)?;
+            let replacement = transform_block(node, operation)?;
+            if replacement.as_slice() == first.node.as_slice() {
+                return Ok(None);
+            }
+            let edit = project_change(self, source, &replacement)?;
+            let index = edit.indices.first().copied();
+            edit.commit(self)?;
+            return Ok(
+                index.and_then(|index| self.rich_block_text_range(index).map(|(start, _)| start))
+            );
+        }
+        if !matches!(operation, BlockEdit::ClearText | BlockEdit::ToggleQuote) {
             return Err(selection_error());
         }
-        let node = first.node.clone().ok_or_else(selection_error)?;
-        let replacement = transform_block(node, operation)?;
-        if replacement.as_slice() == first.node.as_slice() {
+        let mut sections = Vec::new();
+        for blocks in self.block_slice()[range]
+            .split(|block| block.node.as_ref().is_some_and(document_metadata))
+            .filter(|blocks| !blocks.is_empty())
+        {
+            let range = blocks[0].edit_range().start..blocks.last().unwrap().edit_range().end;
+            let mut nodes: Vec<_> = blocks
+                .iter()
+                .map(|block| {
+                    block
+                        .node
+                        .clone()
+                        .filter(|node| ty(node) != "nativeError")
+                        .ok_or_else(selection_error)
+                })
+                .collect::<Result<_, _>>()?;
+            match operation {
+                BlockEdit::ToggleQuote => nodes = vec![markdown::node("blockquote", nodes)],
+                BlockEdit::ClearText => {
+                    for node in &mut nodes {
+                        clear_text(node);
+                    }
+                    if nodes
+                        .iter()
+                        .zip(blocks)
+                        .all(|(node, block)| Some(node) == block.node.as_ref())
+                    {
+                        continue;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            sections.push((range, nodes));
+        }
+        if sections.is_empty() {
             return Ok(None);
         }
-        let edit = project_change(self, source, &replacement)?;
+        let changes: Vec<_> = sections
+            .iter()
+            .map(|(range, nodes)| (range.clone(), nodes.as_slice()))
+            .collect();
+        let edit = project_changes(self, &changes)?;
         let index = edit.indices.first().copied();
         edit.commit(self)?;
         Ok(index.and_then(|index| self.rich_block_text_range(index).map(|(start, _)| start)))
@@ -367,14 +444,16 @@ fn content_block(document: &Document, index: usize) -> Result<&Block, EditError>
         .block_slice()
         .get(index)
         .filter(|block| {
-            block.node.as_ref().is_some_and(|node| {
-                !matches!(
-                    ty(node),
-                    "annotationStore" | "documentPresentation" | "nativeError"
-                )
-            })
+            block
+                .node
+                .as_ref()
+                .is_some_and(|node| !document_metadata(node) && ty(node) != "nativeError")
         })
         .ok_or_else(selection_error)
+}
+
+fn document_metadata(node: &Value) -> bool {
+    matches!(ty(node), "annotationStore" | "documentPresentation")
 }
 
 fn text_edge(index: usize, node: &Value, end: bool) -> Option<SemanticAnchor> {
@@ -542,6 +621,46 @@ mod tests {
         let (start, _) = document.rich_block_text_range(first).unwrap();
         let (next, _) = document.rich_block_text_range(second).unwrap();
         assert_eq!(document.rich_block_span(&next, &start), first..second);
+    }
+
+    #[test]
+    fn section_edits_include_hidden_blocks_but_skip_document_presentation() {
+        let style = crate::authored_block(&json!({
+            "type": "documentPresentation",
+            "attrs": {"tableStyle": "three-line"}
+        }));
+        let source = format!("# Section\n\n**Body**\n\n{style}\n\n## Child\n\nLast\n\n# Peer");
+        let mut document = Document::open(Format::Markdown, &source);
+        let (text, nodes) = document.rich_blocks_copy(0..5).unwrap();
+        assert_eq!(text, "Section\n\nBody\n\nChild\n\nLast");
+        assert_eq!(
+            nodes.iter().map(ty).collect::<Vec<_>>(),
+            ["heading", "paragraph", "heading", "paragraph"]
+        );
+
+        document
+            .edit_rich_blocks(0..5, BlockEdit::ToggleQuote)
+            .unwrap();
+        let kinds: Vec<_> = document
+            .block_slice()
+            .iter()
+            .map(|block| ty(block.node.as_ref().unwrap()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "blockquote",
+                "documentPresentation",
+                "blockquote",
+                "heading"
+            ]
+        );
+        assert!(document.undo());
+        document.edit_rich_blocks(0..5, BlockEdit::Delete).unwrap();
+        assert!(document.source().contains(&style));
+        assert!(document.source().contains("# Peer"));
+        assert!(!document.source().contains("# Section"));
+        assert!(!document.source().contains("Last"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use cpui::Rect;
-use noteboard_document::{Block, BlockKind};
+use noteboard_document::{Block, BlockKind, Document};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -7,9 +7,13 @@ use std::{
 };
 
 pub(super) fn block_gap(next: Option<&Block>) -> f32 {
-    match next.map(|block| &block.kind) {
-        Some(BlockKind::Heading(_)) => 24.0,
-        Some(_) => 16.0,
+    row_gap(next.map(|block| matches!(block.kind, BlockKind::Heading(_))))
+}
+
+fn row_gap(next_is_heading: Option<bool>) -> f32 {
+    match next_is_heading {
+        Some(true) => 24.0,
+        Some(false) => 16.0,
         None => 0.0,
     }
 }
@@ -65,6 +69,10 @@ impl Stamp {
     }
 }
 
+fn stamped_gap(next: Option<&Stamp>) -> f32 {
+    row_gap(next.map(|stamp| matches!(stamp.class, 1..=6)))
+}
+
 #[derive(Default)]
 struct Heights {
     rows: Vec<f64>,
@@ -79,39 +87,44 @@ pub(super) struct Disclosure {
 }
 
 #[derive(Default)]
-pub(super) struct Disclosures(HashMap<usize, HashMap<Vec<usize>, Disclosure>>);
+pub(super) struct Disclosures {
+    revision: u64,
+    states: HashMap<usize, HashMap<Vec<usize>, Disclosure>>,
+}
 
 impl Disclosures {
-    pub(super) fn get(&self, slot: usize, path: &[usize]) -> Disclosure {
-        self.0
-            .get(&slot)
+    pub(super) fn get(&self, source_start: usize, path: &[usize]) -> Disclosure {
+        self.states
+            .get(&source_start)
             .and_then(|block| block.get(path))
             .copied()
             .unwrap_or_default()
     }
 
-    pub(super) fn edit(&mut self, slot: usize, path: &[usize]) -> &mut Disclosure {
-        self.0
-            .entry(slot)
+    pub(super) fn edit(&mut self, source_start: usize, path: &[usize]) -> &mut Disclosure {
+        self.states
+            .entry(source_start)
             .or_default()
             .entry(path.to_vec())
             .or_default()
     }
 
-    fn rebase(&mut self, prefix: usize, old_tail: usize, new_tail: usize) {
-        self.0 = std::mem::take(&mut self.0)
+    pub(super) fn sync(&mut self, document: &Document) {
+        if self.revision == document.revision() {
+            return;
+        }
+        let blocks = document.block_slice();
+        self.states = std::mem::take(&mut self.states)
             .into_iter()
-            .filter_map(|(slot, state)| {
-                let slot = if slot < prefix {
-                    slot
-                } else if slot >= old_tail {
-                    new_tail + slot - old_tail
-                } else {
-                    return None;
-                };
-                Some((slot, state))
+            .filter_map(|(source_start, state)| {
+                let start = document.rebase_source_byte(self.revision, source_start)?;
+                blocks
+                    .binary_search_by_key(&start, |block| block.range.start)
+                    .ok()?;
+                Some((start, state))
             })
             .collect();
+        self.revision = document.revision();
     }
 }
 
@@ -172,6 +185,7 @@ impl Heights {
 pub(super) struct Scroll {
     layout: Option<Layout>,
     revision: Option<u64>,
+    row_visibility_changed: bool,
     stamps: Vec<Stamp>,
     source_len: usize,
     heights: Heights,
@@ -180,6 +194,7 @@ pub(super) struct Scroll {
     pub viewport: Rect,
     pub disclosures: Disclosures,
     drag_at: Option<Instant>,
+    block_drag_speed: f32,
 }
 
 pub(super) struct Window {
@@ -188,6 +203,10 @@ pub(super) struct Window {
 }
 
 impl Scroll {
+    pub(super) fn invalidate_visibility(&mut self) {
+        self.row_visibility_changed = true;
+    }
+
     pub(super) fn update(
         &mut self,
         offset: f32,
@@ -198,7 +217,10 @@ impl Scroll {
         source_len: usize,
     ) -> (f32, bool) {
         let offset = (f64::from(offset) + std::mem::take(&mut self.correction)).max(0.0);
-        if self.layout == Some(layout) && self.revision == Some(revision) {
+        if !std::mem::take(&mut self.row_visibility_changed)
+            && self.layout == Some(layout)
+            && self.revision == Some(revision)
+        {
             return (offset as f32, false);
         }
         let top = self.layout.map_or(layout.top, |old| old.top);
@@ -222,13 +244,11 @@ impl Scroll {
             .count();
         let old_tail = self.stamps.len() - suffix;
         let new_tail = stamps.len() - suffix;
-        if self.revision != Some(revision) {
-            self.disclosures.rebase(prefix, old_tail, new_tail);
-        }
         let rows = shown
             .iter()
             .enumerate()
             .map(|(slot, &index)| {
+                let gap = stamped_gap(stamps.get(slot + 1));
                 let reusable = if slot < prefix {
                     Some(slot)
                 } else if slot >= new_tail {
@@ -239,10 +259,10 @@ impl Scroll {
                 if self.layout == Some(layout)
                     && let Some(old) = reusable
                 {
-                    self.heights.rows[old]
+                    let old_gap = stamped_gap(self.stamps.get(old + 1));
+                    self.heights.rows[old] + f64::from(gap - old_gap)
                 } else {
-                    let next = shown.get(slot + 1).map(|&next| &blocks[next]);
-                    f64::from(estimate(&blocks[index], layout) + block_gap(next))
+                    f64::from(estimate(&blocks[index], layout) + gap)
                 }
             })
             .collect();
@@ -340,8 +360,16 @@ impl Scroll {
         delta != 0.0
     }
 
-    pub(super) fn drag_scroll(&mut self, distance: f32, now: Instant) -> (f32, Option<Duration>) {
-        if distance == 0.0 {
+    pub(super) fn drag_scroll(
+        &mut self,
+        distance: f32,
+        target_speed: f32,
+        now: Instant,
+    ) -> (f32, Option<Duration>) {
+        if target_speed == 0.0 || target_speed.signum() != self.block_drag_speed.signum() {
+            self.block_drag_speed = 0.0;
+        }
+        if distance == 0.0 && target_speed == 0.0 {
             self.drag_at = None;
             return (0.0, None);
         }
@@ -351,8 +379,14 @@ impl Scroll {
         {
             return (0.0, Some(next - now));
         }
+        let elapsed = self.drag_at
+            .map_or(INTERVAL, |next| now.saturating_duration_since(next - INTERVAL))
+            .min(Duration::from_millis(32))
+            .as_secs_f32();
         self.drag_at = Some(now + INTERVAL);
-        (distance.clamp(-48.0, 48.0) * 0.65, Some(INTERVAL))
+        self.block_drag_speed += (target_speed - self.block_drag_speed) * (1.0 - (-elapsed / 0.09).exp());
+        let block_delta = self.block_drag_speed * elapsed;
+        (distance.clamp(-48.0, 48.0) * 0.65 + block_delta, Some(INTERVAL))
     }
 }
 

@@ -84,7 +84,7 @@ impl Draw<'_, '_> {
             );
             state.syntax_version = Some(self.version);
         }
-        let mut display = self.disclosures.get(self.slot, &self.path);
+        let mut display = self.disclosures.get(self.block.range.start, &self.path);
         let expanded = display.expanded.unwrap_or(true);
         let mut wrap = display.code_wrap.unwrap_or(true);
         let mut changed_view = false;
@@ -213,7 +213,7 @@ impl Draw<'_, '_> {
                 }
             });
         if changed_view {
-            *self.disclosures.edit(self.slot, &self.path) = display;
+            *self.disclosures.edit(self.block.range.start, &self.path) = display;
             ui.request_repaint();
         }
         if let Some(edit) = change {
