@@ -291,6 +291,10 @@ fn hash_cmd(cmd: &Cmd, strings: &str, h: &mut FxHasher) {
             bits(&[rect.x, rect.y, rect.w, rect.h], h);
             hash_color(Some(color), h);
         }
+        Cmd::Bitmap { rect, ref bitmap } => {
+            (5u8, bitmap.key(), bitmap.size()).hash(h);
+            bits(&[rect.x, rect.y, rect.w, rect.h], h);
+        }
     }
 }
 

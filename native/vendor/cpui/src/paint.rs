@@ -485,6 +485,11 @@ fn replay(frame: &mut Frame<'_>, cmd: &Cmd, strings: &str, (ox, oy): (f32, f32),
             let shapes = Shapes::of(name, rect);
             frame.stroke(shapes.as_slice(), shapes.width(), color, clip);
         }
+        Cmd::Bitmap { rect, ref bitmap } => {
+            let (w, h) = bitmap.size();
+            let rect = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
+            frame.pixels_scaled(rect, w, h, bitmap.rgba(), clip);
+        }
     }
 }
 

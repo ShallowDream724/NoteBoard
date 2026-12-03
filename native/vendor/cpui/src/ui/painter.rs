@@ -4,7 +4,7 @@ use std::fmt::{Display, Write as _};
 
 use cpui_render::{Color, Font, Rect, Renderer};
 
-use super::{IconName, Ime, Response};
+use super::{Bitmap, IconName, Ime, Response};
 use crate::element::Cmd;
 use crate::input::Input;
 use crate::theme::Theme;
@@ -269,6 +269,14 @@ impl<'p> Painter<'p> {
     pub fn icon(&mut self, name: IconName, rect: Rect, color: Color) {
         let rect = Rect::new(rect.x, rect.y, rect.w, rect.w);
         self.cmds.push(Cmd::Icon { name, rect, color });
+    }
+
+    /// Draws a bitmap scaled to `rect` in logical pixels. The command shares the pixel data.
+    pub fn bitmap(&mut self, bitmap: &Bitmap, rect: Rect) {
+        self.cmds.push(Cmd::Bitmap {
+            rect,
+            bitmap: bitmap.clone(),
+        });
     }
 
     /// Draws one line of text in `font`, with its top left at `at`.

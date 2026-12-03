@@ -1,14 +1,15 @@
 # 文件图标
 
-文件类型展示使用 Pierre Icons for VS Code 的原始 SVG，固定到 `04a9028f0b227aaf820e9e73da2992af86ba0f26`。MIT 许可、原始文件、来源 URL 与 SHA256 存放于 `vendor/pierre-file-icons`；构建会附带 `licenses/pierre-vscode-icons.txt`。不安装 Pierre Trees，也不替换现有目录树、虚拟列表或拖拽逻辑。
+文件类型展示使用 Pierre Icons for VS Code 的原始 SVG，固定到 `04a9028f0b227aaf820e9e73da2992af86ba0f26`。MIT 许可、原始文件、来源 URL 与 SHA256 存放于 `vendor/pierre-file-icons`。Web 构建附带 `licenses/pierre-vscode-icons.txt`，CPUI 安装包将同一许可收入 `licenses/native-components.txt`。
 
 ## 职责
 
-- `core/fileIconCatalog.ts`：纯分类。先判目录开闭状态，再判大小写无关的完整文件名、有限配置文件族与扩展名；路径同时支持 Windows 和 POSIX 分隔符。`Dockerfile`、`.gitignore`、`package.json`、`go.mod`、`.env.local` 等优先于普通扩展名。没有模糊子串匹配或按路径增长的缓存。
+- `src/core/fileIconCatalog.json` 提供 Web 和 CPUI 的共享分类与图标描述符。两端先判目录开闭状态，再判大小写无关的完整文件名、有限配置文件族与扩展名。路径同时支持 Windows 和 POSIX 分隔符。`Dockerfile`、`.gitignore`、`package.json`、`go.mod`、`.env.local` 等优先于普通扩展名。
 - `components/FileIcon.tsx`：共用展示组件，保留 `getFileIcon` 接口；固定格式菜单通过模块级 `createFileTypeIcon` 创建图标组件。消费者不复制分类逻辑。`NoteBoardFileIcon` 保留原有品牌设计和具名接口。
 - `components/FileIcon.css`：Pierre 主题色。晨光、琥珀使用浅色配色，墨夜使用深色配色；Python、Astro、Webpack 的第二色也随主题切换。更改根主题属性无需图标单独订阅主题。
 - `assets/file-icons.svg`：59 个生成的 Pierre symbol；每个源内的渐变 ID 有独立命名空间，非 16×16 的原图保持比例并居中。
 - `assets/noteboard-file-icons.svg`：14 个 NB 补充 symbol，覆盖 NB、画板、脑图、流程图、多维表格、信息图、文档、演示、公式、电子书、影音、设计和三维模型。
+- `native/crates/desktop/build/file_icons.rs` 从共享分类、精灵和配色生成 CPUI 查找表与 PNG。桌面端 `file_icons` 模块为普通组件与画布提供相同的共享位图。欢迎页品牌标志使用 `public/logo.ico`。
 
 图标分类只影响外观，不决定是否能编辑、编码或保存。文档类型和语言仍由 `docKind`、`languageByExt` 与 `languageByFilename` 管理。
 
@@ -30,7 +31,7 @@
 
 ## 性能与更新
 
-每个可见图标只包含 `svg` 与 `use` 两个节点；两份精灵通过 Vite 的本地资源 URL 共享，浏览器复用解析和资源缓存，不把全部路径复制进每个行节点。组件使用 `memo`，无 effect、定时器、观察器、文件系统读写或远程加载。类别表在模块加载时初始化一次，单个文件名的解析不保留输入路径。
+Web 端每个可见图标只包含 `svg` 与 `use` 两个节点。两份精灵通过 Vite 的本地资源 URL 共享，浏览器复用解析和资源缓存。组件使用 `memo`。CPUI 在编译时栅格化 SVG，每个类别和主题的位图在首次使用时解码并共享。两端的缓存大小由图标类别数决定，解析完成后即释放输入路径。
 
 运行 `pnpm icons:files` 离线重生成，`pnpm icons:files:check` 检查源指纹和生成一致性；`prebuild` 同样校验。升级上游时按 vendor README 同步提交、清单、许可和精灵；增加应用类型时更新分类与补充精灵。不要在消费者中引入独立图标规则。
 

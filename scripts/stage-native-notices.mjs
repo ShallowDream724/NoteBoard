@@ -45,7 +45,7 @@ export async function stageNativeNotices(root, runtime) {
     const fromVendor = relative(vendor, pkg.manifest_path);
     return pkg.source || (!isAbsolute(fromVendor) && !fromVendor.startsWith('..' + sep));
   }).sort((a, b) => a.id.localeCompare(b.id, 'en'));
-  const parts = [];
+  const parts = [await readFile(join(root, 'public', 'licenses', 'pierre-vscode-icons.txt'), 'utf8')];
   for (const pkg of packages) parts.push(await packageNotices(pkg));
   const dir = join(runtime, 'licenses');
   await mkdir(dir, { recursive: true });

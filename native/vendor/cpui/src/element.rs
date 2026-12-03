@@ -76,7 +76,7 @@ pub(crate) enum Content {
 }
 
 /// A canvas command, in logical pixels from the canvas's top left.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Cmd {
     Rect {
         rect: Rect,
@@ -105,5 +105,9 @@ pub(crate) enum Cmd {
         name: IconName,
         rect: Rect,
         color: Color,
+    },
+    Bitmap {
+        rect: Rect,
+        bitmap: Bitmap,
     },
 }

@@ -50,6 +50,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.58", features = ["Win32_UI_Shell_Common"] }
 
+[build-dependencies]
+resvg = { version = "0.47", default-features = false }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"
-serde_json = "1"

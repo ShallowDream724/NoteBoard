@@ -1,4 +1,8 @@
+#[path = "build/file_icons.rs"]
+mod file_icons;
+
 fn main() {
+    file_icons::build();
     #[cfg(windows)]
     windows_resources();
 }
