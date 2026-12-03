@@ -1,6 +1,6 @@
 use super::{Draw, RichAction, attr, parse_color, toolbar::swatches};
 use crate::palette::Palette;
-use cpui::{Color, IconName, Rect, Response, Ui};
+use cpui::{Color, IconName, Painter, Rect, Response, Ui};
 use noteboard_document::{
     CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
 };
@@ -52,6 +52,13 @@ const RANDOM_BACKGROUNDS: [u32; 7] = [
 impl Draw<'_, '_> {
     pub(super) fn quote(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
         let palette = self.content.palette;
+        let has_nested_handle = self.path.len() == 1
+            && self.nested_regions.is_some()
+            && self
+                .block
+                .node
+                .as_ref()
+                .is_some_and(|root| super::kind(root) == "disclosure");
         let stripe = if palette.dark {
             0x60a5fa
         } else if palette.amber {
@@ -92,7 +99,7 @@ impl Draw<'_, '_> {
                         ui.column().w_fill().gap(16).children(|ui| {
                             self.container_body(ui, node, depth, ContainerKind::Quote, ink, false);
                         });
-                        if !self.content.read_only && !self.path.is_empty() {
+                        if !self.content.read_only && !self.path.is_empty() && !has_nested_handle {
                             let anchor = action_button(ui, palette, IconName::Edit, "编辑引用块");
                             if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Quote) {
                                 self.container_edit(ContainerKind::Quote, edit);
@@ -779,7 +786,7 @@ fn random_background(previous: &str) -> String {
     choices[value.subsec_nanos() as usize % choices.len()].clone()
 }
 
-fn preset_color(kind: CalloutKind, palette: Palette) -> Color {
+pub(super) fn preset_color(kind: CalloutKind, palette: Palette) -> Color {
     let (day, amber, night) = match kind {
         CalloutKind::Note => (0x0969da, 0x2b6cb0, 0x4493f8),
         CalloutKind::Tip => (0x1a7f37, 0x276749, 0x3fb950),
@@ -794,6 +801,33 @@ fn preset_color(kind: CalloutKind, palette: Palette) -> Color {
     } else {
         day
     })
+}
+
+pub(super) fn quote_symbol(painter: &mut Painter<'_>, x: f32, y: f32, color: Color) {
+    let outline = [
+        (0.0, 2.0),
+        (4.0, 2.0),
+        (4.0, 7.5),
+        (3.3, 10.0),
+        (1.8, 11.5),
+        (0.0, 12.2),
+        (0.0, 9.8),
+        (1.4, 8.5),
+        (1.4, 7.0),
+        (0.0, 7.0),
+        (0.0, 2.0),
+    ];
+    for left in [x + 1.5, x + 8.0] {
+        for pair in outline.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            painter.line(
+                (left + start.0, y + start.1),
+                (left + end.0, y + end.1),
+                1.0,
+                color,
+            );
+        }
+    }
 }
 
 pub(super) fn readable_ink(background: Color, paper: Color) -> Color {
@@ -917,5 +951,96 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn partial_callout_marker_accepts_arrows_enter_tab_and_pointer() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, "[!\n\n[!wa]"),
+            action: None,
+        };
+        let block = &pane.document.block_slice()[0];
+        let (path, byte_in_value) = block.semantic_anchor_at(block.range.end).unwrap();
+        let opening = noteboard_document::SemanticAnchor {
+            block_index: 0,
+            path,
+            byte_in_value,
+        };
+        pane.view
+            .restore_selection(0, (opening.clone(), opening.clone()));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(710.0, 530.0, 1.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        assert!(
+            context
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Caution"))
+        );
+        pane.action = None;
+        context.input.keys.push(cpui::Key::Down);
+        context.frame(&mut target, &mut pane);
+        context.input.keys.push(cpui::Key::Enter);
+        context.frame(&mut target, &mut pane);
+        assert!(
+            matches!(pane.action.take(), Some(RichAction::CompleteCallout {
+            anchor, kind: CalloutKind::Tip,
+        }) if anchor == opening)
+        );
+
+        let filtered = pane
+            .document
+            .semantic_anchor_at("[!\n\n[!wa".len())
+            .unwrap();
+        pane.view
+            .restore_selection(0, (filtered.clone(), filtered.clone()));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut pane);
+        }
+        assert!(
+            !context
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Caution"))
+        );
+        click(&mut context, &mut target, &mut pane, "Warning");
+        assert!(
+            matches!(pane.action.take(), Some(RichAction::CompleteCallout {
+            anchor, kind: CalloutKind::Warning,
+        }) if anchor == filtered)
+        );
+
+        context.input.pointer = None;
+        pane.view
+            .restore_selection(0, (opening.clone(), opening.clone()));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut pane);
+        }
+        context.input.keys.push(cpui::Key::Tab);
+        context.frame(&mut target, &mut pane);
+        assert!(
+            matches!(pane.action.take(), Some(RichAction::CompleteCallout {
+            anchor, kind: CalloutKind::Note,
+        }) if anchor == opening)
+        );
+        pane.view.restore_selection(0, (filtered.clone(), filtered));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut pane);
+        }
+        context.input.keys.push(cpui::Key::Escape);
+        context.frame(&mut target, &mut pane);
+        context.frame(&mut target, &mut pane);
+        assert!(
+            !context
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Warning"))
+        );
     }
 }

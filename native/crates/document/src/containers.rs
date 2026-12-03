@@ -189,20 +189,51 @@ impl Document {
         crate::rich_edit::project_change(self, block.edit_range(), &[callout])?.commit(self)
     }
 
-    pub fn callout_marker_kind(&self, anchor: &SemanticAnchor) -> Option<CalloutKind> {
-        self.callout_marker(anchor).map(|(kind, _)| kind)
+    pub fn callout_marker_choices(&self, anchor: &SemanticAnchor) -> Vec<CalloutKind> {
+        let Some((query, _, _)) = self.callout_marker(anchor) else {
+            return Vec::new();
+        };
+        CalloutKind::ALL
+            .into_iter()
+            .filter(|kind| kind.name().starts_with(&query))
+            .collect()
+    }
+
+    pub fn completed_callout_marker(&self, anchor: &SemanticAnchor) -> Option<CalloutKind> {
+        let (query, _, complete) = self.callout_marker(anchor)?;
+        if complete {
+            CalloutKind::from_name(&query)
+        } else {
+            None
+        }
     }
 
     pub fn complete_callout_marker(
         &mut self,
         anchor: &SemanticAnchor,
+        kind: CalloutKind,
     ) -> Result<SemanticAnchor, EditError> {
-        let (kind, path) = self.callout_marker(anchor).ok_or_else(container_error)?;
+        let (_, path, _) = self
+            .callout_marker(anchor)
+            .filter(|(query, _, _)| kind.name().starts_with(query))
+            .ok_or_else(container_error)?;
         let mut path = path.to_vec();
         let block = &self.block_slice()[anchor.block_index];
         let mut root = block.node.clone().ok_or_else(container_error)?;
-        *node_at_mut(&mut root, &path).ok_or_else(container_error)? =
-            new_callout(kind, vec![markdown::node("paragraph", vec![])]);
+        let callout = new_callout(kind, vec![markdown::node("paragraph", vec![])]);
+        if let Some((&0, parent_path)) = path.split_last()
+            && let Some(parent) = node_at_mut(&mut root, parent_path)
+            && matches!(ty(parent), "listItem" | "taskItem")
+        {
+            // Legacy list nodes require a paragraph before all other blocks.
+            let mut body = children(parent).to_vec();
+            body[0] = callout;
+            body.insert(0, markdown::node("paragraph", vec![]));
+            set_children(parent, body);
+            *path.last_mut().expect("list child path") = 1;
+        } else {
+            *node_at_mut(&mut root, &path).ok_or_else(container_error)? = callout;
+        }
         let edit = crate::rich_edit::project_change(self, block.edit_range(), &[root])?;
         let block_index = edit.indices[0];
         edit.commit(self)?;
@@ -214,21 +245,39 @@ impl Document {
         })
     }
 
-    fn callout_marker<'a>(&self, anchor: &'a SemanticAnchor) -> Option<(CalloutKind, &'a [usize])> {
+    fn callout_marker<'a>(
+        &self,
+        anchor: &'a SemanticAnchor,
+    ) -> Option<(String, &'a [usize], bool)> {
         let root = self.block_slice().get(anchor.block_index)?.node.as_ref()?;
         let (leaf, path) = anchor.path.split_last()?;
         let paragraph = node_at(root, path)?;
-        let [text] = children(paragraph) else {
-            return None;
-        };
-        if *leaf != 0 || ty(paragraph) != "paragraph" || ty(text) != "text" {
+        if ty(paragraph) != "paragraph" {
             return None;
         }
-        let text = text["text"].as_str()?;
-        if text.len() != anchor.byte_in_value || text.len() > 42 {
+        let first = children(paragraph)
+            .iter()
+            .find_map(|child| child["text"].as_str()?.trim_start().chars().next());
+        if !matches!(first, Some('[' | '［' | '【')) {
             return None;
         }
-        let marker: String = text
+        let mut text = String::new();
+        let mut caret = None;
+        for (index, child) in children(paragraph).iter().enumerate() {
+            let value = child["text"].as_str().filter(|_| ty(child) == "text")?;
+            if text.len() + value.len() > 42 {
+                return None;
+            }
+            if index == *leaf && value.is_char_boundary(anchor.byte_in_value) {
+                caret = Some(text.len() + anchor.byte_in_value);
+            }
+            text.push_str(value);
+        }
+        let (left, right) = text.split_at(caret?);
+        if !matches!(right, "" | "]" | "］" | "】") {
+            return None;
+        }
+        let marker: String = left
             .trim()
             .chars()
             .map(|character| match character {
@@ -238,7 +287,14 @@ impl Document {
                 other => other,
             })
             .collect();
-        let kind = CalloutKind::from_name(marker.strip_prefix("[!")?.strip_suffix(']')?)?;
+        let marker = marker.strip_prefix("[!")?;
+        if marker.ends_with(']') && !right.is_empty() {
+            return None;
+        }
+        let query = marker.strip_suffix(']').unwrap_or(marker);
+        if !query.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return None;
+        }
         let target = if let Some((&0, parent)) = path.split_last()
             && let Some(container) = node_at(root, parent)
             && ty(container) == "blockquote"
@@ -248,7 +304,7 @@ impl Document {
         } else {
             path
         };
-        Some((kind, target))
+        Some((query.to_ascii_lowercase(), target, marker.ends_with(']')))
     }
 
     /// Rewrite only the owning top-level block, using the same checked projection
@@ -551,10 +607,12 @@ mod tests {
             .unwrap();
         marker.byte_in_value = text.len();
         assert_eq!(
-            document.callout_marker_kind(&marker),
-            Some(CalloutKind::Caution)
+            document.callout_marker_choices(&marker),
+            [CalloutKind::Caution]
         );
-        let caret = document.complete_callout_marker(&marker).unwrap();
+        let caret = document
+            .complete_callout_marker(&marker, CalloutKind::Caution)
+            .unwrap();
         assert_eq!(caret.path, vec![0]);
         document
             .replace_rich_selection(&caret, &caret, "避免误操作")
@@ -584,5 +642,68 @@ mod tests {
         assert_eq!(disclosure["attrs"]["open"], true);
         assert_eq!(disclosure["content"][0]["content"][0]["text"], "折叠正文");
         assert_eq!(root["content"][2]["content"][0]["text"], "结尾");
+    }
+
+    #[test]
+    fn partial_marker_filters_at_either_side_of_the_closing_bracket() {
+        let source = "> [!Im]\n\n引用之后";
+        let mut document = Document::open(Format::Markdown, source);
+        let before_close = document
+            .semantic_anchor_at(source.find(']').unwrap())
+            .unwrap();
+        assert_eq!(
+            document.callout_marker_choices(&before_close),
+            [CalloutKind::Important]
+        );
+        let block = &document.block_slice()[0];
+        let (path, byte_in_value) = block.semantic_anchor_at(block.range.end).unwrap();
+        let after_close = SemanticAnchor {
+            block_index: 0,
+            path,
+            byte_in_value,
+        };
+        assert_eq!(
+            document.callout_marker_choices(&after_close),
+            [CalloutKind::Important]
+        );
+        assert_eq!(document.completed_callout_marker(&after_close), None);
+        assert!(
+            document
+                .complete_callout_marker(&before_close, CalloutKind::Warning)
+                .is_err()
+        );
+        assert_eq!(document.source(), source);
+        let caret = document
+            .complete_callout_marker(&before_close, CalloutKind::Important)
+            .unwrap();
+        assert_eq!(caret.path, vec![0]);
+        assert_eq!(
+            document.block_slice()[0].node.as_ref().unwrap()["attrs"]["kind"],
+            "important"
+        );
+        assert_eq!(document.block_slice()[1].text, "引用之后");
+        assert!(document.undo());
+        assert_eq!(document.source(), source);
+    }
+
+    #[test]
+    fn quote_code_toggle_keeps_other_quoted_paragraphs() {
+        let source = "> 原来的内容\n>\n> 引用的代码";
+        let mut document = Document::open(Format::Markdown, source);
+        let quote = SemanticAnchor {
+            block_index: 0,
+            path: vec![],
+            byte_in_value: 0,
+        };
+        document
+            .edit_rich_children(&quote, 1..2, crate::BlockEdit::ToggleCode, None)
+            .unwrap();
+        let quote = document.block_slice()[0].node.as_ref().unwrap();
+        assert_eq!(quote["type"], "blockquote");
+        assert_eq!(quote["content"][0]["content"][0]["text"], "原来的内容");
+        assert_eq!(quote["content"][1]["type"], "codeBlock");
+        assert_eq!(quote["content"][1]["content"][0]["text"], "引用的代码");
+        assert!(document.undo());
+        assert_eq!(document.source(), source);
     }
 }
