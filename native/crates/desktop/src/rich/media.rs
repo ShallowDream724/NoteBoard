@@ -11,6 +11,7 @@ const GRID_GAP: f32 = 12.0;
 const MAX_COLUMNS: usize = 32;
 const MAX_CELLS: usize = 1024;
 const MAX_SLIDE_HEIGHT: f32 = 440.0;
+const WHEEL_SETTLE: Duration = Duration::from_millis(140);
 const WIDTHS: [&str; 4] = ["100%", "75%", "50%", "25%"];
 const ALIGNMENTS: [(&str, &str, IconName); 3] = [
     ("left", "居左对齐", IconName::AlignLeft),
@@ -23,6 +24,61 @@ struct Resize {
     start: f32,
     original: u16,
     percent: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CarouselTrack {
+    /// The offset in page widths so a resize retains the same reading position.
+    position: f32,
+    target: usize,
+    motion: Option<(Instant, f32)>,
+    wheel_deadline: Option<Instant>,
+}
+
+impl CarouselTrack {
+    fn show(&mut self, target: usize, now: Instant, duration: Duration) {
+        self.target = target;
+        self.wheel_deadline = None;
+        if duration.is_zero() || self.position == target as f32 {
+            self.position = target as f32;
+            self.motion = None;
+        } else {
+            self.motion = Some((now, self.position));
+        }
+    }
+
+    fn advance(&mut self, last: usize, now: Instant, duration: Duration) {
+        self.target = self.target.min(last);
+        self.position = self.position.clamp(0., last as f32);
+        if self.wheel_deadline.is_some_and(|deadline| now >= deadline) {
+            self.show(self.target, now, duration);
+        }
+        if let Some((start, from)) = self.motion {
+            let from = from.clamp(0., last as f32);
+            let progress = if duration.is_zero() {
+                1.
+            } else {
+                (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32())
+                    .min(1.)
+            };
+            let t = 1. - (1. - progress).powi(3);
+            self.position = from + (self.target as f32 - from) * t;
+            if progress >= 1. {
+                self.motion = None;
+            }
+        }
+    }
+
+    fn pan(&mut self, amount: f32, last: usize, now: Instant) {
+        self.motion = None;
+        self.position = (self.position + amount).clamp(0., last as f32);
+        self.target = self.position.round() as usize;
+        self.wheel_deadline = Some(now + WHEEL_SETTLE);
+    }
+
+    fn visible(self) -> std::ops::RangeInclusive<usize> {
+        self.position.floor() as usize..=self.position.ceil() as usize
+    }
 }
 
 impl Draw<'_, '_> {
@@ -170,48 +226,80 @@ impl Draw<'_, '_> {
     fn carousel(&mut self, ui: &mut Ui<'_>, node: &Value, width: f32, depth: usize, open: bool) {
         let slots = children(node);
         let count = slots.len();
-        let current = ui.local("carousel-position", || 0_usize).min(count - 1);
+        let last = count - 1;
+        let now = ui.input().time.unwrap_or_else(Instant::now);
+        let duration = Duration::from_secs_f32(ui.theme().motion.max(0.) * 2.25);
+        let mut track = ui.local("carousel-track", CarouselTrack::default);
+        track.advance(last, now, duration);
+        let current = track.target;
         let height = (width * 9. / 16.).min(MAX_SLIDE_HEIGHT);
         let mut next = current;
-        let mut response = None;
-        ui.key(current, |ui| {
-            self.at_child(current, |draw| {
-                response = Some(draw.image_slot(
-                    ui,
-                    &slots[current],
-                    width,
-                    Some(height),
-                    depth,
-                    Some(node),
-                ));
+        let mut selected = None;
+        let mut focused = None;
+        let (_, viewport) = ui
+            .stack()
+            .w(width)
+            .min_h(height)
+            .overflow_hidden()
+            .children_with_response(|ui| {
+                for index in track.visible() {
+                    ui.key(index, |ui| {
+                        let offset = (index as f32 - track.position) * width;
+                        ui.column().w(width).offset(offset, 0.).children(|ui| {
+                            self.at_child(index, |draw| {
+                                let response = draw.image_slot(
+                                    ui,
+                                    &slots[index],
+                                    width,
+                                    Some(height),
+                                    depth,
+                                    Some(node),
+                                );
+                                if response.focused() {
+                                    focused = Some(response);
+                                }
+                                if index == current {
+                                    selected = Some(response);
+                                }
+                            });
+                        });
+                    });
+                }
             });
-        });
-        let Some(response) = response else {
-            return;
-        };
         for index in [
+            Some(current),
             current.checked_sub(1),
-            (current + 1 < count).then_some(current + 1),
+            (current < last).then_some(current + 1),
         ]
         .into_iter()
         .flatten()
         {
-            if let Some(photo) = children(&slots[index])
-                .iter()
-                .find(|node| kind(node) == "image")
+            if !track.visible().contains(&index)
+                && let Some(photo) = children(&slots[index])
+                    .iter()
+                    .find(|node| kind(node) == "image")
                 && let Ok(key) = assets::Key::photo(attr(photo, "src"), self.content.path)
             {
                 assets::request(ui, key, true);
             }
         }
-        if ui.key_pressed_on(&response, Key::Left) {
-            next = current.saturating_sub(1);
-        } else if ui.key_pressed_on(&response, Key::Right) {
-            next = (current + 1).min(count - 1);
+        if let Some(response) = focused.as_ref() {
+            if ui.key_pressed_on(response, Key::Left) {
+                next = current.saturating_sub(1);
+            } else if ui.key_pressed_on(response, Key::Right) {
+                next = (current + 1).min(last);
+            }
         }
-        let step = horizontal_step(ui, &response, width);
-        if step != 0 {
-            next = current.saturating_add_signed(step).min(count - 1);
+        let input = ui.input();
+        if !input.command
+            && input.scroll_x.abs() > input.scroll.abs()
+            && input
+                .pointer
+                .is_some_and(|(x, y)| viewport.rect().contains(x, y))
+        {
+            track.pan(input.scroll_x / width, last, now);
+            next = track.target;
+            ui.request_repaint();
         }
         let palette = self.content.palette;
         ui.stack().w_fill().h(32).children(|ui| {
@@ -221,6 +309,7 @@ impl Draw<'_, '_> {
             } else {
                 9
             };
+            let current = track.target;
             let (start, dots) = page_window(current, count, capacity);
             ui.row()
                 .self_center()
@@ -270,15 +359,26 @@ impl Draw<'_, '_> {
                 });
             }
         });
-        if next != current {
-            if response.focused() {
+        let refocus = ui.local("carousel-refocus", || false);
+        if next != track.target {
+            if focused.is_some() {
                 ui.local_mut("carousel-refocus", || false, |focus| *focus = true);
             }
-            ui.local_mut("carousel-position", || 0, |position| *position = next);
+            track.show(next, now, duration);
             ui.request_repaint();
-        } else if ui.local("carousel-refocus", || false) {
+        } else if let Some(response) = selected
+            && refocus
+        {
             ui.focus(&response);
             ui.local_mut("carousel-refocus", || false, |focus| *focus = false);
+        }
+        ui.local_mut("carousel-track", CarouselTrack::default, |value| {
+            *value = track
+        });
+        if track.motion.is_some() {
+            ui.request_repaint();
+        } else if let Some(deadline) = track.wheel_deadline {
+            ui.request_repaint_after(deadline.saturating_duration_since(now));
         }
     }
 
@@ -783,13 +883,13 @@ impl Draw<'_, '_> {
     }
 
     fn change_media(&mut self, change: impl FnOnce(&mut Value)) {
-        if let Some(action) = editing::rewrite_node(self.block, self.raw, &self.path, change) {
+        if let Some(action) = editing::rewrite_node(self.block, &self.path, change) {
             *self.action = Some(action);
         }
     }
 
     fn remove_photo(&mut self) {
-        *self.action = editing::remove_node(self.block, self.raw, &self.path);
+        *self.action = editing::remove_node(self.block, &self.path);
     }
 
     fn slot_photo_picker(&mut self, ui: &mut Ui<'_>, response: &Response) {
@@ -837,7 +937,6 @@ impl Draw<'_, '_> {
 pub(super) fn collection_actions(
     ui: &mut Ui<'_>,
     block: &Block,
-    raw: &str,
     palette: Palette,
 ) -> Option<RichAction> {
     let node = block
@@ -845,20 +944,17 @@ pub(super) fn collection_actions(
         .as_ref()
         .filter(|node| kind(node) == "imageCollection")?;
     let change = collection_change(ui, node, palette)?;
-    editing::rewrite_node(block, raw, &[], |node| change.apply(node))
+    editing::rewrite_node(block, &[], |node| change.apply(node))
 }
 
 pub(super) fn image_alignment_actions(
     ui: &mut Ui<'_>,
     block: &Block,
-    raw: &str,
     palette: Palette,
 ) -> Option<RichAction> {
     let node = block.node.as_ref().filter(|node| kind(node) == "image")?;
     let alignment = alignment_change(ui, node, "图片位置", palette)?;
-    editing::rewrite_node(block, raw, &[], |node| {
-        node["attrs"]["align"] = json!(alignment)
-    })
+    editing::rewrite_node(block, &[], |node| node["attrs"]["align"] = json!(alignment))
 }
 
 enum CollectionChange {
@@ -1121,40 +1217,6 @@ fn page_window(active: usize, count: usize, capacity: usize) -> (usize, usize) {
     (active.saturating_sub(dots / 2).min(count - dots), dots)
 }
 
-fn horizontal_step(ui: &mut Ui<'_>, response: &Response, width: f32) -> isize {
-    let input = ui.input();
-    if input.command
-        || input.scroll_x.abs() <= input.scroll.abs()
-        || !input
-            .pointer
-            .is_some_and(|(x, y)| response.rect().contains(x, y))
-    {
-        return 0;
-    }
-    let delta = input.scroll_x;
-    let now = Instant::now();
-    let threshold = (width * 0.12).clamp(22., 65.);
-    ui.local_mut(
-        "carousel-wheel",
-        || (now, 0_f32),
-        |(previous, offset)| {
-            if now.duration_since(*previous) > Duration::from_millis(160)
-                || offset.signum() != delta.signum()
-            {
-                *offset = 0.;
-            }
-            *previous = now;
-            *offset += delta;
-            if offset.abs() < threshold {
-                return 0;
-            }
-            let direction = offset.signum() as isize;
-            *offset = 0.;
-            direction
-        },
-    )
-}
-
 fn nav_button(ui: &mut Ui<'_>, label: &str, icon: IconName, disabled: bool) -> bool {
     ui.button(label)
         .ghost()
@@ -1177,7 +1239,7 @@ fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
 }
 
 fn page_dot(ui: &mut Ui<'_>, index: usize, active: bool, palette: Palette) -> bool {
-    let width = if active { 18. } else { 6. };
+    let width = 6. + 12. * ui.animate("current-page-dot", if active { 1. } else { 0. });
     let color = if active {
         palette.accent
     } else {
@@ -1368,6 +1430,7 @@ mod tests {
             action: None,
         };
         let mut context = Context::new(ThemeName::ChenGuang.theme());
+        context.input.time = Some(Instant::now());
         let mut target = Offscreen::new(760., 560., 1.).unwrap();
         for _ in 0..5 {
             context.frame(&mut target, &mut note);
@@ -1381,10 +1444,32 @@ mod tests {
         assert!(caption(&context, "First"));
         let next = button(&context, "下一张图片");
         click(&mut context, &mut target, &mut note, next);
+        assert!(caption(&context, "First"));
+        advance(&mut context, &mut target, &mut note, 60);
+        assert!(caption(&context, "First") && caption(&context, "Second"));
+        let previous = button(&context, "上一张图片");
+        click(&mut context, &mut target, &mut note, previous);
+        assert!(caption(&context, "First") && caption(&context, "Second"));
+        advance(&mut context, &mut target, &mut note, 360);
+        assert!(caption(&context, "First") && !caption(&context, "Second"));
+        click(&mut context, &mut target, &mut note, next);
+        advance(&mut context, &mut target, &mut note, 360);
         assert!(caption(&context, "Second"));
         let third = button(&context, "第 3 张图片");
         click(&mut context, &mut target, &mut note, third);
+        advance(&mut context, &mut target, &mut note, 360);
         assert!(caption(&context, "Third"));
+        click(&mut context, &mut target, &mut note, next);
+        advance(&mut context, &mut target, &mut note, 360);
+        assert!(caption(&context, "Third"));
+
+        context.input.pointer = Some(button(&context, "Third"));
+        context.input.scroll_x = -430.;
+        advance(&mut context, &mut target, &mut note, 12);
+        assert!(caption(&context, "Second") && caption(&context, "Third"));
+        advance(&mut context, &mut target, &mut note, 160);
+        advance(&mut context, &mut target, &mut note, 360);
+        assert!(caption(&context, "Second") && !caption(&context, "Third"));
         assert_eq!(note.document.source(), source);
         assert!(note.action.is_none());
 
@@ -1412,5 +1497,124 @@ mod tests {
         }
         .apply(&mut grid);
         assert_eq!(children(&grid), [slot("First"), slot("Third")]);
+    }
+
+    fn advance(context: &mut Context, target: &mut Offscreen, note: &mut Note, milliseconds: u64) {
+        context.input.time = context
+            .input
+            .time
+            .map(|time| time + Duration::from_millis(milliseconds));
+        for _ in 0..4 {
+            context.frame(target, note);
+        }
+    }
+
+    #[test]
+    fn image_resize_and_delete_keep_a_block_explanation_with_its_owner() {
+        use crate::{
+            format::{FileFormat, FileKind},
+            rich::handle_rich_action,
+            tab::Tab,
+        };
+
+        let image =
+            authored_block(&json!({"type":"image","attrs":{"src":"photo.png","alt":"Cover"}}));
+        let source =
+            format!("Before the image.\n\n{image}\n\n::: explain\n\nImage explanation.\n\n:::\n");
+        for (file_kind, format) in [
+            (FileKind::Markdown, Format::Markdown),
+            (FileKind::NoteBoard, Format::NoteBoard),
+        ] {
+            let mut tab = Tab::draft(1, FileFormat::draft(file_kind));
+            let loaded = tab.ready_mut().unwrap();
+            loaded.source.replace(0..0, &source);
+            loaded.sync_note().unwrap();
+            let block = loaded
+                .note
+                .as_ref()
+                .unwrap()
+                .document
+                .block_slice()
+                .iter()
+                .find(|block| {
+                    block
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| kind(node) == "image")
+                })
+                .unwrap();
+            let original_id = attr(block.node.as_ref().unwrap(), "annotationId").to_owned();
+            assert!(!original_id.is_empty());
+            let resize = editing::rewrite_node(block, &[], |image| {
+                image["attrs"]["width"] = json!("50%");
+                image["attrs"]["align"] = json!("right");
+            })
+            .unwrap();
+            handle_rich_action(loaded, resize).unwrap();
+            let saved = loaded.save_text().unwrap();
+            let reopened = Document::open(format, &saved);
+            let image = reopened
+                .block_slice()
+                .iter()
+                .filter_map(|block| block.node.as_ref())
+                .find(|node| kind(node) == "image")
+                .unwrap();
+            assert_eq!(attr(image, "annotationId"), original_id);
+            assert_eq!(attr(image, "width"), "50%");
+            assert_eq!(attr(image, "align"), "right");
+            assert!(reopened.source().contains("Image explanation."));
+            assert!(!reopened.block_slice().iter().any(|block| {
+                block
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| kind(node) == "authoringRaw")
+            }));
+
+            let resized = loaded.source.text();
+            let block = loaded
+                .note
+                .as_ref()
+                .unwrap()
+                .document
+                .block_slice()
+                .iter()
+                .find(|block| {
+                    block
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| kind(node) == "image")
+                })
+                .unwrap();
+            let remove = editing::remove_node(block, &[]).unwrap();
+            handle_rich_action(loaded, remove).unwrap();
+            let doc = &loaded.note.as_ref().unwrap().document;
+            assert!(
+                doc.block_slice()
+                    .iter()
+                    .filter_map(|block| block.node.as_ref())
+                    .all(|node| {
+                        !matches!(kind(node), "image" | "authoringRaw")
+                            && attr(node, "annotationId").is_empty()
+                    })
+            );
+            assert!(doc.source().contains("Before the image."));
+            assert!(!doc.source().contains("::: explain"));
+            handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
+            assert_eq!(loaded.source.text(), resized);
+            assert!(
+                loaded
+                    .note
+                    .as_ref()
+                    .unwrap()
+                    .document
+                    .block_slice()
+                    .iter()
+                    .any(|block| {
+                        block.node.as_ref().is_some_and(|node| {
+                            kind(node) == "image" && attr(node, "annotationId") == original_id
+                        })
+                    })
+            );
+        }
     }
 }
