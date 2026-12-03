@@ -30,7 +30,24 @@ impl Document {
         body: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
         let (start, end) = ordered(anchor, head);
-        let whole_block = start == end && start.path.is_empty() && start.byte_in_value == 0;
+        let whole_block = start == end
+            && start.byte_in_value == 0
+            && (start.path.is_empty()
+                || self.rich_subtree_node(start).is_some_and(|node| {
+                    matches!(
+                        ty(node),
+                        "paragraph"
+                            | "heading"
+                            | "listItem"
+                            | "taskItem"
+                            | "blockquote"
+                            | "githubAlert"
+                            | "disclosure"
+                            | "table"
+                            | "imageCollection"
+                            | "mathBlock"
+                    )
+                }));
         let (left, right) = if whole_block {
             self.block_slice()
                 .get(start.block_index)
@@ -44,11 +61,11 @@ impl Document {
                 .ok_or_else(selection_error)?;
             (
                 Point {
-                    path: vec![],
+                    path: start.path.clone(),
                     offset: 0,
                 },
                 Point {
-                    path: vec![],
+                    path: start.path.clone(),
                     offset: 0,
                 },
             )

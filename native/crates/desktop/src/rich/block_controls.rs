@@ -21,7 +21,8 @@ const DRAG_DISTANCE: f32 = 4.0;
 #[derive(Default)]
 pub(super) struct Controls {
     pub(super) mounted: Vec<(usize, Rect)>,
-    target: Option<usize>,
+    pub(super) nested: Vec<(SemanticAnchor, Rect)>,
+    target: Option<SemanticAnchor>,
     left_at: Option<Instant>,
     menu: bool,
     drag: Option<Drag>,
@@ -29,6 +30,8 @@ pub(super) struct Controls {
 
 struct Drag {
     blocks: Range<usize>,
+    parent: Option<SemanticAnchor>,
+    selection: Option<Selection>,
     origin: (f32, f32),
     moving: bool,
 }
@@ -47,6 +50,9 @@ impl Controls {
 
     pub(super) fn active_index(&self) -> Option<usize> {
         self.target
+            .as_ref()
+            .filter(|at| at.path.is_empty())
+            .map(|at| at.block_index)
     }
 
     pub(super) fn drag_scroll_distance(&self, ui: &Ui<'_>, viewport: Rect) -> f32 {
@@ -86,10 +92,23 @@ impl Controls {
                 drag.moving |= (x - drag.origin.0).hypot(y - drag.origin.1) >= DRAG_DISTANCE;
             }
             if drag.moving {
-                let drop = pointer
-                    .and_then(|point| drop_target(&self.mounted, &drag.blocks, viewport, point));
+                let drop = pointer.and_then(|point| {
+                    drop_target(
+                        siblings(&self.mounted, &self.nested, drag.parent.as_ref()),
+                        &drag.blocks,
+                        viewport,
+                        point,
+                        drag.parent.is_some(),
+                    )
+                });
                 if down || released {
-                    range_feedback(ui, &self.mounted, &drag.blocks, viewport, palette);
+                    range_feedback(
+                        ui,
+                        siblings(&self.mounted, &self.nested, drag.parent.as_ref()),
+                        &drag.blocks,
+                        viewport,
+                        palette,
+                    );
                     if let Some((_, _, indicator)) = drop {
                         paint(ui, indicator, palette.accent, false);
                     }
@@ -125,9 +144,13 @@ impl Controls {
                     return released
                         .then_some(drop)
                         .flatten()
-                        .map(|(target, after, _)| RichAction::BlockEdit {
-                            range: drag.blocks,
-                            operation: BlockEdit::Move { target, after },
+                        .map(|(target, after, _)| {
+                            block_edit(
+                                drag.parent,
+                                drag.blocks,
+                                BlockEdit::Move { target, after },
+                                drag.selection,
+                            )
                         });
                 }
                 return None;
@@ -140,15 +163,23 @@ impl Controls {
         let hovered = pointer
             .filter(|&(x, y)| viewport.contains(x, y))
             .and_then(|(x, y)| {
-                self.mounted
+                let hit = |rect: Rect| {
+                    let gutter = handle_rect(rect, viewport);
+                    rect.contains(x, y)
+                        || Rect::new(gutter.x, gutter.y, gutter.w + HANDLE_GAP, gutter.h)
+                            .contains(x, y)
+                };
+                self.nested
                     .iter()
-                    .find(|(_, rect)| {
-                        let gutter = handle_rect(*rect, viewport);
-                        rect.contains(x, y)
-                            || Rect::new(gutter.x, gutter.y, gutter.w + HANDLE_GAP, gutter.h)
-                                .contains(x, y)
+                    .filter(|(_, rect)| hit(*rect))
+                    .max_by_key(|(at, _)| at.path.len())
+                    .map(|(at, _)| at.clone())
+                    .or_else(|| {
+                        self.mounted
+                            .iter()
+                            .find(|(_, rect)| hit(*rect))
+                            .map(|&(index, _)| address(index, vec![]))
                     })
-                    .map(|&(index, _)| index)
             });
         if !self.menu && self.drag.is_none() && !editor.selecting_text() {
             if hovered.is_some() {
@@ -169,20 +200,35 @@ impl Controls {
                 ui.request_repaint();
             }
         }
-        let Some(index) = self.target else {
-            return None;
-        };
+        let target = self.target.as_ref()?;
+        let (parent, slot) = target
+            .path
+            .split_last()
+            .map_or((None, target.block_index), |(&slot, path)| {
+                (Some(address(target.block_index, path.to_vec())), slot)
+            });
         let selection = editor.selection().filter(|(a, b)| a != b);
-        let selected = selection.map(|(a, b)| document.rich_block_span(a, b));
+        let selected = selection.and_then(|(a, b)| match &parent {
+            Some(parent) => document.rich_child_span(parent, a, b),
+            None => Some(document.rich_block_span(a, b)),
+        });
         let blocks = selected
-            .filter(|span| span.len() > 1 && span.contains(&index))
-            .unwrap_or(index..index + 1);
-        let index = blocks.start;
-        let Some((_, bounds)) = self.mounted.iter().find(|&&(i, _)| i == index) else {
+            .filter(|span| span.len() > 1 && span.contains(&slot))
+            .unwrap_or(slot..slot + 1);
+        let anchor = parent.as_ref().map_or_else(
+            || address(blocks.start, vec![]),
+            |parent| {
+                let mut path = parent.path.clone();
+                path.push(blocks.start);
+                address(parent.block_index, path)
+            },
+        );
+        let target_bounds = siblings(&self.mounted, &self.nested, parent.as_ref())
+            .find(|&(slot, _)| slot == blocks.start);
+        let Some((_, bounds)) = target_bounds else {
             self.reset();
             return None;
         };
-        let bounds = *bounds;
         if viewport.intersect(bounds).h <= 0.0 {
             self.reset();
             return None;
@@ -192,7 +238,7 @@ impl Controls {
         let node = if document.block_slice().is_empty() {
             &EMPTY_PARAGRAPH
         } else {
-            document.block_slice().get(index)?.node.as_ref()?
+            document.rich_subtree_node(&anchor)?
         };
         if matches!(
             kind(node),
@@ -207,41 +253,67 @@ impl Controls {
         }
         let over_handle = pointer.is_some_and(|(x, y)| rect.contains(x, y));
         if (over_handle || self.menu) && !editor.selecting_text() && !empty {
-            range_feedback(ui, &self.mounted, &blocks, viewport, palette);
+            range_feedback(
+                ui,
+                siblings(&self.mounted, &self.nested, parent.as_ref()),
+                &blocks,
+                viewport,
+                palette,
+            );
         }
         let mut action = None;
-        ui.key(("block-control", index), |ui| {
+        ui.key(("block-control", anchor.block_index, &anchor.path), |ui| {
             ui.overlay(Place::At(rect.x, rect.y)).children(|ui| {
                 let (icon, heading) = handle_icon(node, empty, blocks.len() > 1);
                 let label = if empty {
                     "添加内容"
                 } else if kind(node) == "blockquote" {
                     "编辑引用块"
+                } else if matches!(kind(node), "listItem" | "taskItem") {
+                    "编辑列表项"
                 } else {
                     "内容块操作"
                 };
                 let heading = heading.map(|level| format!("H{level}"));
-                let button = ui
-                    .button(heading.as_deref().unwrap_or(""))
-                    .outline()
-                    .colors(
-                        palette.bar,
-                        palette.hover,
-                        palette.active,
-                        palette.ink,
-                        palette.ink,
-                    )
-                    .small()
-                    .metrics(rect.h, 5.0, 3.0, 11.0, 14.0)
-                    .w(rect.w)
-                    .disabled(editor.selecting_text())
-                    .aria_label(label);
-                let button = match icon {
-                    Some(icon) => button.icon(icon).icon_end(IconName::GripVertical),
-                    None if empty => button.icon(IconName::Plus).icon_only(),
-                    None => button.icon_end(IconName::GripVertical),
-                };
-                let response = button.response();
+                let quote = !empty && blocks.len() == 1 && kind(node) == "blockquote";
+                let response = ui.stack().w(rect.w).h(rect.h).children(|ui| {
+                    let button = ui
+                        .button(heading.as_deref().unwrap_or(""))
+                        .outline()
+                        .colors(
+                            palette.bar,
+                            palette.hover,
+                            palette.active,
+                            palette.ink,
+                            palette.ink,
+                        )
+                        .small()
+                        .metrics(rect.h, 5.0, 3.0, 11.0, 14.0)
+                        .w(rect.w)
+                        .disabled(editor.selecting_text())
+                        .aria_label(label);
+                    let button = match icon {
+                        _ if quote => button,
+                        Some(icon) => button.icon(icon).icon_end(IconName::GripVertical),
+                        None if empty => button.icon(IconName::Plus).icon_only(),
+                        None => button.icon_end(IconName::GripVertical),
+                    };
+                    let response = button.response();
+                    if quote {
+                        let color = if response.hovered() || response.focused() || self.menu {
+                            palette.ink
+                        } else {
+                            palette.muted
+                        };
+                        ui.canvas(rect.w, rect.h).decorative().paint(|p| {
+                            let x = (rect.w - 32.0) * 0.5;
+                            let y = (rect.h - 14.0) * 0.5;
+                            super::containers::quote_symbol(p, x, y, color);
+                            p.icon(IconName::GripVertical, Rect::new(x + 18.0, y, 14.0, 14.0), color);
+                        });
+                    }
+                    response
+                });
                 if response.hovered() && !empty && !editor.selecting_text() {
                     ui.set_cursor(CursorIcon::Grab);
                 }
@@ -254,6 +326,8 @@ impl Controls {
                 {
                     self.drag = Some(Drag {
                         blocks: blocks.clone(),
+                        parent: parent.clone(),
+                        selection: selection.cloned(),
                         origin,
                         moving: false,
                     });
@@ -264,7 +338,16 @@ impl Controls {
                     .hover_open(!editor.selecting_text())
                     .children(|ui| {
                         action = menu(
-                            ui, document, index, node, empty, &blocks, selection, content, form,
+                            ui,
+                            document,
+                            &anchor,
+                            parent.as_ref(),
+                            node,
+                            empty,
+                            &blocks,
+                            selection,
+                            content,
+                            form,
                         );
                     })
                     .is_some()
@@ -283,7 +366,8 @@ type Selection = (SemanticAnchor, SemanticAnchor);
 fn menu(
     ui: &mut Ui<'_>,
     document: &Document,
-    index: usize,
+    anchor: &SemanticAnchor,
+    parent: Option<&SemanticAnchor>,
     node: &Value,
     empty: bool,
     blocks: &Range<usize>,
@@ -291,9 +375,14 @@ fn menu(
     content: Content<'_>,
     form: &mut Option<Form>,
 ) -> Option<RichAction> {
-    let change = |operation| RichAction::BlockEdit {
-        range: blocks.clone(),
-        operation,
+    let index = anchor.block_index;
+    let change = |operation| {
+        block_edit(
+            parent.cloned(),
+            blocks.clone(),
+            operation,
+            selection.cloned(),
+        )
     };
     if blocks.len() > 1
         && let Some(selection) = selection
@@ -335,13 +424,10 @@ fn menu(
         return None;
     }
 
-    let anchor = SemanticAnchor {
-        block_index: index,
-        path: vec![],
-        byte_in_value: 0,
-    };
-    let text = document.rich_block_text_range(index);
-    let current = selection.filter(|(a, b)| a.block_index == index && b.block_index == index);
+    let text = document.rich_subtree_text_range(anchor);
+    let in_block =
+        |at: &SemanticAnchor| at.block_index == index && at.path.starts_with(&anchor.path);
+    let current = selection.filter(|(a, b)| in_block(a) && in_block(b));
     if empty {
         let target = (anchor.clone(), anchor.clone());
         for (label, _, command) in &super::commands::COMMANDS[1..] {
@@ -358,10 +444,14 @@ fn menu(
             .source()
             .get(block.range.clone())
             .unwrap_or_default();
-        let special = match name {
-            "image" => super::media::image_alignment_actions(ui, block, raw, content.palette),
-            "imageCollection" => super::media::collection_actions(ui, block, raw, content.palette),
-            "table" => super::table::block_actions(ui, node, index, content.three_line_tables),
+        let special = match (parent.is_none(), name) {
+            (true, "image") => super::media::image_alignment_actions(ui, block, content.palette),
+            (true, "imageCollection") => {
+                super::media::collection_actions(ui, block, content.palette)
+            }
+            (true, "table") => {
+                super::table::block_actions(ui, node, index, content.three_line_tables)
+            }
             _ => None,
         };
         if special.is_some() {
@@ -380,9 +470,9 @@ fn menu(
             };
             if ui.menu_item(label).icon(IconName::MessageSquare).clicked() {
                 *form = if name == "image" {
-                    Form::figure_caption(block, raw, vec![])
+                    Form::figure_caption(block, raw, anchor.path.clone())
                 } else {
-                    Form::caption(block, raw, vec![])
+                    Form::caption(block, raw, anchor.path.clone())
                 };
                 if form.is_some() {
                     ui.open_dialog(FORM_DIALOG);
@@ -396,7 +486,14 @@ fn menu(
     }
     let prose = matches!(
         name,
-        "paragraph" | "heading" | "blockquote" | "orderedList" | "bulletList" | "taskList"
+        "paragraph"
+            | "heading"
+            | "blockquote"
+            | "orderedList"
+            | "bulletList"
+            | "taskList"
+            | "listItem"
+            | "taskItem"
     );
     let inline = matches!(name, "paragraph" | "heading");
     if let Some(target) = &text
@@ -456,21 +553,24 @@ fn menu(
             if toolbar_icon(ui, palette, IconName::Braces, "代码块", false, !inline).clicked() {
                 return Some(change(BlockEdit::ToggleCode));
             }
-            if toolbar_icon(
-                ui,
-                palette,
-                IconName::Quote,
-                "引用",
-                name == "blockquote",
-                !(inline || name == "blockquote"),
-            )
-            .clicked()
-            {
+            let quote = ui.stack().w(27).h(27).children(|ui| {
+                let button = toolbar_button(ui, palette, "", name == "blockquote")
+                    .w(27).aria_label("引用").tooltip("引用")
+                    .disabled(!(inline || name == "blockquote")).response();
+                let color = if name == "blockquote" { palette.accent } else { palette.muted };
+                ui.canvas(27.0, 27.0).decorative().paint(|p| {
+                    super::containers::quote_symbol(p, 6.5, 6.5, color);
+                });
+                button
+            });
+            if quote.clicked() {
                 return Some(change(BlockEdit::ToggleQuote));
             }
             if toolbar_icon(ui, palette, IconName::Callout, "设为提示块", false, false).clicked()
             {
-                return Some(RichAction::WrapBlockInCallout(index));
+                if parent.is_none() {
+                    return Some(RichAction::WrapBlockInCallout(index));
+                }
             }
             if toolbar_icon(ui, palette, IconName::Link, "链接", false, false).clicked() {
                 return Some(
@@ -547,20 +647,17 @@ fn menu(
         use noteboard_document::{ContainerEdit, ContainerKind};
         return Some(RichAction::Container {
             index,
-            path: vec![],
+            path: anchor.path.clone(),
             expected: ContainerKind::Quote,
             operation: ContainerEdit::Convert(ContainerKind::Disclosure),
         });
     }
-    if ui.menu_item("添加书签").icon(IconName::Bookmark).clicked() {
-        return Some(RichAction::BookmarkBlock(index));
-    }
-    if prose
+    let supports_annotation = prose
         || matches!(
             name,
             "table" | "image" | "imageCollection" | "disclosure" | "githubAlert" | "mathBlock"
-        )
-    {
+        );
+    if supports_annotation {
         let annotation = attr(node, "annotationId");
         let label = if annotation.is_empty() {
             "添加说明"
@@ -582,6 +679,11 @@ fn menu(
                 AnnotationTarget::Existing(annotation.to_owned())
             }));
         }
+    }
+    if ui.menu_item("添加书签").icon(IconName::Bookmark).clicked() {
+        return Some(RichAction::BookmarkBlock(anchor.clone()));
+    }
+    if supports_annotation {
         let label = if node["attrs"]["concealed"].as_bool() == Some(true) {
             "取消模糊"
         } else {
@@ -597,8 +699,11 @@ fn menu(
         ("复制内容块", IconName::Copy, false),
     ] {
         if ui.menu_item(label).icon(icon).clicked() {
-            return match document
-                .rich_block_copy(index)
+            let copied = match parent {
+                Some(parent) => document.rich_child_copy(parent, blocks.start),
+                None => document.rich_block_copy(index),
+            };
+            return match copied
                 .map_err(|error| error.to_string())
                 .and_then(|(text, nodes)| {
                     selection::clipboard::write(ui, text, &nodes, content.path)
@@ -617,14 +722,60 @@ fn menu(
         return Some(change(BlockEdit::Delete));
     }
     ui.menu_separator();
-    if ui
-        .menu_item("在下方插入段落")
-        .icon(IconName::Plus)
-        .clicked()
-    {
-        return Some(RichAction::InsertBelow(anchor));
+    let label = if matches!(name, "listItem" | "taskItem") {
+        "在下方插入列表项"
+    } else {
+        "在下方插入段落"
+    };
+    if ui.menu_item(label).icon(IconName::Plus).clicked() {
+        return Some(if parent.is_some() {
+            change(BlockEdit::InsertBelow)
+        } else {
+            RichAction::InsertBelow(anchor.clone())
+        });
     }
     None
+}
+
+fn address(block_index: usize, path: Vec<usize>) -> SemanticAnchor {
+    SemanticAnchor {
+        block_index,
+        path,
+        byte_in_value: 0,
+    }
+}
+
+fn block_edit(
+    parent: Option<SemanticAnchor>,
+    range: Range<usize>,
+    operation: BlockEdit,
+    selection: Option<Selection>,
+) -> RichAction {
+    match parent {
+        Some(parent) => RichAction::NestedBlockEdit {
+            parent,
+            range,
+            operation,
+            selection,
+        },
+        None => RichAction::BlockEdit { range, operation },
+    }
+}
+
+fn siblings<'a>(
+    top: &'a [(usize, Rect)],
+    nested: &'a [(SemanticAnchor, Rect)],
+    parent: Option<&'a SemanticAnchor>,
+) -> impl Iterator<Item = (usize, Rect)> + 'a {
+    top.iter()
+        .copied()
+        .filter(move |_| parent.is_none())
+        .chain(nested.iter().filter_map(move |(child, rect)| {
+            let parent = parent?;
+            let (&slot, path) = child.path.split_last()?;
+            (child.block_index == parent.block_index && path == parent.path)
+                .then_some((slot, *rect))
+        }))
 }
 
 fn delete_selection((from, to): &Selection) -> RichAction {
@@ -645,14 +796,15 @@ fn handle_icon(node: &Value, empty: bool, batch: bool) -> (Option<IconName>, Opt
         } else {
             match kind(node) {
                 "heading" => return (None, Some(node["attrs"]["level"].as_u64().unwrap_or(1))),
-                "blockquote" | "githubAlert" => IconName::Quote,
+                "blockquote" => IconName::Quote,
+                "githubAlert" => IconName::Callout,
                 "image" | "imageCollection" => IconName::Image,
                 "table" => IconName::Table,
                 "codeBlock" => IconName::Code,
                 "mathBlock" => IconName::Sigma,
                 "orderedList" => IconName::ListOrdered,
-                "bulletList" => IconName::List,
-                "taskList" => IconName::SquareCheck,
+                "bulletList" | "listItem" => IconName::List,
+                "taskList" | "taskItem" => IconName::SquareCheck,
                 "disclosure" => IconName::ChevronDown,
                 "horizontalRule" => IconName::Minus,
                 _ => IconName::Type,
@@ -675,17 +827,27 @@ fn handle_rect(block: Rect, viewport: Rect) -> Rect {
 }
 
 fn drop_target(
-    mounted: &[(usize, Rect)],
+    mounted: impl Iterator<Item = (usize, Rect)>,
     source: &Range<usize>,
     viewport: Rect,
     (x, y): (f32, f32),
+    nested: bool,
 ) -> Option<(usize, bool, Rect)> {
     if viewport.h < 2.0 || !viewport.contains(x, y) {
         return None;
     }
-    let &(index, bounds) = mounted
-        .iter()
+    let (index, bounds) = mounted
         .filter(|(_, rect)| viewport.intersect(*rect).h > 0.0)
+        .filter(|(_, rect)| {
+            !nested
+                || Rect::new(
+                    rect.x - HANDLE_WIDTH - HANDLE_GAP,
+                    rect.y - 8.0,
+                    rect.w + HANDLE_WIDTH + HANDLE_GAP,
+                    rect.h + 16.0,
+                )
+                .contains(x, y)
+        })
         .min_by(|(_, a), (_, b)| {
             let distance = |rect: &Rect| (y - y.clamp(rect.y, rect.y + rect.h)).abs();
             distance(a).total_cmp(&distance(b))
@@ -702,15 +864,14 @@ fn drop_target(
 
 fn range_feedback(
     ui: &mut Ui<'_>,
-    mounted: &[(usize, Rect)],
+    mounted: impl Iterator<Item = (usize, Rect)>,
     source: &Range<usize>,
     viewport: Rect,
     palette: Palette,
 ) {
     let mut rects = mounted
-        .iter()
         .filter(|(index, _)| source.contains(index))
-        .map(|(_, rect)| *rect);
+        .map(|(_, rect)| rect);
     if let Some(first) = rects.next() {
         let last = rects.last().unwrap_or(first);
         let rect = viewport.intersect(Rect::new(
@@ -887,7 +1048,13 @@ mod tests {
         for _ in 0..4 {
             context.frame(&mut target, &mut app);
         }
-        for label in ["行内代码", "段落对齐", "添加说明", "模糊内容"] {
+        for label in [
+            "行内代码",
+            "应用文字颜色与高亮",
+            "对齐与缩进",
+            "添加说明",
+            "模糊内容",
+        ] {
             assert_eq!(bounds(&context, label).len(), 1, "{label}");
         }
         for label in ["清除与还原选项", "还原为正文"] {
@@ -910,5 +1077,60 @@ mod tests {
             panic!("restore should dispatch a paragraph conversion");
         };
         assert_eq!((from, to), (end, start));
+    }
+
+    #[test]
+    fn list_item_gutter_drags_between_siblings_without_losing_task_state() {
+        let document = Document::open(Format::Markdown, "- [x] 已经完成\n- [ ] 接着完成");
+        let mut view = RichView::new();
+        let mut settings = noteboard_settings::Settings::default();
+        settings.editor.enable_block_handle = true;
+        view.configure(Presentation::new(&settings));
+        let mut app = Panel {
+            view,
+            document,
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(750.0, 410.0, 1.0).unwrap();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut app);
+        }
+        let mut rows = bounds(&context, "正文段落");
+        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let first = rows[0];
+        context.input.pointer = Some((first.x + 6.0, first.y + first.h * 0.5));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        let handle = bounds(&context, "编辑列表项")[0];
+        context.input.pointer = Some((handle.x + handle.w * 0.5, handle.y + handle.h * 0.5));
+        context.input.down = true;
+        context.input.pressed = true;
+        context.frame(&mut target, &mut app);
+        let last = rows[1];
+        context.input.pointer = Some((last.x + 10.0, last.y + last.h * 0.8));
+        context.frame(&mut target, &mut app);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(&mut target, &mut app);
+        let Some(RichAction::NestedBlockEdit {
+            parent,
+            range,
+            operation,
+            selection,
+        }) = app.action.take()
+        else {
+            panic!("the list item gutter must dispatch a sibling move");
+        };
+        let source = app.document.source().to_owned();
+        app.document
+            .edit_rich_children(&parent, range, operation, selection.as_ref())
+            .unwrap();
+        let list = app.document.rich_subtree_node(&parent).unwrap();
+        assert_eq!(children(list)[0]["attrs"]["checked"].as_bool(), Some(false));
+        assert_eq!(children(list)[1]["attrs"]["checked"].as_bool(), Some(true));
+        assert!(app.document.undo());
+        assert_eq!(app.document.source(), source);
     }
 }
