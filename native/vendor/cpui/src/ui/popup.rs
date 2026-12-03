@@ -60,7 +60,9 @@ impl<'a> Ui<'a> {
         }
         let Some(since) = ctx.hot_since else { return };
         let (now, at) = (ctx.now(), since + TOOLTIP_DELAY);
-        let warm = ctx.tooltip_at.is_some_and(|shown| now < shown + TOOLTIP_WARM);
+        let warm = ctx
+            .tooltip_at
+            .is_some_and(|shown| now < shown + TOOLTIP_WARM);
         if now < at && !warm {
             ctx.wake_at(at);
             return;
@@ -73,7 +75,9 @@ impl<'a> Ui<'a> {
             .bg(t.tooltip)
             .rounded(t.radius_sm);
         let (_, id, node) = self.float_layer(Place::Below(target.last_rect), style, false, |ui| {
-            ui.text_from(text).text_sm().text_color(t.tooltip_foreground);
+            ui.text_from(text)
+                .text_sm()
+                .text_color(t.tooltip_foreground);
             if let Some(key) = key {
                 let color = t.tooltip_foreground.alpha(0.6);
                 ui.text(key).text_sm().text_color(color);
@@ -161,6 +165,7 @@ impl<'a> Ui<'a> {
             trigger: *trigger,
             side: Side::Bottom,
             align: Align::Start,
+            hover_open: false,
         }
     }
 
@@ -416,7 +421,12 @@ impl<'a> Ui<'a> {
         if opened {
             self.ctx.popups.insert(id, frame);
         }
-        let open = self.ctx.popups.get_mut(&id).map(|seen| *seen = frame).is_some();
+        let open = self
+            .ctx
+            .popups
+            .get_mut(&id)
+            .map(|seen| *seen = frame)
+            .is_some();
         (open, opened)
     }
 
@@ -502,7 +512,10 @@ impl<'a> Ui<'a> {
         let t = self.ctx.theme;
         let (window, _) = self.renderer.logical_size();
         let width = width.min(window - 2.0 * DIALOG_MARGIN).max(0.0);
-        let style = self.panel_style(t.spacing * 2.5).w(width).gap(t.spacing * 2.0);
+        let style = self
+            .panel_style(t.spacing * 2.5)
+            .w(width)
+            .gap(t.spacing * 2.0);
         let style = style.shadow(40, 16, self.modal_shadow());
         let style = style.opacity(shown).offset(0, (1.0 - shown) * DIALOG_RISE);
         (Place::Center, style, Some(DIALOG_MARGIN))
@@ -521,7 +534,9 @@ impl<'a> Ui<'a> {
         let (width, height) = self.renderer.logical_size();
         let away = 1.0 - shown;
         let style = self.panel_style(t.spacing * 2.5).gap(t.spacing * 2.0);
-        let style = style.shadow(40, 8, self.modal_shadow()).opacity(shown.min(1.0));
+        let style = style
+            .shadow(40, 8, self.modal_shadow())
+            .opacity(shown.min(1.0));
         // A card floating a little off the edges, which slides in from beyond its own.
         let gap = SHEET_GAP;
         let style = match side {
@@ -529,7 +544,10 @@ impl<'a> Ui<'a> {
                 let size = size.min(width - SHEET_MARGIN).max(0.0);
                 let x = gap - away * (size + gap);
                 let x = if side == Side::Left { x } else { -x };
-                style.w(size).h((height - 2.0 * gap).max(0.0)).offset(x, gap)
+                style
+                    .w(size)
+                    .h((height - 2.0 * gap).max(0.0))
+                    .offset(x, gap)
             }
             Side::Top | Side::Bottom => {
                 let size = size.min(height - SHEET_MARGIN).max(0.0);
@@ -579,7 +597,9 @@ impl<'a> Ui<'a> {
         self.in_modal = outer;
         if !open {
             // Closing: nothing in it can be pointed at or focused, and focus left in it is gone.
-            let inside = self.ctx.widgets[before.0..].iter().any(|&(id, _)| Some(id) == focus);
+            let inside = self.ctx.widgets[before.0..]
+                .iter()
+                .any(|&(id, _)| Some(id) == focus);
             self.ctx.widgets.truncate(before.0);
             self.ctx.focusables.truncate(before.1);
             self.ctx.focus = if inside { None } else { focus };
@@ -804,9 +824,24 @@ pub struct DropdownMenu<'u, 'a> {
     trigger: Response,
     side: Side,
     align: Align,
+    hover_open: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DropdownHover {
+    opened: bool,
+    blocked: bool,
+    left_at: Option<crate::platform::Instant>,
 }
 
 impl<'a> DropdownMenu<'_, 'a> {
+    /// Also open on a stationary pointer and dismiss a hover-opened menu after the
+    /// pointer leaves its trigger and panel. Click and keyboard activation still work.
+    pub fn hover_open(mut self, enabled: bool) -> Self {
+        self.hover_open = enabled;
+        self
+    }
+
     /// The side of the trigger to appear on, below it by default. Without room there, it
     /// appears on the opposite side.
     ///
@@ -867,11 +902,68 @@ impl<'a> DropdownMenu<'_, 'a> {
             self.trigger.last_rect,
             self.trigger.clicked,
         );
-        if !ui.popup_toggle(id, clicked).0 {
+        let hover_key = ("dropdown-hover", id);
+        let mut toggle = clicked;
+        let mut hover = DropdownHover::default();
+        if self.hover_open {
+            const ENTER: Duration = Duration::from_millis(180);
+            const LEAVE: Duration = Duration::from_millis(125);
+            hover = ui.local(hover_key, DropdownHover::default);
+            let now = ui.ctx.now();
+            let over_trigger = self.trigger.hovered;
+            let panel = ui.peek_id(Kind::Overlay);
+            let over_menu = ui.ctx.press_inside(panel);
+            let is_open = ui.ctx.popups.contains_key(&id);
+            if clicked {
+                toggle = !(is_open && hover.opened);
+                hover = DropdownHover {
+                    blocked: over_trigger,
+                    ..Default::default()
+                };
+                // Clicking a menu that opened on hover pins it until the next dismissal.
+            } else if !over_trigger && !over_menu && hover.opened {
+                let at = *hover.left_at.get_or_insert(now) + LEAVE;
+                if now >= at {
+                    ui.ctx.popups.remove(&id);
+                    hover = DropdownHover::default();
+                } else {
+                    ui.ctx.wake_at(at);
+                }
+            } else {
+                hover.left_at = None;
+                if !over_trigger {
+                    hover.blocked = false;
+                }
+                if over_trigger
+                    && !is_open
+                    && !hover.blocked
+                    && !ui.ctx.input.down
+                    && let Some(since) = ui.ctx.hot_since
+                {
+                    let at = since + ENTER;
+                    if now >= at {
+                        hover.opened = true;
+                        toggle = true;
+                    } else {
+                        ui.ctx.wake_at(at);
+                    }
+                }
+            }
+            ui.local_mut(hover_key, DropdownHover::default, |state| *state = hover);
+        }
+        if !ui.popup_toggle(id, toggle).0 {
             return None;
         }
         (ui.ctx).claim_keys(KeySet::of(&[Key::Up, Key::Down]));
         if !clicked && ui.popup_dismissed(id, anchor) {
+            if self.hover_open {
+                ui.local_mut(hover_key, DropdownHover::default, |state| {
+                    *state = DropdownHover {
+                        blocked: self.trigger.hovered,
+                        ..Default::default()
+                    };
+                });
+            }
             return None;
         }
         let place = Place::Anchored {
@@ -884,6 +976,14 @@ impl<'a> DropdownMenu<'_, 'a> {
         if chosen {
             ui.ctx.popups.remove(&id);
             ui.ctx.focus = Some(id);
+            if hover.opened {
+                ui.local_mut(hover_key, DropdownHover::default, |state| {
+                    *state = DropdownHover {
+                        blocked: true,
+                        ..Default::default()
+                    };
+                });
+            }
         }
         Some(result)
     }
@@ -961,10 +1061,22 @@ impl<'a> Dialog<'_, 'a> {
         if let Some((_, height)) = self.frame {
             let limit = (ui.window_size().1 - DIALOG_MARGIN * 2.0).max(0.0);
             // The one-pixel frame stays outside custom headers and scroll panes.
-            panel.1 = panel.1.p(1).gap(0).h(height.clamp(0.0, limit)).overflow_hidden();
+            panel.1 = panel
+                .1
+                .p(1)
+                .gap(0)
+                .h(height.clamp(0.0, limit))
+                .overflow_hidden();
             panel.2 = None;
         }
-        let result = ui.modal(panel, (self.title, None), (open, shown, self.frame.is_none()), f).0;
+        let result = ui
+            .modal(
+                panel,
+                (self.title, None),
+                (open, shown, self.frame.is_none()),
+                f,
+            )
+            .0;
         open.then_some(result)
     }
 }

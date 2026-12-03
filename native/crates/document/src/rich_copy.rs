@@ -104,6 +104,10 @@ impl Document {
             }
         }
 
+        Ok(self.with_rich_annotation_bodies(selected))
+    }
+
+    pub(super) fn with_rich_annotation_bodies(&self, mut selected: Vec<Value>) -> Vec<Value> {
         let mut ids = BTreeSet::new();
         for node in &selected {
             collect_references(node, &mut ids);
@@ -116,7 +120,7 @@ impl Document {
         if !bodies.is_empty() {
             selected.push(markdown::node("annotationStore", bodies));
         }
-        Ok(selected)
+        selected
     }
 
     fn annotation_bodies(&self) -> impl Iterator<Item = &Value> {

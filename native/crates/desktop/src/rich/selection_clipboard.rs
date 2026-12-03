@@ -9,7 +9,7 @@ use noteboard_document::{Document, SemanticAnchor};
 
 use super::RichAction;
 
-pub(super) fn copy(
+pub(in crate::rich) fn copy(
     ui: &mut Ui<'_>,
     document: &Document,
     from: &SemanticAnchor,
@@ -25,16 +25,26 @@ pub(super) fn copy(
     let plain = document
         .rich_selection_text(from, to)
         .map_err(|error| error.to_string())?;
+    write(ui, plain, &nodes, document_path)?;
+    Ok(true)
+}
+
+pub(in crate::rich) fn write(
+    ui: &mut Ui<'_>,
+    plain: String,
+    nodes: &[serde_json::Value],
+    document_path: Option<&Path>,
+) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(owner) = crate::platform::window_handle() {
-        noteboard_clipboard::write_document_slice(owner as usize, &plain, &nodes, document_path)
+        noteboard_clipboard::write_document_slice(owner as usize, &plain, nodes, document_path)
             .map_err(|error| format!("复制失败：{error}"))?;
-        return Ok(true);
+        return Ok(());
     }
     #[cfg(not(windows))]
-    let _ = document_path;
+    let _ = (document_path, nodes);
     ui.copy_text(plain);
-    Ok(true)
+    Ok(())
 }
 
 pub(super) struct PendingPaste {

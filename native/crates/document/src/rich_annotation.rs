@@ -30,8 +30,31 @@ impl Document {
         body: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
         let (start, end) = ordered(anchor, head);
-        let left = Point::read(self, start)?;
-        let right = Point::read(self, end)?;
+        let whole_block = start == end && start.path.is_empty() && start.byte_in_value == 0;
+        let (left, right) = if whole_block {
+            self.block_slice()
+                .get(start.block_index)
+                .and_then(|block| block.node.as_ref())
+                .filter(|node| {
+                    !matches!(
+                        ty(node),
+                        "annotationStore" | "documentPresentation" | "nativeError" | "authoringRaw"
+                    )
+                })
+                .ok_or_else(selection_error)?;
+            (
+                Point {
+                    path: vec![],
+                    offset: 0,
+                },
+                Point {
+                    path: vec![],
+                    offset: 0,
+                },
+            )
+        } else {
+            (Point::read(self, start)?, Point::read(self, end)?)
+        };
         let id = (1..)
             .map(|i| format!("nb-note-{i}"))
             .find(|id| self.rich_annotation(id).is_none())
@@ -71,9 +94,14 @@ impl Document {
             .map(|(range, nodes)| (range.clone(), nodes.as_slice()))
             .collect();
         let projected = project_changes_with_annotations(self, &edits, &[body])?;
-        let at = projected.blocks[projected.indices[0]].range.start;
+        let index = projected.indices[0];
+        let at = projected.blocks[index].range.start;
         projected.commit(self)?;
-        self.semantic_anchor_at(at).ok_or_else(selection_error)
+        Ok(self.semantic_anchor_at(at).unwrap_or(SemanticAnchor {
+            block_index: index,
+            path: vec![],
+            byte_in_value: 0,
+        }))
     }
 
     pub fn update_rich_annotation(&mut self, id: &str, body: &str) -> Result<(), EditError> {
