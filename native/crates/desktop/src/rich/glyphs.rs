@@ -1,4 +1,4 @@
-//! Lucide paths and table glyphs used in the released rich table toolbar.
+//! Lucide and disclosure glyphs shared with the released rich editor.
 //! Lucide attribution is in `public/licenses/lucide-icons.txt`.
 use cpui::{Bitmap, Color};
 use std::{
@@ -8,6 +8,9 @@ use std::{
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum Glyph {
+    WrapText,
+    Expanded,
+    Collapsed,
     Bold,
     Italic,
     Underline,
@@ -34,6 +37,9 @@ pub(super) enum Glyph {
 impl Glyph {
     fn paths(self) -> &'static str {
         match self {
+            Self::WrapText => r#"<path d="M3 6h18M3 12h15a3 3 0 1 1 0 6h-4m2-2-2 2 2 2M3 18h7"/>"#,
+            Self::Expanded => r#"<path d="M21 6 12 18 3 6Z" fill="currentColor" stroke="none"/>"#,
+            Self::Collapsed => r#"<path d="M6 3 18 12 6 21Z" fill="currentColor" stroke="none"/>"#,
             Self::Bold => {
                 r#"<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>"#
             }

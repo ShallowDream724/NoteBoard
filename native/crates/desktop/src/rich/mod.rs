@@ -8,6 +8,7 @@ mod callout_completion;
 mod commands;
 mod containers;
 mod editing;
+mod glyphs;
 mod infographic;
 mod diagrams;
 mod viewer;

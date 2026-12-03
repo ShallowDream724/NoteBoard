@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Draw, RichAction, editing};
+use super::{Draw, RichAction, editing, glyphs::Glyph};
 use crate::{Palette, source::SourceEditor};
 use cpui::{IconName, Key, Ui};
 
@@ -111,19 +111,12 @@ impl Draw<'_, '_> {
                         } else {
                             "展开代码块"
                         };
-                        if ui
-                            .button(expand_label)
-                            .icon(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .icon_only()
-                            .ghost()
-                            .metrics(24., 4., 4., 12., 12.)
-                            .tooltip(expand_label)
-                            .clicked()
-                        {
+                        let disclosure = if expanded {
+                            Glyph::Expanded
+                        } else {
+                            Glyph::Collapsed
+                        };
+                        if header_icon(ui, p, expand_label, disclosure, 12., None) {
                             display.expanded = Some(!expanded);
                             changed_view = true;
                         }
@@ -142,23 +135,7 @@ impl Draw<'_, '_> {
                         }
                         ui.spacer();
                         let clear = p.bar.alpha(0.);
-                        if ui
-                            .button("自动换行")
-                            .icon(IconName::ReturnKey)
-                            .icon_only()
-                            .ghost()
-                            .metrics(26., 5., 4., 12., 14.)
-                            .colors(
-                                if wrap { p.active } else { clear },
-                                p.hover,
-                                p.active,
-                                if wrap { p.accent_strong } else { p.faint },
-                                p.ink,
-                            )
-                            .aria_value(if wrap { "开启" } else { "关闭" })
-                            .tooltip("自动换行")
-                            .clicked()
-                        {
+                        if header_icon(ui, p, "自动换行", Glyph::WrapText, 14., Some(wrap)) {
                             wrap = !wrap;
                             display.code_wrap = Some(wrap);
                             changed_view = true;
@@ -373,6 +350,57 @@ mod tests {
             "前文\r\n\r\n~~~~~py\r\n  ~~~~\nx\r\n~~~~~\r\n\r\n后文"
         );
     }
+}
+
+fn header_icon(
+    ui: &mut Ui<'_>,
+    p: Palette,
+    label: &str,
+    glyph: Glyph,
+    size: f32,
+    pressed: Option<bool>,
+) -> bool {
+    let width = if pressed.is_some() { 26. } else { 24. };
+    ui.key(label, |ui| {
+        ui.stack().size(width, 26.).children(|ui| {
+            let active = pressed == Some(true);
+            let btn = ui
+                .button("")
+                .aria_label(label)
+                .tooltip(label)
+                .ghost()
+                .w(width)
+                .metrics(26., 0., 4., 12., size)
+                .colors(
+                    if active { p.active } else { p.bar.alpha(0.) },
+                    p.hover,
+                    p.active,
+                    p.muted,
+                    p.ink,
+                );
+            let response = match pressed {
+                Some(value) => btn
+                    .aria_value(if value { "开启" } else { "关闭" })
+                    .response(),
+                None => btn.response(),
+            };
+            let ink = if active {
+                p.accent_strong
+            } else if response.hovered() {
+                p.ink
+            } else {
+                p.faint
+            };
+            let bitmap = glyph.bitmap(ink);
+            ui.canvas(width, 26.).decorative().paint(|paint| {
+                paint.bitmap(
+                    &bitmap,
+                    cpui::Rect::new((width - size) * 0.5, (26. - size) * 0.5, size, size),
+                );
+            });
+            response.clicked()
+        })
+    })
 }
 
 fn language_picker(

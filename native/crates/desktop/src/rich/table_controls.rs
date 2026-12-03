@@ -8,9 +8,7 @@ use noteboard_document::{
 };
 use serde_json::Value;
 
-#[path = "table_icons.rs"]
-mod icons;
-use icons::Glyph;
+use crate::rich::glyphs::Glyph;
 
 const BUTTON: f32 = 32.0;
 const BUTTON_GAP: f32 = 2.0;
