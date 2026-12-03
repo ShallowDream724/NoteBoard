@@ -347,7 +347,7 @@ impl App for Desktop {
 impl Desktop {
     fn command(&mut self, command: Command, ui: &mut Ui<'_>) {
         match command {
-            Command::OpenFiles => self.prompt_files(ui),
+            Command::OpenFiles => self.prompt_open_path(ui),
             Command::OpenFolder => self.prompt_folder(ui),
             Command::NewWindow => self.open_window(),
             Command::Separate(id) => self.separate_tab(id),

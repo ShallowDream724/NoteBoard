@@ -10,7 +10,7 @@ use crate::style::{Edges, Length, Look, Sizing, Style};
 #[derive(Debug, Clone, Copy)]
 enum Mode {
     Plain,
-    Scroll,
+    Scroll { focus_offscreen: bool },
     Overlay(Place),
 }
 
@@ -548,7 +548,7 @@ impl<'u, 'a> Container<'u, 'a> {
     /// scrolling from the current input and can be used to mount a window of a larger document.
     /// Returns `None` before the scroll area has been laid out.
     pub fn scroll_offset(&mut self) -> Option<f32> {
-        assert!(matches!(self.mode, Mode::Scroll));
+        assert!(matches!(self.mode, Mode::Scroll { .. }));
         let id = self.ui.peek_id(Kind::Scroll);
         self.ui.ctx.scroll.get(&id)?;
         Some(self.ui.scroll_state(id).offset)
@@ -556,9 +556,19 @@ impl<'u, 'a> Container<'u, 'a> {
 
     /// Sets the scroll area's offset along its scroll axis. Layout clamps it to the content.
     pub fn scroll_to_offset(self, offset: f32) -> Self {
-        assert!(matches!(self.mode, Mode::Scroll));
+        assert!(matches!(self.mode, Mode::Scroll { .. }));
         let id = self.ui.peek_id(Kind::Scroll);
         self.ui.ctx.scroll.entry(id).or_default().offset = offset.max(0.0);
+        self
+    }
+
+    /// Includes fully mounted controls beyond this scroll area's visible bounds in Tab order.
+    /// Focusing a control scrolls it into view. Extra clipping inside the area is respected.
+    pub fn focus_offscreen(mut self) -> Self {
+        assert!(matches!(self.mode, Mode::Scroll { .. }));
+        self.mode = Mode::Scroll {
+            focus_offscreen: true,
+        };
         self
     }
 
@@ -604,8 +614,9 @@ impl<'u, 'a> Container<'u, 'a> {
                 }
                 (result, response)
             }
-            Mode::Scroll => {
+            Mode::Scroll { focus_offscreen } => {
                 let id = ui.peek_id(Kind::Scroll);
+                ui.ctx.scroll.entry(id).or_default().focus_offscreen = focus_offscreen;
                 let response = ui.respond(id);
                 (ui.scroll_area(self.style, f), response)
             }
@@ -773,7 +784,13 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn scroll(&mut self) -> Container<'_, 'a> {
-        Container::new(self, Style::column(), Mode::Scroll)
+        Container::new(
+            self,
+            Style::column(),
+            Mode::Scroll {
+                focus_offscreen: false,
+            },
+        )
     }
 
     /// A full-width column with the theme's card padding, gap, surface, border, radius and shadow.

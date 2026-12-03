@@ -24,6 +24,7 @@ const WORKSPACE_LIMIT: usize = 24;
 pub(crate) struct NewDocument {
     pub name: &'static str,
     pub extension: &'static str,
+    pub description: &'static str,
     pub icon: IconName,
     pub initial: &'static str,
     specialty: bool,
@@ -33,22 +34,30 @@ impl NewDocument {
     const fn new(
         name: &'static str,
         extension: &'static str,
+        description: &'static str,
         icon: IconName,
         initial: &'static str,
     ) -> Self {
         Self {
             name,
             extension,
+            description,
             icon,
             initial,
             specialty: false,
         }
     }
 
-    const fn specialty(name: &'static str, extension: &'static str, icon: IconName) -> Self {
+    const fn specialty(
+        name: &'static str,
+        extension: &'static str,
+        description: &'static str,
+        icon: IconName,
+    ) -> Self {
         Self {
             name,
             extension,
+            description,
             icon,
             initial: "",
             specialty: true,
@@ -91,55 +100,100 @@ mod tests {
 }
 
 pub(crate) const PRIMARY: &[NewDocument] = &[
-    NewDocument::new("新建 NoteBoard 文档", "nb", IconName::FileText, ""),
-    NewDocument::new("新建 Markdown 笔记", "md", IconName::FileText, ""),
-    NewDocument::new("新建文本文档", "txt", IconName::FileText, ""),
-    NewDocument::specialty("新建多维表格", "bitable", IconName::Table),
-    NewDocument::specialty("新建自由画板", "excalidraw", IconName::PenTool),
-    NewDocument::specialty("新建思维导图", "mindmap", IconName::GitBranch),
+    NewDocument::new(
+        "新建 NoteBoard 文档",
+        "nb",
+        "完整保留文字与表格排版",
+        IconName::FileText,
+        "",
+    ),
+    NewDocument::new(
+        "新建 Markdown 笔记",
+        "md",
+        "富文本与源码双模笔记",
+        IconName::FileText,
+        "",
+    ),
+    NewDocument::new(
+        "新建文本文档",
+        "txt",
+        "轻量纯文本记录与备忘",
+        IconName::FileText,
+        "",
+    ),
+    NewDocument::specialty(
+        "新建多维表格",
+        "bitable",
+        "结构化数据与看板视图",
+        IconName::Table,
+    ),
+    NewDocument::specialty(
+        "新建自由画板",
+        "excalidraw",
+        "Excalidraw 自由手绘与白板",
+        IconName::PenTool,
+    ),
+    NewDocument::specialty(
+        "新建思维导图",
+        "mindmap",
+        "大纲 ⇄ 脑图双模切换",
+        IconName::GitBranch,
+    ),
 ];
 
 pub(crate) const MORE: &[NewDocument] = &[
-    NewDocument::specialty("Draw.io 架构图", "drawio", IconName::Diagram),
+    NewDocument::specialty(
+        "Draw.io 架构图",
+        "drawio",
+        "专业系统架构与业务流程图",
+        IconName::Diagram,
+    ),
     NewDocument::new(
         "信息图",
         "infographic",
+        "指标看板、时间线与漏斗等可视化",
         IconName::FileCode,
         "type: metric-cards\n",
     ),
     NewDocument::new(
         "Mermaid 图表",
         "mmd",
+        "时序图、流程图与状态机脚本",
         IconName::FileCode,
         "graph TD\n    A[开始] --> B(处理中)\n    B --> C[结束]\n",
     ),
     NewDocument::new(
         "PlantUML 建模",
         "puml",
+        "类图、时序图与系统组件图",
         IconName::FileCode,
         "@startuml\nactor 用户 as User\nparticipant 系统 as System\nUser -> System: 登录请求\n@enduml\n",
     ),
     NewDocument::new(
         "JSON 配置文件",
         "json",
+        "JSON 数据、格式化与校验",
         IconName::Braces,
         "{\n  \"name\": \"NoteBoard\"\n}\n",
     ),
     NewDocument::new(
         "SQL 数据库脚本",
         "sql",
+        "SQL 数据库查询与 DDL 语句",
         IconName::FileCode,
         "SELECT * FROM notes WHERE is_active = 1;\n",
     ),
     NewDocument::new(
         "YAML 配置文件",
         "yaml",
+        "YAML 服务配置与清单管理",
         IconName::FileCode,
         "name: NoteBoard\nenabled: true\n",
     ),
     NewDocument::new(
         "XML 标记文档",
         "xml",
+        "XML 结构化标记与配置",
         IconName::Code,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n  <item name=\"NoteBoard\" />\n</root>\n",
     ),
@@ -147,6 +201,9 @@ pub(crate) const MORE: &[NewDocument] = &[
 
 pub(crate) struct Home {
     pub workspaces: Vec<Session>,
+    pub path_input: String,
+    pub path_error: Option<&'static str>,
+    pub path_focus: bool,
     dismissed: HashSet<PathBuf>,
     persist: bool,
     selecting: Option<NewDocument>,
@@ -156,6 +213,9 @@ pub(crate) struct Home {
 impl Home {
     pub fn new(persist: bool) -> Self {
         Self {
+            path_input: String::new(),
+            path_error: None,
+            path_focus: false,
             workspaces: if persist {
                 read_workspaces()
             } else {
@@ -235,6 +295,21 @@ pub(super) fn create_specialty(mut path: PathBuf, entry: NewDocument) -> io::Res
 }
 
 impl Desktop {
+    pub fn open_home_path(&mut self, ui: &mut Ui<'_>) -> Result<(), &'static str> {
+        if self.files.busy || self.home.busy() {
+            return Err("正在处理文件操作，请稍后再试。");
+        }
+        let path = local_path(&self.home.path_input).ok_or("请输入完整的本地文件路径。")?;
+        if !path
+            .metadata()
+            .is_ok_and(|entry| entry.is_file() || entry.is_dir())
+        {
+            return Err("找不到此文件或文件夹，请检查路径。");
+        }
+        self.open_paths(vec![path], ui);
+        Ok(())
+    }
+
     pub fn create_document(&mut self, entry: NewDocument, ui: &mut Ui<'_>) {
         if self.home.busy()
             || self.files.busy
@@ -422,4 +497,29 @@ impl Desktop {
             self.activate(id, ui);
         }
     }
+}
+
+fn local_path(value: &str) -> Option<PathBuf> {
+    let value = value.trim().trim_start_matches('\u{feff}');
+    let value = value
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|path| path.strip_suffix('\''))
+        })
+        .unwrap_or(value)
+        .trim();
+    let uri = value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
+    let path = if uri {
+        reqwest::Url::parse(value).ok()?.to_file_path().ok()?
+    } else {
+        PathBuf::from(value)
+    };
+    let has_control = |s: &str| s.bytes().any(|b| b < b' ');
+    (path.is_absolute() && !has_control(value) && !has_control(&path.to_string_lossy()))
+        .then_some(path)
 }

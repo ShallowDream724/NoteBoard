@@ -94,14 +94,14 @@ impl Context {
         }
     }
 
-    /// Tab and Shift+Tab: cycles through visible focusables, within the modal dialog if any.
+    /// Tab and Shift+Tab: cycles through reachable focusables within the active layer.
     pub(super) fn move_focus(&mut self) {
         let floor = self.modal_floor();
         let (tree, clips, layers) = (&self.tree, &self.clips, &self.layers);
         let reachable = |&&(_, node): &&(Id, u32)| {
             let n = node as usize;
             let seen = clips[n].intersect(tree.nodes[n].rect);
-            layers[n] >= floor && seen.w > 0.0 && seen.h > 0.0
+            layers[n] >= floor && ((seen.w > 0.0 && seen.h > 0.0) || self.can_reveal_for_tab(n))
         };
         let count = self.focusables.iter().filter(reachable).count();
         if count == 0 {
@@ -118,6 +118,34 @@ impl Context {
         let id = self.focusables.iter().filter(reachable).nth(next).map(|&(id, _)| id);
         self.focus = id;
         (self.focus_visible, self.tabbed, self.reveal_focus) = (true, id, true);
+    }
+
+    fn can_reveal_for_tab(&self, node: usize) -> bool {
+        let mut bounds = self.tree.nodes[node].rect;
+        let mut ancestor = self.tree.nodes[node].parent;
+        while bounds.w > 0.0 && bounds.h > 0.0 && ancestor != NONE {
+            let n = &self.tree.nodes[ancestor as usize];
+            if n.style.clip {
+                let scroll = self.scrollers.iter().find(|&&(_, node)| node == ancestor);
+                if let Some(state) = scroll.and_then(|(id, _)| self.scroll.get(id))
+                    && state.focus_offscreen
+                    && state.extent > state.viewport
+                {
+                    let viewport = self.clips[ancestor as usize].intersect(n.rect);
+                    let overlap = viewport.intersect(bounds);
+                    return viewport.w > 0.0
+                        && viewport.h > 0.0
+                        && if state.horizontal {
+                            overlap.h > 0.0
+                        } else {
+                            overlap.w > 0.0
+                        };
+                }
+                bounds = bounds.intersect(n.rect);
+            }
+            ancestor = n.parent;
+        }
+        false
     }
 
     /// Up and Down: cycles through the topmost menu, starting at an end if focus is outside.

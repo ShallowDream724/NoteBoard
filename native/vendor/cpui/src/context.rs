@@ -59,6 +59,7 @@ pub(crate) struct ScrollState {
     /// While dragging the scrollbar: press position relative to the thumb start.
     pub(crate) grab: f32,
     pub(crate) horizontal: bool,
+    pub(crate) focus_offscreen: bool,
     /// The last pass that declared it.
     seen: u64,
 }
@@ -885,6 +886,7 @@ impl Context {
                 frame: n.rect,
                 grab: state.grab,
                 horizontal,
+                focus_offscreen: state.focus_offscreen,
                 seen: self.frames,
             };
             if offset != n.scroll {

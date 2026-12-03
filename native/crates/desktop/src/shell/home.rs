@@ -1,6 +1,9 @@
+mod cards;
+mod icons;
+
 use std::path::{Path, PathBuf};
 
-use cpui::{IconName, Style, Ui};
+use cpui::{Align, IconName, Style, Ui};
 
 use crate::{
     Palette,
@@ -10,7 +13,15 @@ use crate::{
     },
 };
 
+use cards::{Colors, button, new_grid, open_grid};
+
 const FORMATS_DIALOG: &str = "new-document-more-formats";
+const PATH_DIALOG: &str = "open-local-path";
+const PAGE_PADDING: f32 = 32.0;
+const BRAND_HEIGHT: f32 = 197.0;
+const DISCLOSURE_HEIGHT: f32 = 38.0;
+const HISTORY_SUMMARY: f32 = 29.0;
+const HISTORY_ROW: f32 = 33.0;
 
 pub(super) enum Action {
     New(NewDocument),
@@ -30,82 +41,160 @@ pub(super) enum Action {
 
 impl Desktop {
     pub(super) fn welcome(&mut self, ui: &mut Ui<'_>, width: f32, height: f32, palette: Palette) {
+        let colors = Colors::from(palette);
         let mut action = None;
-        let content_width = (width - 40.0).clamp(220.0, 840.0);
+        let more = ui.local("home-more-formats", || false);
+        let resume = ui.local("home-resume-workspace", || false);
+        let recent = ui.local("home-recent-files", || true);
         let disabled = self.files.busy || self.home.busy();
         let pure_markdown = self.preferences.values().editor.pure_markdown;
-        ui.container(
-            Style::column()
-                .size(width, height)
-                .bg(palette.paper)
-                .overflow_hidden(),
-        )
-        .children(|ui| {
-            ui.scroll().w_fill().h(height).children(|ui| {
+        let workspaces = if self.preferences.values().file.restore_session {
+            self.home.workspaces.len()
+        } else {
+            0
+        };
+        let recent_files = self.navigation.recent.len();
+        let primary_count = PRIMARY
+            .iter()
+            .filter(|entry| entry.visible(pure_markdown))
+            .count()
+            + 1;
+        let more_count = MORE
+            .iter()
+            .filter(|entry| entry.visible(pure_markdown))
+            .count();
+        let content_height = BRAND_HEIGHT
+            + 26.0
+            + cards::grid_height(primary_count, 3, false)
+            + 12.0
+            + DISCLOSURE_HEIGHT
+            + if more {
+                10.0 + 24.0 + cards::grid_height(more_count, 3, true)
+            } else {
+                0.0
+            }
+            + 12.0
+            + cards::grid_height(4, 2, false)
+            + history_height(workspaces, resume)
+            + history_height(recent_files, recent);
+        let scroll_gutter = if content_height + 2.0 * PAGE_PADDING > height {
+            10.0
+        } else {
+            0.0
+        };
+        let viewport_width = (width - scroll_gutter).max(1.0);
+        let content_width = (viewport_width - 48.0).clamp(150.0, 840.0);
+        let font_size = ui.theme().font_size;
+        let mut toggles = [false; 3];
+        ui.scroll()
+            .focus_offscreen()
+            .size(width, height)
+            .bg(colors.paper)
+            .children(|ui| {
                 ui.container(
                     Style::column()
-                        .w_fill()
+                        .w(viewport_width)
+                        .min_h(height)
+                        .py(PAGE_PADDING)
                         .items_center()
-                        .px(18)
-                        .py(26)
-                        .gap(18),
+                        .justify_center(),
                 )
                 .children(|ui| {
-                    ui.container(Style::column().items_center().gap(8))
-                        .children(|ui| {
-                            ui.icon(IconName::FileText)
-                                .size(42)
-                                .text_color(palette.accent);
-                            ui.heading("NoteBoard").text_size(26).font_semibold();
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("浏览功能示例").ghost().clicked() {
-                                    action = Some(Action::Example);
-                                }
-                                if ui.button("AI 编写指南").ghost().clicked() {
-                                    action = Some(Action::Guide);
-                                }
-                            });
-                        });
-                    ui.container(Style::column().w(content_width).gap(9))
-                        .children(|ui| {
-                            new_cards(
-                                ui,
-                                PRIMARY,
-                                content_width,
-                                pure_markdown,
-                                disabled,
-                                &mut action,
-                            );
-                            if disclosure(ui, "更多新建格式", false) {
-                                new_cards(
+                    ui.column().w(content_width).items_center().children(|ui| {
+                        action = brand(ui, content_width, font_size, disabled, &colors);
+                        ui.column().h(26);
+                        action = new_grid(
+                            ui,
+                            PRIMARY,
+                            content_width,
+                            false,
+                            disabled,
+                            pure_markdown,
+                            &colors,
+                        )
+                        .or(action.take());
+                        ui.column().h(12);
+                        toggles[0] = more_formats(ui, content_width, more, &colors);
+                        if more {
+                            ui.column().h(10);
+                            ui.container(colors.panel()).children(|ui| {
+                                action = new_grid(
                                     ui,
                                     MORE,
-                                    content_width,
-                                    pure_markdown,
+                                    content_width - 24.0,
+                                    true,
                                     disabled,
-                                    &mut action,
-                                );
-                            }
-                            let card_width = (content_width - 8.0) * 0.5;
-                            ui.row().w_fill().flex_wrap().gap(8).children(|ui| {
-                                for (label, icon, intent) in open_actions() {
-                                    if ui
-                                        .button(label)
-                                        .icon(icon)
-                                        .outline()
-                                        .w(card_width)
-                                        .disabled(disabled)
-                                        .clicked()
-                                    {
-                                        action = Some(intent);
-                                    }
-                                }
+                                    pure_markdown,
+                                    &colors,
+                                )
+                                .or(action.take());
                             });
-                            self.home_recents(ui, content_width, disabled, &mut action);
-                        });
+                        }
+                        ui.column().h(12);
+                        action = open_grid(ui, content_width, disabled, &colors, |id| {
+                            self.preferences
+                                .bindings()
+                                .first(id)
+                                .map(|shortcut| shortcut.to_string())
+                        })
+                        .or(action.take());
+                        if workspaces > 0 {
+                            ui.column().h(12);
+                            toggles[1] = history_summary(ui, "继续工作区", resume, &colors);
+                            if resume {
+                                ui.column().h(4);
+                                for root in self
+                                    .home
+                                    .workspaces
+                                    .iter()
+                                    .filter_map(|item| item.root.as_deref())
+                                {
+                                    recent_row(
+                                        ui,
+                                        content_width,
+                                        root,
+                                        &colors,
+                                        disabled,
+                                        &mut action,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        if recent_files > 0 {
+                            ui.column().h(12);
+                            toggles[2] = history_summary(ui, "最近文件", recent, &colors);
+                            if recent {
+                                ui.column().h(4);
+                                for path in &self.navigation.recent {
+                                    recent_row(
+                                        ui,
+                                        content_width,
+                                        path,
+                                        &colors,
+                                        disabled,
+                                        &mut action,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    });
                 });
             });
-        });
+        for ((id, initial), toggled) in [
+            ("home-more-formats", false),
+            ("home-resume-workspace", false),
+            ("home-recent-files", true),
+        ]
+        .into_iter()
+        .zip(toggles)
+        {
+            if toggled {
+                ui.local_mut(id, || initial, |open| *open = !*open);
+                ui.request_repaint();
+            }
+        }
         if let Some(action) = action {
             self.home_action(action, ui);
         }
@@ -143,6 +232,10 @@ impl Desktop {
     }
 
     pub(super) fn home_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
+        if ui.is_dialog_open(PATH_DIALOG) {
+            self.home_path_dialog(ui);
+            return true;
+        }
         if ui.is_dialog_open(crate::favorites::DIALOG) {
             let active = self.active_tab().and_then(|tab| tab.path.clone());
             if let Some(path) = self.favorites.show(ui, active.as_deref()) {
@@ -155,16 +248,19 @@ impl Desktop {
         }
         let mut action = None;
         let pure_markdown = self.preferences.values().editor.pure_markdown;
+        let colors = Colors::from(self.theme.palette());
+        let width = (ui.window_size().0 - 120.0).clamp(350.0, 670.0);
         ui.dialog(FORMATS_DIALOG)
             .title("更多新建格式")
             .children(|ui| {
-                new_cards(
+                action = new_grid(
                     ui,
                     MORE,
-                    382.0,
-                    pure_markdown,
+                    width,
+                    true,
                     self.files.busy || self.home.busy(),
-                    &mut action,
+                    pure_markdown,
+                    &colors,
                 );
             });
         if let Some(action) = action {
@@ -178,7 +274,7 @@ impl Desktop {
         match action {
             Action::New(entry) => self.create_document(entry, ui),
             Action::More => ui.open_dialog(FORMATS_DIALOG),
-            Action::OpenFiles => self.prompt_files(ui),
+            Action::OpenFiles => self.prompt_open_path(ui),
             Action::OpenFolder => self.prompt_folder(ui),
             Action::Staging => self.open_staging_area(ui),
             Action::CompareText => self.open_comparison(ui),
@@ -192,47 +288,71 @@ impl Desktop {
         }
     }
 
-    fn home_recents(
-        &self,
-        ui: &mut Ui<'_>,
-        width: f32,
-        disabled: bool,
-        action: &mut Option<Action>,
-    ) {
-        if self.preferences.values().file.restore_session
-            && !self.home.workspaces.is_empty()
-            && disclosure(ui, "继续工作区", false)
-        {
-            for root in self
-                .home
-                .workspaces
-                .iter()
-                .filter_map(|item| item.root.as_deref())
-            {
-                recent_row(ui, width, root, IconName::Folder, disabled, action, true);
-            }
+    pub(super) fn prompt_open_path(&mut self, ui: &mut Ui<'_>) {
+        if self.files.busy || self.home.busy() || ui.is_dialog_open(PATH_DIALOG) {
+            return;
         }
-        if !self.navigation.recent.is_empty() && disclosure(ui, "最近文件", true) {
-            for path in &self.navigation.recent {
-                recent_row(ui, width, path, IconName::FileText, disabled, action, false);
-            }
-        }
+        self.home.path_input.clear();
+        self.home.path_error = None;
+        self.home.path_focus = true;
+        ui.open_dialog(PATH_DIALOG);
     }
-}
 
-fn disclosure(ui: &mut Ui<'_>, label: &'static str, default_open: bool) -> bool {
-    let key = ("home-disclosure", label);
-    let open = ui.local(key, || default_open);
-    let icon = if open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-    if ui.button(label).icon(icon).small().ghost().clicked() {
-        ui.local_mut(key, || default_open, |state| *state = !open);
-        !open
-    } else {
-        open
+    fn home_path_dialog(&mut self, ui: &mut Ui<'_>) {
+        let mut submit = false;
+        let mut browse_files = false;
+        let mut browse_folder = false;
+        let width = (ui.window_size().0 - 108.0).clamp(340.0, 442.0);
+        ui.dialog(PATH_DIALOG)
+            .title("打开文件或文件夹")
+            .children(|ui| {
+                ui.column().w(width).gap(14).children(|ui| {
+                    ui.text("粘贴路径即可打开，也可以浏览本地文件或文件夹。")
+                        .text_size(13)
+                        .muted()
+                        .w_fill();
+                    let before = self.home.path_input.clone();
+                    let input = ui
+                        .text_input(&mut self.home.path_input)
+                        .aria_label("文件或文件夹路径")
+                        .placeholder(r"C:\笔记\文档.md 或 C:\笔记")
+                        .w_fill()
+                        .response();
+                    if std::mem::take(&mut self.home.path_focus) {
+                        ui.focus(&input);
+                    }
+                    if before != self.home.path_input {
+                        self.home.path_error = None;
+                    }
+                    if let Some(error) = self.home.path_error {
+                        let danger = ui.theme().danger;
+                        ui.text(error).text_size(13).text_color(danger).w_fill();
+                    }
+                    ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                        browse_files = ui.button("浏览文件…").outline().clicked();
+                        browse_folder = ui.button("浏览文件夹…").outline().clicked();
+                        submit = ui.button("打开").primary().clicked() || input.submitted();
+                    });
+                });
+            });
+        let browse_files = browse_files || (submit && self.home.path_input.trim().is_empty());
+        if browse_files || browse_folder {
+            ui.close_dialog(PATH_DIALOG);
+        }
+        if browse_files {
+            self.prompt_files(ui);
+        } else if browse_folder {
+            self.prompt_folder(ui);
+        } else if submit {
+            match self.open_home_path(ui) {
+                Ok(()) => ui.close_dialog(PATH_DIALOG),
+                Err(error) => {
+                    self.home.path_error = Some(error);
+                    self.home.path_focus = true;
+                    ui.request_repaint();
+                }
+            }
+        }
     }
 }
 
@@ -246,43 +366,148 @@ fn open_actions() -> [(&'static str, IconName, Action); 5] {
     ]
 }
 
-fn new_cards(
+fn brand(
     ui: &mut Ui<'_>,
-    entries: &[NewDocument],
     width: f32,
-    pure_markdown: bool,
+    font_size: f32,
     disabled: bool,
-    action: &mut Option<Action>,
-) {
-    let columns = if width >= 610.0 {
-        3.0
-    } else if width >= 400.0 {
-        2.0
-    } else {
-        1.0
-    };
-    let card_width = (width - (columns - 1.0) * 8.0) / columns;
-    ui.row().w_fill().flex_wrap().gap(8).children(|ui| {
-        for &entry in entries.iter().filter(|item| item.visible(pure_markdown)) {
-            if ui
-                .button(entry.label())
-                .icon(entry.icon)
-                .outline()
-                .w(card_width)
-                .disabled(disabled)
-                .clicked()
-            {
-                *action = Some(Action::New(entry));
-            }
-        }
+    colors: &Colors,
+) -> Option<Action> {
+    let mut action = None;
+    ui.column().w_fill().items_center().gap(12).children(|ui| {
+        let logo_size = icons::BRAND_SIZE;
+        let shadow_size = icons::BRAND_WITH_SHADOW_SIZE;
+        let offset = (logo_size - shadow_size) / 2.0;
+        ui.stack()
+            .size(logo_size, logo_size)
+            .center()
+            .children(|ui| {
+                ui.image(icons::brand())
+                    .size(shadow_size, shadow_size)
+                    .offset(offset, offset)
+                    .alt("NoteBoard");
+            });
+        ui.stack().h(42).w_fill().center().children(|ui| {
+            ui.heading("NoteBoard")
+                .text_size(26)
+                .font_semibold()
+                .text_color(colors.heading);
+        });
+        ui.stack().h(21).w_fill().center().children(|ui| {
+            ui.text("轻量双模笔记、思维导图与专业图表工作台")
+                .text_size(13)
+                .text_color(colors.muted)
+                .text_align(Align::Center)
+                .w_fill()
+                .truncate();
+        });
+        ui.row()
+            .w_fill()
+            .justify_center()
+            .flex_wrap()
+            .gap(8)
+            .children(|ui| {
+                for (label, size, intent) in [
+                    ("浏览功能示例", font_size * 8.0, Action::Example),
+                    ("AI 编写指南", font_size * 5.1 + 26.0, Action::Guide),
+                ] {
+                    let size = size.min(width);
+                    if button(
+                        ui,
+                        label,
+                        (size, 34.0),
+                        colors.button(colors.surface, 6.0),
+                        disabled && matches!(intent, Action::Example),
+                        |ui| {
+                            ui.stack().size(size, 34).center().children(|ui| {
+                                ui.text(label).text_size(font_size).text_color(colors.ink);
+                            });
+                        },
+                    ) {
+                        action = Some(intent);
+                    }
+                }
+            });
     });
+    action
+}
+
+fn more_formats(ui: &mut Ui<'_>, width: f32, open: bool, colors: &Colors) -> bool {
+    let label = if open {
+        "收起更多格式"
+    } else {
+        "更多格式新建"
+    };
+    button(
+        ui,
+        label,
+        (width, DISCLOSURE_HEIGHT),
+        colors.disclosure(open),
+        false,
+        |ui| {
+            ui.row()
+                .size(width, DISCLOSURE_HEIGHT)
+                .center()
+                .gap(8)
+                .children(|ui| {
+                    icons::Symbol::Sparkles.show(ui, 14.0, colors.accent, colors.theme);
+                    ui.text(label)
+                        .text_size(12)
+                        .font_medium()
+                        .text_color(colors.ink);
+                    ui.icon(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(14)
+                    .text_color(colors.muted);
+                });
+        },
+    )
+}
+
+fn history_height(items: usize, expanded: bool) -> f32 {
+    if items == 0 {
+        return 0.0;
+    }
+    12.0 + HISTORY_SUMMARY
+        + if expanded {
+            4.0 + HISTORY_ROW * items as f32
+        } else {
+            0.0
+        }
+}
+
+fn history_summary(ui: &mut Ui<'_>, label: &str, open: bool, colors: &Colors) -> bool {
+    ui.row().w_fill().children(|ui| {
+        button(
+            ui,
+            label,
+            (96.0, HISTORY_SUMMARY),
+            colors.history(),
+            false,
+            |ui| {
+                ui.row().size(96, HISTORY_SUMMARY).gap(5).children(|ui| {
+                    ui.icon(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(12)
+                    .text_color(colors.secondary);
+                    ui.text(label).text_size(13).text_color(colors.secondary);
+                });
+            },
+        )
+    })
 }
 
 fn recent_row(
     ui: &mut Ui<'_>,
     width: f32,
     path: &Path,
-    icon: IconName,
+    colors: &Colors,
     disabled: bool,
     action: &mut Option<Action>,
     workspace: bool,
@@ -292,48 +517,65 @@ fn recent_row(
         |name| name.to_string_lossy().into_owned(),
     );
     ui.key(path, |ui| {
-        ui.row().items_center().w_fill().gap(4).children(|ui| {
-            let full_path = display_path(path);
-            if ui
-                .button(&title)
-                .icon(icon)
-                .ghost()
-                .small()
-                .disabled(disabled)
-                .tooltip(&full_path)
-                .clicked()
-            {
-                *action = Some(if workspace {
-                    Action::Resume(path.to_path_buf())
-                } else {
-                    Action::Recent(path.to_path_buf())
-                });
-            }
-            if width > 460.0 {
-                ui.text(&full_path)
-                    .truncate()
-                    .w_fill()
-                    .text_size(12)
-                    .muted();
-            } else {
-                ui.spacer();
-            }
-            if ui
-                .button(format!("移除 {title} 的记录"))
-                .icon(IconName::Close)
-                .icon_only()
-                .ghost()
-                .small()
-                .disabled(disabled)
-                .tooltip("移除记录")
-                .clicked()
-            {
-                *action = Some(if workspace {
-                    Action::ForgetWorkspace(path.to_path_buf())
-                } else {
-                    Action::ForgetFile(path.to_path_buf())
-                });
-            }
-        });
+        ui.row()
+            .items_center()
+            .w_fill()
+            .gap(4)
+            .h(HISTORY_ROW)
+            .children(|ui| {
+                let full_path = display_path(path);
+                let row_width = width - 34.0;
+                if button(
+                    ui,
+                    &title,
+                    (row_width, HISTORY_ROW - 2.0),
+                    colors.history(),
+                    disabled,
+                    |ui| {
+                        ui.row()
+                            .size(row_width, HISTORY_ROW - 2.0)
+                            .px(8)
+                            .gap(10)
+                            .children(|ui| {
+                                ui.text(&title)
+                                    .font_bold()
+                                    .text_size(13)
+                                    .text_color(colors.ink)
+                                    .w((row_width * 0.4).min(184.0))
+                                    .truncate();
+                                ui.text(&full_path)
+                                    .w_fill()
+                                    .truncate()
+                                    .text_size(11)
+                                    .text_color(colors.muted);
+                                ui.icon(IconName::ChevronRight)
+                                    .size(14)
+                                    .text_color(colors.secondary);
+                            });
+                    },
+                ) {
+                    *action = Some(if workspace {
+                        Action::Resume(path.to_path_buf())
+                    } else {
+                        Action::Recent(path.to_path_buf())
+                    });
+                }
+                if ui
+                    .button(format!("移除 {title} 的记录"))
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .disabled(disabled)
+                    .tooltip("移除记录")
+                    .clicked()
+                {
+                    *action = Some(if workspace {
+                        Action::ForgetWorkspace(path.to_path_buf())
+                    } else {
+                        Action::ForgetFile(path.to_path_buf())
+                    });
+                }
+            });
     });
 }
