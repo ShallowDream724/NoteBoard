@@ -121,8 +121,9 @@ impl Draw<'_, '_> {
         let columns = grid_columns(node);
         let rows = slots.len().div_ceil(columns);
         let open = ui.local("image-collection-controls", || false);
-        let (_, surface) =
-            aligned(ui.column().w(width).gap(6), alignment).children_with_response(|ui| {
+        let footer_gap = if carousel { 8 } else { 6 };
+        let (_, surface) = aligned(ui.column().w(width).gap(footer_gap), alignment)
+            .children_with_response(|ui| {
                 if carousel {
                     self.carousel(ui, node, width, depth, open);
                 } else {
@@ -323,9 +324,10 @@ impl Draw<'_, '_> {
                     ui.row()
                         .h(28)
                         .px(8)
+                        .py(2)
                         .items_center()
                         .rounded(14)
-                        .bg(palette.bar)
+                        .bg(palette.bar.mix(palette.ink, 0.05))
                         .children(|ui| {
                             for index in start..start + dots {
                                 ui.key(index, |ui| {
@@ -335,10 +337,12 @@ impl Draw<'_, '_> {
                                 });
                             }
                             if count > dots {
-                                ui.text(format_args!("{} / {count}", current + 1))
-                                    .mono()
-                                    .text_size(11)
-                                    .text_color(palette.muted);
+                                ui.row().pl(7).pr(3).items_center().children(|ui| {
+                                    ui.text(format_args!("{} / {count}", current + 1))
+                                        .mono()
+                                        .text_size(11)
+                                        .text_color(palette.muted);
+                                });
                             }
                         });
                     if nav_button(
@@ -398,7 +402,15 @@ impl Draw<'_, '_> {
         let mut focus_caption = false;
         let mut added_caption = None;
         let mut response = None;
-        let (_, surface) = ui.column().w_fill().gap(6).children_with_response(|ui| {
+        let caption_bottom = if slide_height.is_some()
+            && nodes.last().is_some_and(|node| kind(node) == "paragraph")
+        {
+            6
+        } else {
+            0
+        };
+        let content = ui.column().w_fill().gap(6).pb(caption_bottom);
+        let (_, surface) = content.children_with_response(|ui| {
             if !has_image {
                 let empty = empty_slot(
                     ui,
