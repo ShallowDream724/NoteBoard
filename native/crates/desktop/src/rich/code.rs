@@ -27,14 +27,20 @@ struct State {
 }
 
 impl Draw<'_, '_> {
-    pub(super) fn fenced_code(&mut self, ui: &mut Ui<'_>, text: &str, language: &str) {
+    pub(super) fn fenced_code(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &str,
+        language: &str,
+        read_only: bool,
+    ) {
         let p = self.content.palette;
         let fence = self
             .path
             .is_empty()
             .then(|| Fence::parse(self.raw))
             .flatten();
-        let readonly = self.content.read_only || (fence.is_none() && self.block.node.is_none());
+        let readonly = read_only || (fence.is_none() && self.block.node.is_none());
         // Use the original bytes whenever the fence itself supplies the text. This
         // preserves CRLF, mixed endings and the exact info string on visual edits.
         let code = fence.as_ref().map_or(text, |f| &self.raw[f.body.clone()]);
@@ -130,7 +136,7 @@ impl Draw<'_, '_> {
                         } else if let Some(chosen) =
                             language_picker(ui, p, label, known.map(|v| v.id), &mut state)
                         {
-                            if known.map(|v| v.id) != Some(chosen) {
+                            if language.is_empty() || known.map(|v| v.id) != Some(chosen) {
                                 change = Some(Edit::Language(chosen));
                             }
                         }
@@ -219,7 +225,7 @@ impl Draw<'_, '_> {
             *self.action = if let Some(fence) = fence {
                 Some(fence.patch(self.raw, self.block.range.start, edit))
             } else {
-                editing::rewrite_node(self.block, self.raw, &self.path, |node| match edit {
+                editing::rewrite_node(self.block, &self.path, |node| match edit {
                     Edit::Body(value) => editing::set_text(node, &value.replace("\r\n", "\n")),
                     Edit::Language(lang) => node["attrs"]["language"] = lang.into(),
                 })

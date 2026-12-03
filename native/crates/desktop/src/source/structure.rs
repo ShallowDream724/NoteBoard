@@ -35,10 +35,60 @@ pub(super) fn foldable(syntax: &Syntax, line: usize, text: &str) -> bool {
     let row = syntax.row(line);
     let markdown = matches!(row, RowMode::Lex(Mode::Markdown));
     syntax.fence_open(line)
+        || (matches!(row, RowMode::Lex(Mode::Python)) && python_suite(text))
         || (markdown
             && (heading(text).is_some()
                 || directive_delimiter(text).is_some_and(|(_, _, label)| !label.is_empty())))
         || (!matches!(row, RowMode::Lex(Mode::Plain)) && trailing_brace(text).is_some())
+}
+
+fn python_suite(text: &str) -> bool {
+    let line = text.trim();
+    let keyword = line
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .next();
+    if !matches!(
+        keyword,
+        Some(
+            "def"
+                | "class"
+                | "async"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "try"
+                | "except"
+                | "finally"
+                | "with"
+                | "match"
+                | "case"
+        )
+    ) {
+        return false;
+    }
+    if let Some(hash) = line.find('#') {
+        // A quoted '#' can occur in the condition before a real trailing comment.
+        for (span, tone) in highlights(RowMode::Lex(Mode::Python), line) {
+            if span.start >= hash && tone == Tone::Comment {
+                return line[..span.start].trim_end().ends_with(':');
+            }
+        }
+    }
+    line.ends_with(':')
+}
+
+fn indent_columns(line: &str) -> usize {
+    line.bytes()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .fold(0, |width, byte| {
+            if byte == b'\t' {
+                (width / 8 + 1) * 8
+            } else {
+                width + 1
+            }
+        })
 }
 
 fn trailing_brace(text: &str) -> Option<usize> {
@@ -52,6 +102,21 @@ pub(super) fn fold_end(buffer: &Buffer, syntax: &Syntax, line: usize) -> Option<
     let text = prefix(buffer, line);
     if syntax.fence_open(line) {
         return code_fence_partner(buffer, syntax, line).map(|row| row + 1);
+    }
+    if matches!(syntax.row(line), RowMode::Lex(Mode::Python)) && python_suite(&text) {
+        let base = indent_columns(&text);
+        let mut end = None;
+        for (offset, row) in buffer.rope().lines_at(line + 1).enumerate() {
+            let row = row_prefix(row);
+            if row.trim().is_empty() {
+                continue;
+            }
+            if indent_columns(&row) <= base {
+                break;
+            }
+            end = Some(line + offset + 2);
+        }
+        return end;
     }
     if matches!(syntax.row(line), RowMode::Lex(Mode::Markdown)) {
         if let Some(level) = heading(&text) {
@@ -430,6 +495,18 @@ fn bracket_partner(buffer: &Buffer, at: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_suites_fold_inside_markdown_without_absorbing_the_next_block() {
+        let raw = "```py\ndef run():  # comment\n    if tag == 'a#b':\n        work()\n\n    more()\n\nnext_item()\n```";
+        let buffer = Buffer::new(raw);
+        let mut syntax = Syntax::new();
+        syntax.advance(buffer.rope(), buffer.line_count());
+        assert!(foldable(&syntax, 1, "def run():  # comment"));
+        assert_eq!(fold_end(&buffer, &syntax, 1), Some(6));
+        assert_eq!(fold_end(&buffer, &syntax, 2), Some(4));
+        assert!(!python_suite("if x: work() # end"));
+    }
 
     #[test]
     fn matches_nested_directive_and_brackets_without_fence_delimiters() {
