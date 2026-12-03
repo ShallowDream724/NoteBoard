@@ -85,19 +85,13 @@ pub(super) fn svg(source: &str, dark: bool, font_family: &str) -> Result<Vec<u8>
     vector::generate(&Infographic::parse(source)?, dark, font_family)
 }
 
-pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) {
+pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) -> Result<(), String> {
     let mut key = DefaultHasher::new();
     source.hash(&mut key);
     let parsed = ui.local(("infographic", key.finish()), || {
         Arc::new(Infographic::parse(source))
     });
-    let model = match parsed.as_ref() {
-        Ok(model) => model,
-        Err(error) => {
-            super::placeholder(ui, "信息图", error, palette);
-            return;
-        }
-    };
+    let model = parsed.as_ref().as_ref().map_err(Clone::clone)?;
     ui.column()
         .w_fill()
         .gap(12)
@@ -131,6 +125,7 @@ pub(super) fn show(ui: &mut Ui<'_>, source: &str, palette: Palette) {
                 Template::Metrics => metrics(ui, items, model.columns(), palette),
             }
         });
+    Ok(())
 }
 
 fn metrics(ui: &mut Ui<'_>, items: &[Value], columns: usize, palette: Palette) {

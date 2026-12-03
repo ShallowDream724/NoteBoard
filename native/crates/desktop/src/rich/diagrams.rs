@@ -6,7 +6,7 @@ use super::{
 use crate::Palette;
 use cpui::Ui;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     rc::Rc,
@@ -47,21 +47,22 @@ fn key_from_arc(
     })
 }
 
-pub(super) fn request(ui: &mut Ui<'_>, key: &Key) -> Preview {
+pub(super) fn embedded_permission(ui: &mut Ui<'_>, key: &Key) -> Option<Rc<Cell<bool>>> {
     let Key::PlantUml(source, _) = key else {
-        return assets::request(ui, key.clone(), true);
+        return None;
     };
     let mut hash = DefaultHasher::new();
     source.hash(&mut hash);
     let choice = ("plantuml-online", hash.finish());
-    let initial = ui.local(choice, || false);
-    let mut allowed = initial;
+    Some(ui.local(choice, || Rc::new(Cell::new(false))))
+}
+
+pub(super) fn request_embedded(ui: &mut Ui<'_>, key: &Key, permission: &Cell<bool>) -> Preview {
+    let mut allowed = permission.get();
     let preview = plantuml_preview(ui, &mut allowed, |ui, allowed| {
         assets::request(ui, key.clone(), allowed)
     });
-    if allowed != initial {
-        ui.local_mut(choice, || false, |enabled| *enabled = allowed);
-    }
+    permission.set(allowed);
     preview
 }
 
