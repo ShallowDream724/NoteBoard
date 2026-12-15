@@ -2079,6 +2079,18 @@ mod tests {
     }
 
     #[test]
+    fn replacing_an_answer_keeps_its_blur_marks_and_undo_restores_the_source() {
+        let before = "一、\\blur{Fox}\r\n二、\\blur{\\b{fox}}";
+        let mut editor = SourceEditor::new(before);
+        assert!(editor.find("fox", false));
+        assert_eq!(editor.buffer.selected_text(), "Fox");
+        assert_eq!(editor.replace_all("fox", "狐狸"), 2);
+        assert_eq!(editor.text(), "一、\\blur{狐狸}\r\n二、\\blur{\\b{狐狸}}");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), before);
+    }
+
+    #[test]
     fn changing_line_ending_keeps_unicode_selection_and_history() {
         let before = "首行\r\n乙丙\n末行";
         let mut editor = SourceEditor::new(before);
