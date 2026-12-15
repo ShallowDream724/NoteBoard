@@ -361,7 +361,7 @@ impl Desktop {
                 self.report(format!("打开 HTML 失败：{error}"), true);
             }
             if let Some(error) = issue {
-                self.report(format!("无法更新正文：{error}"), true);
+                self.report_edit_issue(id, format!("无法更新正文：{error}"));
             }
             if let Some(href) = rich_link {
                 self.follow_rich_link(id, &href, false, ui);
@@ -478,7 +478,7 @@ impl Desktop {
                 .sync_note()
                 .and_then(|()| handle_rich_action(loaded, action))
         {
-            self.report(format!("无法编辑正文：{error}"), true);
+            self.report_edit_issue(id, format!("无法编辑正文：{error}"));
         }
     }
 

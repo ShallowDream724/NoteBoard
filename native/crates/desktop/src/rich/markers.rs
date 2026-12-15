@@ -12,6 +12,71 @@ pub(super) const SIZE: f32 = 16.0;
 pub(super) const NOTE_GAP: f32 = 22.0;
 pub(super) const BOOKMARK_GAP: f32 = 19.0;
 
+// A bookmark's full hit area is wider than the visible bookmark and than
+// a note. Keep the same centers for both, including in a code header.
+const SLOT: f32 = 24.;
+const CENTER_Y: f32 = 16.;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlockMarkers {
+    columns: usize,
+    rows: usize,
+}
+
+impl BlockMarkers {
+    pub(super) fn new(
+        annotations: &[super::annotations::Marker],
+        bookmarks: &[super::navigation::BookmarkMarker],
+        ui: &mut Ui<'_>,
+    ) -> Self {
+        // Inline marks reserve space in the text layout instead.
+        let count = annotations.iter().filter(|m| m.endpoint.is_none()).count()
+            + bookmarks.iter().filter(|m| m.endpoint.is_none()).count();
+        if count == 0 {
+            return Self::default();
+        }
+        let columns = count.min(((ui.available_width() * 0.25 / SLOT) as usize).max(1));
+        Self {
+            columns,
+            rows: count.div_ceil(columns),
+        }
+    }
+
+    pub(super) fn width(self) -> f32 {
+        self.columns as f32 * SLOT
+    }
+
+    pub(super) fn height(self) -> f32 {
+        self.rows as f32 * SLOT
+    }
+
+    pub(super) fn position(
+        self,
+        bounds: Rect,
+        header: Option<(f32, f32)>,
+        slot: usize,
+        size: f32,
+    ) -> (f32, f32) {
+        let (right, center) = header
+            .map(|(x, y)| (x - bounds.x, y - bounds.y))
+            .unwrap_or((bounds.w, CENTER_Y));
+        let column = slot % self.columns;
+        let row = slot / self.columns;
+        let x = right - SLOT * (column as f32 + 0.5) - size * 0.5;
+        (x.max(0.), center + row as f32 * SLOT - size * 0.5)
+    }
+
+    /// Aligned images and nested blocks only reserve the part of the gutter
+    /// that actually crosses their top edge.
+    pub(super) fn overlap(self, block: Rect, frame: Rect) -> f32 {
+        if self.columns == 0 || frame.y >= block.y + self.height() + 4. || frame.bottom() <= block.y
+        {
+            return 0.;
+        }
+        (frame.right() - block.right() + self.width()).clamp(0., self.width())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Decorations(Vec<(SemanticAnchor, f32)>);
 

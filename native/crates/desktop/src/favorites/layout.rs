@@ -245,20 +245,9 @@ fn directory(
         ui.row().w(inset).children(|_| {});
         let toggled = match folder {
             Some(Some(open)) => {
-                let (icon, verb) = if open {
-                    (IconName::ChevronDown, "收起")
-                } else {
-                    (IconName::ChevronRight, "展开")
-                };
+                let verb = if open { "收起" } else { "展开" };
                 let text = format!("{verb}{label}");
-                ui.button(&text)
-                    .icon_only()
-                    .icon(icon)
-                    .ghost()
-                    .w(16)
-                    .metrics(26., 1., 4., 12., 12.)
-                    .tooltip(&text)
-                    .clicked()
+                crate::shell::disclosure::button(ui, open, fg, &text, false)
             }
             Some(None) => {
                 ui.row().w(16).children(|_| {});

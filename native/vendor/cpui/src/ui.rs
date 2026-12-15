@@ -1390,6 +1390,21 @@ impl<'a> Ui<'a> {
         self.leaf(style.bg(color), (0.0, 0.0), Content::Rule);
     }
 
+    /// Whether the trigger owns an open dropdown menu or popover.
+    pub fn popup_open(&self, trigger: &Response) -> bool {
+        self.ctx.popups.contains_key(&trigger.id)
+    }
+
+    /// The turn of a popup indicator, keyed by its actual trigger. This is also
+    /// used by custom toolbar buttons that paint their own icons.
+    pub fn menu_turn(&mut self, trigger: &Response) -> f32 {
+        let open = self.popup_open(trigger);
+        self.ctx.animate_with(
+            trigger.id.with("menu-turn"), 0, f32::from(open),
+            Motion::new(0.14).cubic_bezier(0.25, 0.1, 0.25, 1.),
+        )
+    }
+
     /// Returns a value easing towards `target` (0–1) over the theme's motion duration, per `key`.
     ///
     /// Requests redraws until it arrives.

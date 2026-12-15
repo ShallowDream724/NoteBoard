@@ -3,7 +3,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cpui::{Input, Key, KeyCode, Shortcut, Ui};
+use super::layout;
+use cpui::{IconName, Input, Key, KeyCode, Shortcut, Style, Ui};
 use noteboard_settings::{
     Settings, ShortcutSettings,
     shortcuts::{self, Definition},
@@ -64,7 +65,9 @@ const EDITOR: &[&str] = &[
 
 fn registered(id: &str) -> bool {
     (cfg!(windows) || !matches!(id, "file.export" | "file.print"))
-        && (FILES.contains(&id) || EXPLORER.contains(&id) || EDITOR.contains(&id)
+        && (FILES.contains(&id)
+            || EXPLORER.contains(&id)
+            || EDITOR.contains(&id)
             || crate::source::supports_shortcut(id))
 }
 
@@ -194,7 +197,7 @@ fn captured(key: Shortcut) -> Option<String> {
     (!matches!(text.as_str(), "Enter" | "Space" | "Tab" | "Escape")).then_some(text)
 }
 
-const PAGE_SIZE: usize = 5;
+const PAGE_SIZE: usize = 7;
 type Changes = BTreeMap<String, Option<Vec<String>>>;
 struct Change {
     overrides: Changes,
@@ -208,83 +211,24 @@ pub(super) struct Editor {
     manual: Option<String>,
     focus_manual: bool,
     close_editor: bool,
+    editing: bool,
     feedback: Option<(String, bool)>,
 }
 
 impl Editor {
     pub fn ui(&mut self, ui: &mut Ui<'_>, current: &mut Settings, bindings: &mut Bindings) {
-        let mut query = self.query.clone();
-        let mut changes = None;
-        ui.row().items_center().gap(7).w_fill().children(|ui| {
-            ui.text_input(&mut query)
-                .placeholder("搜索命令、作用域或组合键")
-                .aria_label("搜索快捷键")
-                .small()
-                .w_fill();
-            if ui
-                .button("恢复全部默认")
-                .outline()
-                .small()
-                .disabled(current.shortcuts.overrides.is_empty())
-                .clicked()
+        let changes = ui.column().w_fill().gap(8).children(|ui| {
+            let reset = self.search_bar(ui, &current.shortcuts);
+            self.editing = false;
+            let change = self.results(ui, &current.shortcuts).or(reset);
+            if !self.editing
+                && let Some((text, true)) = &self.feedback
             {
-                changes = Some(Change {
-                    overrides: current
-                        .shortcuts
-                        .overrides
-                        .keys()
-                        .cloned()
-                        .map(|id| (id, None))
-                        .collect(),
-                    close_editor: false,
-                });
+                let danger = ui.theme().danger;
+                ui.text(text).text_sm().text_color(danger).w_fill();
             }
+            change
         });
-        if query != self.query {
-            self.query = query;
-            self.page = 0;
-            self.feedback = None;
-        }
-        let matches: Vec<_> = shortcuts::definitions()
-            .iter()
-            .filter(|item| registered(&item.id) && search(item, &current.shortcuts, &self.query))
-            .collect();
-        let pages = matches.len().div_ceil(PAGE_SIZE).max(1);
-        self.page = self.page.min(pages - 1);
-        for definition in matches.iter().skip(self.page * PAGE_SIZE).take(PAGE_SIZE) {
-            ui.key(&definition.id, |ui| {
-                changes = self
-                    .row(ui, definition, &current.shortcuts)
-                    .or(changes.take());
-            });
-        }
-        if matches.is_empty() {
-            ui.text("未找到快捷键命令").muted();
-        } else if pages > 1 {
-            ui.row().gap(8).items_center().children(|ui| {
-                if ui
-                    .button("上一页")
-                    .small()
-                    .ghost()
-                    .disabled(self.page == 0)
-                    .clicked()
-                {
-                    self.page -= 1;
-                }
-                ui.text(format!("{} / {pages}", self.page + 1))
-                    .muted()
-                    .text_sm();
-                if ui
-                    .button("下一页")
-                    .small()
-                    .ghost()
-                    .disabled(self.page + 1 >= pages)
-                    .clicked()
-                {
-                    self.page += 1;
-                }
-            });
-        }
         if let Some(changes) = changes {
             match save(current, changes.overrides) {
                 Ok(()) => {
@@ -297,14 +241,101 @@ impl Editor {
             }
             ui.request_repaint();
         }
-        if let Some((text, error)) = &self.feedback {
-            let color = if *error {
-                ui.theme().danger
-            } else {
-                ui.theme().muted
-            };
-            ui.text(text).text_sm().text_color(color).w_fill();
+    }
+
+    fn search_bar(&mut self, ui: &mut Ui<'_>, settings: &ShortcutSettings) -> Option<Change> {
+        let mut query = self.query.clone();
+        let reset = ui.row().items_center().gap(10).w_fill().children(|ui| {
+            ui.text_input(&mut query)
+                .placeholder("搜索命令、适用范围或组合键")
+                .aria_label("搜索快捷键")
+                .small()
+                .w_fill();
+            ui.button("恢复全部默认")
+                .small()
+                .ghost()
+                .disabled(settings.overrides.is_empty())
+                .clicked()
+        });
+        if query != self.query {
+            self.query = query;
+            self.page = 0;
+            self.feedback = None;
         }
+        reset.then(|| Change {
+            overrides: settings
+                .overrides
+                .keys()
+                .cloned()
+                .map(|id| (id, None))
+                .collect(),
+            close_editor: false,
+        })
+    }
+
+    fn results(&mut self, ui: &mut Ui<'_>, settings: &ShortcutSettings) -> Option<Change> {
+        let matches: Vec<_> = shortcuts::definitions()
+            .iter()
+            .filter(|item| registered(&item.id) && search(item, settings, &self.query))
+            .collect();
+        self.pager(ui, matches.len());
+        if matches.is_empty() {
+            layout::hint(ui, "找不到匹配的命令，试试命令名称或组合键。");
+            return None;
+        }
+        let mut changes = None;
+        ui.column().w_fill().gap(0).children(|ui| {
+            for definition in matches.iter().skip(self.page * PAGE_SIZE).take(PAGE_SIZE) {
+                layout::divider(ui);
+                ui.key(&definition.id, |ui| {
+                    if let Some(change) = self.row(ui, definition, settings) {
+                        changes = Some(change);
+                    }
+                });
+            }
+        });
+        changes
+    }
+
+    fn pager(&mut self, ui: &mut Ui<'_>, total: usize) {
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
+        self.page = self.page.min(pages - 1);
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(format!("{total} 条命令")).text_sm().muted();
+            if let Some((text, false)) = &self.feedback {
+                ui.text(text).text_sm().muted();
+            }
+            ui.spacer();
+            if pages > 1 {
+                if ui
+                    .button("上一页")
+                    .icon(IconName::ChevronLeft)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip("上一页")
+                    .disabled(self.page == 0)
+                    .clicked()
+                {
+                    self.page -= 1;
+                }
+                ui.text(format!("{} / {pages}", self.page + 1))
+                    .muted()
+                    .text_sm();
+                if ui
+                    .button("下一页")
+                    .icon(IconName::ChevronRight)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip("下一页")
+                    .disabled(self.page + 1 >= pages)
+                    .clicked()
+                {
+                    self.page += 1;
+                }
+            }
+        });
     }
 
     fn row(
@@ -316,17 +347,33 @@ impl Editor {
         let id = &definition.id;
         let existing = settings.overrides.get(id);
         let keys = existing.unwrap_or(&definition.defaults);
-        ui.row().gap(7).items_center().children(|ui| {
-            ui.text(&definition.label).text_sm();
-            ui.text(scope(definition)).muted().text_size(11);
-        });
+        let width = layout::content_width(ui);
+        let size = ui.theme().font_size;
+        let narrow = width < size * 27.;
+        let row = if narrow {
+            Style::column().gap(6)
+        } else {
+            Style::row().items_center().gap(12)
+        };
         let mut operation = None;
-        ui.row()
-            .items_center()
-            .gap(5)
-            .flex_wrap()
-            .w_fill()
-            .children(|ui| {
+        ui.container(row.w_fill().py(8)).children(|ui| {
+            let label = ui.column().gap(3);
+            let label = if narrow {
+                label.w_fill()
+            } else {
+                label.w((width * 0.34).min(14. * size))
+            };
+            label.children(|ui| {
+                ui.text(&definition.label).w_fill();
+                ui.text(scope(definition)).text_sm().muted();
+            });
+            let controls = ui.row().items_center().gap(5).flex_wrap().w_fill();
+            let controls = if narrow {
+                controls
+            } else {
+                controls.justify_end()
+            };
+            controls.children(|ui| {
                 if keys.is_empty() {
                     ui.text("已停用").text_sm().muted();
                 }
@@ -337,19 +384,26 @@ impl Editor {
                         }
                     });
                 }
-                if keys.len() < 4 {
-                    if let Some(change) = self.edit(ui, definition, keys, keys.len(), "添加组合键")
-                    {
-                        operation = Some((Some(change), true));
-                    }
+                if keys.len() < 4
+                    && let Some(change) = self.edit(ui, definition, keys, keys.len(), "添加组合键")
+                {
+                    operation = Some((Some(change), true));
                 }
-                if !keys.is_empty() && ui.button("停用").small().ghost().clicked() {
+                if !keys.is_empty()
+                    && ui
+                        .button("停用")
+                        .small()
+                        .ghost()
+                        .tooltip(format!("停用{}的所有组合键", definition.label))
+                        .clicked()
+                {
                     operation = Some((Some(vec![]), false));
                 }
                 if existing.is_some() && ui.button("恢复默认").small().ghost().clicked() {
                     operation = Some((None, false));
                 }
             });
+        });
         operation.map(|(change, close_editor)| Change {
             overrides: BTreeMap::from([(id.clone(), change)]),
             close_editor,
@@ -364,12 +418,23 @@ impl Editor {
         index: usize,
         label: &str,
     ) -> Option<Vec<String>> {
-        let anchor = ui
-            .button(label)
-            .small()
-            .outline()
-            .tooltip(format!("编辑{}的组合键", definition.label))
-            .response();
+        let button = ui.button(label).small();
+        let anchor = if index == keys.len() {
+            let add = button
+                .icon(IconName::Plus)
+                .ghost()
+                .tooltip(format!("为{}添加组合键", definition.label));
+            if keys.is_empty() {
+                add
+            } else {
+                add.icon_only()
+            }
+        } else {
+            button
+                .outline()
+                .tooltip(format!("编辑{}的组合键", definition.label))
+        }
+        .response();
         let opened = anchor.clicked();
         if opened {
             self.manual = None;
@@ -383,11 +448,12 @@ impl Editor {
                     ui.close_popover();
                     return None;
                 }
+                self.editing = true;
                 let mut submitted = None;
                 let mut remove = false;
                 let mut close = false;
-                ui.column().gap(7).children(|ui| {
-                    ui.text(&definition.label).font_semibold();
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.text(&definition.label).font_semibold().w_fill();
                     if let Some(manual) = &mut self.manual {
                         let input = ui
                             .text_input(manual)
@@ -402,11 +468,8 @@ impl Editor {
                         if input.submitted() && ui.input().preedit.is_empty() {
                             submitted = Some(manual.clone());
                         }
-                        if ui.button("确认组合键").primary().small().clicked() {
-                            submitted = Some(manual.clone());
-                        }
                     } else {
-                        ui.text("按下组合键").text_sm().muted();
+                        layout::hint(ui, "按下新组合键即可保存，按 Esc 取消。");
                         if !opened && ui.input().preedit.is_empty() {
                             let combination = ui.input().shortcuts.last().copied();
                             if combination == Some(Shortcut::new(Key::Tab)) {
@@ -415,19 +478,31 @@ impl Editor {
                                 submitted = combination.and_then(captured);
                             }
                         }
-                        if ui.button("手动输入").small().ghost().clicked() {
-                            self.manual = Some(String::new());
-                            self.focus_manual = true;
-                        }
                     }
-                    if index < keys.len() {
-                        remove = ui.button("移除组合键").small().ghost().clicked();
-                    }
-                    close |= ui.button("取消录入").small().ghost().clicked();
                     if let Some((error, true)) = &self.feedback {
                         let danger = ui.theme().danger;
                         ui.text(error).text_sm().text_color(danger).w_fill();
                     }
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(5)
+                        .children(|ui| {
+                            if let Some(manual) = &self.manual {
+                                if ui.button("确认组合键").primary().small().clicked() {
+                                    submitted = Some(manual.clone());
+                                }
+                            } else if ui.button("手动输入").small().outline().clicked() {
+                                self.manual = Some(String::new());
+                                self.focus_manual = true;
+                                self.feedback = None;
+                            }
+                            if index < keys.len() {
+                                remove = ui.button("移除组合键").small().ghost().clicked();
+                            }
+                            close |= ui.button("取消").small().ghost().clicked();
+                        });
                 });
                 if close {
                     self.manual = None;

@@ -1,15 +1,16 @@
 use crate::{
     Palette,
-    app::{CLOSE_DIALOG, CloseTarget, Desktop, EntryNameIntent, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, RenameInput, display_path},
+    app::{CloseTarget, Desktop, EntryNameIntent, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, RenameInput, display_path},
     app::file_drop::Layout as DropLayout,
     format::FileKind,
     session::View,
     tab::{Tab, TabId},
 };
 use cpui::{
-    App, IconName, Key, Rect, Shortcut, Sizing, Style, Ui, Window,
+    App, IconName, Key, Rect, Shortcut, Style, Ui, Window,
 };
 
+mod close_dialog;
 pub(crate) mod disclosure;
 mod editor;
 mod explorer;
@@ -494,6 +495,7 @@ impl Desktop {
     }
 
     fn footer(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+        self.clear_stale_edit_issue();
         let mut open_line = false;
         let mut toggle_view = false;
         let mut source_action = None;
@@ -539,16 +541,15 @@ impl Desktop {
                                 .is_none_or(|error| error != status)
                     })
                     .cloned();
-                let hint_width = if status.is_some() {
-                    (available * 0.4).min(230.0)
-                } else {
-                    0.0
-                };
+                let natural = status.as_ref().map_or(0., |(message, _)| {
+                    ui.measure_text(cpui::Font::ui(font_size), message).ceil() + 2.
+                });
+                let hint_width = natural.min(available * 0.55);
                 let path_width =
                     (available - hint_width - if status.is_some() { 8.0 } else { 0.0 }).max(0.0);
                 menu_open |= self.footer_path(ui, path_width);
                 if let Some((message, error)) = status {
-                    ui.text(&message)
+                    let hint = ui.text(&message)
                         .text_size(font_size)
                         .w(hint_width)
                         .truncate()
@@ -556,8 +557,10 @@ impl Desktop {
                             palette.save_error
                         } else {
                             palette.muted
-                        })
-                        .tooltip(&message);
+                        });
+                    if natural > hint_width {
+                        hint.tooltip(&message);
+                    }
                 }
             });
             ui.container(Style::row().h(footer_height)).children(|ui| {
@@ -735,108 +738,6 @@ impl Desktop {
         if let Some(id) = self.preferences.autosave_due(ui, &candidates) {
             self.save_committed_revision(id, None, ui);
         }
-    }
-
-    fn close_dialog(&mut self, ui: &mut Ui<'_>) -> bool {
-        let Some(review) = &self.pending_close else {
-            if ui.is_dialog_open(CLOSE_DIALOG) {
-                ui.close_dialog(CLOSE_DIALOG);
-            }
-            return false;
-        };
-        if !ui.is_dialog_open(CLOSE_DIALOG) {
-            ui.open_dialog(CLOSE_DIALOG);
-        }
-        let title = match review.target {
-            CloseTarget::Window => "保存未保存的文档？",
-            CloseTarget::Tab(_) => "保存此文档的修改？",
-        };
-        let window = matches!(review.target, CloseTarget::Window);
-        let list_height = (review.documents.len().min(9) as f32 * 25.0).max(25.0);
-        let has_annotation = review.annotation_tab().is_some();
-        let mut action = None;
-        ui.dialog(CLOSE_DIALOG).title(title).children(|ui| {
-            ui.key((review.target, &review.documents), |ui| {
-                if review.updated {
-                    ui.text("未保存的修改已变化，请重新确认。").muted();
-                }
-                if window {
-                    ui.text(format!("以下 {} 个文档尚未保存。", review.documents.len()));
-                }
-                if has_annotation {
-                    ui.text("保存正文前请先处理未保存的说明。暂存会保留说明草稿。").muted();
-                }
-                ui.list(review.documents.len())
-                    .w(Sizing::FILL)
-                    .h(list_height)
-                    .row_height(25.0)
-                    .show(|ui, index| {
-                        if let Some(tab) = self.tab(review.documents[index].id) {
-                            ui.text(&tab.title).truncate().w_fill().tooltip(
-                                tab.path
-                                    .as_ref()
-                                    .map_or_else(|| tab.title.clone(), |path| display_path(path)),
-                            );
-                        }
-                    });
-                if window {
-                    ui.text("全部放弃会丢弃上方所有未保存的修改，并关闭窗口。")
-                        .muted();
-                }
-                ui.container(Style::row().items_center().w_fill().gap(7))
-                    .children(|ui| {
-                        if ui.button("取消").ghost().clicked() {
-                            action = Some(0);
-                        }
-                        ui.spacer();
-                        if ui
-                            .button(if window {
-                                "全部放弃"
-                            } else {
-                                "放弃修改"
-                            })
-                            .outline()
-                            .clicked()
-                        {
-                            action = Some(1);
-                        }
-                        if self.recovery.available() && ui.button("暂存并关闭").outline().clicked() {
-                            action = Some(3);
-                        }
-                        if ui
-                            .button(if window {
-                                "全部保存并关闭"
-                            } else {
-                                "保存并关闭"
-                            })
-                            .primary()
-                            .disabled(has_annotation)
-                            .clicked()
-                        {
-                            action = Some(2);
-                        }
-                    });
-            });
-        });
-        if let Some(action) = action
-            && let Some(review) = self.pending_close.take()
-        {
-            ui.close_dialog(CLOSE_DIALOG);
-            match action {
-                1 => self.close_approved(review, ui),
-                2 => self.save_and_close(review, ui),
-                3 => self.stage_and_close(review, ui),
-                _ => {
-                    self.preferences.cancel_update_close();
-                    self.focus_editor = true;
-                }
-            }
-        } else if !ui.is_dialog_open(CLOSE_DIALOG) {
-            self.pending_close = None;
-            self.preferences.cancel_update_close();
-            self.focus_editor = true;
-        }
-        true
     }
 
     fn line_dialog(&mut self, ui: &mut Ui<'_>) -> bool {

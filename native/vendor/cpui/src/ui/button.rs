@@ -63,6 +63,7 @@ pub struct Button {
     size: Size,
     icon: Option<IconSource>,
     icon_end: Option<IconSource>,
+    menu_chevron: bool,
     icon_only: bool,
     loading: bool,
     focusable_when_disabled: bool,
@@ -119,6 +120,7 @@ impl<'a> Ui<'a> {
             size: Size::Medium,
             icon: None,
             icon_end: None,
+            menu_chevron: false,
             icon_only: false,
             loading: false,
             focusable_when_disabled: false,
@@ -346,7 +348,19 @@ impl Element<'_, '_, Button> {
     /// # });
     /// ```
     pub fn icon_end(self, icon: impl Into<IconSource>) -> Self {
-        self.with(|b| b.icon_end = Some(icon.into()))
+        self.with(|b| {
+            b.icon_end = Some(icon.into());
+            b.menu_chevron = false;
+        })
+    }
+
+    /// Show an arrow that follows the button's dropdown or popover, including
+    /// hover, keyboard activation and dismissal. With `icon_only` it is centered.
+    pub fn menu_chevron(self) -> Self {
+        self.with(|b| {
+            b.icon_end = None;
+            b.menu_chevron = true;
+        })
     }
 
     /// Shows only the icon; the text stays the accessible name. Without an icon the text shows.
@@ -550,7 +564,7 @@ impl Widget for Button {
         style = style.focus_ring(&t, ring);
         let icon_size = metrics.icon_size;
         let icon = if self.loading { None } else { self.icon };
-        let has_icon = self.loading || icon.is_some();
+        let has_icon = self.loading || icon.is_some() || self.menu_chevron && self.icon_only;
         let icon_only = self.icon_only && has_icon;
         debug_assert!(
             !icon_only || ui.tooltip_pending,
@@ -561,7 +575,7 @@ impl Widget for Button {
                 style = style.w(metrics.height);
             }
             style = style.p(0);
-        } else if has_icon || self.icon_end.is_some() {
+        } else if has_icon || self.icon_end.is_some() || self.menu_chevron {
             style = style.gap(t.spacing * 0.75);
         }
         let node = ui.open(style, Content::Box);
@@ -572,7 +586,7 @@ impl Widget for Button {
         }
         if self.loading {
             ui.spinner_leaf(icon_size, text);
-        } else if let Some(icon) = icon {
+        } else if let Some(icon) = icon.filter(|_| !icon_only || !self.menu_chevron) {
             ui.icon_slot(&icon, icon_size, text);
         }
         if !icon_only {
@@ -590,6 +604,14 @@ impl Widget for Button {
             if let Some(icon) = self.icon_end {
                 ui.icon_slot(&icon, icon_size, text);
             }
+        }
+        if self.menu_chevron && !(self.loading && icon_only) {
+            let turn = ui.menu_turn(&response);
+            ui.nested(id, |ui| {
+                ui.canvas(icon_size, icon_size).decorative().paint(|p| {
+                    p.menu_arrow(crate::Rect::new(0., 0., icon_size, icon_size), text, turn);
+                });
+            });
         }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);

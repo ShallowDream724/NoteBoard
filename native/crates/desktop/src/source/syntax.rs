@@ -112,6 +112,7 @@ pub(super) enum RowMode {
 
 pub(super) struct Syntax {
     mode: Mode,
+    pub(super) notes: Option<super::annotations::Index>,
     /// Each entry applies to the rows after the delimiter row.
     states: Vec<(usize, Option<Fence>)>,
     next: usize,
@@ -121,12 +122,18 @@ impl Syntax {
     pub fn new() -> Self {
         Self {
             mode: Mode::Markdown,
+            notes: None,
             states: Vec::new(),
             next: 0,
         }
     }
 
     pub fn set_language(&mut self, label: &str) {
+        let nb = matches!(label, "nb" | "noteboard");
+        if nb != self.notes.is_some() {
+            self.notes = nb.then(Default::default);
+            self.invalidate_from(0);
+        }
         self.set_mode(Mode::from_label(label));
     }
 
@@ -142,6 +149,9 @@ impl Syntax {
     }
 
     pub fn invalidate_from(&mut self, line: usize) {
+        if let Some(notes) = &mut self.notes {
+            notes.invalidate(line);
+        }
         self.next = self.next.min(line);
         self.states
             .truncate(self.states.partition_point(|state| state.0 <= self.next));
@@ -165,6 +175,27 @@ impl Syntax {
         }
         let mut current = self.states.last().and_then(|state| state.1);
         for (line, row) in text.lines_at(self.next).take(end - self.next).enumerate() {
+            if let Some(notes) = &mut self.notes {
+                let math = current.is_some_and(|f| matches!(f.marker, b'$' | b'['));
+                if (math || current.is_none()) && row.len_bytes() <= DELIMITER_LIMIT {
+                    let marker = match Cow::from(row).trim_end() {
+                        "$$" => Some(b'$'),
+                        "\\[" if !math => Some(b'['),
+                        "\\]" if math => Some(b'['),
+                        _ => None,
+                    };
+                    if let Some(marker) = marker && current.is_none_or(|f| f.marker == marker) {
+                        current = (!math).then_some(Fence {
+                            marker, length: 2, indent: 0, language: FenceLanguage::Declared(Mode::Plain)
+                        });
+                        self.states.push((self.next + line + 1, current));
+                        continue;
+                    }
+                }
+                if current.is_none() {
+                    notes.scan(self.next + line, row);
+                }
+            }
             let mut prefix = row.chars().take(4).skip_while(|&c| c == ' ');
             if !matches!(prefix.next(), Some('`' | '~' | ':')) {
                 continue;
@@ -275,6 +306,14 @@ impl Syntax {
 
     pub fn knows(&self, line: usize) -> bool {
         self.mode != Mode::Markdown || line < self.next
+    }
+
+    pub fn prose(&self, line: usize) -> bool {
+        if !self.knows(line) || !matches!(self.row(line), RowMode::Lex(Mode::Markdown)) {
+            return false;
+        }
+        let i = self.states.partition_point(|s| s.0 <= line);
+        i == 0 || self.states[i - 1].1.is_none()
     }
 }
 

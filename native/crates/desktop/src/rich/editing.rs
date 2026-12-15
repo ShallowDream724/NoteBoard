@@ -299,6 +299,15 @@ impl Form {
         palette: Palette,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
+        if let Fields::ImageDescription(draft) = &mut self.fields {
+            let save = description_dialog(ui, palette, self.title, draft)?;
+            ui.close_dialog(FORM_DIALOG);
+            if !save {
+                return None;
+            }
+            *draft = draft.trim().to_owned();
+            return self.patch();
+        }
         let decision = ui
             .dialog(FORM_DIALOG)
             .title(self.title)
@@ -309,11 +318,11 @@ impl Form {
                     .gap(10)
                     .children(|ui| match &mut self.fields {
                         Fields::Text(draft) => {
-                            ui.textarea(draft).w_fill().multiline(6).autofocus();
+                            ui.textarea(draft).aria_label(self.title).w_fill().multiline(6).autofocus();
                         }
                         Fields::Runs(runs) => show_runs(ui, runs, palette, true),
                         Fields::Code { text, .. } => {
-                            ui.textarea(text).w_fill().multiline(11).autofocus();
+                            ui.textarea(text).aria_label(self.title).w_fill().multiline(11).autofocus();
                         }
                         Fields::Image {
                             source,
@@ -340,12 +349,10 @@ impl Form {
                             size.show(ui, palette, false);
                             valid = !source.trim().is_empty() && size.valid(false);
                         }
-                        Fields::ImageDescription(draft) => {
-                            ui.text("用于屏幕阅读器和图片无法显示时。可见图注可在图片下方编辑。")
-                                .text_sm().text_color(palette.muted);
-                            field(ui, "图片描述", draft, palette, true);
+                        Fields::ImageDescription(_) => unreachable!("description has its own dialog"),
+                        Fields::Disclosure(draft) => {
+                            ui.text_input(draft).aria_label(self.title).w_fill().autofocus();
                         }
-                        Fields::Disclosure(draft) => field(ui, "标题", draft, palette, true),
                         Fields::Collection {
                             carousel,
                             columns,
@@ -725,9 +732,43 @@ pub(super) fn photo_source(path: &Path, document_path: Option<&Path>) -> String 
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn description_dialog(ui: &mut Ui<'_>, p: Palette, title: &str, draft: &mut String) -> Option<bool> {
+    let help = "用于屏幕阅读器和图片无法显示时。可见图注可在图片下方编辑。";
+    let font = ui.theme().font_size;
+    let width = (ui.window_size().0 - 40.).clamp(1., 440.);
+    let lines = (ui.measure_text(cpui::Font::ui(font), help) / (width - 50.).max(1.)).ceil();
+    let height = 50. + 28. + 10. + lines * font * 1.6 + 18. + 38. + 18. + 35.;
+    let mut theme = ui.theme();
+    theme.scrim = cpui::Color::hex(0).alpha(0.30);
+    theme.radius_lg = 12.;
+    theme.border_strong = p.border;
+    ui.with_theme(theme, |ui| {
+        ui.dialog(FORM_DIALOG).title(title).frame(width, height).children(|ui| {
+            ui.scroll().w_fill().h_fill().p(24).gap(18).children(|ui| {
+                let close = ui.column().w_fill().gap(10).children(|ui| {
+                    let close = ui.row().w_fill().h(28).items_center().children(|ui| {
+                        ui.text(title).text_size(18).font_bold().w_fill();
+                        ui.button("关闭").icon(cpui::IconName::Close).icon_only().ghost()
+                            .metrics(26., 0., 4., 13., 18.).tooltip("关闭 (Esc)").clicked()
+                    });
+                    ui.text(help).text_color(p.muted).w_fill().line_height(font * 1.6);
+                    close
+                });
+                let enter = ui.text_input(draft).aria_label(title).placeholder("描述图片内容")
+                    .w_fill().h(38).autofocus().submitted();
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    let cancel = ui.button("取消").outline().metrics(35., 15., 6., font, 14.).clicked();
+                    let save = ui.button("保存").primary().metrics(35., 15., 6., font, 14.).clicked();
+                    if close || cancel { Some(false) } else if enter || save { Some(true) } else { None }
+                })
+            })
+        }).flatten()
+    })
+}
+
 fn field(ui: &mut Ui<'_>, label: &str, value: &mut String, palette: Palette, focus: bool) {
     ui.text(label).text_sm().text_color(palette.muted);
-    let input = ui.text_input(value).w_fill();
+    let input = ui.text_input(value).aria_label(label).w_fill();
     if focus {
         input.autofocus();
     }
@@ -830,6 +871,36 @@ mod tests {
         assert!(
             doc.source().starts_with("上方\r\n\r\n") && doc.source().ends_with("\r\n\r\n下方\r\n")
         );
+    }
+
+    #[test]
+    fn image_description_submits_from_the_focused_field_and_keeps_the_caption() {
+        use crate::palette::ThemeName;
+        use cpui::{App, Context, Key, Offscreen};
+        struct Editor(Form, Option<RichAction>);
+        impl App for Editor {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.1.is_none() {
+                    if !ui.is_dialog_open(FORM_DIALOG) { ui.open_dialog(FORM_DIALOG); }
+                    self.1 = self.0.show(ui, ThemeName::ChenGuang.palette(), None);
+                }
+            }
+        }
+        let source = authored_block(&json!({"type":"image","attrs":{"src":"photo.png","caption":"图 1"}}));
+        let mut doc = Document::open(Format::Markdown, &source);
+        let form = Form::image_description(&doc.block_slice()[0], &source, vec![]).unwrap();
+        let mut app = Editor(form, None);
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(720., 520., 1.).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        context.input.text = "  清晨的山谷  ".into();
+        context.frame(&mut target, &mut app);
+        context.input.keys.push(Key::Enter);
+        context.frame(&mut target, &mut app);
+        apply(&mut doc, app.1);
+        let attrs = &doc.block_slice()[0].node.as_ref().unwrap()["attrs"];
+        assert_eq!(attrs["alt"], "清晨的山谷");
+        assert_eq!(attrs["caption"], "图 1");
     }
 
     #[test]

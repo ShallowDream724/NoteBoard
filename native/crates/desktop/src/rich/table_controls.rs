@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::rich::glyphs::Glyph;
 use crate::rich::toolbar::{
-    FILLS, INKS, menu_arrow, menu_turn, remember_menu, remember_text_style, screen_fill,
+    FILLS, INKS, glyph_button, split_arrow, remember_text_style, screen_fill,
     screen_ink, style_swatches, text_style_preference,
 };
 
@@ -411,7 +411,7 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             result.operation = apply(RichFormat::TextStyle { color, highlight });
         }
         let label = "选择文字颜色与高亮";
-        let arrow = chevron(ui, palette, label, 22.0);
+        let arrow = split_arrow(ui, palette, label, 22.0, false, false);
         let open = ui
             .dropdown_menu(&arrow)
             .hover_open(true)
@@ -448,7 +448,6 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
                 });
             })
             .is_some();
-        remember_menu(ui, label, open);
         result.popup |= open;
     });
     remember_text_style(ui, previous, (color, highlight));
@@ -472,7 +471,7 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             result.operation = apply(RichFormat::ClearText);
         }
         let label = "清除与还原选项";
-        let arrow = chevron(ui, palette, label, 20.0);
+        let arrow = split_arrow(ui, palette, label, 20.0, false, false);
         result.popup |= table_menu(ui, &arrow, label, Align::Center, 240., 34., |ui| {
             if ui
                 .menu_item("清除文字样式")
@@ -536,16 +535,16 @@ fn table_menu(
     row_height: f32,
     items: impl FnOnce(&mut Ui<'_>),
 ) -> bool {
-    let open = ui.with_theme(ui.theme().with_font_size(13), |ui| {
-        ui.dropdown_menu(trigger)
-            .hover_open(true)
-            .align(align)
-            .metrics(width, 5., 8., row_height)
-            .children(items)
-            .is_some()
-    });
-    remember_menu(ui, label, open);
-    open
+    ui.key(("table-menu", label), |ui| {
+        ui.with_theme(ui.theme().with_font_size(13), |ui| {
+            ui.dropdown_menu(trigger)
+                .hover_open(true)
+                .align(align)
+                .metrics(width, 5., 8., row_height)
+                .children(items)
+                .is_some()
+        })
+    })
 }
 
 fn choice(ui: &mut Ui<'_>, label: &str, icon: Glyph, selected: bool) -> bool {
@@ -713,7 +712,6 @@ fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Res
             });
         })
         .is_some();
-    remember_menu(ui, label, open);
     result.popup |= open;
     ui.local_mut("table-fill-scope", || 0, |value| *value = scope);
 }
@@ -917,50 +915,16 @@ fn menu_button(
     label: &str,
     disabled: bool,
 ) -> Response {
-    let ink = if disabled {
-        palette.ink.alpha(0.4)
-    } else {
-        palette.ink
-    };
-    let glyph = glyph.bitmap(ink);
-    let turn = menu_turn(ui, label);
-    let open = ui.local(("format-open", label), || false);
-    button(
+    glyph_button(
         ui,
         palette,
         label,
         MENU,
         BUTTON,
-        open,
+        false,
         disabled,
-        false,
-        |p, _| {
-            p.bitmap(&glyph, Rect::new(5.5, 8.0, 16.0, 16.0));
-            menu_arrow(p, ink, Rect::new(23.5, 10.5, 11.0, 11.0), turn);
-        },
-    )
-}
-
-fn chevron(ui: &mut Ui<'_>, palette: Palette, label: &str, width: f32) -> Response {
-    let turn = menu_turn(ui, label);
-    let open = ui.local(("format-open", label), || false);
-    button(
-        ui,
-        palette,
-        label,
-        width,
-        28.0,
-        open,
-        false,
-        false,
-        |p, _| {
-            menu_arrow(
-                p,
-                palette.muted,
-                Rect::new((width - 12.0) * 0.5, 8.0, 12.0, 12.0),
-                turn,
-            );
-        },
+        Some(Rect::new(23.5, 10.5, 11., 11.)),
+        |p, ink| p.bitmap(&glyph.bitmap(ink), Rect::new(5.5, 8., 16., 16.)),
     )
 }
 

@@ -147,7 +147,7 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
         harness.click_tab(&format!("文档-{index}.txt"));
         harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
     }
-    for tab in &mut harness.app.tabs[..2] {
+    for tab in harness.app.tabs.iter_mut().take(2) {
         tab.ready_mut().unwrap().source.replace(0..0, "changed ");
     }
     (temp, paths, harness)
@@ -200,13 +200,13 @@ fn window_discard_requires_new_confirmation_when_dirty_documents_change() {
         .unwrap()
         .source
         .replace(0..0, "new ");
-    harness.click_label("全部放弃");
+    harness.click_label("不保存");
     let review = harness.app.pending_close.as_ref().unwrap();
     assert!(review.updated);
     assert_eq!(review.documents.len(), 3);
     assert!(!harness.app.quitting);
     harness.frame();
-    harness.click_label("全部放弃");
+    harness.click_label("不保存");
     assert!(harness.app.quitting);
     assert!(
         paths
@@ -220,7 +220,7 @@ fn window_save_failure_leaves_all_tabs_open_and_the_failed_edit_dirty() {
     let (_temp, paths, mut harness) = close_fixture(2);
     fs::write(&paths[1], "external file").unwrap();
     harness.shortcut('q');
-    harness.click_label("全部保存并关闭");
+    harness.click_label("保存");
     harness.wait_until(|app| {
         app.saving.is_empty() && app.status.as_ref().is_some_and(|(_, error)| *error)
     });
@@ -230,6 +230,82 @@ fn window_save_failure_leaves_all_tabs_open_and_the_failed_edit_dirty() {
     assert!(harness.app.tabs[1].dirty());
     assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "changed original");
     assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "external file");
+}
+
+#[test]
+fn close_dialog_stages_each_latest_edit_before_exiting_without_touching_originals() {
+    let (temp, paths, mut harness) = close_fixture(2);
+    harness.app.recovery = crate::recovery::Recovery::for_close_test(temp.path(), &harness.app.tabs);
+    for tab in &mut harness.app.tabs {
+        tab.ready_mut().unwrap().source.replace(0..0, "latest ");
+    }
+    harness.shortcut('q');
+    harness.click_label("暂存");
+    harness.wait_until(|app| app.quitting);
+    for (tab, path) in harness.app.tabs.iter().zip(paths) {
+        let saved = harness.app.recovery.retained_for_close_test(tab.id);
+        assert!(saved.body.starts_with(temp.path()));
+        let body = fs::read_to_string(saved.body).unwrap();
+        assert_eq!(body.trim_start_matches('\u{feff}'), "latest changed original");
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+}
+
+#[test]
+fn close_dialog_keeps_all_actions_visible_in_each_theme_and_at_narrow_widths() {
+    use cpui::accesskit::Role;
+    struct Preview(ThemeName, Vec<Tab>, usize);
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            close_dialog::preview(ui, self.0.palette(), &self.1[..self.2]);
+        }
+    }
+    let (_temp, _, mut harness) = close_fixture(2);
+    harness.app.tabs[0].title = "未命名.nb".into();
+    let mut preview = Preview(ThemeName::ChenGuang, std::mem::take(&mut harness.app.tabs), 1);
+    for theme in [ThemeName::ChenGuang, ThemeName::HuPo, ThemeName::MoYe] {
+        for (width, height, count) in [(1100., 720., 1), (340., 310., 2)] {
+            let mut colors = theme.theme().with_font_size(13.);
+            colors.motion = 0.;
+            harness.context = Context::new(colors);
+            harness.target = Offscreen::new(width, height, 1.).unwrap();
+            preview.0 = theme;
+            preview.2 = count;
+            for _ in 0..3 {
+                harness.context.frame(&mut harness.target, &mut preview);
+            }
+            let tree = harness.context.accessibility();
+            let dialog = tree.nodes.iter().find(|(_, node)| node.role() == Role::Dialog)
+                .unwrap().1.bounds().unwrap();
+            let buttons: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == Role::Button)
+                .map(|(_, node)| (node.label().unwrap(), node.bounds().unwrap())).collect();
+            assert_eq!(buttons.iter().map(|item| item.0).collect::<Vec<_>>(),
+                ["取消", "不保存", "暂存", "保存"]);
+            for (label, bounds) in buttons {
+                assert!(bounds.x0 >= dialog.x0 && bounds.x1 <= dialog.x1
+                    && bounds.y0 >= dialog.y0 && bounds.y1 <= dialog.y1
+                    && bounds.width() > 40. && bounds.height() > 25.,
+                    "{theme:?} {label}: {bounds:?}, dialog {dialog:?}");
+            }
+            harness.snapshot(&format!("close-{theme:?}-{count}.png"));
+        }
+    }
+}
+
+#[test]
+fn close_dialog_single_file_names_the_dirty_tab_even_on_window_exit() {
+    let (_temp, paths, mut harness) = close_fixture(1);
+    harness.shortcut('q');
+    let tree = harness.context.accessibility();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::Dialog
+            && node.label() == Some("\"文档-0.txt\" 未保存")
+    }));
+    assert!(!tree.nodes.iter().any(|(_, node)| node.label() == Some("暂存")));
+    harness.key(Key::Escape);
+    assert!(harness.app.pending_close.is_none());
+    assert!(harness.app.tabs[0].dirty());
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "original");
 }
 
 #[test]

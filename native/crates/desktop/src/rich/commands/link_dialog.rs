@@ -119,23 +119,10 @@ impl InsertDraft {
                                     .w(54)
                                     .metrics(32., 10., 6., 12., 13.)
                                     .clicked();
-                                let theme = ui.theme();
-                                let text = if palette.dark {
-                                    theme.accent_foreground
-                                } else {
-                                    Color::hex(0xffffff)
-                                };
                                 let pressed = ui
                                     .button(if editing { "保存" } else { "插入" })
                                     .icon(IconName::Check)
                                     .primary()
-                                    .colors(
-                                        theme.accent,
-                                        theme.accent_hover,
-                                        theme.accent_active,
-                                        text,
-                                        text,
-                                    )
                                     .w(75)
                                     .metrics(32., 10., 6., 12., 13.)
                                     .disabled(invalid)

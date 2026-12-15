@@ -208,7 +208,7 @@ fn edit(ui: &mut Ui<'_>, draft: &mut Draft, data: &Data, current: Option<&str>) 
                 .map_or("收藏夹根目录", Entry::name);
             let anchor = ui
                 .button(label)
-                .icon_end(IconName::ChevronDown)
+                .menu_chevron()
                 .small()
                 .outline()
                 .response();

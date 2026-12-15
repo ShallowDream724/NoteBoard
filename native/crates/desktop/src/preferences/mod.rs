@@ -44,7 +44,7 @@ struct Draft {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
     Appearance,
     Typography,
@@ -253,9 +253,9 @@ impl Preferences {
         let height = (ui.window_size().1 - 32.).clamp(0., 660.);
         ui.dialog(DIALOG)
             .title("NoteBoard 设置")
-            .frame(880., height)
+            .frame(layout::WIDTH, height)
             .children(|ui| {
-                close |= layout::header(ui, palette);
+                close |= layout::header(ui, palette, &mut self.page);
                 ui.container(cpui::Style::row().h(1).w_fill().bg(palette.border))
                     .children(|_| {});
                 let error_height = if draft.error.is_some() { 38. } else { 0. };
@@ -263,7 +263,7 @@ impl Preferences {
                     ui,
                     theme,
                     &mut self.page,
-                    (height - 55. - error_height).max(0.),
+                    (height - layout::HEADER - 3. - error_height).max(0.),
                     |ui, page, width| match page {
                         Page::Appearance => appearance::show(ui, &mut draft.values, theme, width),
                         Page::Typography => {
@@ -391,27 +391,21 @@ fn choice(
     label: &str,
     value: &mut String,
     options: &[(&'static str, &'static str)],
+    width: f32,
 ) {
-    ui.row().items_center().gap(12.).children(|ui| {
-        ui.text(label).w(88.);
+    layout::row(ui, label, "", |ui| {
         let mut key = options
             .iter()
             .find(|option| option.0 == value)
             .map_or(options[0].0, |option| option.0);
-        if ui.select(&mut key, options).w(144.).changed() {
+        if ui
+            .select(&mut key, options)
+            .aria_label(label)
+            .w(width)
+            .changed()
+        {
             *value = key.into();
         }
-    });
-}
-
-fn field(ui: &mut Ui<'_>, label: &str, value: &mut String, placeholder: &str) {
-    ui.row().items_center().gap(12.).children(|ui| {
-        ui.text(label).w(88.);
-        ui.text_input(value)
-            .aria_label(label)
-            .max_length(32767)
-            .placeholder(placeholder)
-            .w_fill();
     });
 }
 
@@ -501,6 +495,65 @@ mod tests {
                 self.preferences.open(ui);
             }
             self.preferences.ui(ui, self.title_theme);
+        }
+    }
+
+    #[test]
+    fn render_preferences() {
+        let Some(dir) = std::env::var_os("NOTEBOARD_PREFERENCES_RENDER_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme, width, height, size) in [
+            ("light", "system", 960., 720., 13),
+            ("dark", "mo-ye", 960., 720., 14),
+            ("narrow", "hu-po", 560., 660., 18),
+        ] {
+            let mut values = Settings::default();
+            values.appearance.theme_mode = theme.into();
+            values.typography.ui_font_size = size;
+            let mut pane = Pane {
+                preferences: Preferences::with_values(values),
+                show: true,
+                title_theme: ThemeName::ChenGuang,
+                size: 0.,
+                save_shortcut: false,
+            };
+            let mut context = Context::new(Theme::light());
+            let mut target =
+                Offscreen::with_fonts(width, height, 1., &pane.preferences.fonts()).unwrap();
+            let mut time = std::time::Instant::now();
+            for page in [
+                Page::Appearance,
+                Page::Typography,
+                Page::Editor,
+                Page::Files,
+                Page::Export,
+                Page::Shortcuts,
+                Page::Authoring,
+                Page::About,
+            ] {
+                pane.preferences.page = page;
+                for _ in 0..4 {
+                    context.input.time = Some(time);
+                    time += std::time::Duration::from_millis(180);
+                    context.frame(&mut target, &mut pane);
+                }
+                let frame = target.snapshot();
+                let rgba = frame
+                    .pixels
+                    .iter()
+                    .flat_map(|pixel| {
+                        let [a, r, g, b] = pixel.to_be_bytes();
+                        [r, g, b, a]
+                    })
+                    .collect();
+                image::RgbaImage::from_raw(frame.width, frame.height, rgba)
+                    .unwrap()
+                    .save(dir.join(format!("{name}-{page:?}.png")))
+                    .unwrap();
+            }
         }
     }
 

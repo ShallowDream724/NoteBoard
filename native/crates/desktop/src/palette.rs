@@ -75,11 +75,14 @@ impl ThemeName {
         } else {
             Theme::light()
         }
-        .with_accent(palette.accent)
+        .with_accent(palette.accent_strong)
         .with_font_size(14)
         .with_radius(6);
         theme.background = palette.paper;
         theme.foreground = palette.ink;
+        // The light themes pair white lettering with filled controls. MoYe's
+        // light blue fill needs the darker paper ink, including on hover.
+        theme.accent_foreground = if palette.dark { palette.paper } else { Color::hex(0xffffff) };
         theme.surface = palette.bar;
         theme.muted = palette.hover;
         theme.muted_foreground = palette.muted;

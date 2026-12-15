@@ -16,6 +16,7 @@ const MAX_COLUMNS: usize = 32;
 const MAX_CELLS: usize = 1024;
 const MAX_SLIDE_HEIGHT: f32 = 440.0;
 const WIDTHS: [&str; 4] = ["100%", "75%", "50%", "25%"];
+const PHOTO_WIDTHS: [&str; 3] = ["50%", "75%", "100%"];
 const ALIGNMENTS: [(&str, &str, IconName); 3] = [
     ("left", "居左对齐", IconName::AlignLeft),
     ("center", "居中对齐", IconName::AlignCenter),
@@ -605,7 +606,7 @@ impl Draw<'_, '_> {
                         });
                 }
                 let preview = if hover {
-                    self.photo_toolbar(ui, node, ready.is_some(), single, width)
+                    self.photo_toolbar(ui, node, ready.is_some(), single, target.rect())
                 } else {
                     false
                 };
@@ -632,7 +633,13 @@ impl Draw<'_, '_> {
                 || (target.clicked() && !dragged && !slide.is_some_and(|slide| slide.dragged))
                 || ui.key_pressed_on(&target, Key::Enter))
         {
-            *self.viewer = Some(viewer::Viewer::new(bitmap.clone(), label, "图片"));
+            let local = match key {
+                Ok(assets::Key::File(path)) => Some(path),
+                _ => None,
+            };
+            let mut viewer = viewer::Viewer::new(bitmap.clone(), label, "图片");
+            viewer.photo = Some(Box::new(viewer::Photo::open(ui, local, self.photo_edit_action(node))));
+            *self.viewer = Some(viewer);
             ui.request_repaint();
         }
         if !self.content.read_only {
@@ -659,14 +666,15 @@ impl Draw<'_, '_> {
         node: &Value,
         ready: bool,
         single: bool,
-        width: f32,
+        frame: Rect,
     ) -> bool {
         let palette = self.content.palette;
-        let show_presets = single && width >= 305.;
+        let inset = self.block_markers.overlap(self.block_bounds, frame);
+        let show_presets = single && frame.w - inset >= 305.;
         ui.row()
             .self_start()
             .justify_self_end()
-            .offset(-8, 8)
+            .offset(-8. - inset, 8.)
             .px(6)
             .py(3)
             .gap(4)
@@ -694,37 +702,34 @@ impl Draw<'_, '_> {
                             Some(icon),
                             image_alignment(node) == alignment,
                             palette,
-                        ) {
+                        ) && image_alignment(node) != alignment {
                             self.change_media(|node| node["attrs"]["align"] = json!(alignment));
                         }
                     }
                     ui.canvas(1, 14)
                         .decorative()
                         .paint(|p| p.rect(Rect::new(0., 0., 1., 14.), palette.border));
-                    for width in ["50%", "75%", "100%"] {
-                        if preset(ui, width, None, image_width(node) == width, palette) {
+                    for width in PHOTO_WIDTHS {
+                        if preset(ui, width, None, image_width(node) == width, palette)
+                            && image_width(node) != width
+                        {
                             self.change_media(|node| node["attrs"]["width"] = json!(width));
                         }
                     }
+                    ui.canvas(1, 14)
+                        .decorative()
+                        .paint(|p| p.rect(Rect::new(0., 0., 1., 14.), palette.border));
                 }
-                let caption = if single {
-                    "编辑图注"
-                } else {
-                    "图片描述"
-                };
-                if icon_button(ui, caption, IconName::FileText) {
-                    if single {
-                        self.begin_caption();
-                    } else {
-                        self.open_form(ui, Form::image_description(self.block, self.raw, self.path.clone()));
-                    }
+                if single && icon_button(ui, "编辑图注", IconName::FileText) {
+                    self.begin_caption();
                 }
                 if ui
                     .button("删除图片")
                     .ghost()
                     .icon(IconName::Trash)
                     .icon_only()
-                    .metrics(24., 5., 5., 12., 14.)
+                    .w(26)
+                    .metrics(22., 5., 5., 12., 14.)
                     .colors(
                         Color::hex(0).alpha(0.),
                         palette.hover,
@@ -767,7 +772,9 @@ impl Draw<'_, '_> {
                 self.begin_caption();
             }
             ui.separator();
-            self.width_menu(ui, node, &["50%", "75%", "100%"]);
+            if let Some(width) = width_change(ui, node, self.content.palette) {
+                self.change_media(|node| node["attrs"]["width"] = json!(width));
+            }
             self.alignment_menu(ui, node);
             ui.separator();
         }
@@ -793,31 +800,27 @@ impl Draw<'_, '_> {
         }
     }
 
-    fn width_menu(&mut self, ui: &mut Ui<'_>, node: &Value, widths: &[&str]) {
-        let palette = self.content.palette;
-        ui.row().px(5).gap(4).items_center().children(|ui| {
-            for &width in widths {
-                if preset(ui, width, None, image_width(node) == width, palette) {
-                    self.change_media(|node| node["attrs"]["width"] = json!(width));
-                }
-            }
-        });
-    }
-
     fn alignment_menu(&mut self, ui: &mut Ui<'_>, node: &Value) {
         if let Some(alignment) = alignment_change(ui, node, "图片位置", self.content.palette) {
             self.change_media(|node| node["attrs"]["align"] = json!(alignment));
         }
     }
 
-    fn edit_photo(&mut self, ui: &mut Ui<'_>, _node: &Value) {
+    fn photo_edit_action(&self, _node: &Value) -> Option<RichAction> {
         #[cfg(windows)]
         if self.content.edit_images {
-            *self.action = Some(RichAction::EditImage(crate::app::image_edit::Target {
+            return Some(RichAction::EditImage(crate::app::image_edit::Target {
                 index: self.index,
                 path: self.path.clone(),
                 source: attr(_node, "src").into(),
             }));
+        }
+        None
+    }
+
+    fn edit_photo(&mut self, ui: &mut Ui<'_>, _node: &Value) {
+        if let Some(edit) = self.photo_edit_action(_node) {
+            *self.action = Some(edit);
             return;
         }
         self.open_form(
@@ -988,7 +991,7 @@ fn collection_change(ui: &mut Ui<'_>, node: &Value, palette: Palette) -> Option<
     if !carousel {
         let columns = grid_columns(node);
         let rows = children(node).len().div_ceil(columns);
-        ui.column().w_fill().gap(3).px(5).children(|ui| {
+        ui.column().w_fill().gap(3).pl(8).pr(3).pt(5).pb(8).children(|ui| {
             let delta = dimension(
                 ui,
                 "列数",
@@ -1024,15 +1027,9 @@ fn collection_change(ui: &mut Ui<'_>, node: &Value, palette: Palette) -> Option<
         });
         ui.separator();
     }
-    ui.row().px(5).gap(4).items_center().children(|ui| {
-        for width in WIDTHS {
-            if preset(ui, width, None, image_width(node) == width, palette)
-                && image_width(node) != width
-            {
-                change = Some(CollectionChange::Width(width));
-            }
-        }
-    });
+    if let Some(width) = width_change(ui, node, palette) {
+        change = Some(CollectionChange::Width(width));
+    }
     if !carousel && let Some(alignment) = alignment_change(ui, node, "整组位置", palette) {
         change = Some(CollectionChange::Align(alignment));
     }
@@ -1047,23 +1044,46 @@ fn collection_change(ui: &mut Ui<'_>, node: &Value, palette: Palette) -> Option<
     change
 }
 
+fn width_change(ui: &mut Ui<'_>, node: &Value, palette: Palette) -> Option<&'static str> {
+    let group = kind(node) == "imageCollection";
+    let widths: &[&'static str] = if group { &WIDTHS } else { &PHOTO_WIDTHS };
+    let mut change = None;
+    ui.grid_cols(widths.len() as u32)
+        .w_fill().gap(2).pt(4).pb(7)
+        .children(|ui| {
+            for &width in widths {
+                let selected = image_width(node) == width;
+                let name = if group { "整组宽度" } else { "图片宽度" };
+                let label = format!("{name} {width}");
+                let button = preset_button(ui, width, selected, palette)
+                    .w_fill()
+                    .metrics(30., 0., 5., 12., 16.)
+                    .aria_label(&label)
+                    .tooltip(&label);
+                let button = if selected { button.aria_value("当前宽度") } else { button };
+                if button.clicked() && !selected {
+                    change = Some(width);
+                }
+            }
+        });
+    change
+}
+
 fn alignment_change(
     ui: &mut Ui<'_>,
     node: &Value,
     title: &str,
     palette: Palette,
 ) -> Option<&'static str> {
-    ui.row().px(5).gap(4).items_center().children(|ui| {
-        ui.text(title).text_size(11).text_color(palette.muted);
+    ui.row().w_fill().pl(7).pr(3).py(5).gap(6).items_center().children(|ui| {
+        ui.text(title).w_fill().text_size(13).text_color(palette.ink);
         for (alignment, label, icon) in ALIGNMENTS {
-            if preset(
-                ui,
-                label,
-                Some(icon),
-                image_alignment(node) == alignment,
-                palette,
-            ) && image_alignment(node) != alignment
-            {
+            let selected = image_alignment(node) == alignment;
+            if preset_button(ui, label, selected, palette)
+                .icon(icon).icon_only()
+                .metrics(30., 0., 5., 12., 16.)
+                .tooltip(label)
+                .clicked() && !selected {
                 return Some(alignment);
             }
         }
@@ -1091,13 +1111,13 @@ fn dimension(
             .ghost()
             .icon(IconName::Minus)
             .icon_only()
-            .small()
+            .metrics(28., 0., 5., 12., 14.)
             .tooltip(shrink)
             .disabled(!can_shrink)
             .clicked();
         ui.text(value)
-            .w(24)
-            .mono()
+            .w(28)
+            .tabular_nums(true)
             .text_size(12)
             .text_align(cpui::Align::Center);
         let plus = ui
@@ -1105,7 +1125,7 @@ fn dimension(
             .ghost()
             .icon(IconName::Plus)
             .icon_only()
-            .small()
+            .metrics(28., 0., 5., 12., 14.)
             .tooltip(grow)
             .disabled(!can_grow)
             .clicked();
@@ -1144,32 +1164,24 @@ fn preset(
     active: bool,
     palette: Palette,
 ) -> bool {
-    let button = ui
-        .button(label)
-        .ghost()
-        .metrics(24., 5., 5., 11., 14.)
-        .tooltip(label)
-        .colors(
-            if active {
-                palette.active
-            } else {
-                Color::hex(0).alpha(0.)
-            },
-            palette.hover,
-            palette.active,
-            if active {
-                palette.accent_strong
-            } else {
-                palette.muted
-            },
-            palette.ink,
-        );
+    let button = preset_button(ui, label, active, palette).tooltip(label);
     let button = if let Some(icon) = icon {
-        button.icon(icon).icon_only()
+        button.icon(icon).icon_only().w(26).metrics(22., 0., 5., 11., 14.)
     } else {
-        button
+        button.w(if label == "100%" { 38. } else { 33.5 }).metrics(27., 0., 5., 11., 14.)
     };
     button.clicked()
+}
+
+fn preset_button<'u, 'a>(
+    ui: &'u mut Ui<'a>, label: &str, selected: bool, palette: Palette,
+) -> cpui::Element<'u, 'a, cpui::Button> {
+    let ink = if selected { palette.accent_strong } else { palette.ink };
+    ui.button(label).ghost().colors(
+        if selected { palette.active } else { Color::hex(0).alpha(0.) },
+        if selected { palette.active } else { palette.hover },
+        palette.active, ink, ink,
+    )
 }
 
 fn empty_image_slot() -> Value {
@@ -1234,7 +1246,8 @@ fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
         .ghost()
         .icon(icon)
         .icon_only()
-        .metrics(24., 5., 5., 12., 14.)
+        .w(26)
+        .metrics(22., 5., 5., 12., 14.)
         .tooltip(label)
         .clicked()
 }
@@ -1417,6 +1430,95 @@ mod tests {
         context.input.down = false;
         for _ in 0..3 {
             context.frame(target, note);
+        }
+    }
+
+    #[test]
+    fn photo_preview_keeps_natural_size_and_routes_edits_to_the_clicked_slot() {
+        use cpui::accesskit::Role;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("山 景.png");
+        image::RgbaImage::from_pixel(160, 90, image::Rgba([21, 84, 120, 255])).save(&file).unwrap();
+        let src = reqwest::Url::from_file_path(&file).unwrap().to_string();
+        let image = json!({"type":"image","attrs":{"src":src,"alt":"小图","width":"50%"}});
+        let key = assets::Key::photo(&src, None).unwrap();
+        for layout in ["single", "grid", "carousel"] {
+            let node = if layout == "single" { image.clone() } else {
+                json!({"type":"imageCollection","attrs":{"layout":layout,"columns":2},"content":[
+                    {"type":"imageSlot","content":[image,{"type":"paragraph"}]}, slot("右侧图片")
+                ]})
+            };
+            let mut note = Note {
+                rich: RichView::new(),
+                document: Document::open(Format::Markdown, &authored_block(&node)),
+                action: None,
+            };
+            let mut theme = ThemeName::ChenGuang.theme();
+            theme.motion = 0.;
+            let mut context = Context::new(theme);
+            let mut target = Offscreen::new(940., 560., 1.).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !assets::ready(&key) {
+                context.frame(&mut target, &mut note);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..4 { context.frame(&mut target, &mut note); }
+            let center = button(&context, "小图");
+            click(&mut context, &mut target, &mut note, center);
+            assert!(note.rich.viewer.is_some(), "{layout} photo did not open");
+            let preview_size = |cx: &Context| {
+                let bounds = cx.accessibility().nodes.iter().find_map(|(_, node)| {
+                    (node.role() == Role::Image && node.label() == Some("小图")).then(|| node.bounds()).flatten()
+                }).expect("preview bitmap");
+                (bounds.width().round() as u32, bounds.height().round() as u32)
+            };
+            assert_eq!(preview_size(&context), (160, 90), "{layout}");
+            button(&context, "在独立图片标签页中打开");
+            button(&context, "在文件夹中显示原图");
+            if layout == "single" {
+                let start = button(&context, "小图");
+                context.input.pointer = Some(start);
+                context.frame(&mut target, &mut note);
+                context.input.down = true;
+                context.input.pressed = true;
+                context.frame(&mut target, &mut note);
+                context.input.pointer = Some((start.0 + 51., start.1 + 17.));
+                context.frame(&mut target, &mut note);
+                context.input.down = false;
+                context.input.released = true;
+                context.frame(&mut target, &mut note);
+                assert_eq!(button(&context, "小图"), (start.0 + 51., start.1 + 17.));
+                context.input.keys.push(Key::Escape);
+                for _ in 0..3 { context.frame(&mut target, &mut note); }
+                assert!(note.rich.viewer.is_none() && note.action.is_none());
+                click(&mut context, &mut target, &mut note, center);
+                assert_eq!(button(&context, "小图"), start);
+                let open = button(&context, "在独立图片标签页中打开");
+                click(&mut context, &mut target, &mut note, open);
+                assert!(matches!(note.action.take(), Some(RichAction::FollowLink(url)) if url == src));
+                assert!(note.rich.viewer.is_none());
+                click(&mut context, &mut target, &mut note, center);
+            }
+            for (label, size) in [("放大",(192,108)), ("顺时针旋转 90°",(108,192)), ("还原 100%",(160,90))] {
+                let control = button(&context, label);
+                click(&mut context, &mut target, &mut note, control);
+                assert_eq!(preview_size(&context), size, "{layout}, {label}");
+            }
+            click(&mut context, &mut target, &mut note, (75., 150.));
+            assert!(note.rich.viewer.is_none() && note.action.is_none());
+            click(&mut context, &mut target, &mut note, center);
+            #[cfg(windows)]
+            {
+                let edit = button(&context, "编辑图片");
+                click(&mut context, &mut target, &mut note, edit);
+                let Some(RichAction::EditImage(edit)) = note.action.take() else {
+                    panic!("{layout} did not open the document image editor");
+                };
+                assert_eq!(&*edit.source, src);
+                assert_eq!(edit.path, if layout == "single" { vec![] } else { vec![0, 0] });
+                assert!(note.rich.viewer.is_none());
+            }
         }
     }
 

@@ -791,6 +791,32 @@ mod tests {
     use super::*;
     use crate::{format::FileKind, tab::OpenedTab};
 
+    impl Recovery {
+        // Seed published slots so a real checkpoint reuses the temporary bodies
+        // without ever consulting the user's configured staging directory.
+        pub(crate) fn for_close_test(directory: &Path, tabs: &[Tab]) -> Self {
+            let mut recovery = Self {
+                directory: directory.to_owned(),
+                writer: Some(Writer::start().unwrap()),
+                ..Self::default()
+            };
+            for tab in tabs {
+                let manifest = directory.join(format!("draft-{}.json", tab.id));
+                let slot = Slot::new(manifest, None);
+                slot.write(Snapshot::of(tab).unwrap()).unwrap();
+                recovery.slots.insert(tab.id, Arc::new(slot));
+            }
+            recovery
+        }
+
+        pub(crate) fn retained_for_close_test(&self, id: TabId) -> Reopen {
+            // Window shutdown releases the slot even when it retains the draft.
+            let manifest = self.directory.join(format!("draft-{id}.json"));
+            let record = read_record(&manifest).expect("retained draft manifest");
+            Slot::new(manifest, Some(record)).reopen().unwrap()
+        }
+    }
+
     fn snapshot(title: &str, source: &str, native: Option<Arc<str>>) -> Snapshot {
         Snapshot {
             metadata: Metadata {

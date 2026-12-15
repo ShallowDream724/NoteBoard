@@ -5,8 +5,9 @@ Windows 原生工作区在打开画板、Draw.io、思维导图、多维表格�
 ## 启动与关闭
 
 - `--native-specialty-file <宿主 HWND 十进制> <文档绝对路径>` 接收四种专用文件或图片的绝对路径。编辑器通过专用 IPC 取得文本或原图字节。
+- 编辑正文插图时，宿主追加 `--document-image <临时结果目录> <草稿标识>`。「保存到文档」将新图写入图片资源区，并通过临时目录的 `image.json` 返回路径。宿主核对文档修订、区块、图片槽位和原始地址后才更新正文。期间正文已改变时，宿主单独打开新图，保留当前正文。
 - `--native-specialty-print <宿主 HWND 十进制>` 从标准输入取得一个 JSON 对象，字段为 `title`、`path`（绝对路径或 `null`）、`kind`（`markdown` 或 `noteboard`）、`source`。打印使用发送时的文档快照，因此包含未保存的编辑。
-- Win32 验证实际创建父 PID、同安装目录的 `noteboard-cpui.exe` 和所属 GUI 线程的宿主子窗。Tauri 通过 `parent_raw` 创建真正的子 HWND，由原生工作区管理大小和显示。
+- Win32 验证实际创建父 PID、同目录的程序配对和所属 GUI 线程的宿主子窗。开发版由 `noteboard-cpui.exe` 启动 `noteboard.exe`，安装版由 `noteboard.exe` 启动 `noteboard-web.exe`。Tauri 通过 `parent_raw` 创建真正的子 HWND，由原生工作区管理大小和显示。
 - 专用文档保存使用现行原子写入及磁盘内容比对。导出目标由系统保存对话框授权。关闭请求会等待在途保存，并在检测到未保存修改时提供继续编辑、放弃修改或保存并关闭。继续编辑会同步取消原生工作区的退出请求。
 - 页面关闭时释放该窗口的 PDF 与 Pandoc 任务。专用进程沿用稳定版的插件与系统 WebView2，避开常规单实例和会话恢复启动路径。
 

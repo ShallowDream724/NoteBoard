@@ -11,7 +11,11 @@ use std::{
 const SAVE: &str = "rich-rendered-image-export";
 const TOOLS: f32 = 44.0;
 
+mod photo;
+pub(super) use photo::Photo;
+
 pub(super) struct Viewer {
+    pub(super) photo: Option<Box<Photo>>,
     image: Arc<Rendition>,
     title: String,
     stem: String,
@@ -22,6 +26,7 @@ pub(super) struct Viewer {
 impl Viewer {
     pub(super) fn new(image: Arc<Rendition>, title: &str, stem: &str) -> Self {
         Self {
+            photo: None,
             image,
             title: title.into(),
             stem: stem.into(),

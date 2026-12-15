@@ -241,7 +241,7 @@ fn trigger(
 ) -> cpui::Response {
     let button = toolbar_button(ui, palette, if expanded { text } else { "" }, false)
         .icon(icon)
-        .icon_end(IconName::ChevronDown)
+        .menu_chevron()
         .aria_label(label)
         .tooltip(label);
     if expanded {

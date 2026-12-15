@@ -3,9 +3,12 @@ use cpui::{Color, CursorIcon, IconName, Key, Style, Ui, accesskit::Role};
 use super::{Page, ThemeName};
 use crate::{Palette, file_icons};
 
+pub(super) const WIDTH: f32 = 880.;
+pub(super) const HEADER: f32 = 50.;
+
 const GROUPS: &[(&str, &[(Page, &str, IconName)])] = &[
     (
-        "外观",
+        "显示",
         &[
             (Page::Appearance, "外观主题", IconName::Palette),
             (Page::Typography, "排版与字体", IconName::Type),
@@ -29,8 +32,35 @@ const GROUPS: &[(&str, &[(Page, &str, IconName)])] = &[
     ),
 ];
 
-pub(super) fn header(ui: &mut Ui<'_>, palette: Palette) -> bool {
-    ui.container(Style::row().h(52).w_fill().px(20).gap(8).items_center())
+struct Layout {
+    nav: f32,
+    body: f32,
+    inset: f32,
+}
+
+impl Layout {
+    fn new(ui: &Ui<'_>) -> Self {
+        // CPUI reserves a 16 px margin and a 1 px frame on each side.
+        let width = ((ui.window_size().0 - 32.).min(WIDTH) - 2.).max(1.);
+        let sidebar = (ui.theme().font_size * 10. + 46.).round();
+        let nav = if width >= sidebar + 520. { sidebar } else { 0. };
+        let body = width - nav;
+        let inset = (body * 0.047).round().clamp(14., 32.);
+        Self { nav, body, inset }
+    }
+
+    fn content(&self) -> f32 {
+        (self.body - 2. * self.inset).max(1.)
+    }
+}
+
+pub(super) fn content_width(ui: &Ui<'_>) -> f32 {
+    Layout::new(ui).content()
+}
+
+pub(super) fn header(ui: &mut Ui<'_>, palette: Palette, page: &mut Page) -> bool {
+    let compact = Layout::new(ui).nav == 0.;
+    ui.container(Style::row().h(HEADER).w_fill().px(18).gap(9).items_center())
         .children(|ui| {
             ui.image(file_icons::bitmap(
                 "document.nb",
@@ -39,10 +69,20 @@ pub(super) fn header(ui: &mut Ui<'_>, palette: Palette) -> bool {
                 palette.dark,
             ))
             .size(18, 18);
-            ui.text("NoteBoard 设置")
-                .font_semibold()
-                .text_color(palette.heading);
+            let title = if ui.window_size().0 < 440. {
+                "设置"
+            } else {
+                "NoteBoard 设置"
+            };
+            ui.text(title).font_semibold().text_color(palette.heading);
             ui.spacer();
+            if compact {
+                let choices: Vec<_> = GROUPS
+                    .iter()
+                    .flat_map(|(_, group)| group.iter().map(|&(page, label, _)| (page, label)))
+                    .collect();
+                ui.select(page, &choices).aria_label("设置页面");
+            }
             ui.button("关闭")
                 .icon(IconName::Close)
                 .icon_only()
@@ -60,106 +100,112 @@ pub(super) fn body(
     height: f32,
     content: impl FnOnce(&mut Ui<'_>, Page, f32),
 ) {
-    let palette = theme.palette();
-    let viewport = ui.window_size().0;
-    let width = (viewport - 32.).min(880.) - 2.;
-    let compact = viewport <= 760.;
-    let inset = if compact {
-        16.
-    } else {
-        (viewport * 0.03).clamp(16., 30.)
-    };
+    let p = theme.palette();
     let font = ui.theme().font_size;
-    let nav_width = (12.7 * font).min(width * 0.32);
-    let direction = if compact {
-        Style::column()
-    } else {
-        Style::row()
-    };
-    ui.container(direction.w_fill().h(height).gap(0))
-        .children(|ui| {
-            if compact {
-                ui.scroll()
-                    .flex_row()
-                    .w_fill()
-                    .h(52)
-                    .p(8)
-                    .gap(4)
-                    .children(|ui| {
-                        for &(_, entries) in GROUPS {
+    let layout = Layout::new(ui);
+    ui.row().w_fill().h(height).gap(0).children(|ui| {
+        if layout.nav > 0. {
+            ui.scroll()
+                .w(layout.nav - 1.)
+                .h(height)
+                .bg(p.paper.mix(p.hover, 0.43))
+                .px(10)
+                .py(20)
+                .gap(22)
+                .children(|ui| {
+                    for &(group, entries) in GROUPS {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.row().h(font + 10.).px(11).children(|ui| {
+                                ui.text(group).text_size(font - 1.).text_color(p.muted);
+                            });
                             for &(target, label, icon) in entries {
-                                let item_width = label_width(label, font) + 40.;
-                                if nav_item(ui, label, icon, target == *page, item_width, palette) {
+                                if nav_item(ui, label, icon, target == *page, layout.nav - 21., p) {
                                     *page = target;
                                 }
                             }
-                        }
-                    });
-                ui.container(Style::row().h(1).w_fill().bg(palette.border))
-                    .children(|_| {});
-            } else {
-                ui.scroll()
-                    .w(nav_width - 1.)
-                    .h(height)
-                    .px(8)
-                    .py(14)
-                    .gap(24)
-                    .children(|ui| {
-                        for &(group, entries) in GROUPS {
-                            ui.column().w_fill().gap(5).children(|ui| {
-                                ui.row().h(19).px(12).children(|ui| {
-                                    ui.text(group)
-                                        .text_size(font * 11. / 13.)
-                                        .text_color(palette.faint);
-                                });
-                                for &(target, label, icon) in entries {
-                                    if nav_item(
-                                        ui,
-                                        label,
-                                        icon,
-                                        target == *page,
-                                        nav_width - 17.,
-                                        palette,
-                                    ) {
-                                        *page = target;
-                                    }
-                                }
-                            });
-                        }
-                    });
-                ui.container(Style::column().w(1).h(height).bg(palette.border))
-                    .children(|_| {});
-            }
-            let body_width = width - if compact { 0. } else { nav_width };
-            let body_height = height - if compact { 53. } else { 0. };
-            ui.key(*page as u8, |ui| {
-                ui.scroll()
-                    .w(body_width)
-                    .h(body_height)
-                    .bg(if palette.paper == palette.bar {
-                        palette.paper.alpha(0.)
-                    } else {
-                        palette.paper
-                    })
-                    .children(|ui| {
-                        ui.column()
-                            .w(body_width)
-                            .px(inset)
-                            .py(if compact { 18. } else { 24. })
-                            .gap(if *page == Page::Appearance { 21. } else { 12. })
-                            .children(|ui| {
-                                content(ui, *page, (body_width - 2. * inset).max(1.));
-                            });
-                    });
-            });
+                        });
+                    }
+                });
+            ui.container(Style::column().w(1).h(height).bg(p.border))
+                .children(|_| {});
+        }
+        let title = GROUPS
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .find(|(id, _, _)| id == page)
+            .expect("registered settings page")
+            .1;
+        ui.key(*page as u8, |ui| {
+            ui.scroll()
+                .w(layout.body)
+                .h(height)
+                .bg(p.paper)
+                .children(|ui| {
+                    ui.column()
+                        .w(layout.body)
+                        .px(layout.inset)
+                        .py(if layout.nav == 0. { 18. } else { 24. })
+                        .gap(20)
+                        .children(|ui| {
+                            if layout.nav > 0. {
+                                ui.text(title)
+                                    .text_size(font + 7.)
+                                    .font_semibold()
+                                    .text_color(p.heading);
+                            }
+                            content(ui, *page, layout.content());
+                        });
+                });
         });
+    });
 }
 
-fn label_width(label: &str, size: f32) -> f32 {
-    label
-        .chars()
-        .map(|c| if c.is_ascii() { size * 0.6 } else { size })
-        .sum()
+pub(super) fn hint(ui: &mut Ui<'_>, text: &str) {
+    let size = ui.theme().font_size - 1.;
+    ui.text(text)
+        .w_fill()
+        .text_size(size)
+        .line_height(size * 1.5)
+        .muted();
+}
+
+pub(super) fn divider(ui: &mut Ui<'_>) {
+    let color = ui.theme().border;
+    ui.container(Style::row().h(1).w_fill().bg(color))
+        .children(|_| {});
+}
+
+pub(super) fn section<R>(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    ui.column().w_fill().gap(8).children(|ui| {
+        let size = ui.theme().font_size + 1.;
+        ui.row().w_fill().items_center().gap(13).children(|ui| {
+            ui.text(title).text_size(size).font_semibold();
+            divider(ui);
+        });
+        ui.column().w_fill().gap(0).children(body)
+    })
+}
+
+pub(super) fn row<R>(
+    ui: &mut Ui<'_>,
+    label: &str,
+    help: &str,
+    control: impl FnOnce(&mut Ui<'_>) -> R,
+) -> R {
+    ui.row()
+        .w_fill()
+        .items_center()
+        .gap(16)
+        .py(7)
+        .children(|ui| {
+            ui.column().w_fill().gap(3).children(|ui| {
+                ui.text(label).w_fill();
+                if !help.is_empty() {
+                    hint(ui, help);
+                }
+            });
+            control(ui)
+        })
 }
 
 fn nav_item(
@@ -168,38 +214,38 @@ fn nav_item(
     icon: IconName,
     selected: bool,
     width: f32,
-    palette: Palette,
+    p: Palette,
 ) -> bool {
-    let fg = if selected {
-        palette.accent_strong
-    } else {
-        palette.ink
-    };
+    let fg = if selected { p.accent_strong } else { p.ink };
     let bg = if selected {
-        palette.selected
+        p.selected
     } else {
         Color::hex(0).alpha(0.)
     };
+    let height = ui.theme().font_size + 23.;
     let hit = ui
-        .container(Style::stack().size(width, 36).rounded(5).bg(bg))
-        .hover(|s| s.bg(if selected { bg } else { palette.hover }))
+        .container(Style::stack().size(width, height).rounded(6).bg(bg))
+        .hover(|s| s.bg(if selected { bg } else { p.hover }))
         .children(|ui| {
             ui.row()
                 .w_fill()
-                .h(36)
-                .px(12)
+                .h(height)
+                .px(11)
                 .items_center()
-                .gap(8)
+                .gap(10)
                 .children(|ui| {
-                    ui.icon(icon).size(14).text_color(fg);
+                    ui.icon(icon)
+                        .size(15)
+                        .text_color(if selected { fg } else { p.muted });
                     let text = ui.text(label).text_color(fg);
                     if selected {
                         text.font_semibold();
                     }
                 });
-            ui.canvas(width, 36)
+            ui.canvas(width, height)
                 .aria_role(Role::Button)
                 .aria_label(label)
+                .aria_value(if selected { "当前页面" } else { "" })
                 .keys(&[Key::Space, Key::Enter])
                 .paint(|_| {})
         });

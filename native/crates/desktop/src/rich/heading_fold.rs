@@ -204,6 +204,21 @@ mod tests {
                 };
             frames(&mut ctx, &mut target, &mut note);
             assert_eq!(note.view.visible_blocks, [0, 1, 2, 3, 4, 5]);
+            let heading = note
+                .document
+                .semantic_anchor_at(source.find("Child").unwrap())
+                .unwrap();
+            let line = note.view.editor.caret_rect(&heading).unwrap();
+            let center = line.y + line.h * 0.5;
+            assert!(
+                ctx.accessibility().nodes.iter().any(|(_, node)| {
+                    node.label() == Some("折叠章节")
+                        && node.bounds().is_some_and(|rect| {
+                            (((rect.y0 + rect.y1) * 0.5) as f32 - center).abs() <= 1.
+                        })
+                }),
+                "the H2 fold target should be centered on its first line at {center}"
+            );
             click(&mut ctx, &mut target, &mut note, "折叠章节", 1);
             assert_eq!(note.view.visible_blocks, [0, 1, 2, 4, 5]);
             click(&mut ctx, &mut target, &mut note, "折叠章节", 0);
@@ -257,7 +272,7 @@ pub(super) fn button(
     ui: &mut Ui<'_>,
     palette: Palette,
     bounds: Rect,
-    size: f32,
+    (line_top, line_height): (f32, f32),
     folded: bool,
 ) -> bool {
     let label = if folded {
@@ -269,11 +284,11 @@ pub(super) fn button(
         .input()
         .pointer
         .is_some_and(|(x, y)| bounds.contains(x, y));
-    let height = (size * 1.3).max(24.0);
+    let height = line_height.clamp(22., 30.);
     ui.key("heading-fold", |ui| {
         ui.stack()
             .size(BUTTON_WIDTH, height)
-            .offset(-BUTTON_WIDTH, size * 0.15)
+            .offset(-BUTTON_WIDTH, line_top + (line_height - height) * 0.5)
             .children(|ui| {
                 let button = ui
                     .button("")

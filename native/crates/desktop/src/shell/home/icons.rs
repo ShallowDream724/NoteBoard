@@ -5,13 +5,11 @@
 use std::sync::OnceLock;
 
 use cpui::{Bitmap, Color, Ui};
-use image::{GrayImage, RgbaImage, imageops};
 
 #[derive(Clone, Copy)]
 pub(super) enum Symbol {
     Compare,
-    FileSearch,
-    FolderOpen,
+    Example,
     Star,
     Archive,
     Sparkles,
@@ -24,15 +22,8 @@ impl Symbol {
                 r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/>
                 <path d="M13 6h3a2 2 0 0 1 2 2v7M11 18H8a2 2 0 0 1-2-2V9"/>"#
             }
-            Self::FileSearch => {
-                r#"<path d="M14 2v4a2 2 0 0 0 2 2h4
-                M4.268 21a2 2 0 0 0 1.727 1H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3
-                M9 18l-1.5-1.5"/><circle cx="5" cy="14" r="3"/>"#
-            }
-            Self::FolderOpen => {
-                r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5
-                l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9
-                l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#
+            Self::Example => {
+                r#"<path d="M12 7c-2-2-6-2.5-10-1v13c4-1.5 8-1 10 1 2-2 6-2.5 10-1V6c-4-1.5-8-1-10 1v13"/>"#
             }
             Self::Star => {
                 r#"<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16
@@ -55,11 +46,11 @@ impl Symbol {
     }
 
     pub(super) fn show(self, ui: &mut Ui<'_>, size: f32, color: Color, theme: usize) {
-        static ICONS: [[OnceLock<Bitmap>; 3]; 6] = [const { [const { OnceLock::new() }; 3] }; 6];
+        static ICONS: [[OnceLock<Bitmap>; 3]; 5] = [const { [const { OnceLock::new() }; 3] }; 5];
         let bitmap = ICONS[self as usize][theme].get_or_init(|| {
             let [r, g, b] = [color.r, color.g, color.b].map(|part| (part * 255.0).round() as u8);
             let color = format!("#{r:02x}{g:02x}{b:02x}");
-            let fill = if matches!(self, Self::Star) { color.as_str() } else { "none" };
+            let fill = "none";
             let paths = self.paths();
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
@@ -72,37 +63,4 @@ impl Symbol {
         });
         ui.image(bitmap).size(size, size);
     }
-}
-
-pub(super) const BRAND_SIZE: f32 = 64.0;
-pub(super) const BRAND_WITH_SHADOW_SIZE: f32 = 136.0;
-
-pub(super) fn brand() -> &'static Bitmap {
-    static BRAND: OnceLock<Bitmap> = OnceLock::new();
-    BRAND.get_or_init(|| {
-        const SCALE: u32 = 2;
-        let icon = crate::file_icons::logo();
-        let (width, height) = icon.size();
-        let original = RgbaImage::from_raw(width, height, icon.rgba().to_vec())
-            .expect("built-in NoteBoard logo");
-        let logo = imageops::resize(
-            &original,
-            BRAND_SIZE as u32 * SCALE,
-            BRAND_SIZE as u32 * SCALE,
-            imageops::FilterType::Lanczos3,
-        );
-        let edge = BRAND_WITH_SHADOW_SIZE as u32 * SCALE;
-        let inset = (edge - logo.width()) / 2;
-        let mut alpha = GrayImage::new(edge, edge);
-        for (x, y, pixel) in logo.enumerate_pixels() {
-            alpha.put_pixel(x + inset, y + inset + 4 * SCALE, image::Luma([pixel.0[3]]));
-        }
-        let alpha = imageops::blur(&alpha, 12.0 * SCALE as f32);
-        let mut composed = RgbaImage::from_fn(edge, edge, |x, y| {
-            let opacity = (f32::from(alpha.get_pixel(x, y).0[0]) * 0.12).round() as u8;
-            image::Rgba([0, 0, 0, opacity])
-        });
-        imageops::overlay(&mut composed, &logo, i64::from(inset), i64::from(inset));
-        Bitmap::from_rgba(edge, edge, composed.into_raw()).expect("home logo bitmap")
-    })
 }

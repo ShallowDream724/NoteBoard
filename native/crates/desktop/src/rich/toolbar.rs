@@ -592,7 +592,6 @@ impl Toolbar<'_> {
             .find(|(value, _, _)| value.as_attr() == align)
             .map_or(IconName::AlignLeft, |(_, icon, _)| *icon);
         let label = "对齐与缩进";
-        let turn = menu_turn(ui, label);
         let trigger = if in_menu {
             ui.button(label)
                 .ghost()
@@ -609,6 +608,7 @@ impl Toolbar<'_> {
                 28.,
                 false,
                 self.target.is_none(),
+                Some(Rect::new(23., 9., 10., 10.)),
                 |p, ink| {
                     let glyph = match icon {
                         IconName::AlignCenter => Glyph::AlignCenter,
@@ -617,7 +617,6 @@ impl Toolbar<'_> {
                         _ => Glyph::AlignLeft,
                     };
                     p.bitmap(&glyph.bitmap(ink), Rect::new(4., 5.5, 17., 17.));
-                    menu_arrow(p, ink, Rect::new(23., 9., 10., 10.), turn);
                 },
             )
         };
@@ -630,7 +629,7 @@ impl Toolbar<'_> {
         } else {
             menu
         };
-        let open = menu
+        menu
             .children(|ui| {
                 self.menu_shown();
                 for (value, icon, label) in ALIGNMENTS {
@@ -649,9 +648,7 @@ impl Toolbar<'_> {
                         self.set(Command::Format(RichFormat::Indent(delta)));
                     }
                 }
-            })
-            .is_some();
-        remember_menu(ui, label, open);
+            });
     }
 
     fn conceal(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
@@ -742,13 +739,37 @@ impl Toolbar<'_> {
         }
     }
 
+    fn command_active(&self, command: &Command) -> bool {
+        let expected = match command {
+            Command::Bullet => "bulletList",
+            Command::Task => "taskList",
+            Command::Insert(InsertKind::Link) => return self.head()
+                .is_some_and(|at| self.document.rich_link_at(at).is_some()),
+            _ => return false,
+        };
+        self.head().is_some_and(|at| {
+            let Some(mut node) = self.document.block_slice().get(at.block_index)
+                .and_then(|block| block.node.as_ref()) else { return false };
+            let mut active = false;
+            for &index in &at.path {
+                let kind = super::kind(node);
+                if matches!(kind, "bulletList" | "orderedList" | "taskList") {
+                    active = kind == expected;
+                }
+                let Some(next) = super::children(node).get(index) else { return false };
+                node = next;
+            }
+            active
+        })
+    }
+
     fn button(&mut self, ui: &mut Ui<'_>, icon_name: IconName, label: &str, command: Command) {
         if toolbar_icon(
             ui,
             self.palette,
             icon_name,
             label,
-            false,
+            self.command_active(&command),
             self.target.is_none(),
         )
         .clicked()
@@ -761,6 +782,7 @@ impl Toolbar<'_> {
         if ui
             .menu_item(label)
             .icon(icon)
+            .checked(self.command_active(&command))
             .disabled(self.target.is_none())
             .clicked()
         {
@@ -779,6 +801,7 @@ impl Toolbar<'_> {
                 28.,
                 false,
                 self.target.is_none(),
+                None,
                 |p, ink| {
                     p.bitmap(
                         &Glyph::RemoveFormatting.bitmap(ink),
@@ -793,19 +816,7 @@ impl Toolbar<'_> {
             if self.view.caption_draft.is_some() {
                 return;
             }
-            let turn = menu_turn(ui, "清除与还原选项");
-            let anchor = glyph_button(
-                ui,
-                self.palette,
-                "清除与还原选项",
-                20.,
-                28.,
-                false,
-                self.target.is_none(),
-                |p, ink| {
-                    menu_arrow(p, ink, Rect::new(4., 8., 12., 12.), turn);
-                },
-            );
+            let anchor = split_arrow(ui, self.palette, "清除与还原选项", 20., false, self.target.is_none());
             tool_menu(ui, &anchor, "清除与还原选项", 292., 51., |ui| {
                 self.menu_shown();
                 let disabled = self.target.is_none();
@@ -885,22 +896,18 @@ impl Toolbar<'_> {
                 let (color, highlight) = colors;
                 self.set(Command::Format(RichFormat::TextStyle { color, highlight }));
             }
-            let open = ui.local("text-colors-open", || false);
-            let icon = if in_menu {
-                IconName::ChevronRight
-            } else if open {
-                IconName::ChevronUp
+            let arrow = if in_menu {
+                toolbar_button(ui, palette, CHOOSE, false)
+                    .w(22)
+                    .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
+                    .icon(IconName::ChevronRight)
+                    .icon_only()
+                    .tooltip(CHOOSE)
+                    .disabled(disabled)
+                    .response()
             } else {
-                IconName::ChevronDown
+                split_arrow(ui, palette, CHOOSE, 22., false, disabled)
             };
-            let arrow = toolbar_button(ui, palette, CHOOSE, false)
-                .w(22)
-                .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
-                .icon(icon)
-                .icon_only()
-                .tooltip(CHOOSE)
-                .disabled(disabled)
-                .response();
             let menu = ui
                 .dropdown_menu(&arrow)
                 .metrics(234., 10., 8., 28.)
@@ -910,7 +917,7 @@ impl Toolbar<'_> {
             } else {
                 menu
             };
-            let open = menu
+            menu
                 .children(|ui| {
                     self.menu_shown();
                     ui.column().w_fill().gap(9).children(|ui| {
@@ -947,9 +954,7 @@ impl Toolbar<'_> {
                             }));
                         }
                     });
-                })
-                .is_some();
-            ui.local_mut("text-colors-open", || false, |state| *state = open);
+                });
         });
         remember_text_style(ui, previous, colors);
     }
@@ -1046,7 +1051,7 @@ fn selection_icon(
     active: bool,
 ) -> Response {
     if let Some(glyph) = toolbar_glyph(icon) {
-        return glyph_button(ui, palette, label, 32., 32., active, false, |p, ink| {
+        return glyph_button(ui, palette, label, 32., 32., active, false, None, |p, ink| {
             p.bitmap(&glyph.bitmap(ink), Rect::new(8., 8., 16., 16.));
         });
     }
@@ -1090,14 +1095,22 @@ pub(crate) fn toolbar_chevron(
     active: bool,
     disabled: bool,
 ) -> Response {
-    toolbar_button(ui, palette, label, active)
-        .w(16)
-        .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
-        .icon(IconName::ChevronDown)
-        .icon_only()
-        .tooltip(label)
-        .disabled(disabled)
-        .response()
+    split_arrow(ui, palette, label, 16., active, disabled)
+}
+
+pub(super) fn split_arrow(
+    ui: &mut Ui<'_>, palette: Palette, label: &str, width: f32, active: bool, disabled: bool,
+) -> Response {
+    ui.key(("format-arrow", label), |ui| {
+        toolbar_button(ui, palette, label, active)
+            .w(width)
+            .metrics(28.0, 0.0, 5.0, 12.0, 12.0)
+            .menu_chevron()
+            .icon_only()
+            .tooltip(label)
+            .disabled(disabled)
+            .response()
+    })
 }
 
 pub(crate) fn toolbar_icon(
@@ -1109,7 +1122,7 @@ pub(crate) fn toolbar_icon(
     disabled: bool,
 ) -> Response {
     if let Some(glyph) = toolbar_glyph(icon) {
-        return glyph_button(ui, palette, label, 29., 28., active, disabled, |p, ink| {
+        return glyph_button(ui, palette, label, 29., 28., active, disabled, None, |p, ink| {
             let weight = match icon {
                 IconName::Bold
                 | IconName::Italic
@@ -1171,47 +1184,14 @@ fn tool_menu(
     show: impl FnOnce(&mut Ui<'_>),
 ) {
     let theme = ui.theme().with_font_size(12.);
-    let open = ui.key(("format-menu", label), |ui| {
+    ui.key(("format-menu", label), |ui| {
         ui.with_theme(theme, |ui| {
             ui.dropdown_menu(trigger)
                 .metrics(width, 4., 7., height)
                 .hover_open(true)
                 .children(show)
-                .is_some()
         })
     });
-    remember_menu(ui, label, open);
-}
-
-pub(super) fn remember_menu(ui: &mut Ui<'_>, label: &str, open: bool) {
-    ui.local_mut(("format-open", label), || false, |state| *state = open);
-}
-
-pub(super) fn menu_turn(ui: &mut Ui<'_>, label: &str) -> f32 {
-    let open = ui.local(("format-open", label), || false);
-    ui.animate_with(
-        ("format-arrow", label),
-        f32::from(open),
-        cpui::Motion::new(0.14).cubic_bezier(0.25, 0.1, 0.25, 1.),
-    )
-}
-
-pub(super) fn menu_arrow(p: &mut cpui::Painter<'_>, ink: Color, rect: Rect, turn: f32) {
-    if turn <= 0. {
-        p.bitmap(&Glyph::ChevronDown.bitmap(ink), rect);
-        return;
-    }
-    let (sin, cos) = (turn * std::f32::consts::PI).sin_cos();
-    let at = |x: f32, y: f32| {
-        (
-            rect.x + rect.w * (0.5 + x * cos - y * sin),
-            rect.y + rect.h * (0.5 + x * sin + y * cos),
-        )
-    };
-    let tip = at(0., 0.13);
-    for x in [-0.26, 0.26] {
-        p.line(at(x, -0.13), tip, 1.15, ink);
-    }
 }
 
 pub(super) fn rich_dropdown(
@@ -1224,7 +1204,7 @@ pub(super) fn rich_dropdown(
     disabled: bool,
 ) -> Response {
     let width = if title.is_empty() { 43. } else { 79. };
-    let turn = menu_turn(ui, label);
+    let labeled = !title.is_empty();
     glyph_button(
         ui,
         palette,
@@ -1233,8 +1213,8 @@ pub(super) fn rich_dropdown(
         28.,
         active,
         disabled,
+        Some(Rect::new(width - if labeled { 21. } else { 19. }, 8., 12., 12.)),
         |p, ink| {
-            let labeled = !title.is_empty();
             p.bitmap(
                 &glyph.bitmap(ink),
                 Rect::new(if labeled { 9. } else { 7. }, 6.5, 15., 15.),
@@ -1242,17 +1222,11 @@ pub(super) fn rich_dropdown(
             if !title.is_empty() {
                 p.text(Font::ui(12.), (28., 6.), title, ink);
             }
-            menu_arrow(
-                p,
-                ink,
-                Rect::new(width - if labeled { 21. } else { 19. }, 8., 12., 12.),
-                turn,
-            );
         },
     )
 }
 
-fn glyph_button(
+pub(super) fn glyph_button(
     ui: &mut Ui<'_>,
     palette: Palette,
     label: &str,
@@ -1260,6 +1234,7 @@ fn glyph_button(
     height: f32,
     active: bool,
     disabled: bool,
+    arrow: Option<Rect>,
     paint: impl FnOnce(&mut cpui::Painter<'_>, Color),
 ) -> Response {
     ui.key(("rich-tool", label), |ui| {
@@ -1271,6 +1246,7 @@ fn glyph_button(
                 .aria_label(label)
                 .tooltip(label)
                 .response();
+            let active = active || (arrow.is_some() && height == 32. && ui.popup_open(&response));
             let ink = if active {
                 palette.accent
             } else if height == 32. || response.hovered() {
@@ -1278,6 +1254,7 @@ fn glyph_button(
             } else {
                 palette.muted
             };
+            let arrow = arrow.map(|rect| (rect, ui.menu_turn(&response)));
             ui.canvas(width, height).decorative().paint(|p| {
                 if active {
                     let rect = Rect::new(0., 0., width, height);
@@ -1291,7 +1268,11 @@ fn glyph_button(
                         p.rounded(rect.inset(1., 1.), 4., fill);
                     }
                 }
-                paint(p, ink.alpha(if disabled { 0.38 } else { 1. }));
+                let ink = ink.alpha(if disabled { 0.38 } else { 1. });
+                paint(p, ink);
+                if let Some((rect, turn)) = arrow {
+                    p.menu_arrow(rect, ink, turn);
+                }
             });
             response
         })

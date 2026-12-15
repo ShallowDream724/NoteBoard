@@ -116,6 +116,42 @@ impl<'a> Ui<'a> {
         })
     }
 
+    /// Color the displayed text of an input after this frame's edits and IME composition.
+    /// Return ordered, non-overlapping foreground runs and background highlights in byte
+    /// offsets. The selection is absent while composing or unfocused. Replaces prior marks.
+    pub fn decorate_input<'runs>(
+        &mut self,
+        input: &Response,
+        decorate: impl FnOnce(&str, Option<Range<usize>>) -> (
+            &'runs [(Range<usize>, Color)],
+            &'runs [(Range<usize>, Color)],
+        ),
+    ) {
+        let ctx = &mut self.ctx;
+        let Some(&(_, node)) = ctx.widgets.iter().rev().find(|(id, _)| *id == input.id) else {
+            return;
+        };
+        let Content::Input {
+            text, preedit, selection, focused, placeholder: false, highlights, foreground, ..
+        } = &mut ctx.elements[node as usize] else {
+            return;
+        };
+        let value = &ctx.strings[text.start as usize..text.end as usize];
+        let cursor = (*focused && preedit.start == preedit.end)
+            .then_some(selection.start as usize..selection.end as usize);
+        let (ink, marks) = decorate(value, cursor);
+        let mut store = |runs: &[(Range<usize>, Color)]| {
+            let start = ctx.input_highlights.len() as u32;
+            ctx.input_highlights.extend(runs.iter().filter_map(|(range, color)| {
+                value.get(range.clone()).filter(|s| !s.is_empty())?;
+                Some((range.start as u32..range.end as u32, *color))
+            }));
+            start..ctx.input_highlights.len() as u32
+        };
+        *foreground = store(ink);
+        *highlights = store(marks);
+    }
+
     /// Replaces the bytes `range` of the text input of `input` with `text`, and puts the caret
     /// after it, as typing does: for a completion replacing what was typed, or a toolbar wrapping
     /// the selection. Each replacement is an undo step of its own, and does not focus the input.
@@ -926,7 +962,7 @@ impl Widget for TextInput<'_> {
         let caret_point = editor.caret_point();
         // A growing input is as tall as its text, up to its limit, and does not scroll until then.
         let advance = editor.layout.advance;
-        let (rows, view, fits) = match (rows, max_rows) {
+        let (rows, mut view, mut fits) = match (rows, max_rows) {
             (Some(least), Some(most)) => {
                 let lines = editor.lines.len() as u32;
                 let shown = lines.clamp(least, most.max(least));
@@ -934,6 +970,27 @@ impl Widget for TextInput<'_> {
                 (shown, (view.0, height), lines <= shown)
             }
             _ => (rows.unwrap_or(1), view, false),
+        };
+        // Follow the caret against the height we're about to lay out. Using last.h here
+        // scrolls by a line for a frame every time Enter grows the input.
+        let minimum = line + advance * (rows - 1) as f32;
+        let growing = auto_height.filter(|_| multiline && tall.is_none());
+        let mut extent = editor.extent();
+        let height = match growing {
+            Some((requested, maximum)) => {
+                // The last line has no following leading. Counting it as a full advance
+                // would leave a scrollbar even when the entire formula fits.
+                let content = line + advance * editor.lines.len().saturating_sub(1) as f32;
+                extent.1 = content;
+                let height = content
+                    .clamp(minimum, (maximum - 2.0 * pad.1).max(minimum))
+                    .max(requested - 2.0 * pad.1);
+                view.1 = height;
+                fits = content <= height;
+                scroll.1 = scroll.1.min((content - height).max(0.0));
+                height
+            }
+            None => minimum,
         };
         // The caret comes into view when it moves, its keys are pressed, the text or a composition
         // changes, or the focus arrives by other than a press; otherwise the wheel and the
@@ -952,7 +1009,7 @@ impl Widget for TextInput<'_> {
         if fits {
             scroll.1 = 0.0;
         }
-        if moved || fits {
+        if moved || fits || growing.is_some() {
             let offset = if multiline { scroll.1 } else { scroll.0 };
             ctx.scroll.entry(id).or_default().offset = offset;
         }
@@ -969,7 +1026,10 @@ impl Widget for TextInput<'_> {
         // Growing, it may take the caret out of view in the area around it, which follows.
         let keyed = !ctx.input.widget_keys().is_empty() && cursor != before;
         let composed_on = followed && composition.is_some();
-        if multiline && max_rows.is_some() && (response.changed || keyed || composed_on) {
+        if multiline
+            && (max_rows.is_some() || growing.is_some())
+            && (response.changed || keyed || composed_on)
+        {
             ctx.reveal_caret = Some((id, caret_rect));
         }
         // Report the selection's ends for touch handles, omitting an end scrolled out of view. A
@@ -1007,16 +1067,6 @@ impl Widget for TextInput<'_> {
         let hover = ui.ctx.animate(id, 0, f32::from(response.hovered || over_bar));
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         let invalid = ui.invalid;
-        let minimum = line + advance * (rows - 1) as f32;
-        let height = match auto_height.filter(|_| multiline) {
-            Some((requested, maximum)) => {
-                let content = line + advance * editor.lines.len().saturating_sub(1) as f32;
-                content
-                    .clamp(minimum, (maximum - 2.0 * pad.1).max(minimum))
-                    .max(requested - 2.0 * pad.1)
-            }
-            None => minimum,
-        };
         // With the caret after the text.
         let min_width = match min_text > 0.0 {
             true => min_text + 2.0 * pad.0 + 2.0,
@@ -1047,8 +1097,6 @@ impl Widget for TextInput<'_> {
         let scale = ui.ctx.scale;
         let px = (scroll_px(scroll.0, scale), scroll_px(scroll.1, scale));
         let scroll = (px.0 as f32 / scale, px.1 as f32 / scale);
-        // Before the lines go back to the context with the element.
-        let extent = editor.extent();
         // Candidates open where the composition starts, not along with its caret.
         let start = composition.as_ref().map(|c| editor.point(c.range.start));
         let shown = (focused, caret_shown, composition.as_ref());

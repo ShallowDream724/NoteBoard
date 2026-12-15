@@ -1,3 +1,4 @@
+use super::layout;
 use crate::{palette::ThemeName, source::SourceEditor};
 use cpui::{FileDialog, IconName, Ui};
 use std::{path::PathBuf, sync::mpsc, thread};
@@ -48,8 +49,12 @@ impl Guide {
                 .dialog(DIALOG)
                 .title("NoteBoard · AI 编写指南")
                 .children(|ui| {
-                    self.content(ui, theme);
-                    ui.button("关闭").ghost().clicked()
+                    let width = ui.available_width().clamp(80., 464.);
+                    self.guide(ui, theme, width);
+                    ui.row()
+                        .w_fill()
+                        .justify_end()
+                        .children(|ui| ui.button("关闭").ghost().clicked())
                 });
             if close == Some(true) {
                 ui.close_dialog(DIALOG);
@@ -76,47 +81,69 @@ impl Guide {
     }
 
     pub(super) fn content(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
-        ui.text("把这份 Skill 交给 AI，让它用 Markdown 和 NoteBoard 声明式语法生成可编辑内容。");
-        let busy = self.writing.is_some();
-        ui.row().items_center().gap(8.).children(|ui| {
-            if ui
-                .button("复制完整 Skill")
-                .icon(IconName::Copy)
-                .primary()
-                .clicked()
-            {
-                ui.copy_text(GUIDE);
-                self.message = Some(("已复制完整 Skill。".into(), false));
-            }
-            if ui
-                .button("保存 SKILL.md")
-                .icon(IconName::Save)
-                .outline()
-                .disabled(busy)
-                .clicked()
-            {
-                self.message = None;
-                ui.show_file_dialog(
-                    SAVE,
-                    FileDialog::save_file()
-                        .title("保存 AI 编写指南")
-                        .file_name("SKILL.md")
-                        .filter("Markdown", &["md"]),
-                );
-            }
+        let width = layout::content_width(ui);
+        self.guide(ui, theme, width);
+    }
+
+    fn guide(&mut self, ui: &mut Ui<'_>, theme: ThemeName, width: f32) {
+        ui.column().w_fill().gap(12).children(|ui| {
+            layout::hint(ui, "将指南粘贴到 AI 对话中，或保存为 SKILL.md，让 AI 生成可在 NoteBoard 中编辑的 Markdown 文档。");
+            self.actions(ui);
         });
-        if let Some((message, error)) = &self.message {
-            let color = if *error {
-                ui.theme().danger
-            } else {
-                ui.theme().muted_foreground
-            };
-            ui.text(message).text_color(color);
+        let height = (ui.window_size().1 * 0.42).clamp(90., 340.);
+        layout::section(ui, "指南预览", |ui| {
+            self.editor
+                .get_or_insert_with(|| SourceEditor::read_only(GUIDE, "markdown"))
+                .show(ui, theme.palette(), width, height, false);
+        });
+    }
+
+    fn actions(&mut self, ui: &mut Ui<'_>) {
+        let busy = self.writing.is_some();
+        ui.row()
+            .w_fill()
+            .flex_wrap()
+            .items_center()
+            .gap(8.)
+            .children(|ui| {
+                if ui
+                    .button("复制指南")
+                    .icon(IconName::Copy)
+                    .small()
+                    .primary()
+                    .clicked()
+                {
+                    ui.copy_text(GUIDE);
+                    self.message = Some(("已复制完整指南".into(), false));
+                }
+                if ui
+                    .button(if busy {
+                        "正在保存…"
+                    } else {
+                        "保存 SKILL.md"
+                    })
+                    .icon(IconName::Save)
+                    .small()
+                    .outline()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    self.message = None;
+                    ui.show_file_dialog(
+                        SAVE,
+                        FileDialog::save_file()
+                            .title("保存 AI 编写指南")
+                            .file_name("SKILL.md")
+                            .filter("Markdown", &["md"]),
+                    );
+                }
+                if let Some((message, false)) = &self.message {
+                    ui.text(message).text_sm().muted();
+                }
+            });
+        if let Some((message, true)) = &self.message {
+            let danger = ui.theme().danger;
+            ui.text(message).text_sm().text_color(danger).w_fill();
         }
-        let width = ui.available_width().clamp(80., 464.);
-        let height = (ui.window_size().1 * 0.38).clamp(90., 300.);
-        self.editor
-            .get_or_insert_with(|| SourceEditor::read_only(GUIDE, "markdown"))
-            .show(ui, theme.palette(), width, height, false);
     }
 }

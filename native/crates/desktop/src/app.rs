@@ -76,6 +76,8 @@ pub(crate) struct Desktop {
     pub sidebar_hidden: bool,
     pub sidebar_width: f32,
     pub status: Option<(String, bool)>,
+    // A failed rich edit is only relevant to the document revision that rejected it.
+    edit_issue: Option<(TabId, u64)>,
     pub focus_editor: bool,
     pub search: Search,
     pub line_input: Option<String>,
@@ -382,6 +384,7 @@ impl Desktop {
                 .unwrap_or(260.0)
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
             status,
+            edit_issue: None,
             focus_editor: false,
             search: Search::default(),
             line_input: None,
@@ -627,7 +630,23 @@ impl Desktop {
     }
 
     pub fn report(&mut self, message: impl Into<String>, error: bool) {
+        self.edit_issue = None;
         self.status = Some((message.into(), error));
+    }
+
+    pub(crate) fn report_edit_issue(&mut self, id: TabId, message: String) {
+        self.report(message, true);
+        self.edit_issue = self.tab(id).and_then(Tab::ready).map(|tab| (id, tab.source.revision()));
+    }
+
+    pub(crate) fn clear_stale_edit_issue(&mut self) {
+        if let Some((id, rev)) = self.edit_issue
+            && (self.active != Some(id)
+                || self.tab(id).and_then(Tab::ready).is_none_or(|tab| tab.source.revision() != rev))
+        {
+            self.status = None;
+            self.edit_issue = None;
+        }
     }
 
     pub fn prompt_files(&self, ui: &mut Ui<'_>) {

@@ -183,6 +183,22 @@ impl<'p> Painter<'p> {
         self.push_path(drawn);
     }
 
+    /// A down-to-up dropdown indicator. Both endpoints use the same geometry
+    /// as intermediate frames so the stroke stays continuous at rest.
+    pub fn menu_arrow(&mut self, rect: Rect, color: Color, turn: f32) {
+        let (sin, cos) = (turn * std::f32::consts::PI).sin_cos();
+        let at = |x: f32, y: f32| {
+            (
+                rect.x + rect.w * (0.5 + x * cos - y * sin),
+                rect.y + rect.h * (0.5 + x * sin + y * cos),
+            )
+        };
+        let tip = at(0., 0.13);
+        for x in [-0.26, 0.26] {
+            self.line(at(x, -0.13), tip, 1.15, color);
+        }
+    }
+
     /// Draws a line `width` wide with round ends.
     ///
     /// # Examples

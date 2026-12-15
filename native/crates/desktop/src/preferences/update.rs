@@ -1,4 +1,5 @@
-use cpui::Ui;
+use super::layout;
+use cpui::{IconName, Ui};
 use noteboard_update::{DownloadTarget, InstallProcess, UpdateCheckResult};
 use std::{
     cell::RefCell,
@@ -352,52 +353,93 @@ impl State {
     fn cancel_restart(&mut self) {
         self.helper = None;
         self.close_requested = false;
-        if matches!(self.task.as_ref().map(|task| &task.kind), Some(Kind::Restart)) {
+        if matches!(
+            self.task.as_ref().map(|task| &task.kind),
+            Some(Kind::Restart)
+        ) {
             self.task = None;
         }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>, ignored: &str) -> Option<String> {
-        ui.text(format_args!("NoteBoard {}", super::version()))
-            .font_semibold();
-        if ui.button("发布记录").ghost().clicked() {
-            self.link_error = open_releases().err();
-        }
+        ui.column().w_fill().gap(12).children(|ui| {
+            let size = ui.theme().font_size;
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                let edge = (size * 3.).round();
+                ui.image(crate::file_icons::logo()).size(edge, edge);
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("NoteBoard").text_size(size + 3.).font_semibold();
+                    ui.text(format_args!("版本 {}", super::version()))
+                        .muted()
+                        .text_sm()
+                        .selectable();
+                });
+            });
+            self.update_controls(ui, ignored)
+        })
+    }
+
+    fn update_controls(&mut self, ui: &mut Ui<'_>, ignored: &str) -> Option<String> {
         let now = Instant::now();
-        if ui
-            .button("检查更新")
-            .outline()
-            .disabled(self.busy() || self.rate_limit.is_some_and(|until| now < until))
-            .clicked()
-        {
-            self.check(ui, now);
-        }
-        if matches!(self.task.as_ref().map(|task| &task.kind), Some(Kind::Check)) {
-            ui.text("正在检查更新…").muted();
-        }
+        let checking = matches!(self.task.as_ref().map(|task| &task.kind), Some(Kind::Check));
+        ui.row()
+            .items_center()
+            .w_fill()
+            .flex_wrap()
+            .gap(6)
+            .children(|ui| {
+                if ui
+                    .button("检查更新")
+                    .outline()
+                    .small()
+                    .loading(checking)
+                    .disabled(self.busy() || self.rate_limit.is_some_and(|until| now < until))
+                    .clicked()
+                {
+                    self.check(ui, now);
+                }
+                if ui
+                    .button("发布记录")
+                    .icon_end(IconName::ExternalLink)
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    self.link_error = open_releases().err();
+                }
+            });
         for error in [self.check_error.as_deref(), self.link_error.as_deref()]
             .into_iter()
             .flatten()
         {
             let danger = ui.theme().danger;
-            ui.text(error).text_color(danger);
+            ui.text(error).text_sm().text_color(danger).w_fill();
         }
         let result = self.result.as_ref()?;
         if result.latest_version.is_empty() || !result.update_available {
-            if self.check_error.is_none() {
-                ui.text(if result.latest_version.is_empty() {
-                    "尚未发布正式版本。"
-                } else {
-                    "当前已是最新版本。"
-                })
-                .muted();
+            if !checking && self.check_error.is_none() {
+                layout::hint(
+                    ui,
+                    if result.latest_version.is_empty() {
+                        "尚未发布正式版本。"
+                    } else {
+                        "当前已是最新版本。"
+                    },
+                );
             }
             return None;
         }
         let latest = result.latest_version.clone();
-        ui.text(format_args!("可用版本 {latest}"));
         let mut skip = ignored == latest;
-        ui.checkbox(&mut skip, "跳过此版本");
+        ui.row()
+            .w_fill()
+            .items_center()
+            .flex_wrap()
+            .gap(12)
+            .children(|ui| {
+                ui.text(format_args!("可用版本 {latest}"));
+                ui.checkbox(&mut skip, "跳过此版本");
+            });
         if skip != (ignored == latest) {
             if skip {
                 self.cancel_restart();
@@ -407,7 +449,7 @@ impl State {
         if skip {
             return None;
         } else if !has_installer(result) {
-            ui.text("当前版本的安装包尚未提供。").muted();
+            layout::hint(ui, "此版本的安装包尚未提供。");
         } else if self.allow_install {
             self.install_controls(ui);
         }
@@ -416,11 +458,13 @@ impl State {
 
     fn install_controls(&mut self, ui: &mut Ui<'_>) {
         if let Some(Kind::Download(progress)) = self.task.as_ref().map(|task| &task.kind) {
-            ui.text(format_args!(
-                "正在校验下载 · {}%",
-                progress.load(Ordering::Relaxed)
-            ))
-            .muted();
+            let percent = progress.load(Ordering::Relaxed).min(100);
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.text(format_args!("正在下载并校验 · {percent}%"))
+                    .text_sm()
+                    .muted();
+                ui.progress(f64::from(percent) / 100.).w_fill();
+            });
             return;
         }
         if self.helper.is_some()
@@ -429,7 +473,7 @@ impl State {
                 Some(Kind::Restart)
             )
         {
-            ui.text("正在准备重启…").muted();
+            layout::hint(ui, "正在准备重启…");
             return;
         }
         let busy = self.busy();
@@ -437,16 +481,28 @@ impl State {
             Installation::Ready | Installation::RestartFailed(_) => {
                 if let Installation::RestartFailed(error) = &self.install {
                     let danger = ui.theme().danger;
-                    ui.text(error).text_color(danger);
+                    ui.text(error).text_sm().text_color(danger).w_fill();
                 }
-                if ui.button("重启更新").primary().disabled(busy).clicked() {
+                if ui
+                    .button("重启更新")
+                    .primary()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
                     self.restart(ui);
                 }
             }
             Installation::DownloadFailed(error) => {
                 let danger = ui.theme().danger;
-                ui.text(error).text_color(danger);
-                if ui.button("重试下载").outline().disabled(busy).clicked() {
+                ui.text(error).text_sm().text_color(danger).w_fill();
+                if ui
+                    .button("重试下载")
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
                     self.download(ui);
                 }
             }

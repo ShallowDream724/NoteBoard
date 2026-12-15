@@ -947,6 +947,7 @@ impl<'v> Editor<'v, '_> {
                 true => 0..0,
                 false => highlights,
             },
+            foreground: 0..0,
             caret_at,
             scroll,
             advance: self.layout.advance,

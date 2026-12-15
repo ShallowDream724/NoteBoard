@@ -371,6 +371,7 @@ fn paint_node<A: App>(
             selection,
             lines,
             highlights,
+            foreground,
             caret_at,
             scroll,
             advance,
@@ -398,6 +399,7 @@ fn paint_node<A: App>(
             let lines = &ctx.input_lines[lines.start as usize..lines.end as usize];
             let sel = text.start + selection.start..text.start + selection.end;
             let value = &strings[text.start as usize..text.end as usize];
+            let ink = &ctx.input_highlights[foreground.start as usize..foreground.end as usize];
             let mut paragraphs = crate::wrap::Paragraphs::new(value);
             for (i, &(a, b)) in lines.iter().enumerate() {
                 let top = inner.y + i as f32 * advance - scroll.1;
@@ -460,7 +462,30 @@ fn paint_node<A: App>(
                         frame.rect_clipped(band, 0.0, theme.selection, area);
                     }
                 }
-                frame.text_line(face, (x0, baseline), s, dir, color, area);
+                let row = a - text.start..b - text.start;
+                let first = ink.partition_point(|(r, _)| r.end <= row.start);
+                if dir.is_rtl() || ink.get(first).is_none_or(|(r, _)| r.start >= row.end) {
+                    frame.text_line(face, (x0, baseline), s, dir, color, area);
+                } else {
+                    // Keep one shaping context across syntax boundaries and soft wraps.
+                    let (mut offset, mut pen) = (0, x0);
+                    let mut draw_to = |end: usize, ink| {
+                        if offset < end {
+                            pen = frame.text_line_in(
+                                face, (pen, baseline), (s, offset..end), dir, ink, area,
+                            );
+                            offset = end;
+                        }
+                    };
+                    for (range, ink) in &ink[first..] {
+                        if range.start >= row.end {
+                            break;
+                        }
+                        draw_to(range.start.saturating_sub(row.start) as usize, color);
+                        draw_to((range.end.min(row.end) - row.start) as usize, *ink);
+                    }
+                    draw_to(s.len(), color);
+                }
                 // A composition is underlined, the segment being converted more heavily.
                 for (range, thickness) in [(preedit, 1.0), (converting, 2.0)] {
                     let (lo, hi) = (

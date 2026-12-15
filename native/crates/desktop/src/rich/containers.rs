@@ -143,6 +143,8 @@ impl Draw<'_, '_> {
         let color = body_ink.unwrap_or(accent);
         let size = self.content.presentation.size;
         let bounds = ui.local("callout-bounds", Rect::default);
+        let marker_inset = self.container_corner_inset(bounds);
+        let controls = marker_inset + if self.content.read_only { 0. } else { 5. + ACTION_SIZE + 4. };
         let visible = ui
             .input()
             .pointer
@@ -161,6 +163,8 @@ impl Draw<'_, '_> {
                 ui.stack().w_fill().children(|ui| {
                     ui.row()
                         .w_fill()
+                        // Reserve the corner before hover, even for a titleless callout.
+                        .pr((controls - size).max(0.))
                         .items_start()
                         .gap(size * 0.6)
                         .children(|ui| {
@@ -187,7 +191,7 @@ impl Draw<'_, '_> {
                                     );
                                 });
                             } else {
-                                ui.column().w_fill().children(|ui| {
+                                ui.column().w_fill().overflow_hidden().children(|ui| {
                                     if self.content.read_only {
                                         ui.text(title)
                                             .text_color(color)
@@ -225,7 +229,7 @@ impl Draw<'_, '_> {
                         ui.row()
                             .justify_self_end()
                             .self_start()
-                            .offset(size - 5.0, 5.0 - size * 0.8)
+                            .offset(size - 5.0 - marker_inset, 5.0 - size * 0.8)
                             .children(|ui| {
                                 let anchor = action_button_with_visibility(
                                     ui,
@@ -292,11 +296,13 @@ impl Draw<'_, '_> {
             .bg(palette.paper.mix(palette.ink, 0.04))
             .p(1)
             .children_with_response(|ui| {
+                let gutter = self.container_corner_inset(ui.container_rect().unwrap_or_default());
                 ui.row()
                     .w_fill()
                     .items_center()
                     .gap(5)
-                    .px(12)
+                    .pl(12)
+                    .pr(12. + gutter)
                     .py(7)
                     .min_h(40)
                     .children(|ui| {
@@ -448,6 +454,8 @@ impl Draw<'_, '_> {
     }
 }
 
+const ACTION_SIZE: f32 = 25.;
+
 fn action_button_with_visibility(
     ui: &mut Ui<'_>,
     palette: Palette,
@@ -456,13 +464,13 @@ fn action_button_with_visibility(
     visible: bool,
 ) -> Response {
     ui.key(("container-action", label), |ui| {
-        ui.stack().w(25).h(25).children(|ui| {
+        ui.stack().size(ACTION_SIZE, ACTION_SIZE).children(|ui| {
             let response = ui
                 .button("")
                 .ghost()
                 .aria_label(label)
-                .metrics(25.0, 0.0, 6.0, 13.0, 15.0)
-                .w(25)
+                .metrics(ACTION_SIZE, 0.0, 6.0, 13.0, 15.0)
+                .w(ACTION_SIZE)
                 .tooltip(label)
                 .response();
             let shown = visible || response.focused() || response.hovered();
@@ -473,9 +481,9 @@ fn action_button_with_visibility(
                 } else {
                     palette.muted
                 };
-                ui.canvas(25., 25.).decorative().paint(|p| {
+                ui.canvas(ACTION_SIZE, ACTION_SIZE).decorative().paint(|p| {
                     if icon == Glyph::Palette {
-                        let rect = Rect::new(0., 0., 25., 25.);
+                        let rect = Rect::new(0., 0., ACTION_SIZE, ACTION_SIZE);
                         p.rounded(rect, 6., palette.border.alpha(opacity));
                         let bg = if response.hovered() {
                             palette.hover
@@ -1025,6 +1033,40 @@ mod tests {
         context.input.released = true;
         context.frame(target, pane);
         context.frame(target, pane);
+    }
+
+    #[test]
+    fn callout_corner_keeps_bookmark_note_and_appearance_separate_on_hover() {
+        let mut document = Document::open(Format::Markdown, "> [!NOTE]\n> 提示内容");
+        let block = noteboard_document::SemanticAnchor {
+            block_index: 0,
+            path: vec![],
+            byte_in_value: 0,
+        };
+        let anchor = document.create_rich_annotation(&block, &block, "补充内容").unwrap();
+        let at = document.block_slice()[anchor.block_index].range.start;
+        let mut view = RichView::new();
+        view.navigate(crate::rich::navigation::NavigationAction::Bookmark, at..at, &document);
+        view.toggle_outline(&document);
+        let theme = ThemeName::ChenGuang;
+        let mut pane = Pane { theme, view, document, action: None };
+        let mut context = Context::new(theme.theme());
+        let mut target = Offscreen::new(360., 500., 1.).unwrap();
+        let bounds = |context: &Context, label: &str| {
+            context.accessibility().nodes.iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for _ in 0..4 { context.frame(&mut target, &mut pane); }
+        let note = bounds(&context, "补充说明");
+        let bookmark = bounds(&context, "在书签面板查看");
+        let appearance = bounds(&context, "提示块外观");
+        assert!(appearance.x1 < bookmark.x0 && bookmark.x1 < note.x0);
+        click(&mut context, &mut target, &mut pane, "提示块外观");
+        assert_eq!(bounds(&context, "补充说明"), note);
+        assert_eq!(bounds(&context, "在书签面板查看"), bookmark);
+        assert!(bounds(&context, "提示块标题").x1 > 0.);
     }
 
     #[test]

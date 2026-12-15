@@ -545,7 +545,7 @@ pub(super) struct DrawLine {
     pub guide: f32,
 }
 
-fn tone_color(tone: Tone, p: Palette) -> Color {
+pub(super) fn tone_color(tone: Tone, p: Palette) -> Color {
     match tone {
         Tone::Plain => p.ink,
         Tone::Heading | Tone::Selector => p.syntax_title,

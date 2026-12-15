@@ -323,8 +323,9 @@ fn reference_note_opens_its_images_and_routes_local_links() {
     assert_eq!(app.desktop.active_tab().unwrap().title, "primary.txt");
     assert!(position(&ctx, "Destination").is_none());
     click(&mut ctx, &mut target, &mut app, "Reference image");
-    assert!(position(&ctx, "返回文档").is_some());
-    click(&mut ctx, &mut target, &mut app, "返回文档");
+    assert!(position(&ctx, "图片预览区域").is_some());
+    assert!(position(&ctx, "编辑图片").is_none(), "reference pane stays read-only");
+    click(&mut ctx, &mut target, &mut app, "关闭预览");
     assert_eq!(app.desktop.active_tab().unwrap().title, "primary.txt");
 
     for label in ["Local file", "Jump"] {

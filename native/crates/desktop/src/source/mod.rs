@@ -1,9 +1,11 @@
+mod annotations;
 mod authoring;
 mod buffer;
 mod completion;
 mod data_format;
 mod diagnostics;
 mod display;
+pub(crate) mod embedded;
 mod format;
 #[cfg(windows)]
 mod image_paste;
@@ -74,6 +76,8 @@ struct Input {
     scroll_x: f32,
     shift: bool,
     command: bool,
+    jump: bool,
+    back: bool,
     keys: Vec<Key>,
     authoring: Option<authoring::Action>,
     paste: bool,
@@ -92,6 +96,9 @@ impl From<&cpui::Input> for Input {
             scroll_x: input.scroll_x,
             shift: input.shift,
             command: input.command,
+            jump: input.shortcuts.contains(&Shortcut::new(Key::F12)) ||
+                (!input.command && !input.shift && input.keys.contains(&Key::F12)),
+            back: input.shortcuts.contains(&Shortcut::new(Key::Left).alt()),
             keys: input.keys.iter().copied().filter(|key| *key != Key::Enter ||
                 !input.shortcuts.iter().any(|key| key.key == Key::Enter.into()
                     && (key.mods.ctrl || key.mods.alt || key.mods.cmd))).collect(),
@@ -126,6 +133,7 @@ pub(crate) struct SourceEditor {
     pair: Option<structure::Pair>,
     completion_for: Option<(u64, usize, usize)>,
     completion: Option<Suggestions>,
+    note_jump: Option<(u64, usize, usize)>,
     suggestion_rect: Option<Rect>,
     data_format: Option<data_format::Pending>,
     diagnostics: diagnostics::Diagnostics,
@@ -165,6 +173,7 @@ impl SourceEditor {
             pair: None,
             completion_for: None,
             completion: None,
+            note_jump: None,
             suggestion_rect: None,
             data_format: None,
             diagnostics: diagnostics::Diagnostics::default(),
@@ -252,6 +261,7 @@ impl SourceEditor {
             return;
         }
         self.language = label.to_owned();
+        self.note_jump = None;
         self.syntax.set_language(label);
         if self.reading.active() {
             let anchor = self.reading_top_byte();
@@ -629,6 +639,26 @@ impl SourceEditor {
                     self.view.composing = false;
                 }
                 self.invalidate_lines();
+                if self.note_jump.is_some() && self.note_jump != Some(self.authoring_key()) {
+                    self.note_jump = None;
+                }
+                let references = self.syntax.notes.is_some() && self.completion_for != Some(self.authoring_key())
+                    && self.selection().is_empty() && {
+                        let start = self.buffer.line_start(self.buffer.line(self.caret()));
+                        self.caret() - start <= 4096 &&
+                            Cow::from(self.buffer.rope().byte_slice(start..self.caret())).contains("ref=")
+                    };
+                let indexing = (self.note_jump.is_some() || references)
+                    && self.syntax.advance(self.buffer.rope(), self.buffer.line_count());
+                repaint |= indexing;
+                if !indexing && self.note_jump.take().is_some()
+                    && let Some(destination) = self.syntax.notes.as_ref()
+                        .and_then(|notes| notes.jump(&self.buffer, self.caret()))
+                {
+                    self.jump_to_symbol(destination);
+                    self.completion = None;
+                    self.completion_for = Some(self.authoring_key());
+                }
                 if self.reading.complete() {
                     let anchor = self.view.reading_anchor.unwrap_or_else(|| self.reading_top_byte());
                     self.reset_reading_rows(anchor);
@@ -657,6 +687,7 @@ impl SourceEditor {
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
                 self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
+                if indexing && references { self.completion_for = None; }
                 hovered_diagnostic = self.paint(
                     p,
                     palette,
@@ -757,15 +788,17 @@ impl SourceEditor {
     }
 
     fn accept_suggestion(&mut self, index: Option<usize>) {
+        let mut values = false;
         if let Some(mut completion) = self.completion.take() {
             if let Some(index) = index {
                 completion.selected = index;
             }
-            completion.apply(&mut self.buffer);
+            values = completion.choices[completion.selected].text.ends_with('=');
+            completion.apply(&mut self.buffer, &self.syntax);
             self.reveal();
             self.invalidate_lines();
         }
-        self.completion_for = Some(self.authoring_key());
+        self.completion_for = (!values).then(|| self.authoring_key());
     }
 
     fn toggle_fold(&mut self, line: usize, only_close: bool, only_open: bool) -> bool {
@@ -860,12 +893,14 @@ impl SourceEditor {
         let first = self.display.first(line);
         let row_height = area.row_height;
         let top_pad = area.top_pad;
+        // A newly mounted canvas may still have the loading label's height.
+        // Never scroll past the target row to fit padding into that first frame.
+        let bottom_inset = (area.height - row_height - top_pad).max(top_pad);
         let top_of = |row: usize| f64::from(top_pad) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
         if row_top < self.view.top + f64::from(top_pad) {
             self.view.top = (row_top - f64::from(top_pad)).max(0.0);
-        } else if row_top + f64::from(row_height + top_pad) > self.view.top + f64::from(area.height)
-        {
+        } else if row_top > self.view.top + f64::from(bottom_inset) {
             if self.wraps() {
                 // Unmeasured wrapping above a distant target would otherwise move it again.
                 let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
@@ -873,7 +908,7 @@ impl SourceEditor {
                 area.rows = self.display.len();
                 row_top = top_of(self.display.first(line) + part);
             }
-            self.view.top = (row_top + f64::from(row_height + top_pad - area.height))
+            self.view.top = (row_top - f64::from(bottom_inset))
                 .clamp(0.0, area.max_top());
         }
         if self.wraps() {
@@ -909,9 +944,27 @@ impl SourceEditor {
         }
         self.view.composing = false;
         let mut clipboard = None;
+        if self.syntax.notes.is_some() && input.back && !self.buffer.has_extra_selections()
+            && self.return_from_symbol()
+        {
+            self.completion = None;
+            self.completion_for = Some(self.authoring_key());
+            return None;
+        }
         if let Some(action) = input.authoring {
             self.authoring_action(p, action);
             return None;
+        }
+        if self.syntax.notes.is_some() && !self.buffer.has_extra_selections() {
+            if input.jump && self.at_jump_destination() && self.return_from_symbol() {
+                self.completion = None;
+                self.completion_for = Some(self.authoring_key());
+                return None;
+            }
+            if input.jump {
+                self.note_jump = Some(self.authoring_key());
+                return None;
+            }
         }
         for key in input.keys.iter().copied() {
             self.dismiss_stale_completion();
@@ -1210,6 +1263,11 @@ impl SourceEditor {
                 } else {
                     let head = self.hit(p, area, (x, y));
                     self.buffer.move_to(head, input.shift);
+                    if input.command && !input.shift && !self.view.composing && self.syntax.notes.is_some() {
+                        self.note_jump = Some(self.authoring_key());
+                        self.view.drag = None;
+                        return true;
+                    }
                     self.view.drag = Some(Drag::Text);
                 }
                 self.view.last_auto_scroll = None;
@@ -1597,7 +1655,7 @@ fn paint_suggestions(
 ) -> Option<Rect> {
     let shown = suggestions.choices.len().min(6);
     let measured = shown as f32 * SUGGESTION_HEIGHT;
-    let width = area.text_width().min(280.0);
+    let width = area.text_width().min(336.0);
     if width < 65.0 || measured >= area.height {
         return None;
     }
@@ -1619,11 +1677,18 @@ fn paint_suggestions(
         if row + first == suggestions.selected {
             p.rect(Rect::new(x, y, width, SUGGESTION_HEIGHT), palette.selected);
         }
-        p.text(Font::mono(14.0), (x + 10.0, y + 5.0), &choice.label, palette.ink);
-        if width > 182.0 {
+        let font = Font::mono(14.0);
+        let mut label = Cow::Borrowed(choice.label.as_str());
+        if p.measure(font, &label) > width - 20.0 {
+            let count = ((width - 28.0) / p.measure(font, "M").max(1.0)) as usize;
+            label = Cow::Owned(format!("{}…", label.chars().take(count).collect::<String>()));
+        }
+        p.text(font, (x + 10.0, y + 5.0), &label, palette.ink);
+        let detail_x = (p.measure(font, &label) + 22.0).max(118.0);
+        if detail_x + p.measure(Font::ui(12.0), choice.detail) <= width - 6.0 {
             p.text(
                 Font::ui(12.0),
-                (x + 118.0, y + 6.0),
+                (x + detail_x, y + 6.0),
                 choice.detail,
                 palette.muted,
             );
@@ -2011,6 +2076,75 @@ mod tests {
     }
 
     #[test]
+    fn first_source_line_survives_a_short_initial_canvas_and_a_return_from_the_end() {
+        struct Resizing(SourceEditor, f32);
+        impl App for Resizing {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.show(ui, ThemeName::ChenGuang.palette(), 540.0, self.1, false);
+            }
+        }
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
+        let mut pane = Resizing(SourceEditor::new(&"正文\n".repeat(100)), 17.0);
+        pane.0.set_language("noteboard");
+        pane.0.select_range(0..0);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.0.view.top, 0.0);
+        pane.1 = 300.0;
+        ctx.frame(&mut target, &mut pane);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.0.view.top, 0.0);
+        let end = pane.0.buffer.len();
+        pane.0.select_range(end..end);
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.0.view.top > 0.0);
+        pane.0.select_range(0..0);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.0.view.top, 0.0);
+    }
+
+    #[test]
+    fn nb_authoring_chains_parameter_values_and_returns_to_the_actual_reference() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540.0, 360.0, 1.0).unwrap();
+        let mut pane = Pane { editor: SourceEditor::new(""), focus: true };
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.text.push_str("::: pic al");
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.completion.is_none());
+        pane.editor.set_language("nb");
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "::: pic align=");
+        assert!(pane.editor.suggestion_rect.is_some());
+        ctx.input.text.push('r');
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.text(), "::: pic align=right");
+        let text = "::: annotation term\n解释\n:::\n\n\\note[ref=term]{甲}\n\n表格\n\n::: explain ref=term\n:::";
+        pane.editor.replace(0..pane.editor.text().len(), text);
+        let from = text.rfind("term").unwrap()+1;
+        pane.editor.select_range(from..from);
+        ctx.frame(&mut target, &mut pane);
+        for (key, at) in [(Key::F12, text.find("term").unwrap()), (Key::F12, from)] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut target, &mut pane);
+            assert_eq!(pane.editor.caret(), at);
+        }
+        let start = text.find('甲').unwrap();
+        pane.editor.select_range(start..start);
+        ctx.input.push_shortcut(Shortcut::new(Key::F12));
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.caret(), text.find("term").unwrap());
+        ctx.input.push_shortcut(Shortcut::new(Key::Left).alt());
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(pane.editor.caret(), start);
+        assert_eq!(pane.editor.text(), text);
+    }
+
+    #[test]
     fn tab_indents_or_completes_and_escape_tab_moves_focus() {
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(540.0, 360.0, 1.0).unwrap();
@@ -2018,6 +2152,7 @@ mod tests {
             editor: SourceEditor::new(""),
             focus: true,
         };
+        pane.editor.set_language("noteboard");
         ctx.frame(&mut target, &mut pane);
         ctx.input.keys.push(Key::Tab);
         let result = ctx.frame(&mut target, &mut pane);

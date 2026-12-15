@@ -212,23 +212,17 @@ fn numbering_control_for(
                 operation = Some(NumberingEdit::Toggle);
             }
             let width = if block { 14. } else { 16. };
-            let turn = ui.animate("number-menu-turn", f32::from(was_open));
-            let anchor = ui.stack().size(width, 26.).children(|ui| {
-                let trigger = ui.button("")
+            let anchor = ui.button("")
                     .aria_label("有序列表选项")
                     .tooltip("有序列表选项")
+                    .menu_chevron()
+                    .icon_only()
                     .ghost()
                     .w(width)
                     .metrics(26., 0., 4., 12., 11.)
                     .colors(if was_open { palette.hover } else { transparent }, palette.hover, palette.active, ink, ink)
                     .disabled(selection.is_none())
                     .response();
-                ui.canvas(width, 26.).decorative().paint(|p| {
-                    let ink = if selection.is_none() { palette.faint } else { ink };
-                    super::toolbar::menu_arrow(p, ink, cpui::Rect::new((width - 11.) * 0.5, 7.5, 11., 11.), turn);
-                });
-                trigger
-            });
             ui.dropdown_menu(&anchor)
                 .side(side)
                 .metrics(210., 4., 8., 32.)

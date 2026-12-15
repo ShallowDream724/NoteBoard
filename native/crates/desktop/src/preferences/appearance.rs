@@ -62,26 +62,16 @@ static PREVIEWS: [Preview; 4] = [
 
 pub(super) fn show(ui: &mut Ui<'_>, settings: &mut Settings, theme: ThemeName, width: f32) {
     let p = theme.palette();
-    let font = ui.theme().font_size;
-    ui.column().gap(9).children(|ui| {
-        ui.text("外观主题")
-            .text_size(font * 1.38)
-            .font_semibold()
-            .text_color(p.heading);
-        ui.text("选择适合你的阅读与书写配色。")
-            .text_size(font * 0.92)
-            .text_color(p.muted);
-    });
     let resolved = match theme {
         ThemeName::ChenGuang => "当前为晨光",
         ThemeName::HuPo => "当前为琥珀",
         ThemeName::MoYe => "当前为墨夜",
     };
-    let columns = if width >= 456. { 2 } else { 1 };
-    let card_width = (width - 16. * (columns - 1) as f32) / columns as f32;
-    ui.column().w_fill().gap(16).children(|ui| {
+    let columns = if width >= 382. { 2 } else { 1 };
+    let card_width = (width - 14. * (columns - 1) as f32) / columns as f32;
+    ui.column().w_fill().gap(14).children(|ui| {
         for row in PREVIEWS.chunks(columns) {
-            ui.row().w_fill().gap(16).children(|ui| {
+            ui.row().w_fill().gap(14).children(|ui| {
                 for item in row {
                     let selected = settings.appearance.theme_mode == item.id;
                     if card(ui, item, resolved, selected, card_width, p) {
@@ -92,18 +82,24 @@ pub(super) fn show(ui: &mut Ui<'_>, settings: &mut Settings, theme: ThemeName, w
         }
     });
     if settings.appearance.theme_mode == "system" {
-        choice(
-            ui,
-            "系统浅色时",
-            &mut settings.appearance.system_light_theme,
-            &SETTING_THEMES,
-        );
-        choice(
-            ui,
-            "系统深色时",
-            &mut settings.appearance.system_dark_theme,
-            &SETTING_THEMES,
-        );
+        layout::section(ui, "跟随系统切换", |ui| {
+            let pair = if width >= 27. * ui.theme().font_size {
+                Style::row().gap(28)
+            } else {
+                Style::column().gap(0)
+            };
+            ui.container(pair.w_fill()).children(|ui| {
+                for (label, setting) in [
+                    ("浅色模式", &mut settings.appearance.system_light_theme),
+                    ("深色模式", &mut settings.appearance.system_dark_theme),
+                ] {
+                    ui.column().w_fill().children(|ui| {
+                        let width = ui.theme().font_size * 7.5;
+                        choice(ui, label, setting, &SETTING_THEMES, width);
+                    });
+                }
+            });
+        });
     }
 }
 
@@ -116,7 +112,10 @@ fn card(
     p: Palette,
 ) -> bool {
     let font = ui.theme().font_size;
-    let height = 138. + 32. + font * 2.75;
+    let image_width = (width - 4.).max(1.);
+    let image_height = (image_width * 276. / 636.).round();
+    let caption_height = font + 32.;
+    let height = image_height + caption_height + 5.;
     let border = if selected { p.accent } else { p.border };
     let stroke = if selected { 2. } else { 1. };
     let image = item
@@ -127,46 +126,46 @@ fn card(
             Style::stack()
                 .size(width, height)
                 .overflow_hidden()
-                .rounded(12)
-                .bg(p.bar)
+                .rounded(9)
+                .bg(if selected {
+                    p.paper.mix(p.accent, 0.06)
+                } else {
+                    p.paper
+                })
                 .border(stroke, border),
         )
         .hover(|s| s.border(stroke, p.accent_strong))
         .children(|ui| {
-            ui.column().w_fill().p(stroke).gap(0).children(|ui| {
-                ui.image(image).size((width - 2. * stroke).max(1.), 137.);
+            ui.column().w_fill().p(2).gap(0).children(|ui| {
+                ui.image(image).size(image_width, image_height);
                 ui.container(Style::row().w_fill().h(1).bg(p.border))
                     .children(|_| {});
                 ui.row()
                     .w_fill()
-                    .px(15)
-                    .py(13)
+                    .px(13)
+                    .h(caption_height)
+                    .gap(9)
                     .items_center()
                     .children(|ui| {
-                        ui.column().gap(4).children(|ui| {
-                            ui.row().gap(6).items_center().children(|ui| {
-                                ui.text(item.title).font_semibold().text_color(p.heading);
-                                if item.id == "system" {
-                                    ui.icon(IconName::Monitor).size(13).text_color(p.faint);
-                                }
-                            });
+                        ui.text(item.title).font_semibold().text_color(p.heading);
+                        if width >= font * 10. + 66. {
                             ui.text(if item.id == "system" {
                                 resolved
                             } else {
                                 item.description
                             })
-                            .text_size(font * 11. / 13.)
+                            .text_size(font - 1.)
                             .text_color(p.muted);
-                        });
+                        }
                         ui.spacer();
                         ui.container(
                             Style::row()
-                                .size(19, 19)
+                                .size(17, 17)
                                 .rounded(10)
                                 .border(1, border)
                                 .items_center()
                                 .justify_center()
-                                .bg(if selected { p.accent } else { p.bar }),
+                                .bg(if selected { p.accent } else { p.paper }),
                         )
                         .children(|ui| {
                             if selected {

@@ -1,5 +1,63 @@
 use super::*;
 
+#[test]
+fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
+    for (width, sidebar, theme, image) in [
+        (1200., false, ThemeName::ChenGuang, "home.png"),
+        (1050., true, ThemeName::MoYe, "home-dark.png"),
+        (740., true, ThemeName::HuPo, "home-narrow.png"),
+    ] {
+        let mut harness = Harness {
+            app: Desktop::new(Vec::new(), false),
+            context: Context::new(theme.theme()),
+            target: Offscreen::new(width, 800., 1.).unwrap(),
+        };
+        harness.app.sidebar_hidden = !sidebar;
+        harness.app.theme = theme;
+        harness.frame();
+        harness.frame();
+        if !sidebar {
+            harness.snapshot("home-empty.png");
+        }
+        harness.app.navigation.recent = [
+            "设计/交互与排版.nb",
+            "项目/README.md",
+            "研究/参考文献.pdf",
+            "设计/日落时分.png",
+            "研究/统计分析.py",
+            "日记/读书笔记.md",
+        ]
+        .into_iter()
+        .map(|file| PathBuf::from("D:/文档").join(file))
+        .collect();
+        harness.frame();
+        harness.frame();
+        harness.snapshot(image);
+        let tree = harness.context.accessibility();
+        for label in [
+            "打开文件或文件夹",
+            "打开文件夹",
+            "更多格式新建",
+            "交互与排版.nb",
+            "README.md",
+        ] {
+            let rect = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing control {label}"));
+            assert!(
+                rect.x0 >= 0. && rect.x1 <= f64::from(width) && rect.y1 < 780.,
+                "{label} at {rect:?} outside {width}×800"
+            );
+        }
+    }
+}
+
 fn scroll_home_to_bottom(harness: &mut Harness) {
     harness.context.input.pointer = Some((920.0, 700.0));
     harness.context.input.scroll = 10_000.0;
@@ -63,7 +121,7 @@ fn home_continues_workspace_without_replacing_an_open_edit_and_removes_history_o
 }
 
 #[test]
-fn home_welcome_preserves_card_order_and_scrolls_keyboard_focus() {
+fn home_keeps_open_visible_and_exposes_more_formats_by_keyboard() {
     use cpui::accesskit::Role;
 
     let mut harness = Harness {
@@ -88,12 +146,12 @@ fn home_welcome_preserves_card_order_and_scrolls_keyboard_focus() {
     };
     assert!(card("新建 NoteBoard 文档 (.nb)") < card("新建 Markdown 笔记 (.md)"));
     assert!(card("新建文本文档 (.txt)") < card("文本对比"));
-    assert!(card("文本对比") < card(label));
-    assert!(card(label) < card("打开文件或文件夹"));
+    assert!(card(label) < card("文本对比"));
+    assert!(card("打开文件或文件夹") < card("新建 Markdown 笔记 (.md)"));
     assert!(card("打开收藏夹") < card("打开暂存区"));
 
     let first_open = buttons[card("打开文件或文件夹")].1.bounds().unwrap();
-    assert!(first_open.y0 >= 520.0);
+    assert!(first_open.y0 > 0. && first_open.y1 < 200.);
     let more_id = buttons[card(label)].0;
     for _ in 0..buttons.len() {
         harness.key(Key::Tab);

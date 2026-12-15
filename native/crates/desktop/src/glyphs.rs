@@ -88,7 +88,6 @@ pub(super) enum Glyph {
     Plus,
     Grid3X3,
     Trash2,
-    ChevronDown,
     ThreeLine,
     HeaderRow,
     HeaderColumn,
@@ -254,7 +253,6 @@ impl Glyph {
             Self::Trash2 => {
                 r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>"#
             }
-            Self::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
             Self::ThreeLine => r#"<path d="M3 4h18M3 10h18M3 20h18"/>"#,
             Self::HeaderRow => {
                 r#"<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="3" y="3" width="18" height="6" fill="currentColor" fill-opacity=".25"/><path d="M3 9h18M9 3v18M15 3v18"/>"#

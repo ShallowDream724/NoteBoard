@@ -3,7 +3,7 @@ use super::{
     assets::{self, Flavor, Key, Preview, Rendition},
     attr, diagrams, editing, infographic, parse_color, theme, viewer,
 };
-use crate::{Palette, diagram_templates};
+use crate::{Palette, diagram_templates, source::embedded::Decorations};
 use cpui::{CursorIcon, IconName, Key as InputKey, Ui};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -19,12 +19,24 @@ pub(super) struct Draft {
     pending: Option<(usize, bool)>,
     height: f32,
     resize: Option<(f32, f32)>,
+    decorations: Option<Box<Decorations>>,
+    preview: Option<Arc<Rendition>>,
 }
 
 impl Draft {
     pub(super) fn inserted_math(at: &noteboard_document::SemanticAnchor, start: usize) -> Self {
-        Self { block: at.block_index, path: at.path.clone(), text: String::new(), inline: None,
-            was_focused: false, pending: Some((start, false)), height: 0.0, resize: None }
+        Self {
+            block: at.block_index,
+            path: at.path.clone(),
+            text: String::new(),
+            inline: None,
+            was_focused: false,
+            pending: Some((start, false)),
+            height: 0.0,
+            resize: None,
+            decorations: None,
+            preview: None,
+        }
     }
 
     // Markdown may normalize default attributes on a successful rewrite. Resolve the same
@@ -89,6 +101,15 @@ enum Source {
 }
 
 impl Source {
+    fn language(self) -> &'static str {
+        match self {
+            Self::Math => "latex",
+            Self::Mermaid => "mermaid",
+            Self::PlantUml => "plantuml",
+            Self::Infographic => "infographic",
+        }
+    }
+
     fn field(self) -> &'static str {
         match self {
             Self::Math => "latex",
@@ -120,7 +141,7 @@ impl Draw<'_, '_> {
         let alignment = node.map_or("", |node| attr(node, "textAlign"));
         let background = node.and_then(|node| parse_color(attr(node, "background")));
         let editing = self.is_editing_source();
-        let block = ui.column().w_fill().px(10).pt(if editing { 0 } else { 8 }).pb(8).rounded(4);
+        let block = ui.column().w_fill().px(10).py(8).rounded(4);
         let block = if let Some(background) = background {
             block.bg(background)
         } else {
@@ -130,11 +151,11 @@ impl Draw<'_, '_> {
             if editing {
                 self.edit_source(ui, Source::Math);
             }
-            let source = self
-                .source_draft
-                .as_ref()
-                .filter(|_| editing)
-                .map_or(formula, |draft| draft.text.as_str());
+            let draft = self.source_draft.as_mut().filter(|_| editing);
+            let (source, mut previous) = match draft {
+                Some(draft) => (draft.text.as_str(), Some(&mut draft.preview)),
+                None => (formula, None),
+            };
             // The display-math raster includes two logical pixels of transparent padding.
             let display_margin = if self.content.presentation.math && !source.trim().is_empty() {
                 (self.content.presentation.size - 2.0).max(0.0)
@@ -158,6 +179,9 @@ impl Draw<'_, '_> {
                     return None;
                 }
                 if source.trim().is_empty() {
+                    if let Some(previous) = previous.take() {
+                        *previous = None;
+                    }
                     if !editing && !self.content.read_only {
                         ui.text("点击编辑公式").muted().text_sm();
                     }
@@ -170,7 +194,21 @@ impl Draw<'_, '_> {
                     theme(palette),
                     self.content.dpi,
                 );
-                match assets::request(ui, key, true) {
+                let mut rendered = assets::request(ui, key, true);
+                // Keep the last image in place while the new formula is typeset. Switching
+                // to a one-line loading label on every keypress moves the following text.
+                if let Some(previous) = previous {
+                    match &rendered {
+                        Preview::Ready(image) => *previous = Some(image.clone()),
+                        Preview::Pending => {
+                            if let Some(image) = previous {
+                                rendered = Preview::Ready(image.clone());
+                            }
+                        }
+                        _ => *previous = None,
+                    }
+                }
+                match rendered {
                     Preview::Ready(bitmap) => Some(image(ui, &bitmap, source, 420.0, 0.75)),
                     Preview::Pending => {
                         ui.text("正在渲染…").muted().text_sm();
@@ -178,9 +216,11 @@ impl Draw<'_, '_> {
                     }
                     Preview::Error(error) => {
                         ui.text(&error).text_color(palette.save_error).text_sm();
-                        let latex = ui.text(source).mono().text_color(palette.muted);
-                        if self.content.read_only {
-                            latex.selectable();
+                        if !editing {
+                            let latex = ui.text(source).mono().text_color(palette.muted);
+                            if self.content.read_only {
+                                latex.selectable();
+                            }
                         }
                         None
                     }
@@ -216,25 +256,24 @@ impl Draw<'_, '_> {
         let online = diagrams::embedded_permission(ui, &key);
         let source_only = kind == Source::Mermaid && !self.content.presentation.mermaid;
         let editing = self.is_editing_source();
-        let inset = self.source_controls_inset(ui);
+        if editing {
+            ui.column()
+                .w_fill()
+                .rounded(7)
+                .border(1, palette.accent)
+                .bg(palette.code_surface)
+                .p(1)
+                .children(|ui| self.edit_source(ui, kind));
+            return;
+        }
+        let inset = self.corner_inset();
         let frame = ui
             .column()
             .w_fill()
             .rounded(8)
-            .border(
-                1,
-                if editing {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-            )
+            .border(1, palette.border)
             .bg(palette.paper);
         let edit = frame.children(|ui| {
-            if editing {
-                self.edit_source(ui, kind);
-                return false;
-            }
             let empty = source.trim().is_empty();
             // PlantUML's header may use the existing cache. Network requests
             // go through the permission controls below it.
@@ -319,14 +358,6 @@ impl Draw<'_, '_> {
         }
     }
 
-    fn source_controls_inset(&self, ui: &mut Ui<'_>) -> f32 {
-        if self.path.is_empty() {
-            self.block_marker_inset.min(ui.available_width() * 0.25)
-        } else {
-            0.0
-        }
-    }
-
     fn is_editing_source(&self) -> bool {
         !self.content.read_only
             && self
@@ -377,13 +408,15 @@ impl Draw<'_, '_> {
             pending: None,
             height: 0.0,
             resize: None,
+            decorations: None,
+            preview: None,
         });
         ui.request_repaint();
     }
 
     fn edit_source(&mut self, ui: &mut Ui<'_>, kind: Source) {
         let palette = self.content.palette;
-        let inset = self.source_controls_inset(ui);
+        let inset = self.corner_inset();
         let diagram = kind != Source::Math;
         let Some(draft) = self.source_draft.as_mut() else {
             return;
@@ -393,7 +426,6 @@ impl Draw<'_, '_> {
                 .row()
                 .w_fill()
                 .h(HEADER)
-                .bg(palette.bg)
                 .px(10)
                 .pr(10.0 + inset)
                 .justify_between()
@@ -421,29 +453,37 @@ impl Draw<'_, '_> {
         let empty = draft.text.trim().is_empty();
         let viewport = ui.window_size().1;
         let maximum = (viewport * 0.4).clamp(120.0, 480.0);
-        let editor = ui
-            .column()
-            .w_fill()
-            .p(if diagram { 10 } else { 0 })
-            .children(|ui| {
-                let editor = ui
-                    .textarea(&mut draft.text)
-                    .w_fill()
-                    .multiline(kind.rows())
-                    .aria_label(if diagram {
-                        kind.edit_label()
-                    } else {
-                        "块公式源码"
-                    })
-                    .autofocus()
-                    .submit_on_command_enter();
-                let editor = if diagram {
-                    editor
-                } else {
-                    editor.shared_history().auto_height(draft.height.min(viewport * 0.75), maximum)
-                };
-                editor.response()
+        let field = ui.column().w_fill().px(12).py(10);
+        let field = if diagram {
+            field
+        } else {
+            field.rounded(6).border(1, palette.accent).bg(palette.code_surface)
+        };
+        let editor = field.children(|ui| {
+            let editor = ui
+                .textarea(&mut draft.text)
+                .unframed()
+                .mono()
+                .w_fill()
+                .multiline(kind.rows())
+                .aria_label(if diagram { kind.edit_label() } else { "块公式源码" })
+                .autofocus()
+                .submit_on_command_enter();
+            let editor = if diagram {
+                editor
+            } else {
+                editor
+                    .shared_history()
+                    .auto_height(draft.height.min(viewport * 0.75), maximum - 20.0)
+            };
+            let response = editor.response();
+            let style = draft.decorations.get_or_insert_with(Default::default);
+            ui.decorate_input(&response, |value, selection| {
+                style.update(kind.language(), value, selection, palette);
+                (&style.foreground, &style.background)
             });
+            response
+        });
         let resize = !diagram && formula_resize(ui, draft, &editor, palette, viewport);
         let escape = super::cancelled_input(ui, &editor);
         let apply = editor.focused() && editor.submitted();
@@ -499,6 +539,7 @@ fn formula_resize(
     let grip = ui
         .row()
         .w_fill()
+        .pt(4)
         .justify_between()
         .items_center()
         .children(|ui| {
@@ -653,6 +694,7 @@ mod tests {
     struct Pane {
         tab: Tab,
         version: u64,
+        theme: ThemeName,
     }
 
     impl Pane {
@@ -661,7 +703,7 @@ mod tests {
             let loaded = tab.ready_mut().unwrap();
             loaded.source.replace(0..0, source);
             loaded.sync_note().unwrap();
-            Self { tab, version: 0 }
+            Self { tab, version: 0, theme: ThemeName::ChenGuang }
         }
 
         fn note(&self) -> &Note {
@@ -680,7 +722,7 @@ mod tests {
                 revision,
                 0,
                 0,
-                ThemeName::ChenGuang.palette(),
+                self.theme.palette(),
                 620.,
                 None,
             );
@@ -757,6 +799,45 @@ mod tests {
         cx.frame(surface, app);
         cx.input.text = text.into();
         cx.frame(surface, app);
+    }
+
+    fn snapshot(surface: &Offscreen, name: &str) {
+        let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") else {
+            return;
+        };
+        let frame = surface.snapshot();
+        let rgba = frame.pixels.iter().flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        }).collect();
+        image::RgbaImage::from_raw(frame.width, frame.height, rgba).unwrap()
+            .save(std::path::PathBuf::from(dir).join(name)).unwrap();
+    }
+
+    #[test]
+    fn mermaid_source_matches_brackets_and_cancel_keeps_the_original_diagram() {
+        let code = "flowchart LR\n  A[收集想法] --> B[整理结构]\n  B --> C[写作与推导]\n  C --> D[导出分享]";
+        let source = format!("{}\n\n后续正文。", authored_block(&json!({
+            "type":"mermaidBlock", "attrs":{"code":code}
+        })));
+        for theme in [ThemeName::ChenGuang, ThemeName::HuPo, ThemeName::MoYe] {
+            let mut app = Pane::new(&source);
+            app.theme = theme;
+            let mut cx = Context::new(theme.theme());
+            let mut surface = Offscreen::new(800., 620., 1.5).unwrap();
+            cx.frame(&mut surface, &mut app);
+            cx.frame(&mut surface, &mut app);
+            click(&mut cx, &mut surface, &mut app, "编辑 Mermaid 图表源码");
+            cx.frame(&mut surface, &mut app);
+            let draft = app.note().view.source_draft.as_ref().unwrap();
+            assert_eq!(draft.decorations.as_ref().unwrap().background.len(), 2);
+            snapshot(&surface, &format!("mermaid-source-{theme:?}.png"));
+            cx.input.text = " extra".into();
+            cx.frame(&mut surface, &mut app);
+            click(&mut cx, &mut surface, &mut app, "取消");
+            assert!(app.note().view.source_draft.is_none());
+            assert_eq!(app.note().document.source(), source);
+        }
     }
 
     #[test]
@@ -888,6 +969,37 @@ mod tests {
     }
 
     #[test]
+    fn block_formula_enter_grows_without_scrolling_the_caret_back() {
+        let mut app = Pane::new("$$\nx\n$$\n\n正文");
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !has_control(&cx, "x") {
+            assert!(Instant::now() < deadline);
+            cx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut cx, &mut surface, &mut app, "x");
+        enter(&mut cx, &mut surface, &mut app, "\\frac{1}{2}\n+x\n+y\n+z");
+        let mut last = cx.frame(&mut surface, &mut app).ime_area.unwrap();
+        snapshot(&surface, "math-source.png");
+        for _ in 0..3 {
+            let height = control_height(&cx, "块公式源码");
+            cx.input.keys.push(InputKey::Enter);
+            let next = cx.frame(&mut surface, &mut app).ime_area.unwrap();
+            let growth = control_height(&cx, "块公式源码") - height;
+            assert!(growth > 10.0);
+            assert!((f64::from(next.y - last.y) - growth).abs() < 1.0);
+            let stable = cx.frame(&mut surface, &mut app).ime_area.unwrap();
+            assert!((stable.y - next.y).abs() < 1.0);
+            last = stable;
+        }
+        let draft = app.note().view.source_draft.as_ref().unwrap();
+        assert!(draft.text.ends_with("+z\n\n\n"));
+        assert!(!draft.decorations.as_ref().unwrap().foreground.is_empty());
+    }
+
+    #[test]
     fn block_formula_undo_and_redo_share_the_live_document_history() {
         let mut app = Pane::new("$$\nx\n$$");
         let mut cx = Context::new(ThemeName::ChenGuang.theme());
@@ -913,6 +1025,35 @@ mod tests {
             cx.frame(&mut surface, &mut app);
             assert_eq!(app.note().view.source_draft.as_ref().unwrap().text, expected);
             assert_eq!(attr(app.note().document.block_slice()[0].node.as_ref().unwrap(), "latex"), expected);
+        }
+    }
+
+    #[test]
+    fn inline_formula_arrows_leave_on_the_requested_side_and_type_in_prose() {
+        for (edge, outward, expected) in [
+            (InputKey::Home, InputKey::Left, "前文 新\\(x^2\\) 后文。"),
+            (InputKey::End, InputKey::Right, "前文 \\(x^2\\)新 后文。"),
+        ] {
+            let mut app = Pane::new("前文 \\(x^2\\) 后文。");
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !has_control(&cx, "x^2") {
+                assert!(Instant::now() < deadline, "行内公式位图未就绪");
+                cx.frame(&mut surface, &mut app);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            click(&mut cx, &mut surface, &mut app, "x^2");
+            assert!(has_control(&cx, "行内公式源码"));
+            for key in [edge, outward] {
+                cx.input.keys.push(key);
+                cx.frame(&mut surface, &mut app);
+            }
+            cx.frame(&mut surface, &mut app);
+            assert!(!has_control(&cx, "行内公式源码"));
+            cx.input.text = "新".into();
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source().trim_end(), expected);
         }
     }
 

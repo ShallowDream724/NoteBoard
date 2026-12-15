@@ -1,8 +1,10 @@
-use std::ops::Range;
-
 use cpui::{
-    Button, Color, CursorIcon, Element, Font, IconName, Key, Painter, Rect, Response, Style, Ui,
+    Button, Color, CursorIcon, Element, Font, IconName, Key, Painter, Rect, Response, Scrollbar,
+    Style, Ui,
 };
+
+#[cfg(test)]
+mod tests;
 
 use super::{Command, HEADER};
 use crate::{
@@ -20,7 +22,8 @@ const DRAG_MIN: f32 = 32.0;
 const TAB_EDGE: f32 = 12.0;
 const TAB_GAP: f32 = 4.0;
 const TAB_MIN: f32 = 80.0;
-const TAB_MAX: f32 = 200.0;
+const TAB_COMPACT: f32 = 136.0;
+const TAB_MAX: f32 = 320.0;
 const TAB_HEIGHT: f32 = 32.0;
 const TAB_CLOSE: f32 = 20.0;
 const TAB_FONT: f32 = 13.0;
@@ -238,10 +241,15 @@ impl Desktop {
                     }
                     #[cfg(windows)]
                     if export
-                        && action(ui, "导出", &crate::glyphs::Glyph::FileOutput.bitmap(ink(palette)), palette)
-                            .disabled(!self.can_export_document())
-                            .tooltip("导出  Ctrl+E")
-                            .clicked()
+                        && action(
+                            ui,
+                            "导出",
+                            &crate::glyphs::Glyph::FileOutput.bitmap(ink(palette)),
+                            palette,
+                        )
+                        .disabled(!self.can_export_document())
+                        .tooltip("导出  Ctrl+E")
+                        .clicked()
                     {
                         command = Some(Command::Export(crate::app::export::ExportIntent::Document));
                     }
@@ -285,47 +293,56 @@ impl Desktop {
             });
         }
         let active = self.tabs.iter().position(|tab| Some(tab.id) == self.active);
-        let overflow = !widths.is_empty() && track_width(&widths) > track_budget;
-        let layout = if overflow {
-            let budget = (track_budget - ACTION - TAB_GAP - 2.0 * TAB_EDGE).max(0.0);
-            for width in &mut widths {
-                *width = width.min(budget);
-            }
-            if budget >= TAB_MIN {
-                visible_tabs(&widths, budget, active.unwrap_or(0))
-            } else {
-                0..0
-            }
-        } else {
-            0..widths.len()
-        };
+        let track = TabTrack::fit(&mut widths, track_budget);
+        let overflow = track.extent > track.viewport;
         let mut activated = None;
         let mut closed = None;
         let mut command = None;
         let mut new_action = None;
         let mut menu_open = false;
-        let mut used_width = NEW_WIDTH + if overflow { ACTION } else { 0.0 };
+        let used_width = NEW_WIDTH + track.viewport + if overflow { ACTION } else { 0.0 };
         ui.container(Style::row().h(HEADER)).children(|ui| {
-            if !layout.is_empty() {
-                let visible_widths = &widths[layout.clone()];
-                let track_width = track_width(visible_widths);
-                used_width += track_width;
-                ui.container(Style::stack().size(track_width, HEADER))
-                    .children(|ui| {
-                        if let Some(active) = active.filter(|active| layout.contains(active)) {
-                            let relative_index = active - layout.start;
-                            let left = visible_widths[..relative_index].iter().sum::<f32>()
-                                + TAB_GAP * relative_index as f32;
-                            ui.canvas(track_width, HEADER).decorative().paint(|p| {
-                                paint_selected_tab(
-                                    p,
-                                    left,
-                                    visible_widths[relative_index],
-                                    palette.paper,
-                                );
-                            });
-                        }
-                        ui.container(Style::row().size(track_width, HEADER).px(TAB_EDGE))
+            let reveal = ui.local_mut(
+                "tab-strip-focus",
+                || None,
+                |last| {
+                    let current = (self.active, track.viewport);
+                    last.replace(current) != Some(current)
+                },
+            );
+            if track.viewport > 0. {
+                let mut scroll = ui
+                    .scroll()
+                    .flex_row()
+                    .w(track.viewport)
+                    .h(HEADER)
+                    .scrollbar(Scrollbar::Never);
+                let offset = scroll
+                    .scroll_offset()
+                    .unwrap_or(0.)
+                    .clamp(0., track.extent - track.viewport);
+                let target = if reveal {
+                    track.reveal(offset, active)
+                } else {
+                    offset
+                };
+                let layout = track.window(target);
+                let track_width = track.extent;
+                let (_, area) = scroll.children_with_response(|ui| {
+                    ui.container(Style::stack().size(track_width, HEADER))
+                        .children(|ui| {
+                            if let Some(active) = active.filter(|active| layout.contains(active)) {
+                                let left = track.starts[active];
+                                ui.canvas(track_width, HEADER).decorative().paint(|p| {
+                                    paint_selected_tab(p, left, widths[active], palette.paper);
+                                });
+                            }
+                            ui.container(
+                                Style::row()
+                                    .size(track_width, HEADER)
+                                    .pl(TAB_EDGE + track.starts[layout.start])
+                                    .pr(TAB_EDGE),
+                            )
                             .children(|ui| {
                                 for index in layout.clone() {
                                     let tab = &self.tabs[index];
@@ -382,10 +399,16 @@ impl Desktop {
                                     });
                                 }
                             });
-                    });
+                        });
+                });
+                if target != offset {
+                    ui.set_scroll_offset(&area, target);
+                }
             }
             if overflow {
-                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette).response();
+                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette)
+                    .menu_chevron()
+                    .response();
                 menu_open |= ui
                     .dropdown_menu(&anchor)
                     .children(|ui| {
@@ -400,6 +423,16 @@ impl Desktop {
                         }
                     })
                     .is_some();
+            }
+            if activated.is_some() {
+                // Selecting the same document from the menu or a clipped edge
+                // should reveal its tab even when the active id hasn't changed.
+                ui.local_mut(
+                    "tab-strip-focus",
+                    || None::<(Option<crate::tab::TabId>, f32)>,
+                    |last| *last = None,
+                );
+                ui.request_repaint();
             }
             ui.container(Style::row().size(NEW_WIDTH, HEADER).pl(4.0))
                 .children(|ui| {
@@ -444,27 +477,78 @@ fn tab_fixed_width() -> f32 {
     TAB_LEFT + TAB_ICON + 2.0 * TAB_CONTENT_GAP + TAB_TITLE_PADDING + TAB_CLOSE + TAB_RIGHT
 }
 
-fn track_width(widths: &[f32]) -> f32 {
-    widths.iter().sum::<f32>() + TAB_GAP * widths.len().saturating_sub(1) as f32 + 2.0 * TAB_EDGE
+struct TabTrack {
+    starts: Vec<f32>,
+    extent: f32,
+    viewport: f32,
 }
 
-fn visible_tabs(widths: &[f32], budget: f32, active: usize) -> Range<usize> {
-    let mut start = 0;
-    let mut used = 0.0;
-    for (index, &width) in widths.iter().enumerate() {
-        if index > start {
-            used += TAB_GAP;
+impl TabTrack {
+    fn fit(widths: &mut [f32], budget: f32) -> Self {
+        if widths.is_empty() {
+            return Self {
+                starts: Vec::new(),
+                extent: 0.,
+                viewport: 0.,
+            };
         }
-        used += width;
-        while used > budget && index <= active && start < index {
-            used -= widths[start] + TAB_GAP;
-            start += 1;
+        // Try the entire row before reserving the overflow button. Short names
+        // keep their natural width. Longer ones share the remaining space.
+        let fixed = 2. * TAB_EDGE + TAB_GAP * (widths.len() - 1) as f32;
+        let compact = fixed + widths.iter().map(|w| w.min(TAB_COMPACT)).sum::<f32>();
+        let overflow = compact > budget;
+        let room = if overflow { budget - ACTION } else { budget };
+        let limit = (room - 2. * TAB_EDGE).max(TAB_MIN);
+        let mut available = (room.floor() - compact).max(0.);
+        let mut preferred = fixed + widths.iter().sum::<f32>() - compact;
+        let mut starts = Vec::with_capacity(widths.len());
+        let mut x = 0.;
+        for width in widths {
+            let extra = (*width - TAB_COMPACT).max(0.);
+            if extra > 0. {
+                let share = (available * extra / preferred).round().min(extra);
+                *width = TAB_COMPACT + share;
+                available -= share;
+                preferred -= extra;
+            }
+            *width = width.min(limit);
+            starts.push(x);
+            x += *width + TAB_GAP;
         }
-        if used > budget {
-            return start..index;
+        let extent = x - TAB_GAP + 2. * TAB_EDGE;
+        let viewport = if room < TAB_MIN + 2. * TAB_EDGE {
+            0.
+        } else {
+            room.min(extent)
+        };
+        Self {
+            starts,
+            extent,
+            viewport,
         }
     }
-    start..widths.len()
+
+    // Reveal on activation or resize only. Passive frames must never pull a
+    // user who is browsing other tabs back to the active document.
+    fn reveal(&self, offset: f32, active: Option<usize>) -> f32 {
+        let Some(i) = active else { return offset };
+        let right = self
+            .starts
+            .get(i + 1)
+            .map_or(self.extent, |x| x - TAB_GAP + 2. * TAB_EDGE);
+        offset.max(right - self.viewport).min(self.starts[i])
+    }
+
+    fn window(&self, offset: f32) -> std::ops::Range<usize> {
+        // Overscan by one tab per edge. Offscreen tabs incur no icon, text
+        // layout, hit testing or context-menu work.
+        let first = self
+            .starts
+            .partition_point(|&x| x + TAB_EDGE <= offset)
+            .saturating_sub(2);
+        let end = self.starts.partition_point(|&x| x < offset + self.viewport);
+        first..(end + 1).min(self.starts.len())
+    }
 }
 
 fn document_tab(

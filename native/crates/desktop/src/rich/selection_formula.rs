@@ -1,6 +1,7 @@
-use super::{Line, Region};
+use super::{Fragment, Line, Region};
 use crate::rich::attr;
-use cpui::{Key, Place, Rect, Shortcut, Ui};
+use crate::source::embedded::Decorations;
+use cpui::{Color, Font, Key, Painter, Place, Rect, Shortcut, Ui};
 use noteboard_document::SemanticAnchor;
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,11 +10,13 @@ pub(in crate::rich) struct FormulaEditor {
     anchor: usize,
     head: usize,
     dragging: bool,
+    colors: Decorations,
     pub(super) blur_to: Option<SemanticAnchor>,
 }
 
 pub(super) enum Outcome {
     Continue,
+    ExitLeft,
     Finish,
     Remove,
 }
@@ -46,6 +49,86 @@ impl InlineSource {
 
     fn matches(&self, value: &str) -> bool {
         self.text.get(self.prefix..self.text.len() - self.prefix) == Some(value)
+    }
+
+    // Both caret stops and the painted runs come from the same grapheme layout.
+    // Only the display has delimiters. Syntax ranges are in unwrapped LaTeX bytes.
+    pub(super) fn paint(
+        &self,
+        p: &mut Painter<'_>,
+        line: &Line,
+        fragment: &Fragment,
+        font: Font,
+        top: f32,
+        colors: &Decorations,
+        palette: crate::Palette,
+        selected: std::ops::Range<usize>,
+        selection_color: Color,
+    ) {
+        let begin = *fragment.stops.start();
+        let end = *fragment.stops.end();
+        let mut token = colors
+            .foreground
+            .partition_point(|(range, _)| range.end + self.prefix <= line.stops[begin].byte);
+        let mut start = begin;
+        let mut previous = None;
+        let flush = |p: &mut Painter<'_>, first: usize, last: usize, color| {
+            let at = line.stops[first];
+            p.text(
+                font,
+                (line.origin + at.x, top),
+                &self.text[at.byte..line.stops[last].byte],
+                color,
+            );
+        };
+        for slot in begin..end {
+            let at = line.stops[slot];
+            let color = if selected.contains(&slot) {
+                selection_color
+            } else if at.byte < self.prefix || at.byte >= self.text.len() - self.prefix {
+                palette.muted
+            } else {
+                let byte = at.byte - self.prefix;
+                if let Some((_, color)) = colors
+                    .background
+                    .iter()
+                    .find(|(range, _)| range.contains(&byte))
+                {
+                    let height = p.font_line_height(font);
+                    p.rounded(
+                        Rect::new(
+                            line.origin + at.x,
+                            top,
+                            line.stops[slot + 1].x - at.x,
+                            height,
+                        ),
+                        2.,
+                        *color,
+                    );
+                }
+                while colors
+                    .foreground
+                    .get(token)
+                    .is_some_and(|(span, _)| span.end <= byte)
+                {
+                    token += 1;
+                }
+                colors
+                    .foreground
+                    .get(token)
+                    .filter(|(span, _)| span.contains(&byte))
+                    .map_or(palette.ink, |(_, color)| *color)
+            };
+            if let Some(last) = previous.replace(color)
+                && last != color
+            {
+                flush(p, start, slot, last);
+                start = slot;
+            }
+        }
+        if let Some(color) = previous {
+            flush(p, start, end, color);
+        }
     }
 
     pub(super) fn anchor(&self, region: &Region, byte: usize) -> SemanticAnchor {
@@ -174,6 +257,7 @@ impl FormulaEditor {
             anchor: text.len(),
             head: text.len(),
             dragging: false,
+            colors: Decorations::default(),
             blur_to: None,
         }
     }
@@ -205,6 +289,12 @@ impl FormulaEditor {
 
     fn range(&self) -> std::ops::Range<usize> {
         self.head.min(self.anchor)..self.head.max(self.anchor)
+    }
+
+    pub(super) fn highlights(&mut self, value: &str, palette: crate::Palette) -> &Decorations {
+        self.colors
+            .update("latex", value, Some(self.range()), palette);
+        &self.colors
     }
 
     fn insert(&mut self, value: &mut String, text: &str) {
@@ -245,8 +335,11 @@ impl FormulaEditor {
                 Key::Enter if !shift => return Outcome::Finish,
                 Key::Enter => self.insert(value, "\n"),
                 Key::Backspace | Key::Delete if value.trim().is_empty() => return Outcome::Remove,
-                Key::Right
-                    if !shift && !command && range.is_empty() && self.head == value.len() =>
+                Key::Left | Key::WordLeft if !shift && range.is_empty() && self.head == 0 => {
+                    return Outcome::ExitLeft;
+                }
+                Key::Right | Key::WordRight
+                    if !shift && range.is_empty() && self.head == value.len() =>
                 {
                     return Outcome::Finish;
                 }

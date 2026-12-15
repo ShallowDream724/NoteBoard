@@ -12,6 +12,8 @@ use std::{
 use cpui::{FileDialog, FontSpec, Ui};
 use noteboard_workspace::font_pack as shared;
 
+use super::layout;
+
 const PICKER: &str = "preferences-font-pack";
 
 #[derive(Clone, Copy)]
@@ -185,61 +187,29 @@ impl Editor {
         if self.status.is_none() && self.pending.is_none() && self.error.is_none() {
             self.start(ui, Action::Probe);
         }
-        ui.text("应用字体包");
-        ui.text(match (self.pending.is_some(), self.status) {
-            (true, _) => "正在处理字体包…",
-            (_, Some(Status::Ready)) => "已安装 JetBrains Mono 和 Maple Mono Normal NF CN",
-            (_, Some(Status::Invalid)) => "字体包不完整，请重新安装或导入。",
-            _ => "尚未安装应用字体包。",
-        })
-        .muted();
-        if matches!(self.status, Some(Status::Ready)) {
-            ui.text("字体在下次启动时生效。").muted();
-        }
-        let pending = self.pending.is_some() || self.selecting;
-        ui.row().gap(4.).children(|ui| {
-            if ui
-                .button("重新检测")
-                .small()
-                .ghost()
-                .disabled(pending)
-                .clicked()
-            {
-                self.start(ui, Action::Probe);
-            }
-            if ui
-                .button("安装字体包")
-                .small()
-                .ghost()
-                .disabled(pending || matches!(self.status, Some(Status::Ready)))
-                .clicked()
-            {
-                self.start(ui, Action::Download);
-            }
-            if ui
-                .button("导入 ZIP")
-                .small()
-                .ghost()
-                .disabled(pending)
-                .clicked()
-            {
-                self.selecting = true;
-                ui.show_file_dialog(
-                    PICKER,
-                    FileDialog::open_file()
-                        .title("导入 NoteBoard 字体包")
-                        .filter("字体包 ZIP", &["zip"]),
-                );
-            }
-            if ui
-                .button("卸载字体包")
-                .small()
-                .ghost()
-                .disabled(pending || !matches!(self.status, Some(Status::Ready | Status::Invalid)))
-                .clicked()
-            {
-                self.confirm_remove = true;
-            }
+        layout::section(ui, "应用字体包", |ui| {
+            ui.column().w_fill().gap(9).children(|ui| {
+                ui.text("JetBrains Mono · Maple Mono Normal NF CN").w_fill();
+                match (self.pending.is_some(), self.status) {
+                    (true, None) => layout::hint(ui, "正在检测字体包…"),
+                    (true, _) => layout::hint(ui, "正在处理字体包…"),
+                    (_, Some(Status::Ready)) => {
+                        layout::hint(ui, "已安装。重启后可使用这两款代码字体。")
+                    }
+                    (_, Some(Status::Invalid)) => {
+                        layout::hint(ui, "字体包不完整，请重新安装或导入。")
+                    }
+                    (_, Some(Status::Missing)) => {
+                        layout::hint(ui, "尚未安装。可在线安装这两款代码字体，或导入本地字体包。")
+                    }
+                    (_, None) => {}
+                }
+                self.actions(ui);
+                if let Some(error) = &self.error {
+                    let danger = ui.theme().danger;
+                    ui.text(error).text_sm().text_color(danger).w_fill();
+                }
+            });
         });
         if self.selecting
             && let Some(paths) = ui.file_dialog_result(PICKER)
@@ -249,25 +219,76 @@ impl Editor {
                 self.start(ui, Action::Import(path.to_owned()));
             }
         }
-        if self.confirm_remove {
-            ui.row().gap(4.).children(|ui| {
+    }
+
+    fn actions(&mut self, ui: &mut Ui<'_>) {
+        let pending = self.pending.is_some() || self.selecting;
+        ui.row()
+            .w_fill()
+            .items_center()
+            .flex_wrap()
+            .gap(6)
+            .children(|ui| {
+                if self.confirm_remove {
+                    if ui
+                        .button("确认卸载字体包")
+                        .small()
+                        .danger()
+                        .disabled(pending)
+                        .clicked()
+                    {
+                        self.start(ui, Action::Remove);
+                    }
+                    if ui.button("保留字体包").small().ghost().clicked() {
+                        self.confirm_remove = false;
+                    }
+                    return;
+                }
+                if !matches!(self.status, Some(Status::Ready))
+                    && ui
+                        .button("安装字体包")
+                        .small()
+                        .outline()
+                        .disabled(pending)
+                        .clicked()
+                {
+                    self.start(ui, Action::Download);
+                }
                 if ui
-                    .button("确认卸载字体包")
+                    .button("导入 ZIP")
                     .small()
+                    .outline()
                     .disabled(pending)
                     .clicked()
                 {
-                    self.start(ui, Action::Remove);
+                    self.selecting = true;
+                    ui.show_file_dialog(
+                        PICKER,
+                        FileDialog::open_file()
+                            .title("导入 NoteBoard 字体包")
+                            .filter("字体包 ZIP", &["zip"]),
+                    );
                 }
-                if ui.button("保留字体包").small().ghost().clicked() {
-                    self.confirm_remove = false;
+                if ui
+                    .button("重新检测")
+                    .small()
+                    .ghost()
+                    .disabled(pending)
+                    .clicked()
+                {
+                    self.start(ui, Action::Probe);
+                }
+                if matches!(self.status, Some(Status::Ready | Status::Invalid))
+                    && ui
+                        .button("卸载字体包")
+                        .small()
+                        .ghost()
+                        .disabled(pending)
+                        .clicked()
+                {
+                    self.confirm_remove = true;
                 }
             });
-        }
-        if let Some(error) = &self.error {
-            let danger = ui.theme().danger;
-            ui.text(error).text_color(danger);
-        }
     }
 
     fn start(&mut self, ui: &Ui<'_>, action: Action) {

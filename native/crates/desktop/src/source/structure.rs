@@ -280,6 +280,14 @@ pub(super) fn in_inline_literal(text: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'\\' if code.is_none() && math.is_none() && bytes.get(i + 1) == Some(&b'(') => {
+                math = Some(0);
+                i += 2;
+            }
+            b'\\' if math == Some(0) && bytes.get(i + 1) == Some(&b')') => {
+                math = None;
+                i += 2;
+            }
             b'\\' => i += 2,
             b'`' if math.is_none() => {
                 let n = bytes[i..].iter().take_while(|&&b| b == b'`').count();

@@ -526,7 +526,7 @@ fn menu(
             section_target.clone()
         };
         let palette = content.palette;
-        use super::toolbar::{FILLS, INKS, swatches, toolbar_button, toolbar_icon, rich_dropdown, remember_menu};
+        use super::toolbar::{FILLS, INKS, swatches, toolbar_button, toolbar_icon, rich_dropdown};
         if let Some(action) = ui.row().gap(3).h(32).items_center().children(|ui| {
             for level in 1..=6 {
                 let active = node["attrs"]["level"].as_u64() == Some(level as u64);
@@ -674,7 +674,6 @@ fn menu(
                     ui.menu_item(label).icon(&icon.bitmap(ink)).choice(checked).clicked().then_some(value)
                 })
             });
-            remember_menu(ui, "段落对齐", choice.is_some());
             if let Some(value) = choice.flatten() {
                 return Some(Command::Format(RichFormat::Alignment(value)).action(target.clone()));
             }
@@ -696,7 +695,6 @@ fn menu(
                         ink.or(fill)
                     })
                 });
-            remember_menu(ui, "块颜色", picked.is_some());
             picked.flatten().map(change)
         }) {
             return Some(action);
@@ -1377,6 +1375,10 @@ mod tests {
             .unwrap()
             .width();
         assert!((menu_width - 228.0).abs() < 1.0, "menu width {menu_width}");
+        let choices = ["100%", "75%", "50%", "25%"]
+            .map(|width| bounds(&context, &format!("整组宽度 {width}"))[0]);
+        assert!(choices.iter().all(|r| (r.w - choices[0].w).abs() <= 1. && r.h >= 29.));
+        assert!((choices[3].right() - choices[0].x - (menu_width as f32 - 16.)).abs() <= 2.);
 
         let delete = bounds(&context, "删除内容块")[0];
         assert!((delete.h - 34.0).abs() < 1.0, "row height {}", delete.h);

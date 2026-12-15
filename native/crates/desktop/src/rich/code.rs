@@ -137,8 +137,8 @@ impl Draw<'_, '_> {
                         let copied = state
                             .copied
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                        if self.path.is_empty() && self.block_marker_inset > 0.0 {
-                            ui.row().w(self.block_marker_inset).children(|_| {});
+                        if self.corner_inset() > 0.0 {
+                            ui.row().w(self.corner_inset()).children(|_| {});
                         }
                         let copy = ui
                             .button(if copied { "已复制" } else { "复制" })
@@ -517,7 +517,7 @@ fn language_picker(
 ) -> Option<&'static str> {
     let anchor = ui
         .button(label)
-        .icon_end(IconName::ChevronDown)
+        .menu_chevron()
         .ghost()
         .font_weight(cpui::FontWeight::SEMIBOLD)
         .metrics(26., 6., 4., 12., 12.)

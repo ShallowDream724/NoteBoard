@@ -39,3 +39,43 @@ pub(super) fn chevron(p: &mut Painter<'_>, rect: Rect, color: Color, turn: f32) 
     p.line(at(4.25, 2.75), tip, stroke, color);
     p.line(tip, at(4.25, 9.25), stroke, color);
 }
+
+pub(crate) fn indicator(ui: &mut Ui<'_>, open: bool, size: f32, ink: Color) {
+    let turn = turn(ui, open);
+    ui.canvas(size, size).decorative().paint(|p| {
+        chevron(p, Rect::new(0., 0., size, size), ink, turn);
+    });
+}
+
+pub(crate) fn button(ui: &mut Ui<'_>, open: bool, ink: Color, label: &str, caption: bool) -> bool {
+    let font = cpui::Font::ui(13.);
+    let width = if caption {
+        ui.measure_text(font, label) + 32.
+    } else {
+        16.
+    };
+    ui.stack().size(width, 26).children(|ui| {
+        let hit = ui
+            .button("")
+            .ghost()
+            .aria_label(label)
+            .w(width)
+            .metrics(26., 1., 4., 12., 12.)
+            .response();
+        if !caption {
+            ui.tooltip(&hit, label);
+        }
+        ui.row()
+            .size(width, 26)
+            .items_center()
+            .pl(if caption { 6. } else { 2. })
+            .gap(6)
+            .children(|ui| {
+                indicator(ui, open, 12., ink);
+                if caption {
+                    ui.text(label).text_size(font.size).text_color(ink);
+                }
+            });
+        hit.clicked()
+    })
+}

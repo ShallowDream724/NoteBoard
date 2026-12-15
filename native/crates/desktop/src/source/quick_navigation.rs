@@ -14,6 +14,7 @@ pub(super) struct CodeNavigation {
 
 struct Origin {
     revision: u64,
+    destination: usize,
     selection: Selection,
     top: f64,
     left: f32,
@@ -60,6 +61,7 @@ impl SourceEditor {
             }
             history.push_back(Origin {
                 revision,
+                destination: at,
                 selection,
                 top: self.view.top,
                 left: self.view.left,
@@ -67,6 +69,11 @@ impl SourceEditor {
         }
         self.buffer.select(at, at);
         self.reveal();
+    }
+
+    pub(super) fn at_jump_destination(&self) -> bool {
+        self.symbol_return_available() && self.quick_navigation.history.back()
+            .is_some_and(|origin| origin.destination == self.caret())
     }
 
     pub(crate) fn return_from_symbol(&mut self) -> bool {

@@ -139,8 +139,8 @@ impl Picker {
         value: &mut String,
     ) -> bool {
         ui.key(label, |ui| {
-            ui.row().w_fill().items_center().gap(6.).children(|ui| {
-                ui.text(label).w(106.);
+            super::layout::row(ui, label, "", |ui| {
+                let width = (super::layout::content_width(ui) * 0.56).min(300.);
                 let display = if value.is_empty() {
                     "系统默认"
                 } else {
@@ -148,11 +148,11 @@ impl Picker {
                 };
                 let trigger = ui
                     .button(display)
-                    .icon(IconName::ChevronDown)
+                    .menu_chevron()
                     .aria_label(format_args!("{label}，{display}"))
                     .outline()
                     .small()
-                    .w_fill()
+                    .w(width)
                     .response();
                 let open = ui.popover(&trigger).w(284.).children(|ui| {
                     // CPUI also paints the outgoing popover while it fades.

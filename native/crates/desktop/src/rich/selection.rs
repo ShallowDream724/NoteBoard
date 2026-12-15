@@ -25,6 +25,12 @@ pub(crate) use clipboard::PreparedPaste;
 mod formula_source;
 pub(super) use formula_source::FormulaEditor;
 
+#[derive(Clone, Copy)]
+enum InlineOverlay<'a> {
+    Slash(&'a str),
+    Math(&'a formula_source::InlineSource, &'a crate::source::embedded::Decorations),
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) readers: super::annotations::Readers,
@@ -556,7 +562,8 @@ impl Editor {
                     }
                 }
                 let selected = edit.selection(source, &region);
-                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, None);
+                let colors = edit.highlights(&draft.text, palette);
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, Some(InlineOverlay::Math(source, colors)));
                 self.regions.push(region);
                 return;
             }
@@ -603,7 +610,7 @@ impl Editor {
                 self.find_hit = None;
             }
             let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
-            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.slash.as_ref().map(Slash::query));
+            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash));
             self.regions.push(region);
         });
         if let Some(layout) = next_layout {
@@ -649,8 +656,8 @@ impl Editor {
                 };
                 match result {
                     Outcome::Continue => {}
-                    Outcome::Finish | Outcome::Remove => {
-                        let byte = if matches!(result, Outcome::Remove) {
+                    Outcome::Finish | Outcome::ExitLeft | Outcome::Remove => {
+                        let byte = if matches!(result, Outcome::Remove | Outcome::ExitLeft) {
                             0
                         } else {
                             draft.text.len().max(1)
@@ -1058,6 +1065,13 @@ impl Editor {
                     if from != to {
                         return Some(replace(from, to, ""));
                     }
+                    if key == Key::Backspace && document.at_rich_list_item_start(&head) {
+                        return Some(RichAction::FormatSelection {
+                            from: anchor,
+                            to: head,
+                            format: RichFormat::LiftListItem,
+                        });
+                    }
                     if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
                         return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
                     }
@@ -1398,7 +1412,7 @@ impl Region {
         selection: Option<&(SemanticAnchor, SemanticAnchor)>,
         pointer: Option<(f32, f32)>,
         finding: bool,
-        slash_query: Option<&str>,
+        overlay: Option<InlineOverlay<'_>>,
     ) {
         // The legacy Windows WebView blends its text highlight over the content surface.
         let selection_background = if finding {
@@ -1490,6 +1504,12 @@ impl Region {
                 let text = &node["text"].as_str().unwrap_or_default()[fragment.start..fragment.end];
                 let font = font(run);
                 let top = y + (height - p.font_line_height(font)) * 0.5;
+                if let Some(InlineOverlay::Math(source, colors)) = overlay
+                    && source.child == fragment.child
+                {
+                    source.paint(p, line, fragment, font, top, colors, palette, selected_start..selected_end, selection_foreground);
+                    continue;
+                }
                 for (first, last, color) in [
                     (start, selected_start, run.color),
                     (selected_start, selected_end, selection_foreground),
@@ -1539,7 +1559,7 @@ impl Region {
                 let mut x = line.origin + line.stops[slot].x;
                 // Preview the command at the insertion point without adding a
                 // document transaction for each letter or shifting anchor bytes.
-                if let Some(query) = slash_query {
+                if let Some(InlineOverlay::Slash(query)) = overlay {
                     let f = font(style.base);
                     let text = format!("/{query}");
                     let w = p.measure(f, &text);
@@ -1953,6 +1973,44 @@ mod tests {
     use crate::{palette::ThemeName, rich::RichView};
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
+
+    #[test]
+    fn backspace_at_list_start_lifts_the_row_but_inside_text_deletes_a_character() {
+        let source = "- [ ] 前\n- [x] 任务";
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, source),
+            action: None,
+        };
+        let start = source.find("任务").unwrap();
+        let inside = pane.document.semantic_anchor_at(start + "任".len()).unwrap();
+        pane.view.restore_selection(pane.document.revision(), (inside.clone(), inside));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(640., 420., 1.).unwrap();
+        for _ in 0..3 {
+            cx.frame(&mut target, &mut pane);
+        }
+        cx.input.keys.push(Key::Backspace);
+        cx.frame(&mut target, &mut pane);
+        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+            panic!("Backspace within an item must delete text");
+        };
+        assert!(text.is_empty());
+        assert_eq!(pane.document.source_byte_at(&from), Some(start));
+        assert_eq!(pane.document.source_byte_at(&to), Some(start + "任".len()));
+        pane.view.restore_selection(0, (from.clone(), from));
+        cx.frame(&mut target, &mut pane);
+        cx.input.keys.push(Key::Backspace);
+        cx.frame(&mut target, &mut pane);
+        let Some(RichAction::FormatSelection { from, to, format }) = pane.action.take() else {
+            panic!("Backspace at the start must remove the checkbox");
+        };
+        assert_eq!(from, to);
+        assert_eq!(format, RichFormat::LiftListItem);
+        let (caret, _) = pane.document.format_rich_selection(&from, &to, format).unwrap();
+        assert_eq!(caret, pane.document.rich_block_text_range(1).unwrap().0);
+        assert_eq!(pane.document.source(), "- [ ] 前\n\n任务");
+    }
 
     #[test]
     fn keyboard_selection_and_one_edit_cross_the_former_page_boundary() {
