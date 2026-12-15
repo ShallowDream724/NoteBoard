@@ -86,8 +86,14 @@ fn pointer_drag_inside_explorer_moves_the_entry_and_keeps_undo() {
     harness.context.input.down = true;
     harness.frame();
     harness.context.input.pointer = Some(to);
+    let start = std::time::Instant::now();
+    harness.context.input.time = Some(start);
     harness.frame();
-    thread::sleep(Duration::from_millis(510));
+    harness.context.input.time = Some(start + Duration::from_millis(500));
+    harness.frame();
+    assert!(!harness.app.tree.is_expanded(&folder));
+    harness.context.input.time = Some(start + Duration::from_millis(650));
+    harness.frame();
     harness.wait_until(|app| {
         app.tree
             .rows

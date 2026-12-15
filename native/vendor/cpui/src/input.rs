@@ -776,6 +776,12 @@ pub struct Input {
     /// scroll that follows starts in the innermost area that can move, and keeps to it. Without
     /// it, a pause between scrolls starts a gesture.
     pub scroll_began: bool,
+    /// A precision touchpad is under direct control, even if the fingers are still.
+    /// Reported where the platform distinguishes a pan from its momentum.
+    pub touchpad_contact: bool,
+    /// The part of a precision touchpad scroll from the fingers, excluding system
+    /// momentum. None for other input. Units and signs match scroll_x and scroll.
+    pub touchpad_pan: Option<(f32, f32)>,
     /// When the first scroll of this frame arrived, `None` for the frame time. A wheel's glide
     /// starts from it, not from when the frame reads it.
     pub scroll_at: Option<crate::platform::Instant>,
@@ -1037,6 +1043,7 @@ impl Input {
         (self.back, self.forward) = (false, false);
         (self.scroll, self.scroll_x, self.touch_scroll) = (0.0, 0.0, false);
         (self.scroll_notches, self.scroll_began, self.scroll_at) = (false, false, None);
+        self.touchpad_pan = None;
         (self.pinch, self.wheel_control) = (None, false);
         self.keys.clear();
         self.key_text.clear();

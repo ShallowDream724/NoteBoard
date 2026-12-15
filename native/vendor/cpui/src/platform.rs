@@ -803,6 +803,9 @@ pub(crate) struct TouchpadMotion {
     pub(crate) zoom: f32,
     /// A pan began.
     pub(crate) began: bool,
+    /// A pan is still held, or has ended (including the start of inertia).
+    pub(crate) contact: Option<bool>,
+    pub(crate) direct_pan: (f32, f32),
 }
 
 impl Default for TouchpadMotion {
@@ -811,6 +814,8 @@ impl Default for TouchpadMotion {
             pan: (0.0, 0.0),
             zoom: 1.0,
             began: false,
+            contact: None,
+            direct_pan: (0.0, 0.0),
         }
     }
 }

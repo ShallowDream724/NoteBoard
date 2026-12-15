@@ -1,13 +1,16 @@
 use super::{Layout, RichAction, Selection, full_area, persisted_width, row_min_height};
 use crate::Palette;
-use cpui::{Align, Color, Font, IconName, Place, Rect, Response, Ui};
+use cpui::{Align, Color, Font, Place, Rect, Response, Ui};
 use noteboard_document::{
     RichFormat, TableArea, TableEdit, TableVerticalAlignment, TextAlignment, TextMark,
 };
 use serde_json::Value;
 
 use crate::rich::glyphs::Glyph;
-use crate::rich::toolbar::{FILLS, INKS, remember_text_style, screen_fill, screen_ink, style_swatches, text_style_preference};
+use crate::rich::toolbar::{
+    FILLS, INKS, menu_arrow, menu_turn, remember_menu, remember_text_style, screen_fill,
+    screen_ink, style_swatches, text_style_preference,
+};
 
 const BUTTON: f32 = 32.0;
 const BUTTON_GAP: f32 = 2.0;
@@ -257,6 +260,38 @@ impl Target<'_> {
             .cells_in(&self.area)
             .map(|cell| &super::children(&self.rows[cell.row])[cell.index])
     }
+
+    fn common_alignment(&self) -> (Option<TextAlignment>, Option<TableVerticalAlignment>) {
+        let mut cells = self.cells().map(|cell| {
+            let align = match super::attr(cell, "align") {
+                "" => super::attr(cell, "textAlign"),
+                align => align,
+            };
+            let horizontal = match align {
+                "center" => TextAlignment::Center,
+                "right" => TextAlignment::Right,
+                _ => TextAlignment::Left,
+            };
+            let vertical = match super::attr(cell, "verticalAlign") {
+                "middle" | "center" => TableVerticalAlignment::Middle,
+                "bottom" => TableVerticalAlignment::Bottom,
+                _ => TableVerticalAlignment::Top,
+            };
+            (horizontal, vertical)
+        });
+        let Some((x, y)) = cells.next() else {
+            return (None, None);
+        };
+        let (mut horizontal, mut vertical) = (Some(x), Some(y));
+        for (x, y) in cells {
+            horizontal = horizontal.filter(|value| *value == x);
+            vertical = vertical.filter(|value| *value == y);
+            if horizontal.is_none() && vertical.is_none() {
+                break;
+            }
+        }
+        (horizontal, vertical)
+    }
     fn average_rows(&self) -> u16 {
         let sum: f32 = self
             .area
@@ -350,7 +385,10 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
     let previous = text_style_preference();
     let (mut color, mut highlight) = previous;
     let fill = highlight.map(|rgb| screen_fill(Color::hex(rgb), palette));
-    let ink = screen_ink(color.map(Color::hex).unwrap_or(palette.ink), fill.unwrap_or(palette.paper));
+    let ink = screen_ink(
+        color.map(Color::hex).unwrap_or(palette.ink),
+        fill.unwrap_or(palette.paper),
+    );
     ui.row().w(47).items_center().children(|ui| {
         if button(
             ui,
@@ -372,8 +410,9 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
         {
             result.operation = apply(RichFormat::TextStyle { color, highlight });
         }
-        let arrow = chevron(ui, palette, "选择文字颜色与高亮", 22.0);
-        result.popup |= ui
+        let label = "选择文字颜色与高亮";
+        let arrow = chevron(ui, palette, label, 22.0);
+        let open = ui
             .dropdown_menu(&arrow)
             .hover_open(true)
             .align(Align::Center)
@@ -409,6 +448,8 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
                 });
             })
             .is_some();
+        remember_menu(ui, label, open);
+        result.popup |= open;
     });
     remember_text_style(ui, previous, (color, highlight));
     ui.row().w(46).items_center().children(|ui| {
@@ -430,30 +471,27 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
         {
             result.operation = apply(RichFormat::ClearText);
         }
-        let arrow = chevron(ui, palette, "清除与还原选项", 20.0);
-        result.popup |= ui
-            .dropdown_menu(&arrow)
-            .hover_open(true)
-            .children(|ui| {
-                if ui
-                    .menu_item("清除文字样式")
-                    .icon(IconName::Eraser)
-                    .description("保留链接、列表和内容")
-                    .clicked()
-                {
-                    result.operation = apply(RichFormat::ClearText);
-                }
-                if ui
-                    .menu_item("还原为正文")
-                    .icon(IconName::Type)
-                    .description("取消标题、列表或引用，保留文字样式")
-                    .disabled(!target.cells().any(restorable_cell))
-                    .clicked()
-                {
-                    result.operation = apply(RichFormat::Paragraph);
-                }
-            })
-            .is_some();
+        let label = "清除与还原选项";
+        let arrow = chevron(ui, palette, label, 20.0);
+        result.popup |= table_menu(ui, &arrow, label, Align::Center, 240., 34., |ui| {
+            if ui
+                .menu_item("清除文字样式")
+                .icon(&Glyph::RemoveFormatting.bitmap(palette.ink))
+                .description("保留链接、列表和内容")
+                .clicked()
+            {
+                result.operation = apply(RichFormat::ClearText);
+            }
+            if ui
+                .menu_item("还原为正文")
+                .icon(&Glyph::Pilcrow.bitmap(palette.ink))
+                .description("取消标题、列表或引用，保留文字样式")
+                .disabled(!target.cells().any(restorable_cell))
+                .clicked()
+            {
+                result.operation = apply(RichFormat::Paragraph);
+            }
+        });
     });
     divider(ui, palette);
 }
@@ -489,61 +527,103 @@ fn restorable_cell(node: &Value) -> bool {
     ) || (super::kind(node) != "table" && super::children(node).iter().any(restorable_cell))
 }
 
+fn table_menu(
+    ui: &mut Ui<'_>,
+    trigger: &Response,
+    label: &str,
+    align: Align,
+    width: f32,
+    row_height: f32,
+    items: impl FnOnce(&mut Ui<'_>),
+) -> bool {
+    let open = ui.with_theme(ui.theme().with_font_size(13), |ui| {
+        ui.dropdown_menu(trigger)
+            .hover_open(true)
+            .align(align)
+            .metrics(width, 5., 8., row_height)
+            .children(items)
+            .is_some()
+    });
+    remember_menu(ui, label, open);
+    open
+}
+
+fn choice(ui: &mut Ui<'_>, label: &str, icon: Glyph, selected: bool) -> bool {
+    let theme = ui.theme();
+    let color = if selected {
+        theme.accent
+    } else {
+        theme.foreground
+    };
+    ui.menu_item(label)
+        .icon(&icon.bitmap(color))
+        .choice(selected)
+        .clicked()
+}
+
 fn alignment(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
     let area = &target.area;
-    let glyph = match target.cells().next().map(|node| super::attr(node, "align")) {
-        Some("center") => Glyph::AlignCenter,
-        Some("right") => Glyph::AlignRight,
-        _ => Glyph::AlignLeft,
-    };
-    let trigger = menu_button(ui, palette, glyph, "单元格对齐", false);
-    result.popup |= ui
-        .dropdown_menu(&trigger)
-        .hover_open(true)
-        .children(|ui| {
-            for (label, icon, alignment) in [
-                ("左对齐", IconName::AlignLeft, TextAlignment::Left),
-                ("居中对齐", IconName::AlignCenter, TextAlignment::Center),
-                ("右对齐", IconName::AlignRight, TextAlignment::Right),
-            ] {
-                if ui.menu_item(label).icon(icon).clicked() {
-                    result.operation = Some(TableEdit::SetAlignment {
-                        area: area.clone(),
-                        alignment,
-                    });
-                }
+    let label = "单元格对齐";
+    let trigger = menu_button(ui, palette, Glyph::AlignLeft, label, false);
+    result.popup |= table_menu(ui, &trigger, label, Align::Center, 170., 33., |ui| {
+        let (horizontal, vertical) = ui.local(
+            (
+                "cell-alignment",
+                target.version,
+                area.rows.clone(),
+                area.columns.clone(),
+            ),
+            || target.common_alignment(),
+        );
+        for (label, icon, alignment) in [
+            ("左对齐", Glyph::AlignLeft, TextAlignment::Left),
+            ("居中", Glyph::AlignCenter, TextAlignment::Center),
+            ("右对齐", Glyph::AlignRight, TextAlignment::Right),
+        ] {
+            if choice(ui, label, icon, horizontal == Some(alignment)) {
+                result.operation = Some(TableEdit::SetAlignment {
+                    area: area.clone(),
+                    alignment,
+                });
             }
-            ui.menu_separator();
-            for (label, alignment) in [
-                ("顶端对齐", TableVerticalAlignment::Top),
-                ("垂直居中", TableVerticalAlignment::Middle),
-                ("底端对齐", TableVerticalAlignment::Bottom),
-            ] {
-                if ui.menu_item(label).clicked() {
-                    result.operation = Some(TableEdit::SetVerticalAlignment {
-                        area: area.clone(),
-                        alignment,
-                    });
-                }
+        }
+        ui.menu_separator();
+        for (label, icon, alignment) in [
+            (
+                "顶部对齐",
+                Glyph::ArrowUpToLine,
+                TableVerticalAlignment::Top,
+            ),
+            (
+                "垂直居中",
+                Glyph::AlignVerticalJustifyCenter,
+                TableVerticalAlignment::Middle,
+            ),
+            (
+                "底部对齐",
+                Glyph::ArrowDownToLine,
+                TableVerticalAlignment::Bottom,
+            ),
+        ] {
+            if choice(ui, label, icon, vertical == Some(alignment)) {
+                result.operation = Some(TableEdit::SetVerticalAlignment {
+                    area: area.clone(),
+                    alignment,
+                });
             }
-        })
-        .is_some();
+        }
+    });
 }
 
 fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
-    let trigger = menu_button(
-        ui,
-        palette,
-        Glyph::PaintBucket,
-        if target.three_line {
-            "三线表不使用底色"
-        } else {
-            "表格底色"
-        },
-        target.three_line,
-    );
+    let label = if target.three_line {
+        "三线表不使用底色"
+    } else {
+        "表格底色"
+    };
+    let trigger = menu_button(ui, palette, Glyph::PaintBucket, label, target.three_line);
     let mut scope = ui.local("table-fill-scope", || 0);
-    result.popup |= ui
+    let open = ui
         .dropdown_menu(&trigger)
         .hover_open(true)
         .align(Align::Center)
@@ -554,77 +634,87 @@ fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Res
             theme.font_size_sm = 13.;
             theme.border_strong = palette.border;
             theme.radius_sm = 6.;
-            ui.with_theme(theme, |ui| ui.column().w_fill().p(12).gap(8).children(|ui| {
-                ui.text("表格底色")
-                    .text_size(13)
-                    .font_semibold()
-                    .text_color(palette.ink);
-                ui.row()
-                    .p(3)
-                    .gap(3)
-                    .bg(palette.paper)
-                    .rounded(8)
-                    .children(|ui| {
-                        for (i, label) in ["选中格", "整行", "整列"].into_iter().enumerate()
-                        {
-                            if ui
-                                .button(label)
-                                .small()
-                                .w(62)
-                                .ghost()
-                                .colors(
-                                    if scope == i { palette.bar } else { palette.paper },
-                                    palette.hover,
-                                    palette.active,
-                                    if scope == i {
-                                        palette.accent
-                                    } else {
-                                        palette.ink
-                                    },
-                                    palette.ink,
-                                )
-                                .clicked()
+            ui.with_theme(theme, |ui| {
+                ui.column().w_fill().p(12).gap(8).children(|ui| {
+                    ui.text("表格底色")
+                        .text_size(13)
+                        .font_semibold()
+                        .text_color(palette.ink);
+                    ui.row()
+                        .p(3)
+                        .gap(3)
+                        .bg(palette.paper)
+                        .rounded(8)
+                        .children(|ui| {
+                            for (i, label) in ["选中格", "整行", "整列"].into_iter().enumerate()
                             {
-                                scope = i;
-                                ui.request_repaint();
+                                if ui
+                                    .button(label)
+                                    .small()
+                                    .w(62)
+                                    .ghost()
+                                    .colors(
+                                        if scope == i {
+                                            palette.bar
+                                        } else {
+                                            palette.paper
+                                        },
+                                        palette.hover,
+                                        palette.active,
+                                        if scope == i {
+                                            palette.accent
+                                        } else {
+                                            palette.ink
+                                        },
+                                        palette.ink,
+                                    )
+                                    .clicked()
+                                {
+                                    scope = i;
+                                    ui.request_repaint();
+                                }
                             }
+                        });
+                    let mut choose = |ui: &mut Ui<'_>, color| {
+                        let mut area = target.area.clone();
+                        let full = full_area(target.dimensions);
+                        if scope == 1 {
+                            area.columns = full.columns;
                         }
+                        if scope == 2 {
+                            area.rows = full.rows;
+                        }
+                        result.operation = Some(TableEdit::SetFill { area, color });
+                        ui.close_popover();
+                    };
+                    let current = target.cells().next().and_then(|cell| {
+                        u32::from_str_radix(super::attr(cell, "background").strip_prefix('#')?, 16)
+                            .ok()
                     });
-                let mut choose = |ui: &mut Ui<'_>, color| {
-                    let mut area = target.area.clone();
-                    let full = full_area(target.dimensions);
-                    if scope == 1 {
-                        area.columns = full.columns;
+                    if let Some(value) =
+                        style_swatches(ui, palette, "", "透明", &FILLS, false, current)
+                    {
+                        choose(ui, value);
                     }
-                    if scope == 2 {
-                        area.rows = full.rows;
+                    if ui
+                        .button("重置")
+                        .aria_label("重置底色")
+                        .small()
+                        .outline()
+                        .w_fill()
+                        .clicked()
+                    {
+                        choose(ui, None);
                     }
-                    result.operation = Some(TableEdit::SetFill { area, color });
-                    ui.close_popover();
-                };
-                let current = target.cells().next().and_then(|cell| {
-                    u32::from_str_radix(super::attr(cell, "background").strip_prefix('#')?, 16).ok()
-                });
-                if let Some(value) = style_swatches(ui, palette, "", "透明", &FILLS, false, current)
-                {
-                    choose(ui, value);
-                }
-                if ui
-                    .button("重置")
-                    .aria_label("重置底色")
-                    .small()
-                    .outline()
-                    .w_fill()
-                    .clicked()
-                {
-                    choose(ui, None);
-                }
-                ui.text("填色保留表头原有样式")
-                    .text_size(11)
-                    .text_color(palette.faint);
-            }));
+                    ui.text("填色保留表头原有样式")
+                        .text_size(11)
+                        .text_color(palette.faint);
+                })
+            });
         })
         .is_some();
+    remember_menu(ui, label, open);
+    result.popup |= open;
     ui.local_mut("table-fill-scope", || 0, |value| *value = scope);
 }
 
@@ -641,23 +731,40 @@ fn header(ui: &mut Ui<'_>, palette: Palette, active: bool, column: bool, result:
 }
 
 fn insert(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut Result) {
-    let trigger = menu_button(ui, palette, Glyph::Plus, "插入行列", false);
-    result.popup |= ui
-        .dropdown_menu(&trigger)
-        .hover_open(true)
-        .children(|ui| {
-            for (label, operation) in [
-                ("在上方插入行", TableEdit::InsertRow(area.rows.start)),
-                ("在下方插入行", TableEdit::InsertRow(area.rows.end)),
-                ("向左插入列", TableEdit::InsertColumn(area.columns.start)),
-                ("向右插入列", TableEdit::InsertColumn(area.columns.end)),
-            ] {
-                if ui.menu_item(label).clicked() {
-                    result.operation = Some(operation);
-                }
+    let label = "插入行列";
+    let trigger = menu_button(ui, palette, Glyph::Plus, label, false);
+    result.popup |= table_menu(ui, &trigger, label, Align::Center, 170., 33.5, |ui| {
+        for (label, icon, operation) in [
+            (
+                "在上方插入行",
+                Glyph::Rows3,
+                TableEdit::InsertRow(area.rows.start),
+            ),
+            (
+                "在下方插入行",
+                Glyph::Rows3,
+                TableEdit::InsertRow(area.rows.end),
+            ),
+            (
+                "向左插入列",
+                Glyph::Columns3,
+                TableEdit::InsertColumn(area.columns.start),
+            ),
+            (
+                "向右插入列",
+                Glyph::Columns3,
+                TableEdit::InsertColumn(area.columns.end),
+            ),
+        ] {
+            if ui
+                .menu_item(label)
+                .icon(&icon.bitmap(palette.ink))
+                .clicked()
+            {
+                result.operation = Some(operation);
             }
-        })
-        .is_some();
+        }
+    });
 }
 
 fn appearance(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
@@ -666,37 +773,32 @@ fn appearance(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &m
     } else {
         Glyph::Grid3X3
     };
-    let trigger = menu_button(ui, palette, icon, "表格样式", false);
-    result.popup |= ui
-        .dropdown_menu(&trigger)
-        .align(Align::End)
-        .children(|ui| {
-            ui.column().px(9).py(4).children(|ui| {
-                ui.text("全文表格样式").text_sm().text_color(palette.faint);
-            });
-            style_menu(ui, target.three_line, &mut result.operation);
-        })
-        .is_some();
+    let label = "表格样式";
+    let trigger = menu_button(ui, palette, icon, label, false);
+    result.popup |= table_menu(ui, &trigger, label, Align::End, 150., 35., |ui| {
+        ui.column().px(9).py(6).children(|ui| {
+            ui.text("全文表格样式")
+                .text_size(12)
+                .text_color(palette.muted);
+        });
+        style_menu(ui, target.three_line, &mut result.operation);
+    });
 }
 
 fn style_menu(ui: &mut Ui<'_>, current: bool, operation: &mut Option<TableEdit>) {
     for (three_line, label, icon) in [
-        (false, "标准表", IconName::Table),
-        (true, "三线表", IconName::Menu),
+        (false, "标准表", Glyph::Grid3X3),
+        (true, "三线表", Glyph::ThreeLine),
     ] {
-        let icon = if current == three_line {
-            IconName::Check
-        } else {
-            icon
-        };
-        if ui.menu_item(label).icon(icon).clicked() {
+        if choice(ui, label, icon, current == three_line) {
             *operation = Some(TableEdit::SetDocumentStyle { three_line });
         }
     }
     ui.menu_separator();
+    let ink = ui.theme().foreground;
     if ui
         .menu_item("重置当前表尺寸")
-        .icon(IconName::Undo)
+        .icon(&Glyph::RotateCcw.bitmap(ink))
         .clicked()
     {
         *operation = Some(TableEdit::ResetDimensions);
@@ -710,17 +812,13 @@ pub(in crate::rich) fn block_actions(
     three_line: bool,
 ) -> Option<RichAction> {
     let mut operation = None;
+    let current = node["attrs"]["tableAlign"].as_str().unwrap_or("left");
     for (label, icon, alignment) in [
-        ("表格居左", IconName::AlignLeft, TextAlignment::Left),
-        ("表格居中", IconName::AlignCenter, TextAlignment::Center),
-        ("表格居右", IconName::AlignRight, TextAlignment::Right),
+        ("表格居左", Glyph::AlignLeft, TextAlignment::Left),
+        ("表格居中", Glyph::AlignCenter, TextAlignment::Center),
+        ("表格居右", Glyph::AlignRight, TextAlignment::Right),
     ] {
-        let icon = if node["attrs"]["tableAlign"] == alignment.as_attr() {
-            IconName::Check
-        } else {
-            icon
-        };
-        if ui.menu_item(label).icon(icon).clicked() {
+        if choice(ui, label, icon, current == alignment.as_attr()) {
             operation = Some(TableEdit::SetTableAlignment(alignment));
         }
     }
@@ -825,36 +923,43 @@ fn menu_button(
         palette.ink
     };
     let glyph = glyph.bitmap(ink);
-    let arrow = Glyph::ChevronDown.bitmap(ink);
+    let turn = menu_turn(ui, label);
+    let open = ui.local(("format-open", label), || false);
     button(
         ui,
         palette,
         label,
         MENU,
         BUTTON,
-        false,
+        open,
         disabled,
         false,
         |p, _| {
             p.bitmap(&glyph, Rect::new(5.5, 8.0, 16.0, 16.0));
-            p.bitmap(&arrow, Rect::new(23.5, 10.5, 11.0, 11.0));
+            menu_arrow(p, ink, Rect::new(23.5, 10.5, 11.0, 11.0), turn);
         },
     )
 }
 
 fn chevron(ui: &mut Ui<'_>, palette: Palette, label: &str, width: f32) -> Response {
-    let glyph = Glyph::ChevronDown.bitmap(palette.muted);
+    let turn = menu_turn(ui, label);
+    let open = ui.local(("format-open", label), || false);
     button(
         ui,
         palette,
         label,
         width,
         28.0,
-        false,
+        open,
         false,
         false,
         |p, _| {
-            p.bitmap(&glyph, Rect::new((width - 12.0) * 0.5, 8.0, 12.0, 12.0));
+            menu_arrow(
+                p,
+                palette.muted,
+                Rect::new((width - 12.0) * 0.5, 8.0, 12.0, 12.0),
+                turn,
+            );
         },
     )
 }

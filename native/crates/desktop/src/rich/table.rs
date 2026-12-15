@@ -398,51 +398,7 @@ impl Draw<'_, '_> {
                     .pt(if editable { 14.0 } else { 6.0 }),
                 alignment,
             )
-            .children(|ui| {
-                let empty = attr(node, "caption").is_empty()
-                    && node["attrs"]["captionContent"]
-                        .as_array()
-                        .is_none_or(Vec::is_empty);
-                if editable && empty {
-                    let show = pointer.is_some_and(|(x, y)| {
-                        x >= state.grid.x
-                            && x < state.grid.right()
-                            && y >= state.grid.y
-                            && y < state.grid.bottom() + 38.0
-                    });
-                    ui.column().w_fill().items_center().children(|ui| {
-                        let clear = Color::hex(0).alpha(0.0);
-                        if ui
-                            .button("添加表注")
-                            .aria_label("添加表注")
-                            .w(64)
-                            .metrics(24.0, 8.0, 4.0, 12.0, 14.0)
-                            .ghost()
-                            .colors(
-                                clear,
-                                palette.hover,
-                                palette.active,
-                                if show { palette.faint } else { clear },
-                                palette.muted,
-                            )
-                            .clicked()
-                        {
-                            self.open_form(
-                                ui,
-                                Form::caption(self.block, self.raw, self.path.clone()),
-                            );
-                        }
-                    });
-                } else {
-                    let (_, caption) = ui
-                        .column()
-                        .w_fill()
-                        .children_with_response(|ui| self.caption(ui, node));
-                    if editable && caption.clicked() {
-                        self.open_form(ui, Form::caption(self.block, self.raw, self.path.clone()));
-                    }
-                }
-            });
+            .children(|ui| self.caption_or_add(ui, node, state.grid));
         });
         if let Some(rows) = virtual_rows {
             self.cache_rows(ui, rows, geometry.grid);

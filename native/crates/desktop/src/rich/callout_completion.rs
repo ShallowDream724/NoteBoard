@@ -1,4 +1,7 @@
-use super::{RichAction, containers::preset_color};
+use super::{
+    RichAction,
+    containers::{callout_icon_name, preset_color},
+};
 use crate::palette::Palette;
 use cpui::{CursorIcon, Font, Key, Place, Rect, Ui};
 use noteboard_document::{CalloutKind, Document, SemanticAnchor};
@@ -103,15 +106,15 @@ impl Completion {
                                             palette.hover,
                                         );
                                     }
-                                    p.text(
-                                        Font::ui(13.0).bold(),
-                                        (9.0, 4.0),
-                                        label,
-                                        preset_color(kind, palette),
+                                    let accent = preset_color(kind, palette);
+                                    p.bitmap(
+                                        &callout_icon_name(kind).stroked_bitmap(accent, 22),
+                                        Rect::new(8., 10., 20., 20.),
                                     );
+                                    p.text(Font::ui(13.0).bold(), (38.0, 4.0), label, accent);
                                     p.text(
                                         Font::ui(12.0),
-                                        (9.0, 21.0),
+                                        (38.0, 21.0),
                                         description(kind),
                                         palette.muted,
                                     );

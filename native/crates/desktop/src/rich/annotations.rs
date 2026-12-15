@@ -11,6 +11,46 @@ use noteboard_document::{Document, SemanticAnchor};
 use serde_json::Value;
 use std::path::Path;
 
+mod readers;
+pub(super) use readers::Readers;
+
+pub(super) fn reference(node: &Value) -> Option<&str> {
+    node["marks"]
+        .as_array()?
+        .iter()
+        .find(|mark| kind(mark) == "annotationReference")
+        .map(|mark| attr(mark, "id"))
+        .filter(|id| !id.is_empty())
+}
+
+pub(super) fn short_references(nodes: &[Value]) -> Vec<usize> {
+    let mut dotted = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        let Some(id) = reference(&nodes[i]) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        let mut length = 0;
+        while i < nodes.len() && reference(&nodes[i]) == Some(id) {
+            if length <= 100 {
+                length += nodes[i]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(101 - length)
+                    .count();
+            }
+            i += 1;
+        }
+        if length <= 100 {
+            dotted.extend(start..i);
+        }
+    }
+    dotted
+}
+
 const DIALOG: &str = "noteboard-annotation-edit";
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -100,7 +140,17 @@ impl Draft {
         palette: Palette,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        if self.finished {
+        let escape = ui.input().keys.contains(&cpui::Key::Escape)
+            && ui.input().preedit.is_empty()
+            && self.body.block.is_none()
+            && self.body.note.as_ref().is_none_or(|note| {
+                !note.view.dialog_open(ui)
+                    && note.view.viewer.is_none()
+                    && note.view.source_draft.is_none()
+                    && note.view.editor.pending_paste.is_none()
+            });
+        if self.finished || escape {
+            self.finished = true;
             ui.close_dialog(DIALOG);
             return None;
         }
@@ -123,6 +173,11 @@ impl Draft {
                         ui.text(error).text_sm().text_color(palette.muted);
                     }
                     ui.row().justify_end().gap(6).children(|ui| {
+                        if ui.available_width() >= 400. {
+                            ui.text("Enter 保存 · Shift + Enter 换行")
+                                .text_size(11)
+                                .text_color(palette.muted);
+                        }
                         if let Target::Existing(id) = &self.target
                             && ui.button("删除说明").ghost().clicked()
                         {
@@ -381,6 +436,28 @@ mod tests {
                 self.saved = Some(action);
             }
         }
+    }
+
+    #[test]
+    fn escape_cancels_a_changed_annotation_without_submitting() {
+        let parent = Document::open(Format::Markdown, "锚点文字");
+        let caret = parent.semantic_anchor_at(0).unwrap();
+        let mut app = Pane {
+            draft: Draft::new(&parent, Target::Selection(caret.clone(), caret)).unwrap(),
+            saved: None,
+        };
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(760.0, 680.0, 1.0).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        ctx.input.text.push_str("未保存");
+        ctx.frame(&mut target, &mut app);
+        assert!(app.draft.dirty());
+        ctx.input.keys.push(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.draft.finished && app.saved.is_none());
+        assert_eq!(parent.source(), "锚点文字");
     }
 
     #[test]

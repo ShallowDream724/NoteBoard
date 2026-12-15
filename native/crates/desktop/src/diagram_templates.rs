@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 
 #[derive(Deserialize)]
 pub(crate) struct Template {
+    pub(crate) id: String,
     pub(crate) label: String,
+    pub(crate) description: String,
     #[serde(rename = "code")]
     pub(crate) source: String,
 }

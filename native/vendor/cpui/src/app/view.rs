@@ -1107,7 +1107,12 @@ impl View {
         };
         let scale = self.input_scale() as f32;
         let (x, y) = self.turned(-motion.pan.0 / scale, -motion.pan.1 / scale);
+        let direct = self.turned(-motion.direct_pan.0 / scale, -motion.direct_pan.1 / scale);
         let input = &mut self.ctx.input;
+        if let Some(contact) = motion.contact {
+            input.touchpad_contact = contact;
+            input.touchpad_pan = Some(direct);
+        }
         if (x, y) != (0.0, 0.0) {
             input.scroll_x += x;
             input.scroll += y;

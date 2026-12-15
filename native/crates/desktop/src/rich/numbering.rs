@@ -85,11 +85,7 @@ impl RichView {
         source_caret: usize,
         palette: Palette,
     ) -> Option<RichAction> {
-        let selection = self.editor.selection().cloned().or_else(|| {
-            document
-                .semantic_anchor_at(source_caret)
-                .map(|caret| (caret.clone(), caret))
-        });
+        let selection = self.authoring_target(document, source_caret);
         let action = numbering_control(
             ui,
             document,
@@ -215,17 +211,24 @@ fn numbering_control_for(
             if toggle {
                 operation = Some(NumberingEdit::Toggle);
             }
-            let anchor = ui
-                .button("有序列表选项")
-                .icon(IconName::ChevronDown)
-                .icon_only()
-                .tooltip("有序列表选项")
-                .ghost()
-                .w(if block { 14. } else { 16. })
-                .metrics(26., 0., 4., 12., 11.)
-                .colors(transparent, palette.hover, palette.active, ink, ink)
-                .disabled(selection.is_none())
-                .response();
+            let width = if block { 14. } else { 16. };
+            let turn = ui.animate("number-menu-turn", f32::from(was_open));
+            let anchor = ui.stack().size(width, 26.).children(|ui| {
+                let trigger = ui.button("")
+                    .aria_label("有序列表选项")
+                    .tooltip("有序列表选项")
+                    .ghost()
+                    .w(width)
+                    .metrics(26., 0., 4., 12., 11.)
+                    .colors(if was_open { palette.hover } else { transparent }, palette.hover, palette.active, ink, ink)
+                    .disabled(selection.is_none())
+                    .response();
+                ui.canvas(width, 26.).decorative().paint(|p| {
+                    let ink = if selection.is_none() { palette.faint } else { ink };
+                    super::toolbar::menu_arrow(p, ink, cpui::Rect::new((width - 11.) * 0.5, 7.5, 11., 11.), turn);
+                });
+                trigger
+            });
             ui.dropdown_menu(&anchor)
                 .side(side)
                 .metrics(210., 4., 8., 32.)

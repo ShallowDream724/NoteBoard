@@ -94,6 +94,8 @@ pub(super) struct MenuRow {
     pub(super) description: Option<Range<u32>>,
     pub(super) icon: Option<IconSource>,
     pub(super) shortcut: Option<Shortcut>,
+    pub(super) alternate: Option<Shortcut>,
+    pub(super) choice: Option<bool>,
     pub(super) danger: bool,
     pub(super) danger_on_hover: bool,
     pub(super) action: Option<ActionKey>,
@@ -380,14 +382,20 @@ impl<'a> Ui<'a> {
         }
         let lit = response.hovered || focused || row.submenu == Some(true);
         let hover = ui.ctx.animate(id, 0, if lit { 1.0 } else { 0.0 });
+        let selected = row.choice == Some(true);
         let color = if row.danger || (row.danger_on_hover && lit) {
             t.danger
+        } else if selected {
+            t.accent
         } else {
             t.foreground
         };
         let mut style = Style::item(&t, hover).dimmed(&t, disabled);
         if let Some(height) = ui.menu_row_height {
-            style = style.min_h(height).px(10).gap(10).rounded(5);
+            style = style.min_h(height).px(8).gap(6).rounded(5);
+        }
+        if selected {
+            style = style.bg(t.selection);
         }
         if row.description.is_some() {
             // Two lines need room above and below that one line gets from the row height.
@@ -423,11 +431,19 @@ impl<'a> Ui<'a> {
                 }
             }
             ui.spacer();
+            if selected {
+                check_mark(ui);
+            }
             if let Some(shortcut) = row.shortcut {
-                // Apart from the longest text.
-                ui.leaf(Style::default().w(SHORTCUT_GAP), (0.0, 0.0), Content::Box);
+                if ui.menu_row_height.is_none() {
+                    ui.leaf(Style::default().w(SHORTCUT_GAP), (0.0, 0.0), Content::Box);
+                }
                 let muted = t.muted_foreground;
-                ui.text_leaf(shortcut, t.font_size_sm, muted, false);
+                if let Some(alt) = row.alternate {
+                    ui.text_leaf(format_args!("{shortcut} / {alt}"), t.font_size_sm, muted, false);
+                } else {
+                    ui.text_leaf(shortcut, t.font_size_sm, muted, false);
+                }
             }
             if row.submenu.is_some() {
                 ui.leaf(Style::default().w(SHORTCUT_GAP), (0.0, 0.0), Content::Box);
@@ -444,14 +460,15 @@ impl<'a> Ui<'a> {
             }
         });
         ui.ctx.tree.close();
-        let role = match (row.checked, row.toggled) {
+        let role = match (row.checked, row.toggled.or(row.choice)) {
+            (_, _) if row.choice.is_some() => accesskit::Role::MenuItemRadio,
             (Some(_), _) => accesskit::Role::ListBoxOption,
             (None, Some(_)) => accesskit::Role::MenuItemCheckBox,
             (None, None) => accesskit::Role::MenuItem,
         };
         let access = ui.describe(id, node, role);
         (access.label, access.selected) = (row.text, row.checked);
-        access.toggled = row.toggled;
+        access.toggled = row.toggled.or(row.choice);
         access.expanded = row.submenu;
         if let Some(description) = row.description {
             access.description = description;
@@ -705,6 +722,19 @@ impl Element<'_, '_, MenuItem> {
     /// ```
     pub fn shortcut(self, shortcut: Shortcut) -> Self {
         self.with(|m| m.row.shortcut = Some(shortcut))
+    }
+
+    /// Show up to two registered bindings in a single shortcut column.
+    pub fn shortcuts(self, keys: &[Shortcut]) -> Self {
+        self.with(|m| {
+            m.row.shortcut = keys.first().copied();
+            m.row.alternate = keys.get(1).copied();
+        })
+    }
+
+    /// A single choice in a group. Unlike a toggle, choosing it dismisses the menu.
+    pub fn choice(self, current: bool) -> Self {
+        self.with(|m| m.row.choice = Some(current))
     }
 
     /// Triggers `action` when chosen, so [`Ui::action`] handles the item and the action's keys in

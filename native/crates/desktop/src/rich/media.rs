@@ -7,11 +7,14 @@ use noteboard_document::{Block, SemanticAnchor};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod carousel;
+mod detach;
+use carousel::CarouselTrack;
+
 const GRID_GAP: f32 = 12.0;
 const MAX_COLUMNS: usize = 32;
 const MAX_CELLS: usize = 1024;
 const MAX_SLIDE_HEIGHT: f32 = 440.0;
-const WHEEL_SETTLE: Duration = Duration::from_millis(140);
 const WIDTHS: [&str; 4] = ["100%", "75%", "50%", "25%"];
 const ALIGNMENTS: [(&str, &str, IconName); 3] = [
     ("left", "居左对齐", IconName::AlignLeft),
@@ -26,59 +29,17 @@ struct Resize {
     percent: u16,
 }
 
-#[derive(Clone, Copy, Default)]
-struct CarouselTrack {
-    /// The offset in page widths so a resize retains the same reading position.
-    position: f32,
-    target: usize,
-    motion: Option<(Instant, f32)>,
-    wheel_deadline: Option<Instant>,
+#[derive(Clone, Copy)]
+struct Slide {
+    height: f32,
+    moving: bool,
+    dragged: bool,
 }
 
-impl CarouselTrack {
-    fn show(&mut self, target: usize, now: Instant, duration: Duration) {
-        self.target = target;
-        self.wheel_deadline = None;
-        if duration.is_zero() || self.position == target as f32 {
-            self.position = target as f32;
-            self.motion = None;
-        } else {
-            self.motion = Some((now, self.position));
-        }
-    }
-
-    fn advance(&mut self, last: usize, now: Instant, duration: Duration) {
-        self.target = self.target.min(last);
-        self.position = self.position.clamp(0., last as f32);
-        if self.wheel_deadline.is_some_and(|deadline| now >= deadline) {
-            self.show(self.target, now, duration);
-        }
-        if let Some((start, from)) = self.motion {
-            let from = from.clamp(0., last as f32);
-            let progress = if duration.is_zero() {
-                1.
-            } else {
-                (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32())
-                    .min(1.)
-            };
-            let t = 1. - (1. - progress).powi(3);
-            self.position = from + (self.target as f32 - from) * t;
-            if progress >= 1. {
-                self.motion = None;
-            }
-        }
-    }
-
-    fn pan(&mut self, amount: f32, last: usize, now: Instant) {
-        self.motion = None;
-        self.position = (self.position + amount).clamp(0., last as f32);
-        self.target = self.position.round() as usize;
-        self.wheel_deadline = Some(now + WHEEL_SETTLE);
-    }
-
-    fn visible(self) -> std::ops::RangeInclusive<usize> {
-        self.position.floor() as usize..=self.position.ceil() as usize
-    }
+#[derive(Clone, Copy)]
+struct Collection<'a> {
+    node: &'a Value,
+    bounds: Rect,
 }
 
 impl Draw<'_, '_> {
@@ -96,7 +57,7 @@ impl Draw<'_, '_> {
             let (frame, handle) =
                 self.photo_frame(ui, node, width, None, true, resizing.is_some(), None);
             self.mount_handle_anchor(super::block_handle_view::Anchor::block(frame.rect()));
-            self.caption(ui, node);
+            self.caption_or_add(ui, node, frame.rect());
             handle
         });
         if let Some(handle) = handle {
@@ -125,8 +86,12 @@ impl Draw<'_, '_> {
         let footer_gap = if carousel { 8 } else { 6 };
         let (_, surface) = aligned(ui.column().w(width).gap(footer_gap), alignment)
             .children_with_response(|ui| {
+                let collection = Collection {
+                    node,
+                    bounds: ui.container_rect().unwrap_or_default(),
+                };
                 if carousel {
-                    self.carousel(ui, node, width, depth, open);
+                    self.carousel(ui, collection, width, depth, open);
                 } else {
                     let gap = GRID_GAP.min((width - columns as f32).max(0.) / columns as f32);
                     let cell_width =
@@ -145,7 +110,7 @@ impl Draw<'_, '_> {
                                             cell_width,
                                             None,
                                             depth,
-                                            Some(node),
+                                            collection,
                                         );
                                         if focus == Some(i) {
                                             ui.focus(&response);
@@ -226,25 +191,39 @@ impl Draw<'_, '_> {
         }
     }
 
-    fn carousel(&mut self, ui: &mut Ui<'_>, node: &Value, width: f32, depth: usize, open: bool) {
+    fn carousel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        collection: Collection<'_>,
+        width: f32,
+        depth: usize,
+        open: bool,
+    ) {
+        let node = collection.node;
         let slots = children(node);
         let count = slots.len();
         let last = count - 1;
         let now = ui.input().time.unwrap_or_else(Instant::now);
-        let duration = Duration::from_secs_f32(ui.theme().motion.max(0.) * 2.25);
+        let motion = ui.theme().motion;
         let mut track = ui.local("carousel-track", CarouselTrack::default);
-        track.advance(last, now, duration);
-        let current = track.target;
         let height = (width * 9. / 16.).min(MAX_SLIDE_HEIGHT);
-        let mut next = current;
         let mut selected = None;
         let mut focused = None;
-        let (_, viewport) = ui
-            .stack()
+        ui.stack()
             .w(width)
             .min_h(height)
             .overflow_hidden()
             .children_with_response(|ui| {
+                let over = ui
+                    .container_rect()
+                    .zip(ui.pointer())
+                    .is_some_and(|(rect, (x, y))| rect.contains(x, y));
+                let dragged = track.update(ui.input(), over, width.max(1.), last, now, motion);
+                let slide = Slide {
+                    height,
+                    moving: track.moving(),
+                    dragged,
+                };
                 for index in track.visible() {
                     ui.key(index, |ui| {
                         let offset = (index as f32 - track.position) * width;
@@ -254,14 +233,21 @@ impl Draw<'_, '_> {
                                     ui,
                                     &slots[index],
                                     width,
-                                    Some(height),
+                                    Some(slide),
                                     depth,
-                                    Some(node),
+                                    collection,
                                 );
                                 if response.focused() {
                                     focused = Some(response);
                                 }
-                                if index == current {
+                                if last > 0
+                                    && response.pressed()
+                                    && ui.input().pressed
+                                    && !ui.input().touch
+                                {
+                                    track.press(ui.pointer());
+                                }
+                                if index == track.target {
                                     selected = Some(response);
                                 }
                             });
@@ -269,6 +255,11 @@ impl Draw<'_, '_> {
                     });
                 }
             });
+        if track.dragging() {
+            ui.set_cursor(CursorIcon::Grabbing);
+        }
+        let current = track.target;
+        let mut next = current;
         for index in [
             Some(current),
             current.checked_sub(1),
@@ -293,17 +284,6 @@ impl Draw<'_, '_> {
                 next = (current + 1).min(last);
             }
         }
-        let input = ui.input();
-        if !input.command
-            && input.scroll_x.abs() > input.scroll.abs()
-            && input
-                .pointer
-                .is_some_and(|(x, y)| viewport.rect().contains(x, y))
-        {
-            track.pan(input.scroll_x / width, last, now);
-            next = track.target;
-            ui.request_repaint();
-        }
         let palette = self.content.palette;
         ui.stack().w_fill().h(32).children(|ui| {
             let compact = width < 310.;
@@ -312,7 +292,6 @@ impl Draw<'_, '_> {
             } else {
                 9
             };
-            let current = track.target;
             let (start, dots) = page_window(current, count, capacity);
             ui.row()
                 .self_center()
@@ -370,7 +349,7 @@ impl Draw<'_, '_> {
             if focused.is_some() {
                 ui.local_mut("carousel-refocus", || false, |focus| *focus = true);
             }
-            track.show(next, now, duration);
+            track.show(next, now, motion);
             ui.request_repaint();
         } else if let Some(response) = selected
             && refocus
@@ -381,10 +360,10 @@ impl Draw<'_, '_> {
         ui.local_mut("carousel-track", CarouselTrack::default, |value| {
             *value = track
         });
-        if track.motion.is_some() {
-            ui.request_repaint();
-        } else if let Some(deadline) = track.wheel_deadline {
-            ui.request_repaint_after(deadline.saturating_duration_since(now));
+        match track.repaint_after(now) {
+            Some(Duration::ZERO) => ui.request_repaint(),
+            Some(delay) => ui.request_repaint_after(delay),
+            None => {}
         }
     }
 
@@ -393,10 +372,11 @@ impl Draw<'_, '_> {
         ui: &mut Ui<'_>,
         slot: &Value,
         width: f32,
-        slide_height: Option<f32>,
+        slide: Option<Slide>,
         depth: usize,
-        collection: Option<&Value>,
+        collection: Collection<'_>,
     ) -> Response {
+        let slide_height = slide.map(|slide| slide.height);
         let nodes = children(slot);
         let has_image = nodes.iter().any(|node| kind(node) == "image");
         let was_hovered = ui.local("slot-hover", || false);
@@ -422,7 +402,9 @@ impl Draw<'_, '_> {
                     self.content.read_only,
                 );
                 if !self.content.read_only {
-                    self.slot_photo_picker(ui, &empty);
+                    if !slide.is_some_and(|slide| slide.dragged) {
+                        self.slot_photo_picker(ui, &empty);
+                    }
                     ui.context_menu(&empty).children(|ui| {
                         if ui.menu_item("添加图片来源…").icon(IconName::Link).clicked() {
                             self.open_form(
@@ -430,11 +412,9 @@ impl Draw<'_, '_> {
                                 Form::image(self.block, self.raw, self.path.clone(), true),
                             );
                         }
-                        if let Some(collection) = collection
-                            && let Some(index) = self.path.pop()
-                        {
+                        if let Some(index) = self.path.pop() {
                             ui.separator();
-                            self.collection_menu(ui, collection);
+                            self.collection_menu(ui, collection.node);
                             self.path.push(index);
                         }
                     });
@@ -451,10 +431,10 @@ impl Draw<'_, '_> {
                                     ui,
                                     node,
                                     width,
-                                    slide_height,
+                                    slide,
                                     false,
                                     false,
-                                    collection,
+                                    Some(collection),
                                 )
                                 .0,
                             );
@@ -514,10 +494,10 @@ impl Draw<'_, '_> {
         ui: &mut Ui<'_>,
         node: &Value,
         width: f32,
-        slide_height: Option<f32>,
+        slide: Option<Slide>,
         single: bool,
         resizing: bool,
-        collection: Option<&Value>,
+        collection: Option<Collection<'_>>,
     ) -> (Response, Option<Response>) {
         let palette = self.content.palette;
         let src = attr(node, "src");
@@ -537,9 +517,11 @@ impl Draw<'_, '_> {
         } else {
             MAX_SLIDE_HEIGHT
         };
-        let height = slide_height
+        let height = slide
+            .map(|slide| slide.height)
             .unwrap_or_else(|| aspect.map_or(104., |aspect| width / aspect).min(maximum));
-        let hover = ui.local("photo-hover", || false);
+        let moving = slide.is_some_and(|slide| slide.moving);
+        let hover = !moving && ui.local("photo-hover", || false);
         let ((target, preview, handle), frame) =
             ui.stack().w(width).h(height).children_with_response(|ui| {
                 ui.stack()
@@ -585,9 +567,8 @@ impl Draw<'_, '_> {
                     .aria_label(label)
                     .rounded(8)
                     .paint(|_| {});
-                if ready.is_some() && target.hovered() {
+                if !moving && ready.is_some() && target.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
-                    ui.tooltip(&target, "点击查看大图");
                 }
                 if let Some(message) = match &result {
                     Err(message) => Some(**message),
@@ -634,16 +615,22 @@ impl Draw<'_, '_> {
                 (target, preview, handle)
             });
         let bounds = frame.rect();
-        let hovered = ui
-            .input()
-            .pointer
-            .is_some_and(|(x, y)| bounds.contains(x, y));
+        let hovered = !moving
+            && ui
+                .input()
+                .pointer
+                .is_some_and(|(x, y)| bounds.contains(x, y));
         if hovered != hover {
             ui.local_mut("photo-hover", || false, |value| *value = hovered);
             ui.request_repaint();
         }
+        let dragged = collection.is_some_and(|group| {
+            self.detach_drag(ui, &target, group.bounds, moving)
+        });
         if let Some(bitmap) = ready
-            && (preview || target.clicked() || ui.key_pressed_on(&target, Key::Enter))
+            && (preview
+                || (target.clicked() && !dragged && !slide.is_some_and(|slide| slide.dragged))
+                || ui.key_pressed_on(&target, Key::Enter))
         {
             *self.viewer = Some(viewer::Viewer::new(bitmap.clone(), label, "图片"));
             ui.request_repaint();
@@ -658,7 +645,7 @@ impl Draw<'_, '_> {
                 if let Some(collection) = collection {
                     let slot_path = self.path.split_off(self.path.len().saturating_sub(2));
                     ui.separator();
-                    self.collection_menu(ui, collection);
+                    self.collection_menu(ui, collection.node);
                     self.path.extend(slot_path);
                 }
             });
@@ -726,13 +713,11 @@ impl Draw<'_, '_> {
                     "图片描述"
                 };
                 if icon_button(ui, caption, IconName::FileText) {
-                    let path = self.path.clone();
-                    let form = if single {
-                        Form::figure_caption(self.block, self.raw, path)
+                    if single {
+                        self.begin_caption();
                     } else {
-                        Form::image_description(self.block, self.raw, path)
-                    };
-                    self.open_form(ui, form);
+                        self.open_form(ui, Form::image_description(self.block, self.raw, self.path.clone()));
+                    }
                 }
                 if ui
                     .button("删除图片")
@@ -779,10 +764,7 @@ impl Draw<'_, '_> {
         }
         if single {
             if ui.menu_item("编辑图注").clicked() {
-                self.open_form(
-                    ui,
-                    Form::figure_caption(self.block, self.raw, self.path.clone()),
-                );
+                self.begin_caption();
             }
             ui.separator();
             self.width_menu(ui, node, &["50%", "75%", "100%"]);
@@ -1439,6 +1421,76 @@ mod tests {
     }
 
     #[test]
+    fn single_photo_hover_controls_resize_and_start_a_caption_without_moving_the_next_block() {
+        use base64::Engine;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="crimson"/></svg>"#;
+        let src = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg));
+        let node = json!({"type":"image","attrs":{"src":src,"alt":"山景","width":"50%","align":"center"}});
+        let mut note = Note {
+            rich: RichView::new(),
+            document: Document::open(Format::Markdown, &format!("{}\n\n图后正文", authored_block(&node))),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(940., 560., 1.).unwrap();
+        let key = assets::Key::photo(&src, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !assets::ready(&key) {
+            context.frame(&mut target, &mut note);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..4 { context.frame(&mut target, &mut note); }
+        let bounds = |cx: &Context, name: &str| {
+            cx.accessibility().nodes.iter().find_map(|(_, item)| {
+                (item.label() == Some(name) || item.value() == Some(name)).then(|| item.bounds()).flatten()
+            }).unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let frame = bounds(&context, "山景");
+        let next = bounds(&context, "正文段落");
+        let center = ((frame.x0 + frame.x1) as f32 * 0.5, (frame.y0 + frame.y1) as f32 * 0.5);
+        context.input.pointer = Some(center);
+        for _ in 0..4 { context.frame(&mut target, &mut note); }
+        assert_eq!(next, bounds(&context, "正文段落"));
+        let toolbar = bounds(&context, "编辑图注");
+        let handle = bounds(&context, "拖拽拉伸调节图片尺寸");
+        assert!((toolbar.y0 - frame.y0).abs() < 30., "{toolbar:?}, {frame:?}");
+        assert!((handle.x1 - frame.x1).abs() < 8. && (handle.y1 - frame.y1).abs() < 8., "{handle:?}, {frame:?}");
+        let corner = button(&context, "拖拽拉伸调节图片尺寸");
+        let pixel = |position: (f32, f32)| {
+            let snapshot = target.snapshot();
+            snapshot.pixels[position.1 as usize * snapshot.width as usize + position.0 as usize] & 0xffffff
+        };
+        assert_ne!(pixel(corner), pixel(center), "resize handle is hidden beneath the bitmap");
+        context.input.pointer = Some(corner);
+        context.frame(&mut target, &mut note);
+        context.input.down = true;
+        context.input.pressed = true;
+        context.frame(&mut target, &mut note);
+        context.input.pointer = Some((corner.0 + 50., corner.1));
+        context.frame(&mut target, &mut note);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(&mut target, &mut note);
+        let Some(RichAction::RewriteBlock { replacement: Some(image), .. }) = note.action.take() else {
+            panic!("resize did not commit")
+        };
+        assert_eq!(image["attrs"]["width"], "60%");
+        assert!(note.rich.viewer.is_none());
+        context.input.pointer = Some(center);
+        for _ in 0..4 { context.frame(&mut target, &mut note); }
+        let caption = button(&context, "编辑图注");
+        click(&mut context, &mut target, &mut note, caption);
+        context.input.text = "日落".into();
+        context.frame(&mut target, &mut note);
+        let Some(RichAction::RewriteBlock { replacement: Some(image), .. }) = note.action.take() else {
+            panic!("caption did not receive focus")
+        };
+        assert_eq!(image["attrs"]["caption"], "日落");
+        assert!(note.rich.viewer.is_none());
+    }
+
+    #[test]
     fn carousel_clicks_keep_the_document_and_grid_resize_keeps_cell_coordinates() {
         let original = json!({"type":"imageCollection","attrs":{"layout":"carousel","columns":2},
             "content":[slot("First"),slot("Second"),slot("Third")]});
@@ -1492,6 +1544,21 @@ mod tests {
         advance(&mut context, &mut target, &mut note, 160);
         advance(&mut context, &mut target, &mut note, 360);
         assert!(caption(&context, "Second") && !caption(&context, "Third"));
+
+        let (x, y) = button(&context, "Second");
+        context.input.pointer = Some((x, y));
+        context.frame(&mut target, &mut note);
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut note);
+        context.input.pointer = Some((x - 180., y));
+        advance(&mut context, &mut target, &mut note, 24);
+        assert!(caption(&context, "Second") && caption(&context, "Third"));
+        context.input.down = false;
+        context.input.released = true;
+        advance(&mut context, &mut target, &mut note, 12);
+        advance(&mut context, &mut target, &mut note, 360);
+        assert!(caption(&context, "Third") && !caption(&context, "Second"));
         assert_eq!(note.document.source(), source);
         assert!(note.action.is_none());
 
@@ -1528,6 +1595,67 @@ mod tests {
             .map(|time| time + Duration::from_millis(milliseconds));
         for _ in 0..4 {
             context.frame(target, note);
+        }
+    }
+
+    #[test]
+    fn vertical_photo_drag_moves_only_the_image_and_undo_restores_the_source() {
+        use crate::{
+            format::{FileFormat, FileKind},
+            rich::handle_rich_action,
+            tab::Tab,
+        };
+        let original = json!({"type":"imageCollection","attrs":{"layout":"carousel","columns":2},
+            "content":[slot("First"),slot("Second")]});
+        let source = format!("{}\n\nAfter the group.\n", authored_block(&original));
+        let mut note = Note {
+            rich: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(760., 720., 1.).unwrap();
+        for _ in 0..5 {
+            context.frame(&mut target, &mut note);
+        }
+        for cancel in [true, false] {
+            let (x, y) = button(&context, "First");
+            context.input.pointer = Some((x, y));
+            context.frame(&mut target, &mut note);
+            context.input.pressed = true;
+            context.input.down = true;
+            context.frame(&mut target, &mut note);
+            context.input.pointer = Some((x, 540.));
+            if cancel {
+                context.input.push_key(Key::Escape);
+            }
+            context.frame(&mut target, &mut note);
+            context.input.down = false;
+            context.input.released = true;
+            context.frame(&mut target, &mut note);
+            if cancel {
+                assert!(note.action.is_none());
+            }
+        }
+        let Some(RichAction::DetachImage { at, after }) = note.action else {
+            panic!("vertical drop below the group should detach the photo");
+        };
+        assert!(after);
+        assert_eq!(at.path, [0, 0]);
+        for file_kind in [FileKind::Markdown, FileKind::NoteBoard] {
+            let mut tab = Tab::draft(1, FileFormat::draft(file_kind));
+            let loaded = tab.ready_mut().unwrap();
+            loaded.source.replace(0..0, &source);
+            loaded.sync_note().unwrap();
+            let action = RichAction::DetachImage { at: at.clone(), after };
+            handle_rich_action(loaded, action).unwrap();
+            let blocks = loaded.note.as_ref().unwrap().document.block_slice();
+            let group = blocks[0].node.as_ref().unwrap();
+            assert_eq!(children(&children(group)[0]), &children(&children(&original)[0])[1..]);
+            assert_eq!(children(group)[1], slot("Second"));
+            assert_eq!(blocks[1].node.as_ref().unwrap(), &children(&children(&original)[0])[0]);
+            handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
+            assert_eq!(loaded.source.text(), source);
         }
     }
 

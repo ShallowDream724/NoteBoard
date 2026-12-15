@@ -5,7 +5,7 @@ use cpui::{
 use std::path::{Component, Path, Prefix};
 
 use super::{
-    HEADER, TreeAction,
+    HEADER, TreeAction, disclosure,
     explorer_scroll::{ExplorerGesture, ExplorerScroll},
 };
 use crate::{
@@ -702,6 +702,7 @@ fn tree_item(
     state: RowState,
 ) -> Response {
     ui.key(&row.path, |ui| {
+        let turn = row.is_dir.then(|| disclosure::turn(ui, row.expanded));
         let response = ui
             .canvas(width, height)
             .outline_focus(false)
@@ -750,16 +751,12 @@ fn tree_item(
                     }
                 }
                 let center = height / 2.0;
-                if row.is_dir {
-                    let icon = if row.expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    };
-                    painter.icon(
-                        icon,
+                if let Some(turn) = turn {
+                    disclosure::chevron(
+                        painter,
                         Rect::new(x, center - 6.0, 12.0, 12.0),
                         palette.tree_muted,
+                        turn,
                     );
                 }
                 let icon =

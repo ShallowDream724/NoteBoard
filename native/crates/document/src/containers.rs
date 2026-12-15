@@ -545,7 +545,7 @@ fn valid_color(value: &str) -> bool {
     })
 }
 
-fn valid_icon(value: &str) -> bool {
+pub fn valid_icon(value: &str) -> bool {
     CalloutKind::from_name(value).is_some_and(|kind| kind.name() == value)
         || matches!(value, "success" | "bookmark" | "quote" | "clock" | "code" | "attachment" | "target")
         || value.encode_utf16().count() <= 32

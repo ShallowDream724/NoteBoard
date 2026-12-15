@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use super::commands::{Command, InsertKind};
 use super::block_handle_view as view;
+use super::glyphs::Glyph;
 use super::{
-    AnnotationTarget, Content, FORM_DIALOG, Form, Palette, RichAction, attr, children, kind,
+    AnnotationTarget, Content, Palette, RichAction, attr, children, kind,
     selection,
 };
 
@@ -82,7 +83,6 @@ impl Controls {
         editor: &selection::Editor,
         viewport: Rect,
         content: Content<'_>,
-        form: &mut Option<Form>,
     ) -> Option<RichAction> {
         let palette = content.palette;
         let input = ui.input();
@@ -365,8 +365,11 @@ impl Controls {
                             &blocks,
                             selection,
                             content,
-                            form,
+                            &editor.bindings,
                         );
+                        if action.is_some() {
+                            ui.accept_menu_choice();
+                        }
                     })
                     .is_some()
                     && action.is_none();
@@ -416,7 +419,7 @@ fn menu(
     blocks: &Range<usize>,
     selection: Option<&Selection>,
     content: Content<'_>,
-    form: &mut Option<Form>,
+    bindings: &crate::preferences::Bindings,
 ) -> Option<RichAction> {
     let index = anchor.block_index;
     let change = |operation| {
@@ -451,20 +454,12 @@ fn menu(
     let current = selection.filter(|(a, b)| in_block(a) && in_block(b));
     if empty {
         let target = (anchor.clone(), anchor.clone());
-        for (label, _, command) in &super::commands::COMMANDS[1..] {
-            if ui.menu_item(label).clicked() {
-                return Some(command.clone().action(target));
-            }
-        }
-        return None;
+        return super::commands::catalog::empty_block_menu(ui)
+            .map(|command| command.action(target));
     }
 
     let name = kind(node);
     if let Some(block) = document.block_slice().get(index) {
-        let raw = document
-            .source()
-            .get(block.range.clone())
-            .unwrap_or_default();
         let special = match (parent.is_none(), name) {
             (true, "image") => super::media::image_alignment_actions(ui, block, content.palette),
             (true, "imageCollection") => {
@@ -478,27 +473,19 @@ fn menu(
         if special.is_some() {
             return special;
         }
-        if matches!(name, "image" | "table") {
+        if matches!(name, "image" | "imageCollection" | "table") {
             let has_caption = node["attrs"]["captionContent"]
                 .as_array()
                 .is_some_and(|runs| !runs.is_empty())
                 || !attr(node, "caption").is_empty();
             let label = match (name, has_caption) {
-                ("image", true) => "编辑图注",
-                ("image", false) => "添加图注",
+                ("image" | "imageCollection", true) => "编辑图注",
+                ("image" | "imageCollection", false) => "添加图注",
                 (_, true) => "编辑表注",
                 (_, false) => "添加表注",
             };
             if ui.menu_item(label).icon(IconName::MessageSquare).clicked() {
-                *form = if name == "image" {
-                    Form::figure_caption(block, raw, anchor.path.clone())
-                } else {
-                    Form::caption(block, raw, anchor.path.clone())
-                };
-                if form.is_some() {
-                    ui.open_dialog(FORM_DIALOG);
-                }
-                return None;
+                return Some(RichAction::BeginCaption(anchor.clone()));
             }
         }
         if matches!(name, "image" | "imageCollection" | "table") && has_caption_styles(node) {
@@ -539,8 +526,8 @@ fn menu(
             section_target.clone()
         };
         let palette = content.palette;
-        use super::toolbar::{FILLS, INKS, swatches, toolbar_button, toolbar_icon};
-        if let Some(action) = ui.row().gap(1).children(|ui| {
+        use super::toolbar::{FILLS, INKS, swatches, toolbar_button, toolbar_icon, rich_dropdown, remember_menu};
+        if let Some(action) = ui.row().gap(3).h(32).items_center().children(|ui| {
             for level in 1..=6 {
                 let active = node["attrs"]["level"].as_u64() == Some(level as u64);
                 let label = format!("标题 {level}");
@@ -665,23 +652,34 @@ fn menu(
         ui.menu_separator();
         if content.presentation.native_controls
             && let Some(action) = ui.row().items_center().gap(2).children(|ui| {
-            let align = toolbar_icon(ui, palette, IconName::AlignLeft, "段落对齐", false, false);
-            if let Some(Some(value)) = ui.dropdown_menu(&align).side(Side::Right).children(|ui| {
+            let current = document.rich_alignment_at(&target.0).unwrap_or("left");
+            let trigger = match current {
+                "center" => Glyph::AlignCenter,
+                "right" => Glyph::AlignRight,
+                "justify" => Glyph::AlignJustify,
+                _ => Glyph::AlignLeft,
+            };
+            let align = rich_dropdown(ui, palette, trigger, "", "段落对齐", false, false);
+            let choice = ui.dropdown_menu(&align).metrics(156., 4., 7., 30.).hover_open(true).side(Side::Right).children(|ui| {
                 [
-                    ("左对齐", IconName::AlignLeft, TextAlignment::Left),
-                    ("居中", IconName::AlignCenter, TextAlignment::Center),
-                    ("右对齐", IconName::AlignRight, TextAlignment::Right),
-                    ("两端对齐", IconName::AlignJustify, TextAlignment::Justify),
+                    ("左对齐", Glyph::AlignLeft, TextAlignment::Left),
+                    ("居中", Glyph::AlignCenter, TextAlignment::Center),
+                    ("右对齐", Glyph::AlignRight, TextAlignment::Right),
+                    ("两端对齐", Glyph::AlignJustify, TextAlignment::Justify),
                 ]
                 .into_iter()
                 .find_map(|(label, icon, value)| {
-                    ui.menu_item(label).icon(icon).clicked().then_some(value)
+                    let checked = value.as_attr() == current;
+                    let ink = if checked { palette.accent } else { palette.ink };
+                    ui.menu_item(label).icon(&icon.bitmap(ink)).choice(checked).clicked().then_some(value)
                 })
-            }) {
+            });
+            remember_menu(ui, "段落对齐", choice.is_some());
+            if let Some(value) = choice.flatten() {
                 return Some(Command::Format(RichFormat::Alignment(value)).action(target.clone()));
             }
-            let colors = toolbar_icon(ui, palette, IconName::Palette, "块颜色", false, false);
-            ui.popover(&colors)
+            let colors = rich_dropdown(ui, palette, Glyph::Palette, "", "块颜色", false, false);
+            let picked = ui.popover(&colors)
                 .side(Side::Right)
                 .children(|ui| {
                     ui.column().w(278.0).gap(6).children(|ui| {
@@ -697,9 +695,9 @@ fn menu(
                             });
                         ink.or(fill)
                     })
-                })
-                .flatten()
-                .map(change)
+                });
+            remember_menu(ui, "块颜色", picked.is_some());
+            picked.flatten().map(change)
         }) {
             return Some(action);
         }
@@ -708,7 +706,8 @@ fn menu(
     if prose || matches!(name, "disclosure" | "githubAlert" | "table") {
         if ui
             .menu_item("清除文字样式")
-            .icon(IconName::Eraser)
+            .icon(&Glyph::RemoveFormatting.bitmap(content.palette.ink))
+            .shortcuts(bindings.first("markdown.clearStyles").as_slice())
             .clicked()
         {
             return Some(current.map_or_else(
@@ -718,7 +717,8 @@ fn menu(
         }
     }
     if prose || matches!(name, "codeBlock" | "disclosure" | "githubAlert") {
-        if ui.menu_item("还原为正文").icon(IconName::Type).clicked() {
+        if ui.menu_item("还原为正文").icon(IconName::Type)
+            .shortcuts(bindings.first("markdown.heading0").as_slice()).clicked() {
             return Some(current.map_or_else(
                 || change(BlockEdit::RestoreParagraph),
                 |selection| Command::Format(RichFormat::Paragraph).action(selection.clone()),

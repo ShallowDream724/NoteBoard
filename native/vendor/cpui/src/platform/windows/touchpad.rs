@@ -58,6 +58,7 @@ pub(crate) struct Tracker {
     /// The scale and offset the last movement counted up to.
     from: (f32, f32, f32),
     gesture: Gesture,
+    inertia: bool,
     /// Movement not taken yet.
     motion: TouchpadMotion,
     /// The content is not where it started.
@@ -69,6 +70,7 @@ impl Default for Tracker {
         Tracker {
             from: (1.0, 0.0, 0.0),
             gesture: Gesture::None,
+            inertia: false,
             motion: TouchpadMotion::default(),
             away: false,
         }
@@ -81,14 +83,21 @@ impl Tracker {
         self.away = (scale - 1.0).abs() >= STEADY || x.abs() >= 0.5 || y.abs() >= 0.5;
         let (from, was_x, was_y) = self.from;
         if (scale / from - 1.0).abs() >= STEADY {
+            self.release();
             self.gesture = Gesture::Pinch;
             self.motion.zoom *= scale / from;
             self.from = (scale, x, y);
         } else if self.gesture != Gesture::Pinch && (x, y) != (was_x, was_y) {
             self.motion.began |= self.gesture == Gesture::None;
+            self.motion.contact = Some(!self.inertia);
             self.gesture = Gesture::Pan;
             let (dx, dy) = self.motion.pan;
             self.motion.pan = (dx + x - was_x, dy + y - was_y);
+            // A lift and its first inertial samples can arrive in the same update.
+            if !self.inertia {
+                let (dx, dy) = self.motion.direct_pan;
+                self.motion.direct_pan = (dx + x - was_x, dy + y - was_y);
+            }
             // The scale stays to compare with, so that a slow pinch adds up.
             self.from = (from, x, y);
         }
@@ -97,11 +106,21 @@ impl Tracker {
     /// A gesture begins.
     pub(crate) fn begin(&mut self) {
         self.gesture = Gesture::None;
+        self.inertia = false;
+    }
+
+    /// The lift itself may have no movement. Deliver it even for a stationary pan.
+    pub(crate) fn release(&mut self) {
+        if self.gesture == Gesture::Pan && !self.inertia {
+            self.motion.contact = Some(false);
+        }
+        self.inertia = true;
     }
 
     /// The gesture ended. Returns whether the content has to go back to where it started, which
     /// the next one counts from.
     pub(crate) fn end(&mut self) -> bool {
+        self.release();
         self.gesture = Gesture::None;
         self.from = (1.0, 0.0, 0.0);
         std::mem::take(&mut self.away)
@@ -152,6 +171,9 @@ impl IDirectManipulationViewportEventHandler_Impl for Handler_Impl {
             // Another gesture, also for fingers back on the pad while a pan carries on.
             state.tracker.borrow_mut().begin();
             state.running.set(true);
+            state.wake();
+        } else if current == DIRECTMANIPULATION_INERTIA {
+            state.tracker.borrow_mut().release();
             state.wake();
         } else if current == DIRECTMANIPULATION_READY {
             // Reports arrive between frames: one more takes the last of them.

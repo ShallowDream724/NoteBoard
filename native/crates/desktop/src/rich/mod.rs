@@ -8,6 +8,7 @@ mod block_handle_view;
 #[cfg(test)]
 mod blur_tests;
 mod callout_completion;
+mod captions;
 mod commands;
 mod containers;
 mod editing;
@@ -66,6 +67,7 @@ pub(crate) struct RichView {
     viewer: Option<viewer::Viewer>,
     media_actions: viewer::Actions,
     form: Option<Form>,
+    caption_draft: Option<Box<captions::Draft>>,
     source_draft: Option<rendered_blocks::Draft>,
     scroll_target: Option<usize>,
     target_end: Option<usize>,
@@ -118,6 +120,7 @@ struct Draw<'a, 'view> {
     viewer: &'view mut Option<viewer::Viewer>,
     media_actions: &'view mut viewer::Actions,
     form: &'view mut Option<Form>,
+    caption_draft: &'view mut Option<Box<captions::Draft>>,
     source_draft: &'view mut Option<rendered_blocks::Draft>,
     block_marker_inset: f32,
     code_marker_edge: Option<(f32, f32)>,
@@ -170,6 +173,7 @@ impl RichView {
             viewer: None,
             media_actions: viewer::Actions::default(),
             form: None,
+            caption_draft: None,
             source_draft: None,
             scroll_target: None,
             target_end: None,
@@ -214,6 +218,7 @@ impl RichView {
     pub(crate) fn dialog_open(&self, ui: &Ui<'_>) -> bool {
         self.form.is_some() && ui.is_dialog_open(FORM_DIALOG)
             || self.insert.as_ref().is_some_and(|draft| draft.showing(ui))
+            || self.caption_draft.as_ref().is_some_and(|draft| draft.link.is_some())
             || self
                 .annotation
                 .as_ref()
@@ -298,13 +303,7 @@ impl RichView {
         head: usize,
     ) -> Option<(SemanticAnchor, SemanticAnchor)> {
         self.editor.selection().cloned().or_else(|| {
-            let caret = document.semantic_anchor_at(head).or_else(|| {
-                document.block_slice().is_empty().then_some(SemanticAnchor {
-                    block_index: 0,
-                    path: vec![],
-                    byte_in_value: 0,
-                })
-            })?;
+            let caret = selection::anchor_at(document, head)?;
             Some((caret.clone(), caret))
         })
     }
@@ -420,6 +419,12 @@ impl RichView {
             source_caret,
             source_anchor,
         );
+        if let Some(caption) = &mut self.caption_draft {
+            caption.mounted = false;
+            if changed && !caption.sync(document) {
+                self.caption_draft = None;
+            }
+        }
         if changed {
             self.heading_folds.sync(document);
             self.scroll.disclosures.sync(document);
@@ -485,6 +490,7 @@ impl RichView {
             .source_draft
             .as_ref()
             .map(|draft| draft.block)
+            .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
             .or(previous_focus)
             .and_then(|block| shown.binary_search(&block).ok());
         let focus = self
@@ -519,7 +525,9 @@ impl RichView {
                         && ui.local("document-overflows", || false);
                     let gutter = if scrollbar { 10.0 } else { 0.0 };
                     let available = (ui.available_width() - gutter).max(1.0);
-                    let (width, top, bottom) = if self.annotation_body {
+                    let (width, top, bottom) = if self.annotation_body && self.read_only {
+                        ((available - 28.).max(1.), 10., 14.)
+                    } else if self.annotation_body {
                         ((available - 48.0).max(1.0), 38.0, 72.0)
                     } else if self.read_only {
                         let padding = (available * 0.05).clamp(12.0, 32.0) * 2.0;
@@ -527,6 +535,7 @@ impl RichView {
                     } else {
                         presentation.page(available)
                     };
+                    let top = top + scroll::leading_margin(blocks, shown.first().copied(), presentation.size, presentation.line_height, !self.read_only);
                     let has_boundary = |slot: usize| !self.read_only && shown.get(slot)
                         .is_some_and(|&index| blocks[index].is_structural_block());
                     let first_gap = if has_boundary(0) { top.min(20.0) } else { 0.0 };
@@ -669,6 +678,7 @@ impl RichView {
                                                 viewer: &mut self.viewer,
                                                 media_actions: &mut self.media_actions,
                                                 form: &mut self.form,
+                                                caption_draft: &mut self.caption_draft,
                                                 source_draft: &mut self.source_draft,
                                                 block_marker_inset: 0.0,
                                                 code_marker_edge: None,
@@ -697,6 +707,9 @@ impl RichView {
                                                 handle_anchors: block_controls.then_some(&mut self.block_controls.visual_anchors),
                                             };
                                             let gap = scroll::block_gap(block, shown.get(slot + 1).map(|&i| &blocks[i]), layout);
+                                            let gap = if self.annotation_body && self.read_only {
+                                                gap.min(presentation.size * 0.7)
+                                            } else { gap };
                                             let boundary = has_boundary(slot) && has_boundary(slot + 1);
                                             let rect = ui
                                                 .column()
@@ -792,6 +805,15 @@ impl RichView {
                 });
             });
         self.scroll.viewport = body.rect();
+        if !self.read_only && !self.annotation_body && self.annotation.is_none() && self.form.is_none() && self.insert.is_none() {
+            let panel = self.editor.readers.show(ui, document, body.rect(), palette, document_path, self.presentation);
+            if panel.is_some() {
+                action = panel;
+            }
+        }
+        if self.caption_draft.as_ref().is_some_and(|draft| !draft.mounted) {
+            self.caption_draft = None;
+        }
         if let Some(form) = &mut self.form {
             if let Some(patch) = form.show(ui, palette, document_path) {
                 action = Some(patch);
@@ -800,7 +822,7 @@ impl RichView {
                 self.form = None;
             }
         } else if let Some(draft) = &mut self.insert {
-            action = draft.show(ui, document_path);
+            action = draft.show(ui, document_path, palette);
             if !draft.showing(ui) {
                 self.insert = None;
             }
@@ -810,9 +832,9 @@ impl RichView {
             if !draft.showing(ui) {
                 self.annotation = None;
             }
-        } else if !self.read_only && action.is_none() && self.viewer.is_none() {
+        } else if !self.read_only && action.is_none() && self.viewer.is_none() && self.caption_draft.is_none() {
             if block_controls {
-                action = self.block_controls.show(ui, document, &self.editor, body.rect(), content, &mut self.form);
+                action = self.block_controls.show(ui, document, &self.editor, body.rect(), content);
             }
             if action.is_none() && self.form.is_none() {
                 action = self.editor.finish(ui, document, palette, document_path, body.rect());
@@ -820,6 +842,9 @@ impl RichView {
             if action.is_none() && self.form.is_none() && !self.annotation_body && !self.block_controls.obscures_selection_toolbar() {
                 action = self.selected_text_toolbar(ui, document, body.rect(), palette);
             }
+        }
+        if self.caption_draft.is_some() && action.is_none() {
+            action = self.caption_tools(ui, document, body.rect(), palette);
         }
         if let Some(heading) = heading_toggle {
             self.heading_folds.toggle(document, heading);
@@ -837,6 +862,14 @@ impl RichView {
             ui.request_repaint();
         }
         let restart = self.numbering_preview.finish_if_closed(ui, document.revision());
+        if let Some(RichAction::BeginCaption(at)) = action {
+            if let Some(draft) = captions::Draft::new(document, at) {
+                self.editor.select_table_structure();
+                self.caption_draft = Some(Box::new(draft));
+                ui.request_repaint();
+            }
+            return None;
+        }
         action.or(restart)
     }
 
@@ -915,10 +948,11 @@ impl Draw<'_, '_> {
     fn block(&mut self, ui: &mut Ui<'_>, fold: Option<bool>) -> (Rect, bool) {
         let block = self.block;
         let needs_form = !self.content.read_only
+            && !matches!(block.kind, BlockKind::Code(_) | BlockKind::Math | BlockKind::Diagram(_) | BlockKind::Rule)
             && block.node.as_ref().is_none_or(|node| match kind(node) {
                 "paragraph" | "heading" => !selection::supported(children(node)),
                 "orderedList" | "bulletList" | "taskList" | "table" | "blockquote"
-                | "horizontalRule" | "annotationStore" | "image" | "imageCollection"
+                | "horizontalRule" | "annotationStore" | "image" | "imageCollection" | "codeBlock"
                 | "mathBlock" | "mermaidBlock" | "plantumlBlock" | "infographicBlock"
                 | "githubAlert" | "disclosure" => false,
                 _ => true,
@@ -940,6 +974,7 @@ impl Draw<'_, '_> {
             .and_then(|markers| markers.get(&self.index))
             .map_or(&[][..], Vec::as_slice);
         self.block_marker_inset = (annotations.len() + bookmarks.len()) as f32 * (markers::SIZE + 4.0);
+        self.editor.markers.set(&annotations, bookmarks);
         let (toggled, response) = ui.stack().w_fill().children_with_response(|ui| {
             self.block_bounds = ui.container_rect().unwrap_or_default();
             ui.column().w_fill().children(|ui| {
@@ -969,10 +1004,10 @@ impl Draw<'_, '_> {
                             .text_color(if active { palette.accent } else { palette.faint.alpha(0.55) });
                     });
             }
-            let position = |endpoint: Option<&SemanticAnchor>, slot: usize| {
+            let position = |editor: &selection::Editor, endpoint: Option<&SemanticAnchor>, slot: usize, size: f32| {
                 if endpoint.is_none() && let Some((right, center)) = self.code_marker_edge {
                     return ((right - bounds.x - (markers::SIZE + 4.0) * (slot + 1) as f32).max(0.0),
-                            center - bounds.y - markers::SIZE * 0.5);
+                            center - bounds.y - size * 0.5);
                 }
                 let right = bounds.w
                     - (markers::SIZE + 4.0) * (slot + 1) as f32
@@ -982,31 +1017,36 @@ impl Draw<'_, '_> {
                         0.0
                     };
                 endpoint
-                    .and_then(|anchor| self.editor.caret_rect(anchor))
+                    .and_then(|anchor| editor.caret_rect(anchor))
                     .filter(|_| bounds.w > 0.0)
-                    .map_or((right.max(0.0), 0.0), |caret| {
-                        (caret.x - bounds.x + 3.0, caret.y - bounds.y)
+                    .map_or((right.max(0.0), 4.0), |caret| {
+                        let spacing = if matches!(block.kind, BlockKind::Heading(_)) { 1.25 } else { self.content.presentation.line_height };
+                        let top = caret.y - bounds.y + (caret.h - caret.h / spacing) * 0.5;
+                        (caret.x - bounds.x, top - size * 0.35 - 2.)
                     })
             };
             for (slot, badge) in annotations.iter().enumerate() {
                 ui.key(("annotation-mark", slot), |ui| {
-                    let (x, y) = position(badge.endpoint.as_ref(), slot);
-                    if markers::show(ui, markers::Kind::Annotation, x, y, self.content.palette) {
-                        *self.action = Some(RichAction::OpenAnnotation(
-                            AnnotationTarget::Existing(badge.id.clone()),
-                        ));
+                    let kind = markers::Kind::Annotation { table: badge.endpoint.is_none() && block.node.as_ref().is_some_and(|n| kind(n) == "table") };
+                    let (x, y) = position(self.editor, badge.endpoint.as_ref(), slot, kind.size());
+                    let x = if badge.endpoint.is_some() { x + 3. } else { x };
+                    let (response, clicked) = markers::show(ui, kind, x, y, self.content.palette);
+                    if response.hovered() || clicked {
+                        self.editor.readers.trigger(&badge.id, response, response.rect(), clicked, clicked && !response.clicked());
                     }
                 });
             }
             for (slot, badge) in bookmarks.iter().enumerate() {
                 ui.key(("bookmark-mark", badge.index), |ui| {
-                    let (x, y) = position(badge.endpoint.as_ref(), slot + annotations.len());
+                    let (x, y) = position(self.editor, badge.endpoint.as_ref(), slot + annotations.len(), markers::Kind::Bookmark.size());
                     let x = x + if badge.endpoint.is_some() {
-                        markers::SIZE + 2.0
+                        let notes = annotations.iter().filter(|a| a.endpoint == badge.endpoint).count();
+                        let previous = bookmarks[..slot].iter().filter(|b| b.endpoint == badge.endpoint).count();
+                        notes as f32 * markers::NOTE_GAP + previous as f32 * markers::BOOKMARK_GAP - 2.
                     } else {
                         0.0
                     };
-                    if markers::show(ui, markers::Kind::Bookmark, x, y, Palette { accent: badge.color, ..self.content.palette }) {
+                    if markers::show(ui, markers::Kind::Bookmark, x, y, Palette { accent: badge.color, ..self.content.palette }).1 {
                         *self.action = Some(RichAction::Navigate(
                             navigation::NavigationAction::OpenBookmark(badge.index),
                         ));
@@ -1529,6 +1569,10 @@ impl Draw<'_, '_> {
     }
 
     fn caption(&mut self, ui: &mut Ui<'_>, node: &Value) {
+        if self.editing_caption() {
+            self.draw_caption_editor(ui);
+            return;
+        }
         let palette = self.content.palette;
         let size = self.content.presentation.caption_size();
         let runs = node["attrs"]["captionContent"]
@@ -1563,6 +1607,12 @@ impl Draw<'_, '_> {
                 .any(|part| caption_contains_source(self.raw, offset, part))
         }) {
             self.caption_focus = Some(response.rect());
+        }
+        if !self.content.read_only && response.hovered() && !ui.input().command {
+            ui.set_cursor(cpui::CursorIcon::Text);
+            if ui.input().pressed || response.clicked() {
+                self.begin_caption();
+            }
         }
     }
 

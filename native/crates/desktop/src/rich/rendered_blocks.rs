@@ -194,7 +194,6 @@ impl Draw<'_, '_> {
         if !editing && !self.content.read_only {
             if block.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
-                ui.tooltip(&block, "点击编辑公式");
             }
             if block.clicked() || image_response.is_some_and(|response| response.clicked()) {
                 self.begin_source(ui, formula);

@@ -88,7 +88,9 @@ impl ThemeName {
         theme.secondary = palette.hover;
         theme.secondary_foreground = palette.ink;
         theme.selection = palette.selected;
-        theme.ring = palette.accent_strong;
+        // CPUI already draws a one-pixel accent border on focused fields. The
+        // outside ring is a halo, not three more pixels of the same border.
+        theme.ring = palette.accent_strong.alpha(if palette.dark { 0.32 } else { 0.20 });
         theme.scrim = Color::hex(0).alpha(0.45);
         theme
     }

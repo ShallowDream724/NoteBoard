@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Draw, RichAction, editing, glyphs::Glyph};
-use crate::{Palette, source::SourceEditor};
+use crate::{Palette, shell::disclosure, source::SourceEditor};
 use cpui::{IconName, Key, Ui};
 
 struct Language {
@@ -19,9 +19,8 @@ const LANGUAGES: &[Language] = include!(concat!(env!("OUT_DIR"), "/code_language
 struct State {
     source: SourceEditor,
     version: u64,
-    query: String,
+    picker: LanguagePicker,
     copied: Option<Instant>,
-    choice: usize,
     reported: Option<Range<usize>>,
     syntax_version: Option<u64>,
 }
@@ -48,9 +47,8 @@ impl Draw<'_, '_> {
             Rc::new(RefCell::new(State {
                 source: SourceEditor::new(code),
                 version: self.version,
-                query: String::new(),
+                picker: LanguagePicker::default(),
                 copied: None,
-                choice: 0,
                 reported: None,
                 syntax_version: None,
             }))
@@ -99,7 +97,7 @@ impl Draw<'_, '_> {
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .h(34)
+                    .h(38)
                     .px(8)
                     .gap(3)
                     .items_center()
@@ -111,12 +109,8 @@ impl Draw<'_, '_> {
                         } else {
                             "展开代码块"
                         };
-                        let disclosure = if expanded {
-                            Glyph::Expanded
-                        } else {
-                            Glyph::Collapsed
-                        };
-                        if header_icon(ui, p, expand_label, disclosure, 12., None) {
+                        let turn = disclosure::turn(ui, expanded);
+                        if header_icon(ui, p, expand_label, HeaderIcon::Disclosure(turn)) {
                             display.expanded = Some(!expanded);
                             changed_view = true;
                         }
@@ -127,7 +121,7 @@ impl Draw<'_, '_> {
                                 .text_size(12)
                                 .text_color(p.code_language);
                         } else if let Some(chosen) =
-                            language_picker(ui, p, label, known.map(|v| v.id), &mut state)
+                            language_picker(ui, p, label, known.map(|v| v.id), &mut state.picker)
                         {
                             if language.is_empty() || known.map(|v| v.id) != Some(chosen) {
                                 change = Some(Edit::Language(chosen));
@@ -135,7 +129,7 @@ impl Draw<'_, '_> {
                         }
                         ui.spacer();
                         let clear = p.bar.alpha(0.);
-                        if header_icon(ui, p, "自动换行", Glyph::WrapText, 14., Some(wrap)) {
+                        if header_icon(ui, p, "自动换行", HeaderIcon::Wrap(wrap)) {
                             wrap = !wrap;
                             display.code_wrap = Some(wrap);
                             changed_view = true;
@@ -313,6 +307,76 @@ mod tests {
         assert_eq!(note.1.source(), raw);
     }
 
+    #[test]
+    fn picker_arrows_override_a_stationary_pointer_and_reopening_resets_the_filter() {
+        #[derive(Default)]
+        struct Picker(LanguagePicker, Option<&'static str>);
+        impl App for Picker {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(chosen) = language_picker(
+                    ui,
+                    ThemeName::ChenGuang.palette(),
+                    "Python",
+                    Some("python"),
+                    &mut self.0,
+                ) {
+                    self.1 = Some(chosen);
+                }
+            }
+        }
+        let mut app = Picker::default();
+        let mut theme = ThemeName::ChenGuang.theme();
+        theme.motion = 0.;
+        let mut cx = Context::new(theme);
+        let mut frame = Offscreen::new(560., 420., 1.).unwrap();
+        let center = |cx: &Context, name: &str| {
+            let rect = cx
+                .accessibility()
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(name)).then(|| n.bounds()).flatten())
+                .unwrap_or_else(|| panic!("missing {name}"));
+            (
+                ((rect.x0 + rect.x1) / 2.) as f32,
+                ((rect.y0 + rect.y1) / 2.) as f32,
+            )
+        };
+        let open = |cx: &mut Context, frame: &mut Offscreen, app: &mut Picker| {
+            cx.input.pointer = Some(center(cx, "选择代码语言"));
+            cx.input.down = true;
+            cx.input.pressed = true;
+            cx.frame(frame, app);
+            cx.input.released = true;
+            cx.input.down = false;
+            for _ in 0..3 {
+                cx.frame(frame, app);
+            }
+        };
+        for _ in 0..3 {
+            cx.frame(&mut frame, &mut app);
+        }
+        open(&mut cx, &mut frame, &mut app);
+        cx.input.text.push_str("js");
+        for _ in 0..2 {
+            cx.frame(&mut frame, &mut app);
+        }
+        assert_eq!(app.0.results[0].label, "JavaScript");
+        cx.input.pointer = Some(center(&cx, "JavaScript"));
+        cx.frame(&mut frame, &mut app);
+        cx.input.keys.push(Key::Down);
+        for _ in 0..3 {
+            cx.frame(&mut frame, &mut app);
+        }
+        cx.input.keys.push(Key::Enter);
+        for _ in 0..3 {
+            cx.frame(&mut frame, &mut app);
+        }
+        assert_eq!(app.1, Some("json"));
+        open(&mut cx, &mut frame, &mut app);
+        assert_eq!(app.0.results.len(), LANGUAGES.len());
+        assert_eq!(app.0.choice, 0);
+    }
+
     fn edit(raw: &str, edit: Edit) -> String {
         let mut doc = format!("前文\r\n\r\n{raw}\r\n\r\n后文");
         let offset = doc.find(raw).unwrap();
@@ -352,16 +416,17 @@ mod tests {
     }
 }
 
-fn header_icon(
-    ui: &mut Ui<'_>,
-    p: Palette,
-    label: &str,
-    glyph: Glyph,
-    size: f32,
-    pressed: Option<bool>,
-) -> bool {
-    let width = if pressed.is_some() { 26. } else { 24. };
-    ui.key(label, |ui| {
+enum HeaderIcon {
+    Disclosure(f32),
+    Wrap(bool),
+}
+
+fn header_icon(ui: &mut Ui<'_>, p: Palette, label: &str, icon: HeaderIcon) -> bool {
+    let (width, size, pressed) = match icon {
+        HeaderIcon::Disclosure(_) => (24., 12., None),
+        HeaderIcon::Wrap(active) => (28., 14., Some(active)),
+    };
+    ui.key(("code-header", pressed.is_some()), |ui| {
         ui.stack().size(width, 26.).children(|ui| {
             let active = pressed == Some(true);
             let btn = ui
@@ -391,16 +456,56 @@ fn header_icon(
             } else {
                 p.faint
             };
-            let bitmap = glyph.bitmap(ink);
             ui.canvas(width, 26.).decorative().paint(|paint| {
-                paint.bitmap(
-                    &bitmap,
-                    cpui::Rect::new((width - size) * 0.5, (26. - size) * 0.5, size, size),
-                );
+                let rect = cpui::Rect::new((width - size) * 0.5, (26. - size) * 0.5, size, size);
+                match icon {
+                    HeaderIcon::Disclosure(turn) => disclosure::paint(paint, rect, ink, turn),
+                    HeaderIcon::Wrap(_) => paint.bitmap(&Glyph::WrapText.bitmap(ink), rect),
+                }
             });
             response.clicked()
         })
     })
+}
+
+#[derive(Default)]
+struct LanguagePicker {
+    query: String,
+    results: Vec<&'static Language>,
+    choice: usize,
+    pointer: Option<(f32, f32)>,
+}
+
+impl LanguagePicker {
+    fn filter(&mut self) {
+        self.choice = 0;
+        self.results.clear();
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            self.results.extend(LANGUAGES);
+            return;
+        }
+        // Stable two-bucket search, like searchCodeLanguages. Keep catalogue
+        // order within a bucket and never rebuild it on hover/scroll frames.
+        let mut partial = Vec::new();
+        for lang in LANGUAGES {
+            let mut contains = false;
+            let prefix = [lang.id, lang.label]
+                .into_iter()
+                .chain(lang.aliases.iter().copied())
+                .any(|term| {
+                    let term = term.to_lowercase();
+                    contains |= term.contains(&q);
+                    term.starts_with(&q)
+                });
+            if prefix {
+                self.results.push(lang);
+            } else if contains {
+                partial.push(lang);
+            }
+        }
+        self.results.extend(partial);
+    }
 }
 
 fn language_picker(
@@ -408,51 +513,49 @@ fn language_picker(
     p: Palette,
     label: &str,
     current: Option<&str>,
-    state: &mut State,
+    state: &mut LanguagePicker,
 ) -> Option<&'static str> {
     let anchor = ui
         .button(label)
         .icon_end(IconName::ChevronDown)
         .ghost()
+        .font_weight(cpui::FontWeight::SEMIBOLD)
         .metrics(26., 6., 4., 12., 12.)
         .colors(p.bar, p.hover, p.active, p.code_language, p.ink)
         .aria_label("选择代码语言")
-        .tooltip("选择代码语言")
         .response();
     if anchor.clicked() {
         state.query.clear();
-        state.choice = 0;
+        state.filter();
+        state.pointer = ui.pointer();
     }
     ui.popover(&anchor)
+        .compact()
         .w(210)
         .children(|ui| {
-            let search = ui
-                .text_input(&mut state.query)
-                .aria_label("搜索语言")
-                .placeholder("搜索语言…")
-                .autofocus()
-                .w_fill()
-                .response();
-            if search.changed() {
-                state.choice = 0;
+            const ROW: f32 = 33.;
+            let search = ui.row().w_fill().h(30).px(4).items_center().children(|ui| {
+                ui.text_input(&mut state.query)
+                    .aria_label("搜索语言")
+                    .placeholder("搜索语言 (如 js, py, ts)...")
+                    .unframed()
+                    .small()
+                    .icon(IconName::Search)
+                    .clearable()
+                    .autofocus()
+                    .w_fill()
+                    .response()
+            });
+            ui.row().w_fill().h(1.).bg(p.border).children(|_| {});
+            let reset = search.changed() || anchor.clicked();
+            if search.changed() || state.results.is_empty() && state.query.is_empty() {
+                state.filter();
             }
-            let q = state.query.trim().to_lowercase();
-            let mut matches: Vec<_> = LANGUAGES
-                .iter()
-                .filter_map(|v| {
-                    let rank = std::iter::once(v.id)
-                        .chain(std::iter::once(v.label))
-                        .chain(v.aliases.iter().copied())
-                        .map(str::to_lowercase)
-                        .filter(|s| s.contains(&q))
-                        .map(|s| !s.starts_with(&q))
-                        .min()?;
-                    Some((rank, v))
-                })
-                .collect();
-            matches.sort_by_key(|&(rank, _)| rank);
+            let matches = &state.results;
             if matches.is_empty() {
-                ui.text("未找到匹配语言").muted();
+                ui.row().w_fill().h(44.).center().children(|ui| {
+                    ui.text("未找到匹配语言").text_size(12).muted();
+                });
                 return None;
             }
             let down = ui.key_pressed_on(&search, Key::Down) || ui.key_pressed(Key::Down);
@@ -463,38 +566,74 @@ fn language_picker(
             if up {
                 state.choice = (state.choice + matches.len() - 1) % matches.len();
             }
-            let mut selected = (search.submitted()
-                || (!anchor.clicked() && ui.key_pressed(Key::Enter)))
-            .then(|| matches[state.choice % matches.len()].1.id);
-            let mut scroll = ui
+            let pointer = ui.pointer();
+            let moved = state.pointer != pointer && !down && !up && !reset;
+            state.pointer = pointer;
+            let mut selected = search.submitted().then(|| matches[state.choice].id);
+            let height = (matches.len() as f32 * ROW + 6.).min(220.);
+            let (_, scroll) = ui
                 .scroll()
                 .w_fill()
-                .h((matches.len() as f32 * 27.).min(240.));
-            if down || up {
-                scroll = scroll.scroll_to_offset((state.choice as f32 * 27. - 142.).max(0.));
-            }
-            scroll.children(|ui| {
-                for (index, (_, v)) in matches.into_iter().enumerate() {
-                    let item = ui
-                        .button(v.label)
-                        .ghost()
-                        .w_fill()
-                        .metrics(27., 8., 4., 12., 13.);
-                    let item = if state.choice == index {
-                        item.colors(p.selected, p.hover, p.active, p.ink, p.ink)
-                    } else {
-                        item
-                    };
-                    let item = if current == Some(v.id) {
-                        item.icon_end(IconName::Check)
-                    } else {
-                        item
-                    };
-                    if item.clicked() {
-                        selected = Some(v.id);
+                .h(height)
+                .py(3.)
+                .gap(1.)
+                .scrollbar(cpui::Scrollbar::Auto)
+                .children_with_response(|ui| {
+                    for (index, v) in matches.iter().enumerate() {
+                        let checked = current == Some(v.id);
+                        let focused = state.choice == index;
+                        let item = ui.key(v.id, |ui| {
+                            ui.stack().w_fill().h(ROW - 1.).children(|ui| {
+                                let fill = if focused {
+                                    p.selected
+                                } else if checked {
+                                    p.hover
+                                } else {
+                                    p.bar
+                                };
+                                let item = ui
+                                    .button("")
+                                    .aria_label(v.label)
+                                    .ghost()
+                                    .w_fill()
+                                    .metrics(ROW - 1., 0., 5., 12., 13.)
+                                    .colors(fill, fill, p.active, p.ink, p.ink)
+                                    .response();
+                                ui.row()
+                                    .w_fill()
+                                    .h(ROW - 1.)
+                                    .px(10)
+                                    .items_center()
+                                    .children(|ui| {
+                                        let text = ui.text(v.label).text_size(12).text_color(p.ink);
+                                        if checked {
+                                            text.font_semibold();
+                                            ui.spacer();
+                                            ui.icon(IconName::Check).size(13.).text_color(p.accent);
+                                        }
+                                    });
+                                item
+                            })
+                        });
+                        if moved && item.hovered() && !focused {
+                            state.choice = index;
+                            ui.request_repaint();
+                        }
+                        if item.clicked() {
+                            selected = Some(v.id);
+                        }
                     }
-                }
-            });
+                });
+            if reset {
+                ui.set_scroll_offset(&scroll, 0.);
+            } else if up || down {
+                let top = state.choice as f32 * ROW;
+                let offset = ui.scroll_offset(&scroll);
+                ui.set_scroll_offset(
+                    &scroll,
+                    offset.clamp((top + ROW + 6. - height).max(0.), top),
+                );
+            }
             if selected.is_some() {
                 ui.close_popover();
             }

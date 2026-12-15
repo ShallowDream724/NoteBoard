@@ -5,7 +5,7 @@ use super::{
     navigation::NavigationAction,
 };
 use crate::Palette;
-use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Response, Shortcut, Ui};
+use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Response, Ui};
 use noteboard_document::{Document, RichFormat, SemanticAnchor, TextAlignment, TextMark};
 
 const MARKS: [(TextMark, IconName, &str); 5] = [
@@ -35,7 +35,7 @@ const MEDIA: [(IconName, &str, Command); 2] = [
 ];
 const CLEAR_TEXT: (IconName, &str, Command) = (
     IconName::Eraser,
-    "清除文字格式",
+    "清除文字样式",
     Command::Format(RichFormat::ClearText),
 );
 const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
@@ -142,8 +142,12 @@ impl RichView {
         if self.top_format_menu_open.replace(false) {
             return None;
         }
-        let target = self.editor.selection().cloned()?;
-        let selection = self.editor.selection_rect(body)?;
+        let caption = self.caption_draft.as_deref();
+        let (editor, document) = caption.map_or((&self.editor, document), |draft| {
+            (&draft.editor, &draft.paragraph)
+        });
+        let target = editor.selection().cloned()?;
+        let selection = editor.selection_rect(body)?;
         let above = selection.y - body.y;
         let below = body.y + body.h - selection.y - selection.h;
         let fits = 41.0;
@@ -183,21 +187,21 @@ impl RichView {
             .rounded(8)
             .shadow_md()
             .children(|ui| {
-                ui.container(
+                let tools = ui.container(
                     cpui::Style::row()
                         .items_center()
                         .gap(2)
                         .max_w(max_width)
                         .flex_wrap(),
-                )
-                .children(|ui| {
+                );
+                let draw = |ui: &mut Ui<'_>| {
                     for index in 0..4 {
                         toolbar.selection_mark(ui, index);
                     }
                     divider(ui, palette);
                     toolbar.selection_mark(ui, 4);
                     toolbar.colors(ui, false);
-                    if !self.annotation_body {
+                    if !self.annotation_body && caption.is_none() {
                         toolbar.selection_alignment(ui, false);
                         toolbar.annotation(ui, false);
                         toolbar.conceal(ui, false);
@@ -228,7 +232,13 @@ impl RichView {
                         }
                     }
                     toolbar.reset(ui);
-                });
+                };
+                if let Some(caption) = caption {
+                    let (_, response) = tools.children_with_response(draw);
+                    caption.track_tools(&response);
+                } else {
+                    tools.children(draw);
+                }
             });
         });
         toolbar.action
@@ -243,6 +253,50 @@ impl RichView {
         history: [bool; 2],
     ) -> Option<RichAction> {
         self.top_format_menu_open.set(false);
+        if let Some(caption) = &self.caption_draft {
+            let mut toolbar = Toolbar {
+                top_bar: true,
+                view: self,
+                document: &caption.paragraph,
+                palette,
+                target: caption.editor.selection().cloned(),
+                action: None,
+            };
+            let width = ui.available_width();
+            let (_, row) = ui.row().items_center().gap(2).children_with_response(|ui| {
+                toolbar.history(ui, history);
+                divider(ui, palette);
+                if width >= 366. {
+                    for index in 0..MARKS.len() {
+                        toolbar.mark(ui, index, false);
+                    }
+                    toolbar.colors(ui, false);
+                    toolbar.button(ui, IconName::Link, "插入/编辑超链接", Command::Insert(InsertKind::Link));
+                    toolbar.reset(ui);
+                } else {
+                    let more = toolbar_icon(ui, palette, IconName::More, "更多文字操作", false, false);
+                    ui.dropdown_menu(&more).children(|ui| {
+                        toolbar.menu_shown();
+                        for index in 0..MARKS.len() {
+                            toolbar.mark(ui, index, true);
+                        }
+                        toolbar.colors(ui, true);
+                        toolbar.menu(ui, IconName::Link, "插入/编辑超链接", Command::Insert(InsertKind::Link));
+                        toolbar.menu(ui, CLEAR_TEXT.0, CLEAR_TEXT.1, CLEAR_TEXT.2);
+                    });
+                }
+            });
+            caption.track_tools(&row);
+            return match toolbar.action {
+                Some(action @ RichAction::History { .. }) => Some(action),
+                Some(action) => {
+                    caption.pending.set(Some(action));
+                    ui.request_repaint();
+                    None
+                }
+                None => None,
+            };
+        }
         let mut toolbar = Toolbar {
             top_bar: true,
             view: self,
@@ -373,7 +427,14 @@ impl RichView {
 }
 
 impl Toolbar<'_> {
+    fn editor(&self) -> &super::selection::Editor {
+        self.view.caption_draft.as_ref().map_or(&self.view.editor, |draft| &draft.editor)
+    }
+
     fn menu_shown(&self) {
+        if let Some(caption) = &self.view.caption_draft {
+            caption.tools_active.set(true);
+        }
         if self.top_bar {
             self.view.top_format_menu_open.set(true);
         }
@@ -396,7 +457,7 @@ impl Toolbar<'_> {
             false,
             self.target.is_none(),
         );
-        ui.dropdown_menu(&trigger).hover_open(true).children(|ui| {
+        tool_menu(ui, &trigger, "图片", 160., 30., |ui| {
             self.menu_shown();
             self.image_items(ui);
         });
@@ -432,7 +493,7 @@ impl Toolbar<'_> {
         } else {
             format!("H{level}")
         };
-        let icon = [
+        let icons = [
             Glyph::Heading,
             Glyph::Heading1,
             Glyph::Heading2,
@@ -440,37 +501,46 @@ impl Toolbar<'_> {
             Glyph::Heading4,
             Glyph::Heading5,
             Glyph::Heading6,
-        ][usize::from(level.min(6))];
+        ];
         let anchor = rich_dropdown(
             ui,
             self.palette,
-            icon,
+            icons[usize::from(level.min(6))],
             if show_label && level == 0 { &title } else { "" },
             "标题等级",
             level != 0,
             self.target.is_none(),
         );
-        ui.dropdown_menu(&anchor).hover_open(true).children(|ui| {
+        tool_menu(ui, &anchor, "标题等级", 260., 30., |ui| {
             self.menu_shown();
-            if ui
-                .menu_item("还原为正文")
-                .icon(IconName::Type)
-                .checked(level == 0)
-                .shortcut(Shortcut::command('0'))
-                .clicked()
-            {
-                self.set(Command::Format(RichFormat::Paragraph));
-            }
-            for (heading, number) in (1..=6).zip(["一", "二", "三", "四", "五", "六"]) {
-                let label = format!("{number}级标题 (H{heading})");
-                let key = char::from(b'0' + heading);
+            for (heading, number) in (0..=6).zip(["", "一", "二", "三", "四", "五", "六"]) {
+                let (label, icon, action) = if heading == 0 {
+                    (
+                        "还原为正文".to_owned(),
+                        Glyph::Pilcrow,
+                        RichFormat::Paragraph,
+                    )
+                } else {
+                    (
+                        format!("{number}级标题 (H{heading})"),
+                        icons[usize::from(heading)],
+                        RichFormat::Heading(heading),
+                    )
+                };
+                let ink = if level == heading {
+                    self.palette.accent
+                } else {
+                    self.palette.ink
+                };
+                let id = format!("markdown.heading{heading}");
                 if ui
                     .menu_item(label)
-                    .checked(level == heading)
-                    .shortcut(Shortcut::command(key))
+                    .icon(&icon.bitmap(ink))
+                    .choice(level == heading)
+                    .shortcuts(self.view.editor.bindings.keys(&id))
                     .clicked()
                 {
-                    self.set(Command::Format(RichFormat::Heading(heading)));
+                    self.set(Command::Format(action));
                 }
             }
         });
@@ -480,7 +550,7 @@ impl Toolbar<'_> {
         let (mark, icon_name, label) = MARKS[index];
         let active = self
             .head()
-            .is_some_and(|head| self.view.editor.mark_active(self.document, head, mark));
+            .is_some_and(|head| self.editor().mark_active(self.document, head, mark));
         let disabled = self.target.is_none();
         let clicked = if in_menu {
             ui.menu_item(label)
@@ -506,7 +576,7 @@ impl Toolbar<'_> {
         let (mark, icon, label) = MARKS[index];
         let active = self
             .head()
-            .is_some_and(|head| self.view.editor.mark_active(self.document, head, mark));
+            .is_some_and(|head| self.editor().mark_active(self.document, head, mark));
         if selection_icon(ui, self.palette, icon, label, active).clicked() {
             self.set(Command::Format(RichFormat::Mark(mark)));
         }
@@ -522,6 +592,7 @@ impl Toolbar<'_> {
             .find(|(value, _, _)| value.as_attr() == align)
             .map_or(IconName::AlignLeft, |(_, icon, _)| *icon);
         let label = "对齐与缩进";
+        let turn = menu_turn(ui, label);
         let trigger = if in_menu {
             ui.button(label)
                 .ghost()
@@ -539,39 +610,48 @@ impl Toolbar<'_> {
                 false,
                 self.target.is_none(),
                 |p, ink| {
-                    p.bitmap(&Glyph::AlignLeft.bitmap(ink), Rect::new(4., 5.5, 17., 17.));
-                    p.bitmap(
-                        &Glyph::ChevronDown.bitmap(ink),
-                        Rect::new(23., 9., 10., 10.),
-                    );
+                    let glyph = match icon {
+                        IconName::AlignCenter => Glyph::AlignCenter,
+                        IconName::AlignRight => Glyph::AlignRight,
+                        IconName::AlignJustify => Glyph::AlignJustify,
+                        _ => Glyph::AlignLeft,
+                    };
+                    p.bitmap(&glyph.bitmap(ink), Rect::new(4., 5.5, 17., 17.));
+                    menu_arrow(p, ink, Rect::new(23., 9., 10., 10.), turn);
                 },
             )
         };
-        let menu = ui.dropdown_menu(&trigger).hover_open(true);
+        let menu = ui
+            .dropdown_menu(&trigger)
+            .metrics(166., 4., 7., 30.)
+            .hover_open(true);
         let menu = if in_menu {
             menu.side(cpui::Side::Right)
         } else {
             menu
         };
-        menu.children(|ui| {
-            self.menu_shown();
-            for (value, icon, label) in ALIGNMENTS {
-                if ui
-                    .menu_item(label)
-                    .icon(icon)
-                    .checked(value.as_attr() == align)
-                    .clicked()
-                {
-                    self.set(Command::Format(RichFormat::Alignment(value)));
+        let open = menu
+            .children(|ui| {
+                self.menu_shown();
+                for (value, icon, label) in ALIGNMENTS {
+                    if ui
+                        .menu_item(label)
+                        .icon(icon)
+                        .choice(value.as_attr() == align)
+                        .clicked()
+                    {
+                        self.set(Command::Format(RichFormat::Alignment(value)));
+                    }
                 }
-            }
-            ui.menu_separator();
-            for (label, delta) in [("减少缩进", -1), ("增加缩进", 1)] {
-                if ui.menu_item(label).icon(IconName::Indent).clicked() {
-                    self.set(Command::Format(RichFormat::Indent(delta)));
+                ui.menu_separator();
+                for (label, delta) in [("减少缩进", -1), ("增加缩进", 1)] {
+                    if ui.menu_item(label).icon(IconName::Indent).clicked() {
+                        self.set(Command::Format(RichFormat::Indent(delta)));
+                    }
                 }
-            }
-        });
+            })
+            .is_some();
+        remember_menu(ui, label, open);
     }
 
     fn conceal(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
@@ -689,7 +769,7 @@ impl Toolbar<'_> {
     }
 
     fn reset(&mut self, ui: &mut Ui<'_>) {
-        let (icon, label, command) = CLEAR_TEXT;
+        let (_, label, command) = CLEAR_TEXT;
         ui.row().items_center().children(|ui| {
             if glyph_button(
                 ui,
@@ -710,6 +790,10 @@ impl Toolbar<'_> {
             {
                 self.set(command.clone());
             }
+            if self.view.caption_draft.is_some() {
+                return;
+            }
+            let turn = menu_turn(ui, "清除与还原选项");
             let anchor = glyph_button(
                 ui,
                 self.palette,
@@ -719,18 +803,45 @@ impl Toolbar<'_> {
                 false,
                 self.target.is_none(),
                 |p, ink| {
-                    p.bitmap(&Glyph::ChevronDown.bitmap(ink), Rect::new(4., 8., 12., 12.));
+                    menu_arrow(p, ink, Rect::new(4., 8., 12., 12.), turn);
                 },
             );
-            ui.dropdown_menu(&anchor).hover_open(true).children(|ui| {
+            tool_menu(ui, &anchor, "清除与还原选项", 292., 51., |ui| {
                 self.menu_shown();
-                self.menu(ui, icon, label, command);
-                self.menu(
-                    ui,
-                    IconName::Type,
-                    "还原为正文",
-                    Command::Format(RichFormat::Paragraph),
-                );
+                let disabled = self.target.is_none();
+                if ui
+                    .menu_item(label)
+                    .icon(&Glyph::RemoveFormatting.bitmap(self.palette.ink))
+                    .description("保留链接、列表和内容")
+                    .shortcuts(
+                        self.view
+                            .editor
+                            .bindings
+                            .first("markdown.clearStyles")
+                            .as_slice(),
+                    )
+                    .disabled(disabled)
+                    .clicked()
+                {
+                    self.set(command);
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item("还原为正文")
+                    .icon(&Glyph::Pilcrow.bitmap(self.palette.ink))
+                    .description("取消标题、列表或引用，保留文字样式")
+                    .shortcuts(
+                        self.view
+                            .editor
+                            .bindings
+                            .first("markdown.heading0")
+                            .as_slice(),
+                    )
+                    .disabled(disabled)
+                    .clicked()
+                {
+                    self.set(Command::Format(RichFormat::Paragraph));
+                }
             });
         });
     }
@@ -745,7 +856,7 @@ impl Toolbar<'_> {
             false,
             self.target.is_none(),
         );
-        ui.dropdown_menu(&insert).hover_open(true).children(|ui| {
+        tool_menu(ui, &insert, "插入", 176., 30., |ui| {
             self.menu_shown();
             self.insert_items(ui, media_hidden);
         });
@@ -756,7 +867,7 @@ impl Toolbar<'_> {
         let mut colors = previous;
         let marks = self
             .head()
-            .map(|head| self.view.editor.marks(self.document, head))
+            .map(|head| self.editor().marks(self.document, head))
             .unwrap_or_default();
         let mark_color = |kind| {
             marks
@@ -802,7 +913,7 @@ impl Toolbar<'_> {
             let open = menu
                 .children(|ui| {
                     self.menu_shown();
-                    ui.column().w_fill().gap(6).children(|ui| {
+                    ui.column().w_fill().gap(9).children(|ui| {
                         if let Some(value) = style_swatches(
                             ui,
                             palette,
@@ -825,7 +936,7 @@ impl Toolbar<'_> {
                             .button("重置")
                             .aria_label("重置文字颜色与高亮")
                             .outline()
-                            .small()
+                            .metrics(30., 8., 5., 12., 14.)
                             .w_fill()
                             .clicked()
                         {
@@ -1049,7 +1160,61 @@ fn toolbar_glyph(icon: IconName) -> Option<Glyph> {
     })
 }
 
-fn rich_dropdown(
+// Neighbouring menus can coexist during fade-out. Give each a stable overlay
+// identity, and use its actual open state for keyboard, click and hover.
+fn tool_menu(
+    ui: &mut Ui<'_>,
+    trigger: &Response,
+    label: &str,
+    width: f32,
+    height: f32,
+    show: impl FnOnce(&mut Ui<'_>),
+) {
+    let theme = ui.theme().with_font_size(12.);
+    let open = ui.key(("format-menu", label), |ui| {
+        ui.with_theme(theme, |ui| {
+            ui.dropdown_menu(trigger)
+                .metrics(width, 4., 7., height)
+                .hover_open(true)
+                .children(show)
+                .is_some()
+        })
+    });
+    remember_menu(ui, label, open);
+}
+
+pub(super) fn remember_menu(ui: &mut Ui<'_>, label: &str, open: bool) {
+    ui.local_mut(("format-open", label), || false, |state| *state = open);
+}
+
+pub(super) fn menu_turn(ui: &mut Ui<'_>, label: &str) -> f32 {
+    let open = ui.local(("format-open", label), || false);
+    ui.animate_with(
+        ("format-arrow", label),
+        f32::from(open),
+        cpui::Motion::new(0.14).cubic_bezier(0.25, 0.1, 0.25, 1.),
+    )
+}
+
+pub(super) fn menu_arrow(p: &mut cpui::Painter<'_>, ink: Color, rect: Rect, turn: f32) {
+    if turn <= 0. {
+        p.bitmap(&Glyph::ChevronDown.bitmap(ink), rect);
+        return;
+    }
+    let (sin, cos) = (turn * std::f32::consts::PI).sin_cos();
+    let at = |x: f32, y: f32| {
+        (
+            rect.x + rect.w * (0.5 + x * cos - y * sin),
+            rect.y + rect.h * (0.5 + x * sin + y * cos),
+        )
+    };
+    let tip = at(0., 0.13);
+    for x in [-0.26, 0.26] {
+        p.line(at(x, -0.13), tip, 1.15, ink);
+    }
+}
+
+pub(super) fn rich_dropdown(
     ui: &mut Ui<'_>,
     palette: Palette,
     glyph: Glyph,
@@ -1059,6 +1224,7 @@ fn rich_dropdown(
     disabled: bool,
 ) -> Response {
     let width = if title.is_empty() { 43. } else { 79. };
+    let turn = menu_turn(ui, label);
     glyph_button(
         ui,
         palette,
@@ -1076,9 +1242,11 @@ fn rich_dropdown(
             if !title.is_empty() {
                 p.text(Font::ui(12.), (28., 6.), title, ink);
             }
-            p.bitmap(
-                &Glyph::ChevronDown.bitmap(ink),
+            menu_arrow(
+                p,
+                ink,
                 Rect::new(width - if labeled { 21. } else { 19. }, 8., 12., 12.),
+                turn,
             );
         },
     )

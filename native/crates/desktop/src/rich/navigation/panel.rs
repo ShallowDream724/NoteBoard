@@ -6,17 +6,23 @@ mod tests;
 use super::*;
 use crate::rich::{RichAction, glyphs::Glyph};
 pub(super) use bookmarks::bookmark_color;
-use cpui::{Color, Font, IconName, Key, Place, Rect, Response, Ui};
+use cpui::{Color, Font, IconName, Key, Motion, Place, Rect, Response, Ui};
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
+
+const PREVIEW_DELAY: Duration = Duration::from_millis(220);
+const LEAVE_DELAY: Duration = Duration::from_millis(95);
 
 #[derive(Default)]
 pub(super) struct Surface {
     bookmarks_tab: bool,
     pub(super) peek: bool,
     hover_since: Option<Instant>,
+    leave_since: Option<Instant>,
+    initialized: bool,
+    floating_height: Option<f32>,
     suppress_hover: bool,
     width: Option<f32>,
     resize: Option<(f32, f32)>,
@@ -33,6 +39,13 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    pub(super) fn pin(&mut self) {
+        self.initialized = true;
+        self.peek = false;
+        self.hover_since = None;
+        self.leave_since = None;
+    }
+
     pub(super) fn tab(&self) -> Panel {
         if self.bookmarks_tab {
             Panel::Bookmarks
@@ -43,7 +56,7 @@ impl Surface {
 
     pub(super) fn select_bookmarks(&mut self) {
         self.bookmarks_tab = true;
-        self.peek = false;
+        self.pin();
     }
 
     pub(super) fn sync_headings(&mut self, document: &Document, entries: &[Entry]) {
@@ -101,59 +114,103 @@ impl RichView {
         })
         .clamp(100.0, 480.0);
         let nav = &mut self.navigation;
-        // An empty outline would cover the controls of the first, often
-        // right-aligned, block. Only choose the initial state once per view.
-        if !docked && nav.panel == Some(Panel::Outline) && nav.outline_for.is_none() {
-            nav.update_outline(document, version);
-            if nav.outline.is_empty() && nav.bookmarks.entries.is_empty() {
-                nav.panel = None;
-            }
-        }
         let width = nav
             .surface
             .width
             .unwrap_or(200.0)
             .clamp(200.0_f32.min(max_width), max_width);
+        // The outline floats over a normal-width page just as in the web editor.
+        // Start compact only for a narrow pane or an empty navigation tree.
+        if !std::mem::replace(&mut nav.surface.initialized, true)
+            && !docked
+            && nav.panel == Some(Panel::Outline)
+        {
+            if pane > 720. {
+                nav.update_outline(document, version);
+            }
+            if pane <= 720. || nav.outline.is_empty() && nav.bookmarks.entries.is_empty() {
+                nav.panel = None;
+            }
+        }
         let right = viewport.right() - inset;
         let top = viewport.y + 56.0;
+        let now = ui.input().time.unwrap_or_else(Instant::now);
+        let trigger = Rect::new(right - 30., top, 30., 30.);
+        // Menus are declared before the document. Yield both paint and hits
+        // only where they overlap, without toggling the user's pinned panel.
+        if !docked && self.top_format_menu_open.get() {
+            let footprint = if nav.panel.is_some() {
+                Rect::new(
+                    right - width - 5.,
+                    top,
+                    width + 10.,
+                    nav.surface.floating_height.unwrap_or(height),
+                )
+            } else {
+                trigger
+            };
+            if ui.overlay_intersects(footprint) {
+                nav.surface.hover_since = None;
+                if nav.surface.peek {
+                    nav.close();
+                }
+                return None;
+            }
+        }
+        let leaving = nav.surface.peek
+            && nav
+                .surface
+                .leave_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= LEAVE_DELAY);
+        let shown = ui.animate_with(
+            "document-navigation-visibility",
+            f32::from(nav.panel.is_some() && !leaving),
+            Motion::new(0.13).cubic_bezier(0.25, 0.1, 0.25, 1.0),
+        );
         if nav.panel.is_none() {
-            ui.overlay(Place::At(right - 30.0, top))
-                .w(30)
-                .children(|ui| {
-                    let response = glyph_control(
-                        ui,
-                        palette,
-                        "展开导航面板",
-                        Glyph::List,
-                        30.,
-                        30.,
-                        19.,
-                        None,
-                        false,
-                    );
-                    if activated(ui, &response) {
-                        nav.panel = Some(nav.surface.tab());
-                        nav.surface.peek = false;
-                    } else if response.hovered()
-                        && !nav.surface.suppress_hover
-                        && !response.pressed()
-                    {
-                        let since = nav.surface.hover_since.get_or_insert_with(Instant::now);
-                        let delay = Duration::from_millis(260).saturating_sub(since.elapsed());
-                        if delay.is_zero() {
-                            nav.surface.peek = true;
+            ui.key("navigation-trigger", |ui| {
+                ui.overlay(Place::At(trigger.x, trigger.y))
+                    .w(30)
+                    .children(|ui| {
+                        let response = glyph_control(
+                            ui,
+                            palette,
+                            "展开导航面板",
+                            Glyph::List,
+                            30.,
+                            30.,
+                            19.,
+                            None,
+                            false,
+                        );
+                        if activated(ui, &response) {
                             nav.panel = Some(nav.surface.tab());
+                            nav.surface.pin();
+                        } else if response.hovered()
+                            && !nav.surface.suppress_hover
+                            && !ui.input().down
+                        {
+                            let since = *nav.surface.hover_since.get_or_insert(now);
+                            let delay =
+                                PREVIEW_DELAY.saturating_sub(now.saturating_duration_since(since));
+                            if delay.is_zero() {
+                                nav.surface.peek = true;
+                                nav.surface.hover_since = None;
+                                nav.panel = Some(nav.surface.tab());
+                            } else {
+                                ui.request_repaint_after(delay);
+                            }
                         } else {
-                            ui.request_repaint_after(delay);
+                            nav.surface.hover_since = None;
+                            if !response.hovered() {
+                                nav.surface.suppress_hover = false;
+                            }
                         }
-                    } else if !response.hovered() {
-                        nav.surface.hover_since = None;
-                        nav.surface.suppress_hover = false;
-                    }
-                    if nav.panel.is_some() {
-                        ui.request_repaint();
-                    }
-                });
+                        if nav.panel.is_some() {
+                            ui.request_repaint();
+                        }
+                    })
+            });
             return None;
         }
         let selection = self
@@ -183,8 +240,9 @@ impl RichView {
         let mut surface = if docked {
             ui.column().w(width).h(height).border(1, palette.border)
         } else {
-            ui.overlay(Place::At(right - width, top))
+            ui.overlay(Place::At(right - width + (1. - shown) * 5., top))
                 .w(width)
+                .opacity(shown)
                 .rounded(8)
                 .shadow(
                     12,
@@ -215,16 +273,16 @@ impl RichView {
         });
         let bounds = response.rect();
         if bounds.w > 0.0 {
-            nav.resize(ui, bounds, width, max_width, palette);
-            if nav.surface.peek
-                && nav.surface.resize.is_none()
-                && nav.surface.bookmark_menu.is_none()
-                && nav.surface.rename.is_none()
-                && !ui.pointer().is_some_and(|(x, y)| bounds.contains(x, y))
-            {
-                nav.close();
-                ui.request_repaint();
+            if !docked {
+                nav.surface.floating_height = Some(bounds.h);
             }
+            if !docked
+                || !self.top_format_menu_open.get()
+                || !ui.overlay_intersects(Rect::new(bounds.x - 4., bounds.y, 9., bounds.h))
+            {
+                nav.resize(ui, bounds, width, max_width, palette);
+            }
+            nav.track_preview(ui, now, bounds, trigger, shown);
         }
         match action? {
             Action::Jump(range) => {
@@ -243,11 +301,52 @@ impl RichView {
 }
 
 impl Navigation {
-    fn close(&mut self) {
+    fn track_preview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        now: Instant,
+        bounds: Rect,
+        trigger: Rect,
+        shown: f32,
+    ) {
+        if !self.surface.peek {
+            return;
+        }
+        // The resize grip straddles the left edge. The trigger remains a safe
+        // landing area while the overlay moves into its final position.
+        let inside = ui.pointer().is_some_and(|(x, y)| {
+            trigger.contains(x, y)
+                || (x >= bounds.x - 5.
+                    && x <= bounds.right()
+                    && y >= bounds.y
+                    && y <= bounds.bottom())
+        });
+        if inside
+            || ui.input().down
+            || self.surface.resize.is_some()
+            || self.surface.bookmark_menu.is_some()
+            || self.surface.rename.is_some()
+        {
+            if self.surface.leave_since.take().is_some() {
+                ui.request_repaint();
+            }
+            return;
+        }
+        let since = *self.surface.leave_since.get_or_insert(now);
+        let remaining = LEAVE_DELAY.saturating_sub(now.saturating_duration_since(since));
+        if !remaining.is_zero() {
+            ui.request_repaint_after(remaining);
+        } else if shown <= 0. {
+            self.close();
+            ui.request_repaint();
+        }
+    }
+
+    pub(super) fn close(&mut self) {
         self.panel = None;
-        self.surface.peek = false;
+        self.surface.pin();
         self.surface.suppress_hover = true;
-        self.surface.hover_since = None;
+        self.surface.resize = None;
         self.surface.bookmark_menu = None;
         self.surface.rename = None;
         self.surface.batch_remove = false;
@@ -408,7 +507,7 @@ impl Navigation {
                 if self.surface.peek
                     && tool(ui, palette, "固定导航面板", IconName::Pin, 24., 14.).clicked()
                 {
-                    self.surface.peek = false;
+                    self.surface.pin();
                     ui.request_repaint();
                 }
                 if self
@@ -541,6 +640,9 @@ fn glyph_control(
                 );
             }
         });
+    if r.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
     ui.tooltip(&r, label);
     r
 }

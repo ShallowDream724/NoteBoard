@@ -13,7 +13,10 @@ mod positions;
 mod references;
 mod rich_edit;
 mod table;
-pub use containers::{CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail};
+pub use containers::{
+    CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
+    valid_icon as valid_callout_icon,
+};
 pub use linked_merge::{LinkedMerge, LinkedMergeConflict, LinkedMergeReason, LinkedTextPatch};
 pub use numbering::{NumberingContext, NumberingEdit, NumberingPreview, NumberingStyle};
 pub use positions::SemanticAnchor;

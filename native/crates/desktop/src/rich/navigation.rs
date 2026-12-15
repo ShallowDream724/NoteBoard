@@ -241,7 +241,7 @@ impl Navigation {
             self.before_find = self.panel.filter(|_| !self.surface.peek);
             self.selected_match = None;
         }
-        self.surface.peek = false;
+        self.surface.pin();
         self.panel = Some(Panel::Find);
         self.focus_query = true;
     }
@@ -254,12 +254,12 @@ impl Navigation {
     ) {
         match action {
             NavigationAction::Outline => {
-                self.panel = if self.panel.is_some() && !self.surface.peek {
-                    None
+                if self.pinned() {
+                    self.close();
                 } else {
-                    Some(self.surface.tab())
-                };
-                self.surface.peek = false;
+                    self.panel = Some(self.surface.tab());
+                    self.surface.pin();
+                }
             }
             NavigationAction::Find => self.open_find(),
             NavigationAction::Bookmark => {

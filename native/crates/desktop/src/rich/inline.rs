@@ -52,7 +52,6 @@ impl<'a> Style<'a> {
                     self.color = palette.accent;
                 }
                 "underline" => self.underline = true,
-                "annotationReference" => self.underline = true,
                 "strike" => self.strike = true,
                 "conceal" => self.concealed = true,
                 "link" => {

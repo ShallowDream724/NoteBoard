@@ -61,6 +61,15 @@ impl Flow {
     }
 }
 
+/// Web suppresses the first child's margin. A preceding hidden store has no
+/// height but leaves the first visible block's own top margin intact.
+pub(super) fn leading_margin(blocks: &[Block], first: Option<usize>, size: f32, line_height: f32, editing: bool) -> f32 {
+    match first {
+        Some(i) if i > 0 && editing => Flow::block(&blocks[i]).margins(size, line_height, true).0,
+        _ => 0.,
+    }
+}
+
 pub(super) fn block_gap(block: &Block, next: Option<&Block>, layout: Layout) -> f32 {
     Flow::block(block).gap(next.map(Flow::block), layout.font_size, layout.line_height, layout.editing)
 }

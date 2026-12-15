@@ -18,6 +18,8 @@ mod rich_format;
 pub use rich_format::{RichFormat, TextAlignment, TextMark};
 #[path = "rich_restore.rs"]
 mod rich_restore;
+#[path = "rich_image.rs"]
+mod rich_image;
 
 #[path = "rich_copy.rs"]
 pub(crate) mod rich_copy;

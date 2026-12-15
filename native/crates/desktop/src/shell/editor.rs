@@ -59,7 +59,7 @@ impl Desktop {
             let tool_height = match self.tab(id).filter(|_| ready).map(|tab| tab.view) {
                 Some(view) if collapsed && (view == View::Note
                     || view == View::Source && kind == Some(FileKind::Markdown)) => {
-                    format_bar_handle(ui, banner_height);
+                    format_bar_handle(ui, banner_height, palette);
                     0.
                 }
                 Some(View::Note) => {
@@ -630,20 +630,35 @@ impl Desktop {
     }
 }
 
-fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32) {
-    let (Some(area), Some((x, y))) = (ui.container_rect(), ui.pointer()) else { return };
-    let hot_zone = Rect::new(area.x, area.y + banner_height, area.w, TOOLS);
-    if !hot_zone.contains(x, y) { return; }
-    let place = cpui::Place::At(area.x + (area.w - 94.) * 0.5, hot_zone.y + 6.);
-    if ui.overlay(place).children(|ui| {
+fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32, palette: Palette) {
+    let Some(area) = ui.container_rect() else { return };
+    let zone = Rect::new(area.x, area.y + banner_height, area.w, 36.);
+    let center = area.x + area.w * 0.5;
+    let button = Rect::new(center - 47., zone.y + 6., 94., 24.);
+    let near = ui.pointer().is_some_and(|(x, y)| zone.contains(x, y));
+    let over = ui.pointer().is_some_and(|(x, y)| button.contains(x, y));
+    let motion = cpui::Motion::new(0.15).cubic_bezier(0.25, 0.1, 0.25, 1.);
+    let visible = ui.animate_with("format-reveal", f32::from(near), motion);
+    if visible <= 0. { return; }
+    let hover = ui.animate_with("format-hover", f32::from(over), motion);
+    let width = button.w + hover * 4.;
+    let place = cpui::Place::At(center - width * 0.5, button.y - 10. * (1. - visible));
+    let fill = palette.paper.mix(palette.bar, hover);
+    let frame = Style::row().rounded(13.).border(1, palette.border.mix(palette.accent, hover))
+        .bg(fill).opacity(visible * (0.85 + 0.15 * hover));
+    if ui.overlay(place).children(|ui| ui.container(frame).shadow_sm().children(|ui| {
         ui.button("展开操作栏")
             .aria_label("展开顶部操作栏")
+            .tooltip("展开顶部操作栏")
             .icon(IconName::ChevronDown)
-            .outline()
-            .metrics(24., 10., 12., 11., 13.)
+            .ghost()
+            .colors(fill, fill, palette.active, palette.muted, palette.accent)
+            .metrics(24., 9., 12., 11., 13.)
+            .w(width)
             .clicked()
-    }) {
+    })) {
         ui.local_mut("format-bar-collapsed", || false, |value| *value = false);
+        ui.request_repaint();
     }
 }
 

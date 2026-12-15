@@ -1,19 +1,19 @@
 use super::{Draw, RichAction, attr, parse_color, toolbar::swatches};
-use crate::palette::Palette;
-use cpui::{Color, IconName, Painter, Rect, Response, Ui};
+use crate::{glyphs::Glyph, palette::Palette};
+use cpui::{Color, Painter, Rect, Response, Ui};
 use noteboard_document::{
     CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
 };
 use serde_json::Value;
 
-const EXTRA_ICONS: [(&str, &str, IconName); 7] = [
-    ("success", "完成", IconName::SquareCheck),
-    ("bookmark", "收藏", IconName::Bookmark),
-    ("quote", "摘录", IconName::Quote),
-    ("clock", "时间", IconName::Clock),
-    ("code", "代码", IconName::Code),
-    ("attachment", "附件", IconName::Paperclip),
-    ("target", "目标", IconName::Circle),
+const EXTRA_ICONS: [(&str, &str, Glyph); 7] = [
+    ("success", "完成", Glyph::CircleCheck),
+    ("bookmark", "收藏", Glyph::Bookmark),
+    ("quote", "摘录", Glyph::Quote),
+    ("clock", "时间", Glyph::Clock),
+    ("code", "代码", Glyph::CodeXml),
+    ("attachment", "附件", Glyph::Paperclip),
+    ("target", "目标", Glyph::Target),
 ];
 const EMOJI: [&str; 12] = [
     "💡", "📌", "✨", "🎯", "📝", "✅", "❓", "⚠️", "🔍", "🌱", "❤️", "🚀",
@@ -73,7 +73,8 @@ impl Draw<'_, '_> {
         } else {
             (0x3b82f6, 0.08, 0x64748b)
         };
-        let fill = parse_color(attr(node, "blockBackground")).map(|c| super::toolbar::screen_fill(c, palette));
+        let fill = parse_color(attr(node, "blockBackground"))
+            .map(|c| super::toolbar::screen_fill(c, palette));
         let background = fill.unwrap_or_else(|| palette.paper.mix(Color::hex(tint), opacity));
         let ink = authored_ink(parse_color(attr(node, "blockTextColor")), fill, palette)
             .unwrap_or(Color::hex(body_ink));
@@ -96,7 +97,17 @@ impl Draw<'_, '_> {
                             self.container_body(ui, node, depth, ContainerKind::Quote, ink, false);
                         });
                         if !self.content.read_only && !self.path.is_empty() && !has_nested_handle {
-                            let anchor = action_button(ui, palette, IconName::Edit, "编辑引用块");
+                            let hovered = ui
+                                .container_rect()
+                                .zip(ui.input().pointer)
+                                .is_some_and(|(rect, (x, y))| rect.contains(x, y));
+                            let anchor = action_button_with_visibility(
+                                ui,
+                                palette,
+                                Glyph::Pencil,
+                                "编辑引用块",
+                                hovered,
+                            );
                             if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Quote) {
                                 self.container_edit(ContainerKind::Quote, edit);
                             }
@@ -111,7 +122,11 @@ impl Draw<'_, '_> {
         let accent = preset_color(preset, palette);
         let custom_background = parse_color(attr(node, "backgroundColor"))
             .map(|color| super::toolbar::screen_fill(color, palette));
-        let body_ink = authored_ink(parse_color(attr(node, "textColor")), custom_background, palette);
+        let body_ink = authored_ink(
+            parse_color(attr(node, "textColor")),
+            custom_background,
+            palette,
+        );
         let background = custom_background.unwrap_or_else(|| {
             palette
                 .paper
@@ -144,81 +159,87 @@ impl Draw<'_, '_> {
             .gap(size * 0.3)
             .children_with_response(|ui| {
                 ui.stack().w_fill().children(|ui| {
-                    ui.row().w_fill().items_start().gap(size * 0.6).children(|ui| {
-                    if let Some(edit) =
-                        callout_icon(ui, node, preset, color, size, self.content.read_only)
-                    {
-                        self.container_edit(ContainerKind::Callout, edit);
-                    }
-                    if title.is_empty() {
-                        ui.column().w_fill().children(|ui| {
-                            self.container_body(
+                    ui.row()
+                        .w_fill()
+                        .items_start()
+                        .gap(size * 0.6)
+                        .children(|ui| {
+                            if let Some(edit) = callout_icon(
                                 ui,
                                 node,
-                                depth,
-                                ContainerKind::Callout,
-                                body_ink.unwrap_or(palette.ink),
-                                body_ink.is_some(),
-                            );
-                        });
-                    } else {
-                        ui.column().w_fill().children(|ui| {
-                            if self.content.read_only {
-                                ui.text(title)
-                                    .text_color(color)
-                                    .text_size(size)
-                                    .font(cpui::FontKind::Custom(0))
-                                    .line_height(size * 1.5)
-                                    .font_weight(cpui::FontWeight(650));
+                                preset,
+                                color,
+                                size,
+                                self.content.read_only,
+                                palette,
+                            ) {
+                                self.container_edit(ContainerKind::Callout, edit);
+                            }
+                            if title.is_empty() {
+                                ui.column().w_fill().children(|ui| {
+                                    self.container_body(
+                                        ui,
+                                        node,
+                                        depth,
+                                        ContainerKind::Callout,
+                                        body_ink.unwrap_or(palette.ink),
+                                        body_ink.is_some(),
+                                    );
+                                });
                             } else {
-                                let clear = background.alpha(0.0);
-                                let response = ui
-                                    .button(title)
-                                    .ghost()
-                                    .colors(
-                                        clear,
-                                        color.alpha(0.08),
-                                        color.alpha(0.15),
-                                        color,
-                                        color,
-                                    )
-                                    .metrics(size * 1.5, 0.0, 4.0, size, size)
-                                    .font_weight(cpui::FontWeight(650))
-                                    .aria_label("编辑提示块标题")
-                                    .tooltip("编辑提示块标题")
-                                    .response();
+                                ui.column().w_fill().children(|ui| {
+                                    if self.content.read_only {
+                                        ui.text(title)
+                                            .text_color(color)
+                                            .text_size(size)
+                                            .font(cpui::FontKind::Custom(0))
+                                            .line_height(size * 1.5)
+                                            .font_weight(cpui::FontWeight(650));
+                                    } else {
+                                        let clear = background.alpha(0.0);
+                                        let response = ui
+                                            .button(title)
+                                            .ghost()
+                                            .colors(
+                                                clear,
+                                                color.alpha(0.08),
+                                                color.alpha(0.15),
+                                                color,
+                                                color,
+                                            )
+                                            .metrics(size * 1.5, 0.0, 4.0, size, size)
+                                            .font_weight(cpui::FontWeight(650))
+                                            .aria_label("编辑提示块标题")
+                                            .tooltip("编辑提示块标题")
+                                            .response();
+                                        if let Some(edit) =
+                                            appearance_popover(ui, &response, node, preset, palette)
+                                        {
+                                            self.container_edit(ContainerKind::Callout, edit);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    if !self.content.read_only {
+                        ui.row()
+                            .justify_self_end()
+                            .self_start()
+                            .offset(size - 5.0, 5.0 - size * 0.8)
+                            .children(|ui| {
+                                let anchor = action_button_with_visibility(
+                                    ui,
+                                    palette,
+                                    Glyph::Palette,
+                                    "提示块外观",
+                                    visible,
+                                );
                                 if let Some(edit) =
-                                    appearance_popover(ui, &response, node, preset, palette)
+                                    appearance_popover(ui, &anchor, node, preset, palette)
                                 {
                                     self.container_edit(ContainerKind::Callout, edit);
                                 }
-                            }
-                        });
-                    }
-                    });
-                    if !self.content.read_only {
-                        ui.row().justify_self_end().self_start()
-                            .offset(size - 5.0, 5.0 - size * 0.8).children(|ui| {
-                        let focused = ui.local("callout-palette-focused", || false);
-                        let anchor = action_button_with_visibility(
-                            ui,
-                            palette,
-                            IconName::Palette,
-                            "提示块外观",
-                            visible || focused,
-                        );
-                        if focused != anchor.focused() {
-                            ui.local_mut(
-                                "callout-palette-focused",
-                                || false,
-                                |state| *state = anchor.focused(),
-                            );
-                            ui.request_repaint();
-                        }
-                        if let Some(edit) = appearance_popover(ui, &anchor, node, preset, palette) {
-                            self.container_edit(ContainerKind::Callout, edit);
-                        }
-                        });
+                            });
                     }
                 });
                 if !title.is_empty() {
@@ -253,7 +274,9 @@ impl Draw<'_, '_> {
             .reveal_path
             .is_some_and(|path| path.len() > self.path.len() && path.starts_with(&self.path));
         if reveal {
-            self.disclosures.edit(self.block.range.start, &self.path).expanded = Some(true);
+            self.disclosures
+                .edit(self.block.range.start, &self.path)
+                .expanded = Some(true);
         }
         let open = self
             .disclosures
@@ -261,7 +284,8 @@ impl Draw<'_, '_> {
             .expanded
             .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
         let size = self.content.presentation.size;
-        let (_, region) = ui.column()
+        let (_, region) = ui
+            .column()
             .w_fill()
             .border(1, palette.border)
             .rounded(8)
@@ -276,15 +300,40 @@ impl Draw<'_, '_> {
                     .py(7)
                     .min_h(40)
                     .children(|ui| {
-                        let glyph = if open { super::glyphs::Glyph::Expanded } else { super::glyphs::Glyph::Collapsed };
-                        let toggle = glyph.bitmap(palette.muted);
                         let toggle_label = if open { "收起内容" } else { "展开内容" };
-                        let hovered = ui.container_rect().zip(ui.input().pointer)
+                        let hovered = ui
+                            .container_rect()
+                            .zip(ui.input().pointer)
                             .is_some_and(|(rect, (x, y))| rect.contains(x, y));
-                        if ui.button(toggle_label).ghost().icon(&toggle).icon_only()
-                            .metrics(26.0, 0.0, 5.0, size, 14.0).w(26)
-                            .tooltip(toggle_label).clicked() {
-                            self.disclosures.edit(self.block.range.start, &self.path).expanded = Some(!open);
+                        let toggle = ui.stack().w(26).h(26).children(|ui| {
+                            let turn = crate::shell::disclosure::turn(ui, open);
+                            let response = ui
+                                .button("")
+                                .ghost()
+                                .aria_label(toggle_label)
+                                .metrics(26.0, 0.0, 5.0, size, 14.0)
+                                .w(26)
+                                .tooltip(toggle_label)
+                                .response();
+                            let ink = if response.hovered() {
+                                palette.ink
+                            } else {
+                                palette.muted
+                            };
+                            ui.canvas(26., 26.).decorative().paint(|p| {
+                                crate::shell::disclosure::paint(
+                                    p,
+                                    Rect::new(6., 6., 14., 14.),
+                                    ink,
+                                    turn,
+                                );
+                            });
+                            response
+                        });
+                        if toggle.clicked() {
+                            self.disclosures
+                                .edit(self.block.range.start, &self.path)
+                                .expanded = Some(!open);
                             ui.request_repaint();
                         }
                         if self.content.read_only || annotation_body {
@@ -301,7 +350,13 @@ impl Draw<'_, '_> {
                                     ContainerEdit::Title(Some(title)),
                                 );
                             }
-                            let anchor = action_button_with_visibility(ui, palette, IconName::More, "折叠块操作", hovered);
+                            let anchor = action_button_with_visibility(
+                                ui,
+                                palette,
+                                Glyph::Ellipsis,
+                                "折叠块操作",
+                                hovered,
+                            );
                             if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Disclosure) {
                                 self.container_edit(ContainerKind::Disclosure, edit);
                             }
@@ -393,36 +448,51 @@ impl Draw<'_, '_> {
     }
 }
 
-fn action_button(ui: &mut Ui<'_>, palette: Palette, icon: IconName, label: &str) -> Response {
-    action_button_with_visibility(ui, palette, icon, label, true)
-}
-
 fn action_button_with_visibility(
     ui: &mut Ui<'_>,
     palette: Palette,
-    icon: IconName,
+    icon: Glyph,
     label: &str,
     visible: bool,
 ) -> Response {
-    ui.button(label)
-        .ghost()
-        .icon(icon)
-        .icon_only()
-        .colors(
-            palette.paper.alpha(0.0),
-            palette.hover,
-            palette.active,
-            if visible {
-                palette.muted
-            } else {
-                palette.muted.alpha(0.0)
-            },
-            palette.ink,
-        )
-        .metrics(25.0, 0.0, 6.0, 13.0, 15.0)
-        .w(25)
-        .tooltip(label)
-        .response()
+    ui.key(("container-action", label), |ui| {
+        ui.stack().w(25).h(25).children(|ui| {
+            let response = ui
+                .button("")
+                .ghost()
+                .aria_label(label)
+                .metrics(25.0, 0.0, 6.0, 13.0, 15.0)
+                .w(25)
+                .tooltip(label)
+                .response();
+            let shown = visible || response.focused() || response.hovered();
+            let opacity = ui.animate("visibility", f32::from(shown));
+            if opacity > 0.0 {
+                let ink = if response.hovered() {
+                    palette.ink
+                } else {
+                    palette.muted
+                };
+                ui.canvas(25., 25.).decorative().paint(|p| {
+                    if icon == Glyph::Palette {
+                        let rect = Rect::new(0., 0., 25., 25.);
+                        p.rounded(rect, 6., palette.border.alpha(opacity));
+                        let bg = if response.hovered() {
+                            palette.hover
+                        } else {
+                            palette.paper
+                        };
+                        p.rounded(rect.inset(1., 1.), 5., bg.alpha(opacity));
+                    }
+                    p.bitmap(
+                        &icon.bitmap(ink.alpha(opacity)),
+                        Rect::new(5., 5., 15., 15.),
+                    );
+                });
+            }
+            response
+        })
+    })
 }
 
 fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32) -> Option<String> {
@@ -430,33 +500,40 @@ fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32) -> Option<String> {
         ui.local(("disclosure-title", label), || (label.to_owned(), false));
     let mut theme = ui.theme();
     theme.font_size = size;
-    let field = ui.column().w_fill().p(2).children(|ui| ui.with_theme(theme, |ui| ui
-        .text_input(&mut value)
-        .unframed()
-        .font_weight(cpui::FontWeight::SEMIBOLD)
-        .w_fill()
-        .aria_label("折叠块标题")
-        .placeholder("标题")
-        .max_length(500)
-        .response()));
+    let field = ui.column().w_fill().px(2).pt(2).pb(1).children(|ui| {
+        let field = ui.with_theme(theme, |ui| {
+            ui.text_input(&mut value)
+                .unframed()
+                .font_weight(cpui::FontWeight::SEMIBOLD)
+                .w_fill()
+                .aria_label("折叠块标题")
+                .placeholder("标题")
+                .max_length(500)
+                .response()
+        });
+        let underline = theme.ring.alpha(if field.focused() { 1. } else { 0. });
+        ui.column().w_fill().h(1).bg(underline).children(|_| {});
+        field
+    });
     let escape = super::cancelled_input(ui, &field);
-    if escape {
-        value = label.to_owned();
+    let submitted = field.submitted();
+    if field.focused() && (submitted || escape) {
+        ui.clear_focus();
     }
-    if (field.submitted() || was_focused && !field.focused()) && !escape {
-        let title = value.trim();
-        if title != label {
-            return Some(title.to_owned());
-        }
+    let finished = submitted || escape || was_focused && !field.focused();
+    let title = (finished && !escape && value.trim() != label).then(|| value.trim().to_owned());
+    if finished {
+        // Undo can restore this same title. Drop its old draft after a commit.
+        value = label.to_owned();
     }
     ui.local_mut(
         ("disclosure-title", label),
         || (String::new(), false),
         |draft| {
-            *draft = (value, field.focused());
+            *draft = (value, field.focused() && !finished);
         },
     );
-    None
+    title
 }
 
 fn block_menu(ui: &mut Ui<'_>, anchor: &Response, current: ContainerKind) -> Option<ContainerEdit> {
@@ -467,20 +544,18 @@ fn block_menu(ui: &mut Ui<'_>, anchor: &Response, current: ContainerKind) -> Opt
 
 fn conversion_items(ui: &mut Ui<'_>, current: ContainerKind) -> Option<ContainerEdit> {
     for (target, label, icon) in [
-        (ContainerKind::Quote, "转为引用块", IconName::Quote),
-        (ContainerKind::Callout, "设为提示块", IconName::Info),
-        (
-            ContainerKind::Disclosure,
-            "转为折叠块",
-            IconName::ChevronRight,
-        ),
+        (ContainerKind::Quote, "转为引用块", Glyph::Quote),
+        (ContainerKind::Callout, "设为提示块", Glyph::Info),
+        (ContainerKind::Disclosure, "转为折叠块", Glyph::ChevronRight),
     ] {
-        if target != current && ui.menu_item(label).icon(icon).clicked() {
+        let ink = ui.theme().foreground;
+        if target != current && ui.menu_item(label).icon(&icon.bitmap(ink)).clicked() {
             return Some(ContainerEdit::Convert(target));
         }
     }
+    let ink = ui.theme().foreground;
     ui.menu_item("还原为正文")
-        .icon(IconName::AlignLeft)
+        .icon(&Glyph::AlignLeft.bitmap(ink))
         .clicked()
         .then_some(ContainerEdit::Unwrap)
 }
@@ -489,13 +564,13 @@ fn callout_title(node: &Value, preset: CalloutKind) -> &str {
     node["attrs"]["title"].as_str().unwrap_or(preset.title())
 }
 
-fn callout_icon_name(preset: CalloutKind) -> IconName {
+pub(super) fn callout_icon_name(preset: CalloutKind) -> Glyph {
     match preset {
-        CalloutKind::Note => IconName::Info,
-        CalloutKind::Tip => IconName::Lightbulb,
-        CalloutKind::Important => IconName::MessageSquare,
-        CalloutKind::Warning => IconName::Warning,
-        CalloutKind::Caution => IconName::Flame,
+        CalloutKind::Note => Glyph::Info,
+        CalloutKind::Tip => Glyph::Lightbulb,
+        CalloutKind::Important => Glyph::MessageSquareWarning,
+        CalloutKind::Warning => Glyph::TriangleAlert,
+        CalloutKind::Caution => Glyph::Flame,
     }
 }
 
@@ -506,6 +581,7 @@ fn callout_icon(
     color: Color,
     size: f32,
     read_only: bool,
+    palette: Palette,
 ) -> Option<ContainerEdit> {
     let icon = attr(node, "icon");
     let glyph = CalloutKind::from_name(icon)
@@ -519,7 +595,12 @@ fn callout_icon(
         .or_else(|| (icon.is_empty() || icon.is_ascii()).then_some(callout_icon_name(preset)));
     if read_only {
         if let Some(glyph) = glyph {
-            ui.icon(glyph).size(size * 1.15).text_color(color);
+            ui.canvas(size * 1.3, size * 1.5).decorative().paint(|p| {
+                p.bitmap(
+                    &glyph.stroked_bitmap(color, 22),
+                    Rect::new(size * 0.075, size * 0.175, size * 1.15, size * 1.15),
+                );
+            });
         } else {
             ui.text(icon).text_size(size).text_color(color);
         }
@@ -536,82 +617,89 @@ fn callout_icon(
         .metrics(size * 1.5, 0.0, 4.0, size, size * 1.15)
         .colors(clear, color.alpha(0.09), color.alpha(0.16), color, color);
     if let Some(glyph) = glyph {
-        button = button.icon(glyph).icon_only();
+        button = button.icon(&glyph.stroked_bitmap(color, 22)).icon_only();
     }
     let anchor = button.response();
     ui.popover(&anchor)
         .children(|ui| {
             let mut edit = None;
-            ui.column().w(264).gap(7).children(|ui| {
+            ui.column().w(236).gap(6).children(|ui| {
                 ui.text("提示块图标").text_sm().font_semibold();
                 let mut current = ui.local("emoji-input", String::new);
                 if anchor.clicked() {
                     current.clear();
                 }
-                ui.row().gap(4).children(|ui| {
-                    for item in CalloutKind::ALL {
-                        if icon_option(
-                            ui,
-                            item.title(),
-                            callout_icon_name(item),
-                            icon == item.name() || icon.is_empty() && preset == item,
-                        ) {
-                            edit = Some(ContainerEdit::Preset(item));
+                ui.column().gap(4).children(|ui| {
+                    ui.row().gap(4).children(|ui| {
+                        for item in CalloutKind::ALL {
+                            if icon_option(
+                                ui,
+                                item.title(),
+                                Some(callout_icon_name(item)),
+                                icon == item.name() || icon.is_empty() && preset == item,
+                            ) {
+                                edit = Some(ContainerEdit::Preset(item));
+                            }
                         }
-                    }
-                    let (key, label, glyph) = EXTRA_ICONS[0];
-                    if icon_option(ui, label, glyph, icon == key) {
-                        edit = Some(ContainerEdit::Icon(Some(key.to_owned())));
-                    }
-                });
-                ui.row().gap(4).children(|ui| {
-                    for (key, label, glyph) in EXTRA_ICONS.into_iter().skip(1) {
-                        if icon_option(ui, label, glyph, icon == key) {
+                        let (key, label, glyph) = EXTRA_ICONS[0];
+                        if icon_option(ui, label, Some(glyph), icon == key) {
                             edit = Some(ContainerEdit::Icon(Some(key.to_owned())));
                         }
-                    }
-                });
-                for row in EMOJI.chunks(6) {
+                    });
                     ui.row().gap(4).children(|ui| {
-                        for &emoji in row {
-                            let button = ui
-                                .button(emoji)
-                                .small()
-                                .w(38)
-                                .aria_label(format!("图标 {emoji}"));
-                            let button = if icon == emoji {
-                                button.outline()
-                            } else {
-                                button.ghost()
-                            };
-                            if button.clicked() {
-                                edit = Some(ContainerEdit::Icon(Some(emoji.to_owned())));
+                        for (key, label, glyph) in EXTRA_ICONS.into_iter().skip(1) {
+                            if icon_option(ui, label, Some(glyph), icon == key) {
+                                edit = Some(ContainerEdit::Icon(Some(key.to_owned())));
                             }
                         }
                     });
-                }
-                ui.row().items_center().gap(6).children(|ui| {
+                });
+                ui.column().gap(4).children(|ui| {
+                    for row in EMOJI.chunks(6) {
+                        ui.row().gap(4).children(|ui| {
+                            for &emoji in row {
+                                if icon_option(ui, emoji, None, icon == emoji) {
+                                    edit = Some(ContainerEdit::Icon(Some(emoji.to_owned())));
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
                     let field = ui
                         .text_input(&mut current)
-                        .small()
-                        .w_fill()
+                        .w(182)
                         .aria_label("输入表情图标")
                         .placeholder("粘贴一个 emoji")
                         .max_length(32)
                         .response();
+                    let valid = noteboard_document::valid_callout_icon(&current);
                     if (ui
                         .button("使用")
-                        .small()
-                        .disabled(current.is_empty())
+                        .w(48)
+                        .metrics(32., 0., 5., 12., 14.)
+                        .disabled(!valid)
                         .clicked()
                         || field.submitted())
-                        && !current.is_empty()
+                        && valid
                     {
                         edit = Some(ContainerEdit::Icon(Some(current.clone())));
                     }
                 });
                 ui.local_mut("emoji-input", String::new, |state| *state = current);
-                if ui.button("恢复预设图标").small().ghost().clicked() {
+                if ui
+                    .button("恢复预设图标")
+                    .small()
+                    .ghost()
+                    .colors(
+                        palette.paper.alpha(0.),
+                        palette.hover,
+                        palette.active,
+                        palette.muted,
+                        palette.ink,
+                    )
+                    .clicked()
+                {
                     edit = Some(ContainerEdit::Icon(None));
                 }
             });
@@ -623,19 +711,35 @@ fn callout_icon(
         .flatten()
 }
 
-fn icon_option(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool) -> bool {
-    let button = ui
-        .button(label)
-        .small()
-        .icon(icon)
-        .icon_only()
-        .w(38)
-        .tooltip(label);
-    if active {
-        button.outline().clicked()
+fn icon_option(ui: &mut Ui<'_>, label: &str, icon: Option<Glyph>, active: bool) -> bool {
+    let theme = ui.theme();
+    let button = ui.button(label).metrics(32., 0., 6., 20., 20.).w(36);
+    let button = if let Some(icon) = icon {
+        button
+            .icon(&icon.stroked_bitmap(theme.foreground, 22))
+            .icon_only()
+            .tooltip(label)
     } else {
-        button.ghost().clicked()
-    }
+        button.aria_label(format!("图标 {label}"))
+    };
+    let button = if active {
+        button.outline()
+    } else {
+        button.ghost()
+    };
+    button
+        .colors(
+            if active {
+                theme.muted
+            } else {
+                theme.muted.alpha(0.)
+            },
+            theme.muted,
+            theme.selection,
+            theme.foreground,
+            theme.foreground,
+        )
+        .clicked()
 }
 
 fn appearance_popover(
@@ -658,7 +762,7 @@ fn appearance_popover(
                 if anchor.clicked() {
                     title = label.to_owned();
                 }
-                ui.row().items_center().gap(6).children(|ui| {
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
                     ui.text("标题").text_sm();
                     let field = ui
                         .text_input(&mut title)
@@ -678,7 +782,7 @@ fn appearance_popover(
                 ui.local_mut(("callout-title", label), String::new, |draft| {
                     *draft = title
                 });
-                ui.row().gap(5).children(|ui| {
+                ui.row().w_fill().justify_between().gap(5).children(|ui| {
                     if ui.button("隐藏标题").small().ghost().clicked() {
                         edit = Some(ContainerEdit::Title(Some(String::new())));
                     }
@@ -687,23 +791,35 @@ fn appearance_popover(
                     }
                 });
                 let mut scope = ui.local("color-scope", || CalloutColor::Background);
-                ui.row().gap(5).children(|ui| {
-                    for (field, label) in [
-                        (CalloutColor::Text, "文字"),
-                        (CalloutColor::Border, "边框"),
-                        (CalloutColor::Background, "背景"),
-                    ] {
-                        let button = ui.button(label).small().w_fill();
-                        let button = if scope == field {
-                            button.outline()
-                        } else {
-                            button.ghost()
-                        };
-                        if button.clicked() {
-                            scope = field;
+                ui.row()
+                    .w_fill()
+                    .p(3)
+                    .rounded(7)
+                    .bg(palette.hover)
+                    .gap(5)
+                    .children(|ui| {
+                        for (field, label) in [
+                            (CalloutColor::Text, "文字"),
+                            (CalloutColor::Border, "边框"),
+                            (CalloutColor::Background, "背景"),
+                        ] {
+                            let button = ui.button(label).small().w_fill();
+                            let button = if scope == field {
+                                button.outline().colors(
+                                    palette.selected,
+                                    palette.selected,
+                                    palette.active,
+                                    palette.accent,
+                                    palette.accent,
+                                )
+                            } else {
+                                button.ghost()
+                            };
+                            if button.clicked() {
+                                scope = field;
+                            }
                         }
-                    }
-                });
+                    });
                 ui.local_mut(
                     "color-scope",
                     || CalloutColor::Background,
@@ -727,8 +843,11 @@ fn appearance_popover(
                         }
                     })
                 });
-                ui.row().items_center().gap(5).children(|ui| {
-                    ui.text("自定义").text_sm();
+                ui.row().w_fill().items_center().gap(5).children(|ui| {
+                    ui.text(format!("自定义{label}"))
+                        .text_sm()
+                        .text_color(palette.muted);
+                    ui.spacer();
                     ui.color_picker(&mut custom).alpha();
                     if ui.button("应用颜色").small().clicked() {
                         edit = Some(ContainerEdit::Color(scope, Some(color_hex(custom))));
@@ -739,10 +858,10 @@ fn appearance_popover(
                     || custom,
                     |state| *state = custom,
                 );
-                ui.row().gap(5).children(|ui| {
+                ui.row().w_fill().justify_between().gap(5).children(|ui| {
                     if ui
                         .button("随机背景")
-                        .icon(IconName::Shuffle)
+                        .icon(&Glyph::Shuffle.bitmap(palette.ink))
                         .small()
                         .ghost()
                         .clicked()
@@ -754,7 +873,7 @@ fn appearance_popover(
                     }
                     if ui
                         .button("重置颜色")
-                        .icon(IconName::Refresh)
+                        .icon(&Glyph::RotateCcw.bitmap(palette.ink))
                         .small()
                         .ghost()
                         .clicked()
@@ -764,7 +883,7 @@ fn appearance_popover(
                 });
                 let menu = ui
                     .button("提示块操作")
-                    .icon(IconName::More)
+                    .icon(&Glyph::Ellipsis.bitmap(palette.ink))
                     .small()
                     .ghost()
                     .response();
@@ -824,40 +943,34 @@ pub(super) fn preset_color(kind: CalloutKind, palette: Palette) -> Color {
 }
 
 pub(super) fn quote_symbol(painter: &mut Painter<'_>, x: f32, y: f32, color: Color) {
-    let outline = [
-        (0.0, 2.0),
-        (4.0, 2.0),
-        (4.0, 7.5),
-        (3.3, 10.0),
-        (1.8, 11.5),
-        (0.0, 12.2),
-        (0.0, 9.8),
-        (1.4, 8.5),
-        (1.4, 7.0),
-        (0.0, 7.0),
-        (0.0, 2.0),
-    ];
-    for left in [x + 1.5, x + 8.0] {
-        for pair in outline.windows(2) {
-            let (start, end) = (pair[0], pair[1]);
-            painter.line(
-                (left + start.0, y + start.1),
-                (left + end.0, y + end.1),
-                1.0,
-                color,
-            );
-        }
-    }
+    painter.bitmap(&Glyph::Quote.bitmap(color), Rect::new(x, y, 14., 14.));
 }
 
-pub(super) fn authored_ink(ink: Option<Color>, fill: Option<Color>, palette: Palette) -> Option<Color> {
-    let base = if palette.dark { Color::hex(0x1e293b) } else { palette.paper };
+pub(super) fn authored_ink(
+    ink: Option<Color>,
+    fill: Option<Color>,
+    palette: Palette,
+) -> Option<Color> {
+    let base = if palette.dark {
+        Color::hex(0x1e293b)
+    } else {
+        palette.paper
+    };
     if let Some(fill) = fill {
         let surface = base.mix(fill, fill.a);
         let default = if palette.dark { 0xc6cfdd } else { 0x18202b };
-        return Some(super::toolbar::screen_ink(ink.unwrap_or(Color::hex(default)), surface));
+        return Some(super::toolbar::screen_ink(
+            ink.unwrap_or(Color::hex(default)),
+            surface,
+        ));
     }
-    ink.map(|ink| if palette.dark { super::toolbar::screen_ink(ink, base) } else { ink })
+    ink.map(|ink| {
+        if palette.dark {
+            super::toolbar::screen_ink(ink, base)
+        } else {
+            ink
+        }
+    })
 }
 
 #[cfg(test)]
@@ -872,6 +985,7 @@ mod tests {
         view: RichView,
         document: Document,
         action: Option<RichAction>,
+        theme: ThemeName,
     }
 
     impl App for Pane {
@@ -882,7 +996,7 @@ mod tests {
                 self.document.revision(),
                 0,
                 0,
-                ThemeName::ChenGuang.palette(),
+                self.theme.palette(),
                 500.0,
                 None,
             ) {
@@ -914,8 +1028,48 @@ mod tests {
     }
 
     #[test]
+    fn callout_picker_aligns_emoji_with_presets_and_leaves_room_for_input() {
+        for theme in [ThemeName::ChenGuang, ThemeName::HuPo, ThemeName::MoYe] {
+            let mut pane = Pane {
+                theme,
+                view: RichView::new(),
+                document: Document::open(Format::Markdown, "> [!CAUTION]\n> 谨慎操作"),
+                action: None,
+            };
+            let mut context = Context::new(theme.theme());
+            let mut target = Offscreen::new(600.0, 530.0, 1.0).unwrap();
+            for _ in 0..4 {
+                context.frame(&mut target, &mut pane);
+            }
+            click(&mut context, &mut target, &mut pane, "更换提示块图标");
+            let bounds = |label: &str| {
+                context
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .and_then(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            for (preset, emoji) in [("Note", "💡"), ("Caution", "📝"), ("目标", "🚀")] {
+                let upper = bounds(preset);
+                let lower = bounds(&format!("图标 {emoji}"));
+                assert_eq!((upper.x0, upper.x1), (lower.x0, lower.x1));
+                assert!(upper.y1 < lower.y0);
+            }
+            let input = bounds("输入表情图标");
+            assert!(input.x1 - input.x0 >= 140. && input.x1 < bounds("使用").x0);
+            click(&mut context, &mut target, &mut pane, "图标 🚀");
+            assert!(matches!(pane.action, Some(RichAction::Container {
+                operation: ContainerEdit::Icon(Some(ref icon)), ..
+            }) if icon == "🚀"));
+        }
+    }
+
+    #[test]
     fn quote_and_callout_controls_target_their_own_block() {
         let mut pane = Pane {
+            theme: ThemeName::ChenGuang,
             view: RichView::new(),
             document: Document::open(Format::Markdown, "> > 引用内容\n\n> [!NOTE]\n> 提示内容"),
             action: None,
@@ -952,6 +1106,7 @@ mod tests {
     #[test]
     fn partial_callout_marker_accepts_arrows_enter_tab_and_pointer() {
         let mut pane = Pane {
+            theme: ThemeName::ChenGuang,
             view: RichView::new(),
             document: Document::open(Format::Markdown, "[!\n\n[!wa]"),
             action: None,

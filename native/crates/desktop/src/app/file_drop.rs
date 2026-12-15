@@ -17,6 +17,7 @@ use super::{Desktop, Work};
 mod windows;
 
 const MAX_PATHS: usize = 256;
+const FOLDER_HOVER_DELAY: Duration = Duration::from_millis(650);
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) type Point = (f32, f32);
 
@@ -350,24 +351,20 @@ impl Desktop {
             self.drops.spring = None;
             return;
         }
-        if self
-            .drops
-            .spring
-            .as_ref()
-            .is_none_or(|(tracked, _)| tracked != &folder)
-        {
-            self.drops.spring = Some((folder.clone(), Instant::now()));
+        let now = ui.input().time.unwrap_or_else(Instant::now);
+        let (tracked, since) = self.drops.spring.get_or_insert_with(|| (folder.clone(), now));
+        if tracked != &folder {
+            *tracked = folder.clone();
+            *since = now;
         }
-        if self
-            .drops
-            .spring
-            .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(500))
-        {
-            self.toggle_folder(folder.clone(), ui);
-            self.drops.temporary_folders.push(folder);
-            self.drops.spring = None;
+        let delay = FOLDER_HOVER_DELAY.saturating_sub(now.saturating_duration_since(*since));
+        if !delay.is_zero() {
+            ui.request_repaint_after(delay);
+            return;
         }
+        self.toggle_folder(folder.clone(), ui);
+        self.drops.temporary_folders.push(folder);
+        self.drops.spring = None;
         ui.request_repaint();
     }
 

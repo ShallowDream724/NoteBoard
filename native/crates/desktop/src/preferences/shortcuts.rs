@@ -89,7 +89,7 @@ impl Bindings {
         ))
     }
 
-    fn keys(&self, id: &str) -> &[Shortcut] {
+    pub(crate) fn keys(&self, id: &str) -> &[Shortcut] {
         static DEFAULTS: OnceLock<Map> = OnceLock::new();
         let defaults = DEFAULTS.get_or_init(|| {
             shortcuts::definitions()

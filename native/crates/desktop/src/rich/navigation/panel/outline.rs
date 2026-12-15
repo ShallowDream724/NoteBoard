@@ -93,27 +93,30 @@ impl Navigation {
                                         if folded { "展开" } else { "收起" },
                                         entry.label
                                     );
+                                    let turn = crate::shell::disclosure::turn(ui, !folded);
                                     let r = ui
                                         .canvas(16., 16.)
                                         .keys(&[Key::Enter, Key::Space])
                                         .aria_role(cpui::accesskit::Role::Button)
                                         .aria_label(&label)
                                         .paint(|p| {
-                                            let glyph = if folded {
-                                                Glyph::Collapsed
-                                            } else {
-                                                Glyph::Expanded
-                                            };
-                                            let color = if p.response().hovered() {
+                                            let color = if p.response().hovered()
+                                                || p.response().focus_ring() > 0.
+                                            {
                                                 palette.ink
                                             } else {
                                                 palette.faint
                                             };
-                                            p.bitmap(
-                                                &glyph.bitmap(color),
+                                            crate::shell::disclosure::paint(
+                                                p,
                                                 Rect::new(2., 2., 12., 12.),
+                                                color,
+                                                turn,
                                             );
                                         });
+                                    if r.hovered() {
+                                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                                    }
                                     if activated(ui, &r) {
                                         self.surface.rows_dirty = true;
                                         if folded {
@@ -155,7 +158,6 @@ impl Navigation {
                                     );
                                     if r.double_clicked() {
                                         self.surface.rename = Some((i, entry.label.clone(), true));
-                                        self.surface.peek = false;
                                         ui.request_repaint();
                                     } else if activated(ui, &r) {
                                         self.surface.follow = Some((i, f32::NAN));
@@ -172,6 +174,9 @@ impl Navigation {
                 }
             });
         });
+        if self.surface.rename.is_some() {
+            self.surface.pin();
+        }
         action
     }
 }

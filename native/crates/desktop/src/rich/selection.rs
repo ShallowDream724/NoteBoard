@@ -27,6 +27,8 @@ pub(super) use formula_source::FormulaEditor;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    pub(super) readers: super::annotations::Readers,
+    pub(super) markers: super::markers::Decorations,
     pub(super) bindings: crate::preferences::Bindings,
     selection: Option<(SemanticAnchor, SemanticAnchor)>,
     pub(super) find_hit: Option<Selection>,
@@ -44,6 +46,7 @@ pub(super) struct Editor {
     pending_marks: Option<Vec<Value>>,
     dismiss_selection_toolbar: bool,
     annotation_body: bool,
+    pub(super) caption_label: Option<&'static str>,
     pub(super) pending_paste: Option<clipboard::PendingPaste>,
     completed_formula: Option<SemanticAnchor>,
     boundary: Option<(SemanticAnchor, bool)>,
@@ -88,6 +91,17 @@ struct Input {
     shift: bool,
 }
 
+impl Input {
+    // Windows can deliver "/" and the next characters in one frame. Pasting a
+    // path or committing multiline text must still use normal document input.
+    fn slash_query(&self) -> Option<&str> {
+        if self.paste || self.composing || self.text.contains(['\r', '\n']) {
+            return None;
+        }
+        self.text.strip_prefix('/').filter(|q| q.chars().count() <= 60)
+    }
+}
+
 #[derive(Clone)]
 struct Region {
     block: usize,
@@ -99,6 +113,7 @@ struct Region {
 
 #[derive(Default)]
 struct Layout {
+    dotted: Vec<usize>,
     lines: Vec<Line>,
     line_height: f32,
 }
@@ -129,6 +144,7 @@ struct Fragment {
 
 #[derive(Clone, PartialEq)]
 struct LayoutKey {
+    gaps: Vec<super::markers::Gap>,
     document: u64,
     width: u32,
     size: u32,
@@ -146,8 +162,8 @@ struct Formula {
 
 impl Editor {
 
-    pub(super) fn open_slash(&mut self, at: &SemanticAnchor) {
-        self.slash = Some(Slash::new((at.clone(), at.clone()), !self.annotation_body));
+    pub(super) fn open_slash(&mut self, at: &SemanticAnchor, query: &str) {
+        self.slash = Some(Slash::new((at.clone(), at.clone()), !self.annotation_body, query));
     }
 
     pub(super) fn selecting_text(&self) -> bool {
@@ -447,6 +463,7 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         let key = LayoutKey {
+            gaps: self.markers.gaps(block, path),
             document: document_version,
             width: width.to_bits(),
             size: style.base.size.to_bits(),
@@ -492,7 +509,9 @@ impl Editor {
             .shared_history()
             .keys(&[Key::Escape])
             .aria_role(cpui::accesskit::Role::MultilineTextInput)
-            .aria_label(if source.is_some() {
+            .aria_label(if let Some(label) = self.caption_label {
+                label
+            } else if source.is_some() {
                 "行内公式源码"
             } else {
                 "正文段落"
@@ -504,7 +523,7 @@ impl Editor {
         };
         let response = canvas.paint(|p| {
             let layout = cached.clone().unwrap_or_else(|| {
-                let layout = Arc::new(Layout::measure(p, nodes, style, palette, width, &formulas));
+                let layout = Arc::new(Layout::measure(p, nodes, style, palette, width, &formulas, &key.gaps));
                 next_layout = Some(Arc::clone(&layout));
                 layout
             });
@@ -537,7 +556,7 @@ impl Editor {
                     }
                 }
                 let selected = edit.selection(source, &region);
-                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false);
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, None);
                 self.regions.push(region);
                 return;
             }
@@ -584,7 +603,7 @@ impl Editor {
                 self.find_hit = None;
             }
             let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
-            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some());
+            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.slash.as_ref().map(Slash::query));
             self.regions.push(region);
         });
         if let Some(layout) = next_layout {
@@ -689,7 +708,6 @@ impl Editor {
                 child.filter(|&child| kind(&nodes[child]) == "mathInline" && !command)
             {
                 ui.set_cursor(CursorIcon::Pointer);
-                ui.tooltip(&response, "点击编辑公式");
                 if response.clicked() && !shift {
                     click = Some(InlineClick::EditFormula(child));
                     self.dragging = None;
@@ -713,6 +731,23 @@ impl Editor {
                     {
                         click = Some(InlineClick::EditLink(child));
                         self.dragging = None;
+                    }
+                }
+            } else if let Some((child, id)) = child.and_then(|child| {
+                super::annotations::reference(&nodes[child]).map(|id| (child, id))
+            }) {
+                ui.set_cursor(CursorIcon::Help);
+                if !down && !shift && let Some(region) = self.regions.last()
+                    && let Some((_, y)) = pointer
+                {
+                    let height = region.layout.line_height;
+                    let row = ((y - region.rect.y) / height).max(0.) as usize;
+                    let line = &region.layout.lines[row];
+                    if let Some(fragment) = line.fragments.iter().find(|f| f.child == child) {
+                        let x = region.rect.x + line.origin + line.stops[*fragment.stops.start()].x;
+                        let rect = Rect::new(x, region.rect.y + row as f32 * height, 1., height);
+                        let clicked = response.clicked() && self.selection.as_ref().is_none_or(|(a, b)| a == b);
+                        self.readers.trigger(id, response, rect, clicked, false);
                     }
                 }
             } else {
@@ -831,6 +866,7 @@ impl Editor {
         let marker_caret = self.selection.as_ref().and_then(|(from, to)| {
             (from == to
                 && !self.annotation_body
+                && self.caption_label.is_none()
                 && self.slash.is_none()
                 && self.dragging.is_none()
                 && (self.keyboard_block.is_some() || in_completion)
@@ -848,8 +884,13 @@ impl Editor {
         if let Some(rect) = self.selection.as_ref().and_then(|(_, head)| self.caret_rect(head))
             && (viewport.h <= 0.0 || rect.intersect(viewport).h > 0.0)
         {
-            let action = if let Some(slash) = &self.slash {
-                slash.show(ui, rect, palette)
+            let action = if let Some(slash) = &mut self.slash {
+                let chosen = slash.show(ui, rect, palette);
+                if chosen.is_none() && ui.input().released {
+                    self.focus = true;
+                    ui.request_repaint();
+                }
+                chosen
             } else {
                 self.callout_completion.show(ui, rect, palette)
             };
@@ -888,11 +929,19 @@ impl Editor {
         }
         let (anchor, head) = self.selection.clone()?;
         let (from, to) = ordered(&anchor, &head);
+        let text = if self.slash.is_none() && self.caption_label.is_none() && from == to
+            && let Some(query) = input.slash_query() && slash_boundary(document, from)
+        {
+            self.open_slash(from, query);
+            ""
+        } else {
+            input.text.as_str()
+        };
         if let Some(slash) = &mut self.slash {
-            if input.composing {
+            if input.composing || (input.text.is_empty() && input.keys.is_empty()) {
                 return None;
             }
-            let outcome = slash.update(&input.text, &input.keys);
+            let outcome = slash.update(text, &input.keys);
             ui.request_repaint();
             return match outcome {
                 SlashOutcome::Active => None,
@@ -905,11 +954,6 @@ impl Editor {
                     Some(action)
                 }
             };
-        }
-        if input.text == "/" && !input.paste && from == to && slash_boundary(document, from) {
-            self.open_slash(from);
-            ui.request_repaint();
-            return None;
         }
         if !input.composing
             && let Some(action) = super::toolbar::shortcut(
@@ -935,7 +979,7 @@ impl Editor {
             }
             return None;
         }
-        if input.paste {
+        if input.paste && self.caption_label.is_none() {
             return if input.composing {
                 None
             } else {
@@ -1029,7 +1073,7 @@ impl Editor {
                 Key::Enter if self.annotation_body && !input.shift => {
                     return Some(RichAction::SubmitAnnotation);
                 }
-                Key::Enter if !input.shift && from == to => {
+                Key::Enter if self.caption_label.is_none() && !input.shift && from == to => {
                     return Some(document.completed_callout_marker(&head).map_or_else(
                         || replace(from, to, "\n"),
                         |kind| RichAction::CompleteCallout { anchor: head.clone(), kind },
@@ -1096,9 +1140,13 @@ impl Editor {
         let line = &region.layout.lines[row];
         let x = line.stops[slot].x;
         let stop = if forward {
-            line.stops.iter().skip(slot + 1).find(|stop| stop.x > x)
+            line.stops.iter().skip(slot + 1).find(|stop| {
+                stop.x > x && (stop.child != line.stops[slot].child || stop.byte != line.stops[slot].byte)
+            })
         } else {
-            line.stops[..slot].iter().rev().find(|stop| stop.x < x)
+            line.stops[..slot].iter().rev().find(|stop| {
+                stop.x < x && (stop.child != line.stops[slot].child || stop.byte != line.stops[slot].byte)
+            })
         };
         if let Some(stop) = stop {
             return Some(region.anchor(*stop));
@@ -1238,7 +1286,7 @@ fn slash_boundary(document: &Document, anchor: &SemanticAnchor) -> bool {
         .is_none_or(char::is_whitespace)
 }
 
-fn paragraph_edge(block: usize, nodes: &[Value], end: bool) -> SemanticAnchor {
+pub(super) fn paragraph_edge(block: usize, nodes: &[Value], end: bool) -> SemanticAnchor {
     let index = if end {
         nodes.len().saturating_sub(1)
     } else {
@@ -1350,6 +1398,7 @@ impl Region {
         selection: Option<&(SemanticAnchor, SemanticAnchor)>,
         pointer: Option<(f32, f32)>,
         finding: bool,
+        slash_query: Option<&str>,
     ) {
         // The legacy Windows WebView blends its text highlight over the content surface.
         let selection_background = if finding {
@@ -1458,6 +1507,13 @@ impl Region {
                     if run.underline {
                         let baseline = top + run.size + 1.0;
                         p.line((x, baseline), (end_x, baseline), 1.0, color);
+                    } else if self.layout.dotted.contains(&fragment.child) {
+                        let baseline = (y + (height + run.size) * 0.5 + 2.).min(y + height - 1.);
+                        let mut dot = x;
+                        while dot < end_x {
+                            p.rounded(Rect::new(dot, baseline, 1.2, 1.2), 0.6, palette.faint);
+                            dot += 3.;
+                        }
                     }
                     if run.strike {
                         let strike_y = top + run.size * 0.60;
@@ -1481,6 +1537,20 @@ impl Region {
             }
             if let Some((_, slot)) = caret.filter(|(line, _)| *line == row) {
                 let mut x = line.origin + line.stops[slot].x;
+                // Preview the command at the insertion point without adding a
+                // document transaction for each letter or shifting anchor bytes.
+                if let Some(query) = slash_query {
+                    let f = font(style.base);
+                    let text = format!("/{query}");
+                    let w = p.measure(f, &text);
+                    let top = y + (height - p.font_line_height(f)) * 0.5;
+                    let start = x.min(self.rect.w - w - 2.);
+                    if start < x || slot + 1 < line.stops.len() {
+                        p.rect(Rect::new(start, y, w + 1., height), palette.paper);
+                    }
+                    p.text(f, (start, top), &text, palette.ink);
+                    x = start + w;
+                }
                 if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
                     let f = line.stops[slot].child.map_or_else(
                         || font(style.base),
@@ -1521,10 +1591,25 @@ impl Layout {
         palette: Palette,
         width: f32,
         formulas: &[Formula],
+        gaps: &[super::markers::Gap],
     ) -> Self {
         let mut lines = Vec::new();
         let mut line = Line::default();
+        let mut gaps = gaps.iter().peekable();
+        let mut insert_gap = |line: &mut Line, child: usize, byte: usize| {
+            while let Some(gap) = gaps.peek().filter(|g| (g.child, g.byte) <= (child, byte)) {
+                // A trailing badge hangs outside the text. Only make room when
+                // another glyph can follow on this line.
+                let follows = nodes[child]["text"].as_str().is_some_and(|text| byte < text.len())
+                    || nodes.get(child + 1).is_some_and(|node| kind(node) != "hardBreak");
+                if follows && !line.stops.is_empty() && (gap.child, gap.byte) == (child, byte) {
+                    line.width += gap.width;
+                }
+                gaps.next();
+            }
+        };
         for (child, node) in nodes.iter().enumerate() {
+            insert_gap(&mut line, child, 0);
             if kind(node) == "hardBreak" {
                 line.stops.push(Stop {
                     child: Some(child),
@@ -1589,6 +1674,7 @@ impl Layout {
                     }
                     let end = offset + grapheme.len();
                     line.append(child, offset, end, advance);
+                    insert_gap(&mut line, child, end);
                     offset = end;
                 }
             }
@@ -1619,6 +1705,7 @@ impl Layout {
             }
         }
         Self {
+            dotted: super::annotations::short_references(nodes),
             lines,
             line_height: style.line_height(),
         }
@@ -1659,6 +1746,9 @@ impl Layout {
 
 impl Line {
     fn wrap(&mut self, lines: &mut Vec<Self>) {
+        if let Some(stop) = self.stops.last() {
+            self.width = stop.x;
+        }
         self.wrapped = true;
         lines.push(std::mem::take(self));
     }
@@ -1741,7 +1831,8 @@ impl Line {
     }
 
     fn append(&mut self, child: usize, start: usize, end: usize, advance: f32) {
-        if self.fragments.last().is_none_or(|last| last.child != child) {
+        if self.fragments.last().is_none_or(|last| last.child != child)
+            || self.stops.last().is_some_and(|stop| stop.x != self.width) {
             let index = self.stops.len();
             self.stops.push(Stop {
                 child: Some(child),
@@ -1783,7 +1874,20 @@ fn formula(items: &[Formula], child: usize) -> Option<&Formula> {
         .map(|i| &items[i])
 }
 
-fn anchor_at(document: &Document, byte: usize) -> Option<SemanticAnchor> {
+pub(super) fn anchor_at(document: &Document, byte: usize) -> Option<SemanticAnchor> {
+    // Source byte zero may name an invisible store. Opening a note must put
+    // formatting commands and the initial caret on the same visible block.
+    if byte == 0 {
+        let blocks = document.block_slice();
+        let hidden = blocks.iter().take_while(|block| block.node.as_ref().is_some_and(|node|
+            matches!(kind(node), "annotationStore" | "documentPresentation")
+        )).count();
+        if hidden > 0 {
+            let block = blocks.get(hidden)?;
+            let (path, byte_in_value) = block.semantic_anchor_at(block.range.start)?;
+            return Some(SemanticAnchor { block_index: hidden, path, byte_in_value });
+        }
+    }
     document.semantic_anchor_at(byte).or_else(|| {
         document.block_slice().is_empty().then_some(SemanticAnchor {
             block_index: 0,
@@ -2002,6 +2106,69 @@ mod tests {
             (caret.y + caret.h * 0.5 - 200.0).abs() < 22.0,
             "caret at {caret:?}"
         );
+    }
+
+    #[test]
+    fn slash_hover_and_keyboard_share_the_active_submenu_and_keep_the_query_local() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::empty(Format::Markdown),
+            action: None,
+        };
+        pane.view.focus_at_source(&pane.document, 0);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(760., 520., 1.).unwrap();
+        for _ in 0..3 { cx.frame(&mut target, &mut pane); }
+        cx.input.text.push('/');
+        for _ in 0..3 { cx.frame(&mut target, &mut pane); }
+        let bounds = |cx: &Context, label: &str| {
+            cx.accessibility().nodes.iter().find_map(|(_, n)| {
+                (n.label() == Some(label)).then(|| n.bounds()).flatten()
+            })
+        };
+        let group = bounds(&cx, "表格数据").unwrap();
+        cx.input.pointer = Some(((group.x0 + 20.) as f32, (group.y0 + 12.) as f32));
+        for _ in 0..3 { cx.frame(&mut target, &mut pane); }
+        let child = bounds(&cx, "表格 (3x3)").unwrap();
+        assert!(child.x0 >= group.x1 || child.x1 <= group.x0);
+        for key in [Key::Right, Key::Down, Key::Left] {
+            cx.input.keys.push(key);
+            cx.frame(&mut target, &mut pane);
+        }
+        assert!(bounds(&cx, "表格 (3x3)").is_none());
+        for key in [Key::Right, Key::Down, Key::Enter] {
+            cx.input.keys.push(key);
+            cx.frame(&mut target, &mut pane);
+        }
+        let Some(RichAction::InsertCommandBlock { node, .. }) = pane.action.take() else {
+            panic!("selection from the submenu should insert a table");
+        };
+        assert_eq!(node["content"].as_array().unwrap().len(), 2);
+        assert_eq!(pane.document.source(), "");
+    }
+
+    #[test]
+    fn slash_accepts_batched_typing_without_interpreting_pasted_paths() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::empty(Format::Markdown),
+            action: None,
+        };
+        pane.view.focus_at_source(&pane.document, 0);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(740., 480., 1.).unwrap();
+        for _ in 0..3 { cx.frame(&mut target, &mut pane); }
+        cx.input.text.push_str("/ta");
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.action.is_none());
+        cx.input.text.push_str("ble4");
+        cx.input.keys.push(Key::Enter);
+        cx.frame(&mut target, &mut pane);
+        let Some(RichAction::InsertCommandBlock { node, .. }) = pane.action.take() else {
+            panic!("a batched /table4 followed by Enter must produce a table");
+        };
+        assert_eq!(node["content"].as_array().unwrap().len(), 4);
+        assert!(Input { text: "/tmp/test".into(), paste: true, ..Default::default() }.slash_query().is_none());
     }
 
     #[test]
@@ -2361,6 +2528,7 @@ mod tests {
                 line.append(0, 0, 3, 20.0);
                 line.origin = 10.0;
                 let layout = Layout {
+                    dotted: vec![],
                     lines: vec![line],
                     line_height: 30.0,
                 };

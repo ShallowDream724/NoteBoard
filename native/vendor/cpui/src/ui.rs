@@ -1298,6 +1298,18 @@ impl<'a> Ui<'a> {
         self.ctx.full_rect_of(self.parent)
     }
 
+    /// Whether a previously declared interactive overlay covers part of `area`.
+    /// Uses the latest layout in window coordinates, including nested popups.
+    pub fn overlay_intersects(&self, area: Rect) -> bool {
+        self.ctx.widgets.iter().rev().any(|&(id, node)| {
+            self.ctx.tree.nodes[node as usize].float.is_some()
+                && self.ctx.full_rect_of(id).is_some_and(|bounds| {
+                    let overlap = bounds.intersect(area);
+                    overlap.w > 0. && overlap.h > 0.
+                })
+        })
+    }
+
     /// Adds space that takes the rest of the container.
     ///
     /// # Examples

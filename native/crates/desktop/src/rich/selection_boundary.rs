@@ -258,12 +258,12 @@ impl Editor {
             );
         }
         if !input.text.is_empty() || (!input.composing && input.keys.contains(&Key::Enter)) {
-            let slash = !input.paste && input.text == "/";
+            let query = input.slash_query();
             return Some(RichAction::WriteAtBoundary {
                 at,
                 after,
-                text: if slash { String::new() } else { input.text },
-                slash,
+                slash: query.is_some(),
+                text: if let Some(query) = query { query.to_owned() } else { input.text },
             });
         }
         if !input.composing {

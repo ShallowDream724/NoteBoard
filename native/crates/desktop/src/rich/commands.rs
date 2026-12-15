@@ -1,11 +1,13 @@
 use super::{AnnotationTarget, RichAction, RichView};
 use crate::Palette;
-use cpui::{Key, Place, Rect, Ui};
+use cpui::Ui;
 use noteboard_document::{ContainerKind, Document, NumberingEdit, RichFormat, SemanticAnchor};
 use serde_json::{Value, json};
 use std::path::Path;
 
 const INSERT_DIALOG: &str = "noteboard-insert-content";
+mod link_dialog;
+pub(super) mod catalog;
 
 #[derive(Clone, Copy)]
 pub(crate) enum InsertKind {
@@ -51,110 +53,26 @@ pub(super) enum Command {
     Container(ContainerKind),
     Code,
     Table(usize),
+    Block(std::sync::Arc<Value>),
+    DateTime(&'static str),
     Rule,
     Annotation,
     Insert(InsertKind),
 }
 
-pub(super) const COMMANDS: [(&str, &str, Command); 25] = [
-    (
-        "正文段落",
-        "paragraph p",
-        Command::Format(RichFormat::Paragraph),
-    ),
-    (
-        "一级标题",
-        "heading h1 title",
-        Command::Format(RichFormat::Heading(1)),
-    ),
-    (
-        "二级标题",
-        "heading h2",
-        Command::Format(RichFormat::Heading(2)),
-    ),
-    (
-        "三级标题",
-        "heading h3",
-        Command::Format(RichFormat::Heading(3)),
-    ),
-    (
-        "四级标题",
-        "heading h4",
-        Command::Format(RichFormat::Heading(4)),
-    ),
-    (
-        "五级标题",
-        "heading h5",
-        Command::Format(RichFormat::Heading(5)),
-    ),
-    (
-        "六级标题",
-        "heading h6",
-        Command::Format(RichFormat::Heading(6)),
-    ),
-    ("有序列表", "ordered ol", Command::Ordered),
-    ("无序列表", "bullet ul", Command::Bullet),
-    ("待办列表", "task todo", Command::Task),
-    (
-        "引用",
-        "quote blockquote",
-        Command::Container(ContainerKind::Quote),
-    ),
-    (
-        "提示块",
-        "callout alert highlight",
-        Command::Container(ContainerKind::Callout),
-    ),
-    ("代码块", "code pre", Command::Code),
-    ("表格 (3×3)", "table tbl biaoge bg 3x3", Command::Table(3)),
-    ("表格 (2×2)", "table2 biaoge2 bg2 2x2", Command::Table(2)),
-    ("表格 (4×4)", "table4 biaoge4 bg4 4x4", Command::Table(4)),
-    ("分割线", "rule hr", Command::Rule),
-    (
-        "行内公式",
-        "math latex inline formula gongshi gs katex",
-        Command::Insert(InsertKind::InlineMath),
-    ),
-    (
-        "块公式",
-        "blockmath mathblock latex block formula kuaijigongshi kjgs katex",
-        Command::Insert(InsertKind::Math),
-    ),
-    (
-        "图片",
-        "picture image photo",
-        Command::Insert(InsertKind::Image),
-    ),
-    (
-        "图片组合",
-        "image collection carousel gallery",
-        Command::Insert(InsertKind::Collection),
-    ),
-    (
-        "Mermaid 图表",
-        "mermaid diagram",
-        Command::Insert(InsertKind::Mermaid),
-    ),
-    (
-        "信息图",
-        "infographic chart",
-        Command::Insert(InsertKind::Infographic),
-    ),
-    (
-        "折叠块",
-        "fold disclose disclosure",
-        Command::Container(ContainerKind::Disclosure),
-    ),
-    (
-        "添加说明",
-        "note annotation explain comment",
-        Command::Annotation,
-    ),
-];
-
 type Selection = (SemanticAnchor, SemanticAnchor);
 
 impl Command {
+    pub(super) fn callout(kind: noteboard_document::CalloutKind) -> Self {
+        Self::Block(json!({"type":"githubAlert","attrs":{"kind":kind.name()},
+            "content":[{"type":"paragraph"}]}).into())
+    }
+
+    pub(super) fn images(columns: usize, count: usize, layout: &str) -> Self {
+        Self::Block(json!({"type":"imageCollection","attrs":{"layout":layout,"columns":columns},
+            "content":vec![json!({"type":"imageSlot"}); count]}).into())
+    }
+
     pub(super) fn action(self, (from, to): Selection) -> RichAction {
         match self {
             Self::Format(format) => RichAction::FormatSelection { from, to, format },
@@ -181,12 +99,19 @@ impl Command {
                 from, to, node: json!({"type":"paragraph","content":[{"type":"mathInline","attrs":{"latex":"","delimiter":"\\("}}]}),
             },
             Self::Table(size) => RichAction::InsertCommandBlock { from, to, node: table(size) },
+            Self::Block(block) if block["type"] == "table" => RichAction::InsertCommandBlock {
+                from, to, node: std::sync::Arc::unwrap_or_clone(block),
+            },
+            Self::DateTime(pattern) => RichAction::ReplaceSelection {
+                from, to, text: jiff::Zoned::now().strftime(pattern).to_string(),
+            },
             Self::Insert(kind) => RichAction::BeginInsert { from, to, kind },
             Self::Annotation => RichAction::OpenAnnotation(AnnotationTarget::Selection(from, to)),
             command => {
                 let nodes = match command {
                     Self::Code => vec![json!({"type":"codeBlock"})],
                     Self::Rule => vec![json!({"type":"horizontalRule"})],
+                    Self::Block(block) => vec![std::sync::Arc::unwrap_or_clone(block)],
                     _ => unreachable!(),
                 };
                 RichAction::PasteSelection {
@@ -212,6 +137,7 @@ fn table(size: usize) -> Value {
 #[cfg(test)]
 mod insertion_tests {
     use super::*;
+    use cpui::Key;
     use crate::{format::{FileFormat, FileKind}, tab::{Tab, TabContent}};
 
     #[test]
@@ -222,7 +148,7 @@ mod insertion_tests {
         ] {
             let TabContent::Ready(mut tab) = Tab::draft(0, FileFormat::draft(FileKind::Markdown)).content else { unreachable!() };
             let start = SemanticAnchor { block_index: 0, path: vec![], byte_in_value: 0 };
-            let mut slash = Slash::new((start.clone(), start), true);
+            let mut slash = Slash::new((start.clone(), start), true, "");
             slash.update(query, &[]);
             let SlashOutcome::Apply(action) = slash.update("", &[Key::Enter]) else { panic!("missing /{query}") };
             crate::rich::handle_rich_action(&mut tab, action).unwrap();
@@ -247,124 +173,8 @@ mod insertion_tests {
     }
 }
 
-pub(super) struct Slash {
-    target: Selection,
-    query: String,
-    index: usize,
-    allow_annotations: bool,
-}
-
-impl Slash {
-    pub(super) fn new(target: Selection, allow_annotations: bool) -> Self {
-        Self {
-            target,
-            query: String::new(),
-            index: 0,
-            allow_annotations,
-        }
-    }
-
-    fn matches(&self) -> impl Iterator<Item = (&'static str, Command)> + '_ {
-        let query = self.query.to_ascii_lowercase();
-        COMMANDS
-            .into_iter()
-            .filter_map(move |(label, aliases, command)| {
-                ((self.allow_annotations || !matches!(command, Command::Annotation))
-                    && (label.contains(&query) || aliases.contains(&query)))
-                .then_some((label, command))
-            })
-    }
-
-    pub(super) fn update(&mut self, text: &str, keys: &[Key]) -> SlashOutcome {
-        if keys.contains(&Key::Escape) {
-            return SlashOutcome::Apply(self.literal());
-        }
-        if keys.contains(&Key::Backspace) {
-            if self.query.is_empty() {
-                return SlashOutcome::Cancel;
-            }
-            self.query.pop();
-            self.index = 0;
-        }
-        if keys.contains(&Key::Down) || keys.contains(&Key::Up) {
-            let count = self.matches().count();
-            if count > 0 {
-                let step = if keys.contains(&Key::Down) {
-                    1
-                } else {
-                    count - 1
-                };
-                self.index = (self.index + step) % count;
-            }
-        }
-        if !text.is_empty() && text.chars().count() <= 60 && self.query.chars().count() < 60 {
-            self.query.push_str(text.trim_end_matches(['\r', '\n']));
-            self.index = 0;
-            return SlashOutcome::Active;
-        }
-        if keys.contains(&Key::Enter) {
-            let action = self.matches().nth(self.index).map_or_else(
-                || self.literal(),
-                |(_, command)| command.action(self.target.clone()),
-            );
-            return SlashOutcome::Apply(action);
-        }
-        SlashOutcome::Active
-    }
-
-    pub(super) fn literal(&self) -> RichAction {
-        let (from, to) = self.target.clone();
-        RichAction::ReplaceSelection {
-            from,
-            to,
-            text: format!("/{}", self.query),
-        }
-    }
-
-    pub(super) fn show(
-        &self,
-        ui: &mut Ui<'_>,
-        caret: Rect,
-        palette: Palette,
-    ) -> Option<RichAction> {
-        ui.overlay(Place::Below(caret))
-            .w(214.0)
-            .p(6)
-            .gap(2)
-            .bg(palette.bar)
-            .border(1, palette.border)
-            .rounded(8)
-            .children(|ui| {
-                ui.text(format!("/{}", self.query))
-                    .text_size(13)
-                    .text_color(palette.muted);
-                let mut choice = None;
-                for (index, (label, command)) in self.matches().enumerate().skip(self.index.saturating_sub(9)).take(10) {
-                    let btn = ui.button(label).small().w_fill();
-                    let btn = if index == self.index {
-                        btn.outline()
-                    } else {
-                        btn.ghost()
-                    };
-                    if btn.clicked() {
-                        choice = Some(command.action(self.target.clone()));
-                    }
-                }
-                if self.matches().next().is_none() {
-                    ui.text("无匹配命令")
-                        .text_size(13)
-                        .text_color(palette.muted);
-                }
-                choice
-            })
-    }
-}
-
-pub(super) enum SlashOutcome {
-    Active,
-    Cancel,
-    Apply(RichAction),
-}
+mod slash;
+pub(super) use slash::{Slash, SlashOutcome};
 
 impl RichView {
     pub(crate) fn queue_insert(
@@ -374,6 +184,17 @@ impl RichView {
         to: SemanticAnchor,
         kind: InsertKind,
     ) {
+        self.insert = Some(InsertDraft::new(document, from, to, kind));
+    }
+}
+
+impl InsertDraft {
+    pub(super) fn new(
+        document: &Document,
+        from: SemanticAnchor,
+        to: SemanticAnchor,
+        kind: InsertKind,
+    ) -> Self {
         let existing_link = matches!(kind, InsertKind::Link)
             .then(|| document.rich_link_at(&to))
             .flatten();
@@ -384,14 +205,21 @@ impl RichView {
             }
             None => ((from, to), kind.initial().into(), false),
         };
-        self.insert = Some(InsertDraft {
+        let title = if matches!(kind, InsertKind::Link) && target.0 != target.1 {
+            document.rich_selection_text(&target.0, &target.1).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Self {
             kind,
             target,
             open: false,
             source,
-            title: String::new(),
+            initial_title: title.clone(),
+            focus_link: matches!(kind, InsertKind::Link),
+            title,
             replace_link,
-        });
+        }
     }
 }
 
@@ -401,6 +229,8 @@ pub(super) struct InsertDraft {
     open: bool,
     source: String,
     title: String,
+    initial_title: String,
+    focus_link: bool,
     replace_link: bool,
 }
 
@@ -412,7 +242,7 @@ impl InsertDraft {
         !self.open || ui.is_dialog_open(INSERT_DIALOG)
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui<'_>, path: Option<&Path>) -> Option<RichAction> {
+    pub(super) fn show(&mut self, ui: &mut Ui<'_>, path: Option<&Path>, palette: Palette) -> Option<RichAction> {
         if matches!(self.kind, InsertKind::LocalImage) {
             if !self.open {
                 self.open = true;
@@ -428,7 +258,7 @@ impl InsertDraft {
             ui.open_dialog(INSERT_DIALOG);
         }
         if matches!(self.kind, InsertKind::Link) {
-            return self.show_link(ui);
+            return self.show_link(ui, palette);
         }
         let clicked = ui
             .dialog(INSERT_DIALOG)
@@ -513,65 +343,6 @@ impl InsertDraft {
             from,
             to,
             nodes: self.nodes(),
-            fallback: String::new(),
-        })
-    }
-
-    fn show_link(&mut self, ui: &mut Ui<'_>) -> Option<RichAction> {
-        let collapsed = self.target.0 == self.target.1;
-        let apply = ui
-            .dialog(INSERT_DIALOG)
-            .title("链接")
-            .children(|ui| {
-                ui.column().w_fill().gap(8).children(|ui| {
-                    if collapsed {
-                        ui.text_input(&mut self.title)
-                            .w_fill()
-                            .placeholder("显示文字（可选）");
-                    }
-                    let url = ui
-                        .text_input(&mut self.source)
-                        .w_fill()
-                        .placeholder("链接地址或相对路径")
-                        .autofocus()
-                        .response();
-                    let href = self.source.trim();
-                    let valid = super::links::valid_href(href);
-                    ui.row().justify_end().gap(6).children(|ui| {
-                        if self.replace_link && ui.button("移除链接").ghost().clicked() {
-                            return Some(None);
-                        }
-                        if ui.button("取消").ghost().clicked() {
-                            ui.close_dialog(INSERT_DIALOG);
-                        }
-                        let clicked = ui.button("应用").primary().disabled(!valid).clicked();
-                        (valid && (url.submitted() || clicked)).then(|| Some(href.to_owned()))
-                    })
-                })
-            })
-            .flatten()?;
-        ui.close_dialog(INSERT_DIALOG);
-        let (from, to) = self.target.clone();
-        if !collapsed {
-            return Some(RichAction::FormatSelection {
-                from,
-                to,
-                format: RichFormat::Link(apply),
-            });
-        }
-        let href = apply?;
-        let title = self.title.trim();
-        let label = if title.is_empty() {
-            href.as_str()
-        } else {
-            title
-        };
-        Some(RichAction::PasteSelection {
-            from,
-            to,
-            nodes: vec![
-                json!({"type":"paragraph","content":[{"type":"text","text":label,"marks":[{"type":"link","attrs":{"href":href}}]}]}),
-            ],
             fallback: String::new(),
         })
     }

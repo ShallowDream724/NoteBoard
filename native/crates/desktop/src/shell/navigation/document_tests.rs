@@ -82,6 +82,56 @@ fn quick_access_jumps_to_a_matching_code_symbol_and_restores_reverse_selection()
 }
 
 #[test]
+fn floating_outline_yields_to_overlapping_toolbar_menus_and_restores_its_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("menus.md");
+    fs::write(&path, "# Roadmap\n\n## First\n\n## Second\n\nBody.").unwrap();
+    insert_grid_with_outline(path);
+    let path = dir.path().join("native-menus.nb");
+    let body = r#"@block {"type":"paragraph","content":[{"type":"text","text":"Body."}]}"#;
+    fs::write(&path, format!("#!noteboard 1\n{body}\n")).unwrap();
+    insert_grid_with_outline(path);
+}
+
+fn insert_grid_with_outline(path: std::path::PathBuf) {
+    let mut harness = harness_with(vec![path]);
+    harness.target = Offscreen::new(1100., 720., 1.).unwrap();
+    harness.frame();
+    harness.frame();
+    if contains_label(&harness, "展开导航面板") {
+        harness.click_label("展开导航面板");
+    }
+    harness.click_label("书签");
+    harness.click_label("标题等级");
+    assert!(contains_label(&harness, "添加书签"));
+    harness.key(Key::Escape);
+    harness.click_label("图片");
+    assert!(contains_label(&harness, "四宫格"));
+    assert!(!contains_label(&harness, "收起导航面板"));
+    harness.click_label("四宫格");
+    assert!(!contains_label(&harness, "四宫格"));
+    assert!(contains_label(&harness, "添加书签"));
+    let loaded = harness.app.active_tab().unwrap().ready().unwrap();
+    let document = &loaded.note.as_ref().unwrap().document;
+    assert_eq!(loaded.source.text(), document.source());
+    assert!(
+        document
+            .block_slice()
+            .iter()
+            .any(|block| block
+                .node
+                .as_ref()
+                .is_some_and(|n| n["type"] == "imageCollection"
+                    && n["content"]
+                        .as_array()
+                        .is_some_and(|slots| slots.len() == 4))),
+        "{:?}, source: {:?}",
+        harness.app.status,
+        document.source()
+    );
+}
+
+#[test]
 fn quick_access_for_markdown_navigates_headings_and_bookmarks_on_the_active_tab() {
     let dir = tempfile::tempdir().unwrap();
     let md = dir.path().join("outline.md");

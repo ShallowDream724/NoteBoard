@@ -10,6 +10,7 @@ use cpui::{
     App, IconName, Key, Rect, Shortcut, Sizing, Style, Ui, Window,
 };
 
+pub(crate) mod disclosure;
 mod editor;
 mod explorer;
 mod explorer_scroll;

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
 
 pub(crate) enum RichAction {
+    BeginCaption(SemanticAnchor),
     History {
         redo: bool,
     },
@@ -34,6 +35,10 @@ pub(crate) enum RichAction {
     MoveBlocks {
         plan: RichBlockMove,
         target: SemanticAnchor,
+        after: bool,
+    },
+    DetachImage {
+        at: SemanticAnchor,
         after: bool,
     },
     Navigate(super::navigation::NavigationAction),
@@ -136,8 +141,6 @@ enum Fields {
         size: VisualSize,
     },
     ImageDescription(String),
-    FigureCaption(CaptionDraft),
-    Caption(CaptionDraft),
     Disclosure(String),
     Collection {
         carousel: bool,
@@ -272,22 +275,6 @@ impl Form {
         )
     }
 
-    pub(super) fn figure_caption(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
-        let node = at(block.node.as_ref()?, &path).filter(|node| kind(node) == "image")?;
-        Self::new(
-            block, raw, path, "编辑图注", Fields::FigureCaption(CaptionDraft::from_node(node)),
-        )
-    }
-
-    pub fn caption(block: &Block, raw: &str, path: Vec<usize>) -> Option<Self> {
-        let node = at(block.node.as_ref()?, &path)?;
-        let caption = CaptionDraft::from_node(node);
-        if matches!(caption, CaptionDraft::Preserved) {
-            return None;
-        }
-        Self::new(block, raw, path, "编辑表注", Fields::Caption(caption))
-    }
-
     fn new(
         block: &Block,
         raw: &str,
@@ -357,10 +344,6 @@ impl Form {
                             ui.text("用于屏幕阅读器和图片无法显示时。可见图注可在图片下方编辑。")
                                 .text_sm().text_color(palette.muted);
                             field(ui, "图片描述", draft, palette, true);
-                        }
-                        Fields::FigureCaption(draft) => draft.show(ui, palette, "图注", true),
-                        Fields::Caption(draft) => {
-                            draft.show(ui, palette, "表注", true);
                         }
                         Fields::Disclosure(draft) => field(ui, "标题", draft, palette, true),
                         Fields::Collection {
@@ -459,7 +442,6 @@ impl Form {
                 }
             }
             Fields::ImageDescription(alt) => optional_attr(target, "alt", alt),
-            Fields::FigureCaption(caption) | Fields::Caption(caption) => caption.apply(target),
             Fields::Disclosure(title) => target["attrs"]["title"] = json!(title),
             Fields::Collection {
                 carousel,
@@ -486,7 +468,7 @@ impl Form {
         (tree != self.tree).then(|| {
             if matches!(
                 self.fields,
-                Fields::Image { .. } | Fields::ImageDescription(_) | Fields::FigureCaption(_)
+                Fields::Image { .. } | Fields::ImageDescription(_)
                     | Fields::Collection { .. }
             ) {
                 RichAction::RewriteBlock {

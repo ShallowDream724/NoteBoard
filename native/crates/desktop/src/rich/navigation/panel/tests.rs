@@ -61,6 +61,7 @@ fn floating_navigation_preserves_reading_width_and_distinguishes_fold_from_jump(
     let mut target = Offscreen::new(800., 520., 1.).unwrap();
     frames(&mut ctx, &mut target, &mut note);
     let width = note.0.scroll.viewport.w;
+    assert!(note.0.navigation.panel == Some(Panel::Outline));
     click(&mut ctx, &mut target, &mut note, "收起First");
     assert_eq!(note.0.navigation.surface.collapsed.len(), 1);
     assert!(note.0.navigation.quick_history.is_empty());
@@ -84,15 +85,35 @@ fn floating_navigation_preserves_reading_width_and_distinguishes_fold_from_jump(
     click(&mut ctx, &mut target, &mut note, "展开导航面板");
     assert!(note.0.navigation.panel == Some(Panel::Bookmarks));
     click(&mut ctx, &mut target, &mut note, "收起导航面板");
+    let mut now = Instant::now();
     for pin in [false, true] {
+        ctx.input.time = Some(now);
         hover(&mut ctx, &mut target, &mut note, "展开导航面板");
-        note.0.navigation.surface.hover_since = Some(Instant::now() - Duration::from_millis(300));
+        assert!(note.0.navigation.panel.is_none());
+        now += PREVIEW_DELAY;
+        ctx.input.time = Some(now);
+        frames(&mut ctx, &mut target, &mut note);
+        for _ in 0..10 {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut target, &mut note);
+        }
         frames(&mut ctx, &mut target, &mut note);
         assert!(note.0.navigation.surface.peek);
+        ctx.input.pointer = Some((569., 80.)); // Outer half of the resize grip.
+        ctx.frame(&mut target, &mut note);
+        assert!(note.0.navigation.surface.leave_since.is_none());
         if pin {
             click(&mut ctx, &mut target, &mut note, "固定导航面板");
         }
         ctx.input.pointer = Some((30., 400.));
+        ctx.frame(&mut target, &mut note);
+        assert!(note.0.navigation.panel.is_some());
+        for _ in 0..18 {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut target, &mut note);
+        }
         frames(&mut ctx, &mut target, &mut note);
         assert_eq!(note.0.navigation.panel.is_some(), pin);
     }

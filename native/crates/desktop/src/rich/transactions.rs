@@ -181,8 +181,8 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             note.document.paste_at_rich_boundary(&at, after, &nodes, &fallback).map(collapse)
         }
         RichAction::WriteAtBoundary { at, after, text, slash } => {
-            note.document.write_at_rich_boundary(&at, after, &text).map(|at| {
-                if slash { note.view.editor.open_slash(&at); }
+            note.document.write_at_rich_boundary(&at, after, if slash { "" } else { &text }).map(|at| {
+                if slash { note.view.editor.open_slash(&at, &text); }
                 collapse(at)
             })
         }
@@ -224,6 +224,10 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 })
             })
         }
+        RichAction::DetachImage { at, after } => note
+            .document
+            .detach_rich_image(&at, after)
+            .map(|()| None),
         RichAction::RewriteBlock {
             range,
             expected,

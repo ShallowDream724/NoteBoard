@@ -1,5 +1,5 @@
-use super::glyphs::Glyph;
 use crate::palette::Palette;
+use crate::shell::disclosure;
 use cpui::{Rect, Ui};
 use noteboard_document::{BlockKind, Document};
 use std::{collections::BTreeMap, ops::Range};
@@ -290,15 +290,17 @@ pub(super) fn button(
                         palette.ink,
                     )
                     .response();
-                if folded || heading_hovered || button.hovered() || button.focused() {
-                    let glyph = if folded {
-                        Glyph::Collapsed
-                    } else {
-                        Glyph::Expanded
-                    };
-                    let bitmap = glyph.bitmap(palette.muted);
+                let turn = disclosure::turn(ui, !folded);
+                let visible = folded || heading_hovered || button.hovered() || button.focused();
+                let alpha = ui.animate("heading-fold-opacity", f32::from(visible));
+                if alpha > 0. {
                     ui.canvas(BUTTON_WIDTH, height).decorative().paint(|paint| {
-                        paint.bitmap(&bitmap, Rect::new(4., (height - 14.) * 0.5, 14., 14.));
+                        disclosure::paint(
+                            paint,
+                            Rect::new(4., (height - 14.) * 0.5, 14., 14.),
+                            palette.muted.alpha(alpha),
+                            turn,
+                        );
                     });
                 }
                 button.clicked()

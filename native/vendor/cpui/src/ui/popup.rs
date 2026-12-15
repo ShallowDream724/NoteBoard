@@ -361,6 +361,7 @@ impl<'a> Ui<'a> {
             side: Side::Bottom,
             align: Align::Start,
             width: None,
+            compact: false,
         }
     }
 
@@ -1003,9 +1004,16 @@ pub struct Popover<'u, 'a> {
     side: Side,
     align: Align,
     width: Option<Sizing>,
+    compact: bool,
 }
 
 impl<'a> Popover<'_, 'a> {
+    /// Use menu insets and let the content control row spacing, e.g. for a searchable list.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
     /// The side of the trigger to appear on, below it by default. Without room there, it
     /// appears on the opposite side.
     ///
@@ -1115,7 +1123,8 @@ impl<'a> Popover<'_, 'a> {
         }
         // Room for a short form: more inside and between its parts than a menu has.
         let spacing = ui.ctx.theme.spacing;
-        let mut style = ui.panel_style(spacing * 2.0).gap(spacing * 1.5).opacity(shown);
+        let (padding, gap) = if self.compact { (4.0, 0.0) } else { (spacing * 2.0, spacing * 1.5) };
+        let mut style = ui.panel_style(padding).gap(gap).opacity(shown);
         if let Some(width) = self.width {
             style = style.w(width);
         }
