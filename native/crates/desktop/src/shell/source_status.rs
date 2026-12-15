@@ -207,7 +207,8 @@ pub(super) fn status(
         .disabled(busy)
         .tooltip("文件编码")
         .response();
-    let mut open = ui
+    // Keep each menu's rows under their trigger while the adjacent menu fades out.
+    let mut open = ui.key("footer-encoding-menu", |ui| ui
         .dropdown_menu(&trigger)
         .side(Side::Top)
         .align(Align::End)
@@ -223,7 +224,7 @@ pub(super) fn status(
                 picked = Some(SourceAction::Encoding(EncodingAction::Save));
             }
         })
-        .is_some();
+        .is_some());
 
     let ending = loaded.source.line_ending();
     statusbar::divider(ui);
@@ -231,7 +232,7 @@ pub(super) fn status(
         .disabled(busy)
         .tooltip("行尾符")
         .response();
-    open |= ui
+    open |= ui.key("footer-line-ending-menu", |ui| ui
         .dropdown_menu(&trigger)
         .side(Side::Top)
         .align(Align::End)
@@ -246,7 +247,7 @@ pub(super) fn status(
                 }
             }
         })
-        .is_some();
+        .is_some());
     if source_mode
         && tab.format.kind.note().is_none()
         && let Some(active) = loaded.source.reading_status()

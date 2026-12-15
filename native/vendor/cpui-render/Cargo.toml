@@ -1,0 +1,77 @@
+[package]
+name = "cpui-render"
+description = "The rendering layer of CPUI: text shaping, glyph rasterization and CPU compositing into the window surface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["cpui", "rendering", "text", "software-rendering"]
+categories = ["gui", "rendering"]
+
+[dependencies]
+winit.workspace = true
+harfrust.workspace = true
+skrifa.workspace = true
+zeno.workspace = true
+unicode-properties.workspace = true
+miniz_oxide.workspace = true
+# Unicode bidirectional algorithm.
+unicode-bidi.workspace = true
+# Grapheme caret positions in simple text.
+unicode-segmentation.workspace = true
+memmap2.workspace = true
+
+# The user's languages, which pick the glyph forms of Han characters; fontconfig knows them on
+# Linux.
+[target.'cfg(any(windows, target_vendor = "apple", target_os = "android"))'.dependencies]
+sys-locale.workspace = true
+
+# `geteuid`, to check who owns a font file.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "android", target_arch = "wasm32")))'.dependencies]
+softbuffer.workspace = true
+
+# Copies what changed into the window's `ANativeWindow`; already built for winit.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk.workspace = true
+
+# Queries fonts through libfontconfig, loaded with `dlopen`: systems without it still start
+# (scanning font directories), and building needs no headers. `yeslogic-fontconfig-sys` covers
+# only queries the safe wrapper lacks.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontconfig.workspace = true
+yeslogic-fontconfig-sys.workspace = true
+# Wayland `wl_shm` `Argb8888` presentation for windows that keep per-pixel alpha.
+wayland-backend.workspace = true
+wayland-client.workspace = true
+
+# `GdiFlush` after presenting.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+# Draws into an IOSurface shown by a CALayer: less resident memory than a GPU path.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2.workspace = true
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString", "CFCGTypes", "CFURL"] }
+# CoreText finds fonts by name (directory scans miss .ttc weights and user fonts) and outlines
+# `hvgl`-only fonts (PingFang), which CoreGraphics fills.
+objc2-core-text = { workspace = true, features = ["std", "CTFont", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
+objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGPath"] }
+objc2-quartz-core = { workspace = true, features = ["std", "CALayer", "CATransaction", "objc2-core-foundation"] }
+objc2-io-surface = { workspace = true, features = ["std", "IOSurface", "IOSurfaceRef", "IOSurfaceTypes", "libc", "objc2", "objc2-core-foundation"] }
+
+# `std::time::Instant` panics in a browser. Frames go to a canvas with `putImageData`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["CanvasRenderingContext2d", "CssStyleDeclaration", "HtmlCanvasElement", "ImageData", "Window"] }
+
+[lints]
+workspace = true

@@ -7,10 +7,13 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 
-/** 不可见的输入视图：CPUI 的输入框有焦点时由它取得焦点，向输入法提供连接。 */
+/**
+ * An invisible input view: it takes focus while a CPUI text input has it, and gives the input
+ * method its connection.
+ */
 final class CpuiInputView extends View {
     final InputMethodManager imm;
-    /** CPUI 的输入框有焦点。 */
+    /** A CPUI text input has focus. */
     boolean active;
     private CpuiInputConnection connection;
 
@@ -41,7 +44,10 @@ final class CpuiInputView extends View {
         return connection;
     }
 
-    /** 输入中换到另一个输入框：清空缓冲区，让输入法重新开始。 */
+    /**
+     * Another text input took focus while typing: clears the buffer so that the input method
+     * starts over.
+     */
     void restart() {
         if (!active) {
             return;
@@ -52,7 +58,7 @@ final class CpuiInputView extends View {
         imm.restartInput(this);
     }
 
-    /** 开始文字输入并弹出键盘，或结束输入并收起键盘。 */
+    /** Starts text input and shows the keyboard, or ends it and hides the keyboard. */
     void setActive(boolean on) {
         if (on) {
             if (!active) {

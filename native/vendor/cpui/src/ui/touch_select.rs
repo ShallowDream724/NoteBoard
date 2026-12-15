@@ -3,7 +3,8 @@
 use cpui_render::Font;
 
 use super::{Size, Ui};
-use crate::context::touch::{EditCommand, End};
+use crate::context::EditCommand;
+use crate::context::touch::End;
 use crate::layout::Place;
 use crate::style::Style;
 
@@ -25,7 +26,7 @@ impl Ui<'_> {
         }
         let ctx = &mut *self.ctx;
         // A finger down elsewhere hides the menu.
-        let on_menu = ctx.active.is_some_and(|id| ctx.touch.menu.contains(&id));
+        let on_menu = ctx.active.or(ctx.hot).is_some_and(|id| ctx.touch.menu.contains(&id));
         let showing_menu = ctx.touch.drag.is_none() && (!ctx.input.down || on_menu);
         let touch = &mut ctx.touch;
         touch.handles = [None; 2];
@@ -34,29 +35,34 @@ impl Ui<'_> {
             return;
         }
         let (ends, editable, collapsed) = (touch.ends, touch.editable, touch.collapsed);
-        self.key("cpui-touch-selection", |ui| {
-            let accent = ui.ctx.theme.accent;
-            for (end, point) in ends.iter().enumerate().filter(|_| !collapsed) {
-                let Some((x, top, bottom)) = *point else {
-                    continue;
-                };
-                let line = (bottom - top).max(1.0);
-                let y = if end == 0 { top - KNOB } else { top };
-                let style = Style::column().w(HANDLE_WIDTH).items_center();
-                let (_, id, _) =
-                    ui.float_layer(Place::At(x - HANDLE_WIDTH / 2.0, y), style, true, |ui| {
-                        let knob = Style::default().size(KNOB, KNOB).rounded(KNOB / 2.0).bg(accent);
-                        let stem = Style::default().size(2, line).bg(accent);
-                        for style in if end == 0 { [knob, stem] } else { [stem, knob] } {
-                            ui.container(style).children(|_| {});
-                        }
-                    });
-                ui.ctx.grabbers.push(id);
-                ui.ctx.touch.handles[end] = Some(id);
-            }
-            if showing_menu {
-                ui.edit_menu(ends, editable, collapsed);
-            }
+        let theme = touch.theme.unwrap_or(ctx.theme);
+        // The handles and the menu belong to the selected text, and take its theme.
+        self.with_theme(theme, |ui| {
+            ui.key("cpui-touch-selection", |ui| {
+                let accent = ui.ctx.theme.accent;
+                for (end, point) in ends.iter().enumerate().filter(|_| !collapsed) {
+                    let Some((x, top, bottom)) = *point else {
+                        continue;
+                    };
+                    let line = (bottom - top).max(1.0);
+                    let y = if end == 0 { top - KNOB } else { top };
+                    let style = Style::column().w(HANDLE_WIDTH).items_center();
+                    let (_, id, _) =
+                        ui.float_layer(Place::At(x - HANDLE_WIDTH / 2.0, y), style, true, |ui| {
+                            let knob =
+                                Style::default().size(KNOB, KNOB).rounded(KNOB / 2.0).bg(accent);
+                            let stem = Style::default().size(2, line).bg(accent);
+                            for style in if end == 0 { [knob, stem] } else { [stem, knob] } {
+                                ui.container(style).children(|_| {});
+                            }
+                        });
+                    ui.ctx.grabbers.push(id);
+                    ui.ctx.touch.handles[end] = Some(id);
+                }
+                if showing_menu {
+                    ui.edit_menu(ends, editable, collapsed);
+                }
+            })
         });
     }
 
@@ -123,8 +129,8 @@ impl Ui<'_> {
         if ctx.focus.is_some_and(|id| ctx.touch.menu.contains(&id)) {
             ctx.focus = focus;
         }
-        if chosen.is_some() {
-            ctx.touch.command = chosen;
+        if let Some((owner, command)) = ctx.touch.owner.zip(chosen) {
+            ctx.edit_command = Some((owner, command));
         }
     }
 }

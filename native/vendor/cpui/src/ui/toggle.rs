@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::ops::Range;
 
-use super::{Element, IconName, Kind, Response, Size, Ui, Widget};
+use super::{Element, IconSource, Kind, Response, Size, Ui, Widget};
 use crate::element::Content;
 use crate::input::KeySet;
 use crate::style::Style;
@@ -25,7 +25,7 @@ pub struct Toggle<'v> {
     text: Range<u32>,
     outline: bool,
     size: Size,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
     icon_only: bool,
 }
 
@@ -116,8 +116,8 @@ impl Element<'_, '_, Toggle<'_>> {
     /// ui.toggle(&mut locked, "Locked").icon(IconName::Lock);
     /// # });
     /// ```
-    pub fn icon(self, icon: IconName) -> Self {
-        self.with(|t| t.icon = Some(icon))
+    pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|t| t.icon = Some(icon.into()))
     }
 
     /// Shows only the icon, in a square. The text still names the toggle to screen readers; add
@@ -158,7 +158,7 @@ impl Widget for Toggle<'_> {
 /// How a toggle looks, alone or in a [group](Ui::toggle_group).
 pub(super) struct Face {
     pub(super) text: Range<u32>,
-    pub(super) icon: Option<IconName>,
+    pub(super) icon: Option<IconSource>,
     pub(super) icon_only: bool,
     pub(super) outline: bool,
     pub(super) size: Size,
@@ -215,13 +215,12 @@ impl Face {
         }
         style = style.focus_ring(&t, ring).dimmed(&t, disabled);
         let node = ui.open(style, Content::Box);
-        match self.tab_stop {
-            true => ui.interactive(id, node),
-            false if !disabled => ui.ctx.widgets.push((id, node)),
-            false => {}
+        if !disabled {
+            ui.ctx.widgets.push((id, node));
         }
+        ui.focus_item(id, node, self.tab_stop);
         if let Some(icon) = self.icon {
-            ui.icon_leaf(icon, font + 2.0, color);
+            ui.icon_slot(&icon, font + 2.0, color);
         }
         if !icon_only {
             ui.text_leaf_range(self.text.clone(), font, color, false);

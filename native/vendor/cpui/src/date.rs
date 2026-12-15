@@ -1,4 +1,4 @@
-//! Calendar dates.
+//! Calendar dates and times of day.
 
 use std::fmt;
 
@@ -240,6 +240,74 @@ impl Date {
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+/// A time of day, to the minute, without a date or time zone.
+///
+/// The value of [`Ui::time_input`](crate::Ui::time_input). Ordered by time; displays as `09:05`.
+///
+/// # Examples
+///
+/// ```
+/// use cpui::Time;
+///
+/// let time = Time::new(9, 5).unwrap();
+/// assert_eq!((time.hour(), time.minute()), (9, 5));
+/// assert_eq!(time.to_string(), "09:05");
+/// assert!(time < Time::new(13, 0).unwrap());
+/// assert!(Time::new(24, 0).is_none());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Time {
+    hour: u8,
+    minute: u8,
+}
+
+impl Time {
+    /// Returns the time `hour` (0 to 23) and `minute` (0 to 59), if there is one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(cpui::Time::new(23, 59).is_some());
+    /// assert!(cpui::Time::new(12, 60).is_none());
+    /// ```
+    pub const fn new(hour: u8, minute: u8) -> Option<Time> {
+        if hour < 24 && minute < 60 {
+            Some(Time { hour, minute })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the hour, 0 to 23.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(cpui::Time::new(21, 30).unwrap().hour(), 21);
+    /// ```
+    pub const fn hour(self) -> u8 {
+        self.hour
+    }
+
+    /// Returns the minute, 0 to 59.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(cpui::Time::new(21, 30).unwrap().minute(), 30);
+    /// ```
+    pub const fn minute(self) -> u8 {
+        self.minute
+    }
+}
+
+/// Written as `hour:minute` on the 24-hour clock.
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02}:{:02}", self.hour, self.minute)
     }
 }
 

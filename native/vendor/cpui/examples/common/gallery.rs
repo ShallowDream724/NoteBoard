@@ -36,7 +36,7 @@ pub struct Gallery {
     pub notify: bool,
     pub motion: bool,
     pub volume: f64,
-    pub density: Option<usize>,
+    pub density: usize,
     pub query: String,
     pub row: Option<usize>,
     pub sort: Option<Sort>,
@@ -123,7 +123,7 @@ impl Gallery {
             git: true,
             notify: true,
             volume: 64.0,
-            density: Some(1),
+            density: 1,
             threads: 4.0,
             upload: 40,
             ..Gallery::default()
@@ -379,7 +379,7 @@ impl Gallery {
                 });
                 ui.slider(&mut self.volume, 0.0..=100.0).step(1.0).aria_label("Volume");
             });
-            ui.toggle_group(&mut self.density).outline().small().children(|group| {
+            ui.segmented(&mut self.density).small().aria_label("Density").children(|group| {
                 group.item(0, "Compact");
                 group.item(1, "Default");
                 group.item(2, "Roomy");
@@ -488,7 +488,8 @@ impl Gallery {
     fn questions(&mut self, ui: &mut Ui<'_>) {
         block(ui, "Questions", "ui.accordion", |ui| {
             // As tall as with any one answer open, so that opening another changes nothing.
-            ui.column().w_fill().h(176).children(|ui| {
+            let tall = 176.0 * ui.theme().text_scale;
+            ui.column().w_fill().h(tall).children(|ui| {
                 ui.accordion().default_open(0).children(|a| {
                     for (question, answer) in [
                         (

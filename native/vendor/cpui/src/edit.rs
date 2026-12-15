@@ -1,8 +1,15 @@
-//! Input editing by grapheme cluster, with word movement by Unicode word boundaries.
+//! Input editing by grapheme cluster, with word movement by Unicode word boundaries, and the undo
+//! history of an input.
 
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::id::FxHasher;
+use crate::platform::Instant;
 
 /// The character a caret is drawn against where its two neighbors are drawn apart, as where
 /// right-to-left and left-to-right text meet: there one byte index has two places on screen, and
@@ -88,38 +95,160 @@ impl Cursor {
     }
 }
 
-/// Replaces the selection and puts the caret after `insert`.
-pub(crate) fn replace(text: &mut String, cursor: &mut Cursor, insert: &str) {
-    let range = cursor.selection();
-    text.replace_range(range.clone(), insert);
-    *cursor = Cursor::at(range.start + insert.len());
+/// What Backspace deletes: the selection, or the grapheme before the caret.
+pub(crate) fn backward(text: &str, cursor: Cursor) -> Range<usize> {
+    match cursor.has_selection() {
+        true => cursor.selection(),
+        false => prev_grapheme(text, cursor.caret)..cursor.caret,
+    }
 }
 
-/// Deletes the selection or the previous grapheme. Returns whether the text changed.
-pub(crate) fn backspace(text: &mut String, cursor: &mut Cursor) -> bool {
-    if !cursor.has_selection() {
-        cursor.anchor = prev_grapheme(text, cursor.caret);
+/// What Delete deletes: the selection, or the grapheme after the caret.
+pub(crate) fn forward(text: &str, cursor: Cursor) -> Range<usize> {
+    match cursor.has_selection() {
+        true => cursor.selection(),
+        false => cursor.caret..next_grapheme(text, cursor.caret),
     }
-    delete_selection(text, cursor)
 }
 
-/// Same, forwards.
-pub(crate) fn delete(text: &mut String, cursor: &mut Cursor) -> bool {
-    if !cursor.has_selection() {
-        cursor.anchor = next_grapheme(text, cursor.caret);
-    }
-    delete_selection(text, cursor)
+/// How an edit joins the undo step before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Join {
+    /// Typing, which joins typing that ended where it starts.
+    Typing,
+    /// Backspace and Delete, which join deleting that ended where they start.
+    Deleting,
+    /// A step of its own: a paste, a cut, or text replaced as a whole.
+    Never,
 }
 
-/// Returns whether the text changed.
-fn delete_selection(text: &mut String, cursor: &mut Cursor) -> bool {
-    let range = cursor.selection();
-    *cursor = Cursor::at(range.start);
-    if range.is_empty() {
-        return false;
+/// Edits of one kind closer together than this undo as one step.
+const JOIN: Duration = Duration::from_secs(1);
+
+/// Undo steps kept; the oldest go first.
+const STEPS: usize = 100;
+
+/// An undoable change: `removed` replaced by `inserted` at byte `at`.
+struct Step {
+    at: usize,
+    removed: String,
+    inserted: String,
+    join: Join,
+    /// The selection before the change and after it.
+    before: Cursor,
+    after: Cursor,
+}
+
+/// The undo and redo steps of one text, holding only the text each step changed.
+#[derive(Default)]
+pub(crate) struct History {
+    steps: VecDeque<Step>,
+    /// The steps before this index are done; the rest were undone and can be redone.
+    done: usize,
+    /// When the last step was made or extended; none after undo and redo, which nothing joins.
+    last: Option<Instant>,
+    /// A hash of the text as the history last left it, to tell when it was replaced from outside.
+    text: u64,
+}
+
+impl History {
+    /// Replaces `range` of `text` with `insert`, puts the caret after it and records the change.
+    pub(crate) fn replace(
+        &mut self,
+        text: &mut String,
+        cursor: &mut Cursor,
+        range: Range<usize>,
+        insert: &str,
+        join: Join,
+        now: Instant,
+    ) {
+        self.sync(text);
+        let after = Cursor::at(range.start + insert.len());
+        let removed = &text[range.clone()];
+        self.steps.truncate(self.done);
+        let last = self.steps.back_mut().filter(|step| {
+            join != Join::Never
+                && step.join == join
+                && step.after.selection() == cursor.selection()
+                && self.last.is_some_and(|last| now.saturating_duration_since(last) < JOIN)
+        });
+        match last {
+            // Typing continues where the step's text ends.
+            Some(step) if join == Join::Typing => step.inserted.push_str(insert),
+            // Backspace deletes before the step's start; Delete deletes from it.
+            Some(step) if range.end == step.at => {
+                step.removed.insert_str(0, removed);
+                step.at = range.start;
+            }
+            Some(step) => step.removed.push_str(removed),
+            None => {
+                if self.steps.len() == STEPS {
+                    self.steps.pop_front();
+                }
+                self.steps.push_back(Step {
+                    at: range.start,
+                    removed: removed.to_owned(),
+                    inserted: insert.to_owned(),
+                    join,
+                    before: *cursor,
+                    after,
+                });
+            }
+        }
+        if let Some(step) = self.steps.back_mut() {
+            step.after = after;
+        }
+        self.done = self.steps.len();
+        text.replace_range(range, insert);
+        *cursor = after;
+        self.last = Some(now);
+        self.text = hash(text);
     }
-    text.replace_range(range, "");
-    true
+
+    /// Undoes the last step done; false if there is none.
+    pub(crate) fn undo(&mut self, text: &mut String, cursor: &mut Cursor) -> bool {
+        self.sync(text);
+        let Some(step) = self.done.checked_sub(1).map(|at| &self.steps[at]) else {
+            return false;
+        };
+        text.replace_range(step.at..step.at + step.inserted.len(), &step.removed);
+        *cursor = step.before;
+        self.done -= 1;
+        self.moved(text);
+        true
+    }
+
+    /// Does the last step undone again; false if there is none.
+    pub(crate) fn redo(&mut self, text: &mut String, cursor: &mut Cursor) -> bool {
+        self.sync(text);
+        let Some(step) = self.steps.get(self.done) else {
+            return false;
+        };
+        text.replace_range(step.at..step.at + step.removed.len(), &step.inserted);
+        *cursor = step.after;
+        self.done += 1;
+        self.moved(text);
+        true
+    }
+
+    /// Forgets the steps if the text is no longer as they left it: replaced by the application.
+    fn sync(&mut self, text: &str) {
+        if !self.steps.is_empty() && hash(text) != self.text {
+            *self = History::default();
+        }
+    }
+
+    fn moved(&mut self, text: &str) {
+        self.last = None;
+        self.text = hash(text);
+    }
+}
+
+/// Tells a text from another: run over the whole text at every edit, so the fast hash.
+fn hash(text: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Returns 0 at the start.

@@ -6,7 +6,9 @@ use std::ops::Range;
 use cpui_render::{Color, Font, FontWeight};
 
 use super::{Kind, TextSpec, Ui};
+use crate::access::Access;
 use crate::element::Content;
+use crate::id::Id;
 use crate::style::{Align, Sizing, Style};
 
 /// Gap between a label and the required asterisk, in logical pixels.
@@ -33,6 +35,14 @@ pub struct Field<'u, 'a> {
     /// An error also frames the control in the danger color.
     error_frame: bool,
     required: bool,
+}
+
+/// Whether two controls are choices of one set.
+fn alike(a: &Access, b: &Access) -> bool {
+    match a.owner {
+        Some(owner) => b.owner == Some(owner),
+        None => a.role == accesskit::Role::RadioButton && b.role == a.role,
+    }
 }
 
 impl<'a> Ui<'a> {
@@ -246,7 +256,7 @@ impl<'a> Field<'_, 'a> {
                         form.1 = form.1.max(measured);
                     }
                     // Align the label with the control's first line of text.
-                    let top = ((t.control_height - ui.line_height(size)) / 2.0).max(0.0);
+                    let top = ((t.control_height - ui.glyph_height(size)) / 2.0).max(0.0);
                     let column = Style::row().w(width.max(measured)).justify_end().pt(top);
                     ui.open(column, Content::Box);
                     let node = ui.field_label(label.clone(), size, required);
@@ -258,10 +268,14 @@ impl<'a> Field<'_, 'a> {
             ui.ctx.widgets.push((label_id, label_node));
             ui.open(Style::column().w_fill().gap(gap), Content::Box);
             let (focusables, accesses) = (ui.ctx.focusables.len(), ui.ctx.access.len());
+            ui.ctx.first_control = None;
             let invalid = std::mem::replace(&mut ui.invalid, error.is_some() && error_frame);
             let result = f(ui);
             ui.invalid = invalid;
-            let control = ui.ctx.focusables.get(focusables).map(|&(id, _)| id);
+            let stop = (ui.ctx.focusables[focusables..].iter())
+                .map(|&(id, _)| id)
+                .find(|id| !ui.ctx.tab_skipped.contains(id));
+            let first = ui.ctx.first_control;
             let muted = t.muted_foreground;
             if let Some(text) = description.clone() {
                 ui.text_from(text).text_sm().text_color(muted);
@@ -270,19 +284,38 @@ impl<'a> Field<'_, 'a> {
                 ui.text_from(text).text_sm().text_color(t.danger);
             }
             ui.ctx.tree.close();
-            if clicked && let Some(control) = control {
-                ui.ctx.focus = Some(control);
+            // Label, description and error belong to the field's first control, enabled or not.
+            // Among choices, such as radios, the one Tab reaches stands for them.
+            let declared = &ui.ctx.access[accesses..];
+            let find = |id: Option<Id>| declared.iter().position(|a| Some(a.id) == id);
+            let at = match (find(first), find(stop)) {
+                (Some(first), Some(stop)) if alike(&declared[first], &declared[stop]) => Some(stop),
+                (first, stop) => first.or(stop),
+            };
+            // A press on the label focuses that control, if it can be used.
+            let target = at.map_or(stop, |at| Some(declared[at].id));
+            let usable =
+                |id: &Id| ui.ctx.focusables[focusables..].iter().any(|(stop, _)| stop == id);
+            if clicked
+                && at.is_none_or(|i| !declared[i].disabled)
+                && let Some(target) = target.filter(usable)
+            {
+                ui.ctx.focus = Some(target);
                 ui.ctx.focus_visible = true;
             }
-            // Label, description and error belong to the field's first control.
-            if let Some(control) = control
-                && let Some(access) =
-                    (ui.ctx.access[accesses..].iter_mut()).find(|a| a.id == control)
-            {
-                if access.label.is_empty() {
-                    access.label = label.clone();
+            let declared = &mut ui.ctx.access[accesses..];
+            if let Some(at) = at {
+                // A control made of named parts, as a time input, takes the label as a whole.
+                let owner = declared[at].owner;
+                let whole = declared.iter().position(|a| Some(a.id) == owner);
+                let named = &mut declared[whole.unwrap_or(at)];
+                if named.label.is_empty() {
+                    named.label = label.clone();
                 }
-                if let Some(text) = error.clone().or(description.clone()) {
+                let access = &mut declared[at];
+                // An error is heard before what the control says of itself.
+                let help = description.clone().filter(|_| access.description.is_empty());
+                if let Some(text) = error.clone().or(help) {
                     access.description = text;
                 }
                 access.invalid = error.is_some();
@@ -309,23 +342,31 @@ impl Ui<'_> {
         self.open(Style::row().gap(STAR_GAP), Content::Box);
         let node = self.label_leaf(text, size);
         let star = self.push_text("*");
-        self.label_text(star, size, danger);
+        self.label_text(star, size, danger, false);
         self.ctx.tree.close();
         node
     }
 
     fn label_leaf(&mut self, text: Range<u32>, size: f32) -> u32 {
         let color = self.text_color.unwrap_or(self.ctx.theme.foreground);
-        self.label_text(text, size, color)
+        self.label_text(text, size, color, false)
     }
 
-    fn label_text(&mut self, text: Range<u32>, size: f32, color: Color) -> u32 {
+    pub(super) fn label_text(
+        &mut self,
+        text: Range<u32>,
+        size: f32,
+        color: Color,
+        wrap: bool,
+    ) -> u32 {
         self.text_node(TextSpec {
             text,
             font: label_font(size),
             color,
-            wrap: false,
+            wrap,
+            line_clamp: None,
             shrink: false,
+            line_height: None,
             align: Align::Start,
             width: Sizing::Fit,
         })

@@ -87,7 +87,6 @@ impl Desktop {
         let font_size = ui.theme().font_size;
         let mut toggles = [false; 3];
         ui.scroll()
-            .focus_offscreen()
             .size(width, height)
             .bg(colors.paper)
             .children(|ui| {

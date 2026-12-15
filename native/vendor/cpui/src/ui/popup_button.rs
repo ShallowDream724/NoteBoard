@@ -27,8 +27,9 @@ pub(super) type ButtonBox = (Sizing, f32, f32, f32);
 
 impl Ui<'_> {
     /// Starts the button: a click or an activating key shows or hides its popup, and a disabled
-    /// one closes it. `keys` are the keys the button takes while focused.
-    pub(super) fn popup_button(&mut self, keys: KeySet) -> PopupButton {
+    /// one closes it. `keys` are the keys the button takes while focused. A `menu` popup opens by
+    /// the press, as a menu does (see [`menu_toggle`](Ui::menu_toggle)).
+    pub(super) fn popup_button(&mut self, keys: KeySet, menu: bool) -> PopupButton {
         let id = self.next_id(Kind::Select);
         let disabled = self.disabled;
         if disabled {
@@ -36,7 +37,12 @@ impl Ui<'_> {
         }
         let response = self.respond(id);
         let (focused, ring) = self.take_focus(id, keys);
-        let toggle = response.clicked || self.activated(focused);
+        let activated = self.activated(focused);
+        let toggle = if menu {
+            self.menu_toggle(&response, activated)
+        } else {
+            response.clicked || activated
+        };
         let (open, opened) = self.popup_toggle(id, toggle);
         PopupButton {
             id,

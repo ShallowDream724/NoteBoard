@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use super::{kdialog, paths, zenity};
+use super::super::dbus::{Message, Writer, call};
+use super::{kdialog, paths, portal, response, zenity};
 use crate::file_dialog::FileDialog;
 
 #[test]
@@ -17,7 +18,7 @@ fn zenity_arguments_follow_the_dialog() {
             "--separator=\n",
             "--title=选择",
             "--filename=/home/a/",
-            "--file-filter=图片 | *.png *.jpg",
+            "--file-filter=图片 | *.[pP][nN][gG] *.[jJ][pP][gG]",
         ]
     );
     let save = FileDialog::save_file().directory("/tmp/").file_name("a.txt");
@@ -53,7 +54,7 @@ fn kdialog_arguments_follow_the_dialog() {
             "--separate-output",
             "--getopenfilename",
             ".",
-            "*.png *.jpg|图片\n*.txt|文本",
+            "*.[pP][nN][gG] *.[jJ][pP][gG]|图片\n*.[tT][xX][tT]|文本",
         ]
     );
     let folder = FileDialog::open_folder().title("位置").directory("/srv");
@@ -98,4 +99,55 @@ fn file_names_that_are_not_utf8_keep_their_bytes() {
     let mut expected = dir.to_owned();
     expected.push("/");
     assert_eq!(kdialog(&folder).last(), Some(&expected));
+}
+
+/// The portal answers with file URIs, of which local ones become paths.
+#[test]
+fn portal_answers_give_local_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let answer = |code, uris: &[&str]| {
+        let mut body = Writer::default();
+        body.u32(code);
+        body.array(8, |entries| {
+            entries.entry("choices", "a(ss)", |w| w.array(8, |_| {}));
+            entries.entry("uris", "as", |w| {
+                w.array(4, |w| uris.iter().for_each(|uri| w.string(uri)));
+            });
+        });
+        let bytes = call(1, "d", "/p", "i", "m", "ua{sv}", body);
+        response(&Message::read(&mut bytes.as_slice()).unwrap())
+    };
+    let uris = [
+        "file:///home/a/%E5%9B%BE%20%FF.png",
+        "file://host/b",
+        "https://example.com/c",
+    ];
+    assert_eq!(
+        answer(0, &uris),
+        Some(vec![
+            PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/home/a/\xE5\x9B\xBE \xFF.png"
+            )),
+            PathBuf::from("/b"),
+        ])
+    );
+    assert_eq!(answer(1, &[]), Some(Vec::new()), "cancelled");
+    assert_eq!(answer(2, &[]), None, "failed");
+}
+
+/// Asks a real session bus and portal: see `scripts/portal-test.sh`.
+#[test]
+#[ignore = "needs a session bus and a desktop portal"]
+fn it_asks_a_running_portal() {
+    let open = FileDialog::open_files().title("a b").directory("/tmp/图");
+    let chosen = ["/tmp/图/a b", "/tmp/图/a b2"].map(PathBuf::from);
+    assert_eq!(portal(&open, ""), Some(Some(chosen.to_vec())));
+    let save = FileDialog::save_file();
+    assert_eq!(portal(&save, ""), Some(Some(Vec::new())), "cancelled");
+    let failing = FileDialog::open_file().title("fail").directory("/tmp");
+    assert_eq!(
+        portal(&failing, ""),
+        Some(None),
+        "failed, with no dialog in its place"
+    );
 }

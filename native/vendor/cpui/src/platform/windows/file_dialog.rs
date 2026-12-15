@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
@@ -214,7 +214,17 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
             GetOpenFileNameW(&mut options)
         }
     };
-    (chosen != 0).then(|| selected(&buffer))
+    match chosen {
+        0 if cancelled() => Some(Vec::new()),
+        0 => None,
+        _ => Some(selected(&buffer)),
+    }
+}
+
+/// Whether the dialog that just gave nothing was cancelled rather than failing.
+fn cancelled() -> bool {
+    // SAFETY: reads this thread's last error of the common dialogs.
+    unsafe { CommDlgExtendedError() == 0 }
 }
 
 /// Paths in the buffer: one full path, or a folder followed by file names, NUL-separated and ending
@@ -272,6 +282,10 @@ fn folder(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
             CoUninitialize();
         }
         let length = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        found.then(|| vec![PathBuf::from(OsString::from_wide(&path[..length]))])
+        // No folder: closed without choosing one.
+        Some(match found {
+            true => vec![PathBuf::from(OsString::from_wide(&path[..length]))],
+            false => Vec::new(),
+        })
     }
 }

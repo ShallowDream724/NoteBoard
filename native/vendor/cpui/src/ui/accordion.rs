@@ -192,7 +192,7 @@ impl<'u, 'a> Accordion<'u, 'a> {
         // Arrows move between the titles, stopping at the ends.
         if let Some(at) = focused {
             let mut to = at;
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 to = match key {
                     Key::Up => to.saturating_sub(1),
                     Key::Down => (to + 1).min(count - 1),

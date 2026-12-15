@@ -83,7 +83,7 @@ extern "C" fn run(_timer: *mut c_void, info: *mut c_void) {
     // SAFETY: `info` is the `Box<Job>` from `show`; the timer fires once, so it is reclaimed once.
     let job = unsafe { Box::from_raw(info.cast::<Job>()) };
     let paths = autoreleasepool(|_| present(&job.dialog));
-    (job.done)(paths);
+    (job.done)(Some(paths.unwrap_or_default()));
 }
 
 /// Runs the dialog; `None` if cancelled.

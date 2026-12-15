@@ -579,6 +579,7 @@ impl SourceEditor {
         };
         let response = canvas
             .ime()
+            .shared_history()
             .keys(&[Key::PageUp, Key::PageDown, Key::Tab])
             .aria_role(accesskit::Role::MultilineTextInput)
             .aria_label(if self.presentation.embedded { "代码内容" } else { "源码编辑器" })

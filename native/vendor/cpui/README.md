@@ -18,19 +18,19 @@
   </p>
 </div>
 
-CPUI is a native UI framework for Rust desktop applications. It renders entirely on the CPU, requires no GPU, and an 800×600 window uses only 27 MB of memory.
+CPUI is a native UI framework for Rust desktop applications. It renders entirely on the CPU, requires no GPU, and an 800×600 window uses only 28 MB of memory.
 
 <p>
   <img src="docs/images/gallery-light.png" width="49%" alt="The widget gallery in the light theme">
   <img src="docs/images/gallery-dark.png" width="49%" alt="The widget gallery in the dark theme">
 </p>
 
-> **CPUI 0.1 is the first release series.** Support for each platform is listed under [Platforms](#platforms).
+> **CPUI 0.3** is the current release series. Support for each platform is listed under [Platforms](#platforms).
 
 ## Features
 
 - **Native.** Applications compile to machine code, with no browser or script runtime. Windows, input methods, the clipboard, file dialogs and accessibility use the operating system's own interfaces.
-- **Lightweight.** An idle 800×600 window uses 27 MB of memory. The `hello` example builds to a 2 MB executable and opens its window within 100 ms on macOS.
+- **Lightweight.** An idle 800×600 window uses 28 MB of memory. The `hello` example builds to a 3 MB executable and opens its window within 100 ms on macOS.
 - **Fast.** An idle window draws nothing, and a change redraws only the affected region. A full 800×600 frame takes about 0.1 ms; scrolling a 100,000-row list takes about 0.2 ms per frame. See [Performance](https://cpui.io/guides/performance/).
 - **Immediate mode.** The interface is a function of the application's state. Widgets return their results where they are called, so `if ui.button("Save").clicked()` is a complete click handler, and application data never needs to be synchronized with the interface.
 - **Chained styling.** Layout and appearance are set with chained methods such as `.p(24).gap(12)`. A theme is a set of named colors and sizes, with light and dark variants and five gray scales.
@@ -40,7 +40,7 @@ CPUI is a native UI framework for Rust desktop applications. It renders entirely
 
 ```toml
 [dependencies]
-cpui = "0.1.2"
+cpui = "0.3.0"
 ```
 
 ```rust
@@ -146,7 +146,7 @@ CPUI would not have been possible without these projects:
 - [shadcn/ui](https://ui.shadcn.com)
 - [SwiftUI](https://developer.apple.com/swiftui/)
 - [Tailwind CSS](https://tailwindcss.com)
-- [swash](https://github.com/dfrg/swash), [winit](https://github.com/rust-windowing/winit), [softbuffer](https://github.com/rust-windowing/softbuffer) and [AccessKit](https://accesskit.dev).
+- [HarfRust](https://github.com/harfbuzz/harfrust), [Skrifa](https://github.com/googlefonts/fontations), [zeno](https://github.com/dfrg/zeno), [winit](https://github.com/rust-windowing/winit), [softbuffer](https://github.com/rust-windowing/softbuffer) and [AccessKit](https://accesskit.dev).
 
 ## Friends
 

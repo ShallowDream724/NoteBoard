@@ -112,7 +112,6 @@ fn sidebar(
                     .w_fill()
                     .h_fill()
                     .gap(2)
-                    .focus_offscreen()
                     .children(|ui| {
                         let row_width = (width - 20.).max(0.);
                         let mut action = None;
@@ -360,7 +359,6 @@ fn content(
                     .px(12)
                     .py(8)
                     .gap(4)
-                    .focus_offscreen()
                     .children(|ui| {
                         let mut action = action;
                         if let Some(data) = &manager.data {

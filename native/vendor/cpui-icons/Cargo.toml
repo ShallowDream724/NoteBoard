@@ -1,0 +1,22 @@
+[package]
+name = "cpui-icons"
+description = "The CPUI icon set: line icons on a 24 × 24 grid as plain geometry and SVG, with no dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["cpui", "icons", "svg", "no-std"]
+categories = ["gui", "graphics", "no-std"]
+
+[features]
+default = ["std"]
+# SVG output, which needs floating-point trigonometry from `std`.
+std = []
+
+[lints]
+workspace = true

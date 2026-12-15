@@ -14,12 +14,8 @@ use crate::style::Style;
 struct BarState {
     /// Index of the open menu.
     open: Option<usize>,
-    /// Menu count of the last pass, for wrapping with Left and Right.
-    count: usize,
     /// Title under the pointer last pass; switching happens only when it moves to another.
     hovered: Option<usize>,
-    /// Disabled menus of the last pass, one bit each, which Left and Right skip.
-    disabled: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +27,9 @@ pub(super) struct BarScope {
     hovered_before: Option<usize>,
     hovered: Option<usize>,
     disabled: u64,
+    /// Whether an open submenu handled Left or Right this pass.
+    left_consumed: bool,
+    right_consumed: bool,
 }
 
 /// A menu bar made by [`Ui::menu_bar`].
@@ -159,32 +158,10 @@ impl<'a> MenuBar<'_, 'a> {
         let ui = self.ui;
         let t = ui.ctx.theme;
         let id = ui.next_id(Kind::Container);
-        let mut state = ui.local(id, BarState::default);
-        // Left and Right cycle menus. `count` is nonzero while one is open.
-        if let Some(mut open) = state.open {
+        let state = ui.local(id, BarState::default);
+        let was_open = state.open.is_some();
+        if was_open {
             ui.ctx.claim_keys(KeySet::of(&[Key::Left, Key::Right]));
-            let count = state.count;
-            // The nearest enabled menu that way; if there is none, the open one stays.
-            let next = |from: usize, back: bool| {
-                (1..count)
-                    .map(|n| {
-                        if back {
-                            (from + count - n) % count
-                        } else {
-                            (from + n) % count
-                        }
-                    })
-                    .find(|&i| i >= 64 || state.disabled & (1 << i) == 0)
-                    .unwrap_or(from)
-            };
-            for key in &ui.ctx.input.keys {
-                match key {
-                    Key::Left => open = next(open, true),
-                    Key::Right => open = next(open, false),
-                    _ => {}
-                }
-            }
-            state.open = Some(open);
         }
         let node = ui.open(Style::column().w_fill().bg(t.background), Content::Box);
         ui.describe(id, node, accesskit::Role::MenuBar);
@@ -195,19 +172,48 @@ impl<'a> MenuBar<'_, 'a> {
             hovered_before: state.hovered,
             hovered: None,
             disabled: 0,
+            left_consumed: false,
+            right_consumed: false,
         };
         let outer = ui.menu_bar.replace(scope);
         let result = ui.nested(id, f);
-        let scope = std::mem::replace(&mut ui.menu_bar, outer).unwrap_or(scope);
+        let mut scope = std::mem::replace(&mut ui.menu_bar, outer).unwrap_or(scope);
         ui.ctx.tree.close();
         let line = Style::default().w_fill().h(1).bg(t.border);
-        ui.leaf(line, (0.0, 0.0), Content::Box);
+        ui.leaf(line, (0.0, 0.0), Content::Rule);
         ui.ctx.tree.close();
+        // Left and Right cycle top-level menus unless a submenu handled them.
+        if was_open && let Some(mut open) = scope.open {
+            let count = scope.index;
+            // The nearest enabled menu that way; if there is none, the open one stays.
+            let next = |from: usize, back: bool| {
+                (1..count)
+                    .map(|n| {
+                        if back {
+                            (from + count - n) % count
+                        } else {
+                            (from + n) % count
+                        }
+                    })
+                    .find(|&i| i >= 64 || scope.disabled & (1 << i) == 0)
+                    .unwrap_or(from)
+            };
+            for &key in ui.ctx.input.widget_keys() {
+                match key {
+                    Key::Left if !scope.left_consumed => open = next(open, true),
+                    Key::Right if !scope.right_consumed => open = next(open, false),
+                    _ => {}
+                }
+            }
+            scope.open = Some(open);
+        }
+        let next_open = scope.open.filter(|&i| i < scope.index);
+        if next_open != state.open {
+            ui.ctx.settle = true;
+        }
         let state = BarState {
-            open: scope.open.filter(|&i| i < scope.index),
-            count: scope.index,
+            open: next_open,
             hovered: scope.hovered,
-            disabled: scope.disabled,
         };
         ui.local_mut(id, BarState::default, |s| *s = state);
         result
@@ -216,7 +222,8 @@ impl<'a> MenuBar<'_, 'a> {
 
 impl<'a> Menu<'_, 'a> {
     /// Places the title; `f` declares the items while open. Returns the result of `f`, or `None`
-    /// while closed.
+    /// while closed. Closing the bar, it fades out: `f` still runs for those frames to draw it,
+    /// but nothing in it takes input.
     ///
     /// # Examples
     ///
@@ -252,7 +259,7 @@ impl<'a> Menu<'_, 'a> {
         let response = ui.respond(id);
         let keys = KeySet::of(&[Key::Space, Key::Enter, Key::Down]);
         let (focused, ring) = ui.take_focus(id, keys);
-        let down = focused && ui.ctx.input.keys.contains(&Key::Down);
+        let down = focused && ui.ctx.input.widget_keys().contains(&Key::Down);
         let was_open = scope.open == Some(index);
         // Not while the button is held: a click on another title would switch to it, then close it.
         let entered = response.hovered && !ui.ctx.input.down && scope.hovered_before != Some(index);
@@ -299,16 +306,30 @@ impl<'a> Menu<'_, 'a> {
                     }
                 }
             }
+            // Another menu taking its place replaces it at once; closing the bar fades it out.
+            let shown = match open || scope.open.is_none() {
+                true => ui.float_shown(id, open),
+                false => 0.0,
+            };
+            if shown <= 0.0 {
+                return;
+            }
+            if open {
+                ui.ctx.claim_keys(KeySet::of(&[Key::Up, Key::Down]));
+            }
+            let place = Place::Below(response.last_rect).following(response.id);
+            let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
+            let outer = ui.menu_bar.take();
+            let (value, outcome) = ui.inert_unless(open, |ui| {
+                ui.menu_panel(place, style, accesskit::Role::Menu, f)
+            });
+            ui.menu_bar = outer;
             if !open {
                 return;
             }
-            ui.ctx.claim_keys(KeySet::of(&[Key::Up, Key::Down]));
-            let place = Place::Below(response.last_rect);
-            let style = |s: Style| s.min_w(MENU_MIN_WIDTH);
-            let outer = ui.menu_bar.take();
-            let (value, chosen) = ui.menu_panel(place, style, accesskit::Role::Menu, f);
-            ui.menu_bar = outer;
-            if chosen {
+            scope.left_consumed |= outcome.left_consumed;
+            scope.right_consumed |= outcome.right_consumed;
+            if outcome.chosen {
                 scope.open = None;
                 ui.ctx.focus = None;
             }

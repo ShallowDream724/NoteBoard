@@ -8,37 +8,15 @@
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use super::rust_string;
+use super::{CGRect, rust_string};
+use crate::input::Key;
 use crate::platform::TextEvent;
-
-/// In logical pixels; `CGFloat` is 64-bit.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CGRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-// SAFETY: matches CoreGraphics' 64-bit `CGRect`: `CGPoint` and `CGSize` of two `double`s each,
-// `#[repr(C)]`, same order.
-unsafe impl Encode for CGRect {
-    const ENCODING: Encoding = Encoding::Struct(
-        "CGRect",
-        &[
-            Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]),
-            Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]),
-        ],
-    );
-}
 
 const EDITING_CHANGED: usize = 1 << 17;
 
@@ -97,7 +75,7 @@ extern "C-unwind" fn should_return(
     _cmd: Sel,
     _field: *mut AnyObject,
 ) -> Bool {
-    push(TextEvent::Enter);
+    push(TextEvent::Key(Key::Enter));
     Bool::NO
 }
 
@@ -108,7 +86,7 @@ extern "C-unwind" fn delete_backward(this: *mut AnyObject, _cmd: Sel) {
     unsafe {
         let text = rust_string(msg_send![this, text]);
         if text.is_empty() {
-            push(TextEvent::Backspace);
+            push(TextEvent::Key(Key::Backspace));
         }
         let this = &*this;
         let _: () = msg_send![super(this, class!(UITextField)), deleteBackward];
@@ -222,8 +200,10 @@ pub(crate) fn focus(
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
             let _: Bool = msg_send![field, resignFirstResponder];
             // winit's view regains first responder and shows the keyboard: resign it too.
-            let view: &AnyObject = msg_send![field, superview];
-            let _: Bool = msg_send![view, resignFirstResponder];
+            let view: *mut AnyObject = msg_send![field, superview];
+            if !view.is_null() {
+                let _: Bool = msg_send![view, resignFirstResponder];
+            }
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
         }
     }

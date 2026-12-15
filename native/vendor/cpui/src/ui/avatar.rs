@@ -4,8 +4,9 @@ use std::fmt::Display;
 use std::ops::Range;
 
 use super::{Bitmap, Element, Kind, Response, Ui, Widget};
+use crate::Color;
 use crate::element::Content;
-use crate::style::{Length, Style};
+use crate::style::{Gradient, Length, Style};
 
 /// How much of each avatar in a group the next one covers, as a part of its size.
 const OVERLAP: f32 = 0.25;
@@ -26,6 +27,9 @@ pub struct Avatar<'v> {
     name: Range<u32>,
     image: Option<&'v Bitmap>,
     size: f32,
+    background: Color,
+    gradient: Option<Gradient>,
+    text_color: Color,
 }
 
 /// The avatars of a group being declared: how many to show, and how many there have been.
@@ -49,6 +53,9 @@ impl<'a> Ui<'a> {
     /// two characters instead, the given name people there go by: "小明" for "王小明", and "张伟"
     /// whole. Other names in one word show their first letter.
     ///
+    /// Without a picture, the avatar uses the theme's muted colors. Set the initials' appearance
+    /// with `bg`, `bg_gradient`, and `text_color`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -61,11 +68,14 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn avatar<'u>(&'u mut self, name: impl Display) -> Element<'u, 'a, Avatar<'u>> {
         let name = self.push_text(name);
-        let size = self.ctx.theme.control_height;
+        let theme = self.ctx.theme;
         let avatar = Avatar {
             name,
             image: None,
-            size,
+            size: theme.control_height,
+            background: theme.muted,
+            gradient: None,
+            text_color: theme.muted_foreground,
         };
         Element::new(self, avatar)
     }
@@ -108,6 +118,49 @@ impl<'u> Element<'u, '_, Avatar<'u>> {
     /// ```
     pub fn image(self, bitmap: &'u Bitmap) -> Self {
         self.with(|a| a.image = Some(bitmap))
+    }
+
+    /// Sets the background color behind the initials, by default the theme's muted color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let theme = ui.theme();
+    /// ui.avatar("Ada Lovelace").bg(theme.accent).text_color(theme.accent_foreground);
+    /// # });
+    /// ```
+    pub fn bg(self, color: Color) -> Self {
+        self.with(|a| a.background = color)
+    }
+
+    /// Paints a gradient over the initials' background color, inside the circle.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Color, Gradient};
+    /// # cpui::doctest::show(move |ui| {
+    /// let gradient = Gradient::linear(135.0, Color::hex(0x1d4ed8), Color::hex(0x6d28d9));
+    /// ui.avatar("Ada Lovelace").bg_gradient(gradient).text_color(Color::hex(0xffffff));
+    /// # });
+    /// ```
+    pub fn bg_gradient(self, gradient: Gradient) -> Self {
+        self.with(|a| a.gradient = Some(gradient))
+    }
+
+    /// Sets the color of the initials, by default the theme's muted foreground color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let foreground = ui.theme().foreground;
+    /// ui.avatar("Ada Lovelace").text_color(foreground);
+    /// # });
+    /// ```
+    pub fn text_color(self, color: Color) -> Self {
+        self.with(|a| a.text_color = color)
     }
 
     /// The small size, as high as a small control.
@@ -189,48 +242,25 @@ impl Display for Initials {
     }
 }
 
-/// `source` as a `side` × `side` circle: its middle square scaled down, and clear outside the
-/// circle with a soft edge. Pictures are drawn without smoothing, so this is made at the size
-/// it is shown.
+/// `source` as a `side` × `side` circle: its middle square scaled to the size it is shown, and
+/// clear outside the circle with a soft edge.
 fn circle(source: &Bitmap, side: u32) -> Option<Bitmap> {
     let (width, height) = source.size();
-    if width == 0 || height == 0 || side == 0 {
+    let crop = width.min(height);
+    if crop == 0 {
         return None;
     }
-    let rgba = source.rgba();
-    let crop = width.min(height);
     let (left, top) = ((width - crop) / 2, (height - crop) / 2);
-    let step = crop as f32 / side as f32;
+    let mut rgba =
+        cpui_render::scale_rgba(source.rgba(), width, (left, top, crop, crop), (side, side));
     let radius = side as f32 / 2.0;
-    // The source pixels under pixel `at` of a row or column.
-    let span = |at: u32| {
-        let from = (at as f32 * step) as u32;
-        let to = (((at + 1) as f32 * step).ceil() as u32).clamp(from + 1, crop);
-        from.min(crop - 1)..to
-    };
-    let mut out = Vec::with_capacity((side * side * 4) as usize);
-    for y in 0..side {
-        let rows = span(y);
-        for x in 0..side {
-            // The source pixels under this one, averaged.
-            let (mut sum, mut count) = ([0u32; 4], 0u32);
-            for sy in rows.clone() {
-                for sx in span(x) {
-                    let at = (((top + sy) * width + left + sx) * 4) as usize;
-                    for (total, &byte) in sum.iter_mut().zip(&rgba[at..at + 4]) {
-                        *total += u32::from(byte);
-                    }
-                    count += 1;
-                }
-            }
-            let (dx, dy) = (x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
-            let inside = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let pixel = sum.map(|total| total / count.max(1));
-            out.extend([pixel[0] as u8, pixel[1] as u8, pixel[2] as u8]);
-            out.push((pixel[3] as f32 * inside) as u8);
-        }
+    for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((at as u32 % side) as f32, (at as u32 / side) as f32);
+        let (dx, dy) = (x + 0.5 - radius, y + 0.5 - radius);
+        let inside = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+        pixel[3] = (f32::from(pixel[3]) * inside) as u8;
     }
-    Bitmap::from_rgba(side, side, out)
+    Bitmap::from_rgba(side, side, rgba)
 }
 
 /// A circle `size` across, its content centered.
@@ -242,7 +272,6 @@ impl Widget for Avatar<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Image);
         let response = ui.respond(id);
-        let t = ui.ctx.theme;
         let size = self.size;
         // In a group: counted, shown only up to the group's limit, and ringed.
         let grouped = ui.avatars.as_mut().map(|group| {
@@ -255,25 +284,23 @@ impl Widget for Avatar<'_> {
             return response;
         }
         let outer = match grouped {
-            Some(_) => disc(size + 2.0 * RING).bg(t.background),
+            Some(_) => disc(size + 2.0 * RING).bg(ui.ctx.theme.background),
             None => disc(size),
         };
         let node = ui.open(outer, Content::Box);
-        ui.ctx.widgets.push((id, node));
+        ui.decoration(id, node);
         let picture = self.image.and_then(|source| {
             let side = (size * ui.renderer.scale()).round().max(1.0) as u32;
-            // Made once for this picture at this size. Keeping the source keeps its address,
-            // which tells pictures apart, from being reused by another.
-            type Kept = Option<(Bitmap, u32, Bitmap)>;
+            // Made once for this picture at this size.
+            type Kept = Option<(u64, u32, Bitmap)>;
             ui.local_mut(
                 (id, "avatar"),
                 || None,
                 |kept: &mut Kept| {
-                    let stale = |(of, at, _): &(Bitmap, u32, Bitmap)| {
-                        of.key() != source.key() || *at != side
-                    };
+                    let stale =
+                        |&(of, at, _): &(u64, u32, Bitmap)| of != source.key() || at != side;
                     if kept.as_ref().is_none_or(stale) {
-                        *kept = circle(source, side).map(|round| (source.clone(), side, round));
+                        *kept = circle(source, side).map(|round| (source.key(), side, round));
                     }
                     kept.as_ref().map(|(_, _, round)| round.clone())
                 },
@@ -285,11 +312,17 @@ impl Widget for Avatar<'_> {
                 ui.leaf(inner, (size, size), Content::Image(round));
             }
             None => {
-                ui.open(inner.bg(t.muted), Content::Box);
+                let style = Style {
+                    gradient: self.gradient,
+                    ..inner.bg(self.background)
+                };
+                ui.open(style, Content::Box);
                 let name = &ui.ctx.strings[self.name.start as usize..self.name.end as usize];
                 let letters = Initials(initials(name));
-                let text = ui.text(letters).text_size(size * 0.4).font_medium();
-                text.text_color(t.muted_foreground);
+                ui.widget_text(letters)
+                    .text_px(size * 0.4)
+                    .font_medium()
+                    .text_color(self.text_color);
                 ui.ctx.tree.close();
             }
         }
@@ -370,7 +403,7 @@ impl<'a> AvatarGroup<'_, 'a> {
             let size = group.size;
             ui.open(disc(size + 2.0 * RING).bg(t.background), Content::Box);
             ui.open(disc(size).bg(t.muted), Content::Box);
-            let text = ui.text(format_args!("+{rest}")).text_size(size * 0.36).font_medium();
+            let text = ui.widget_text(format_args!("+{rest}")).text_px(size * 0.36).font_medium();
             text.text_color(t.muted_foreground);
             ui.ctx.tree.close();
             ui.ctx.tree.close();

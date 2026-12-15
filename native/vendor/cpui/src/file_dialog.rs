@@ -54,8 +54,8 @@ pub struct FileFilter {
 
 /// A system file dialog, opened with [`Ui::show_file_dialog`].
 ///
-/// Linux needs `zenity` or `kdialog`, else nothing shows. iOS and Android are unsupported and never
-/// produce a result.
+/// On Linux the desktop portal shows it, else `zenity` or `kdialog`. Where none can, and on iOS,
+/// Android and the web, it closes at once as [`FileDialogOutcome::Unavailable`].
 ///
 /// # Examples
 ///
@@ -76,7 +76,8 @@ pub struct FileFilter {
 pub struct FileDialog {
     /// The kind.
     pub kind: FileDialogKind,
-    /// The title. `None` lets the system decide.
+    /// The title. `None` lets the system decide, or on Linux, which has no titles of its own,
+    /// takes the [`Locale`](crate::Locale)'s.
     pub title: Option<String>,
     /// The folder the dialog opens in. `None` lets the system decide.
     pub directory: Option<PathBuf>,
@@ -246,6 +247,35 @@ impl FileDialog {
     }
 }
 
+/// How a file dialog closed, from [`Ui::file_dialog_outcome`].
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::{FileDialog, FileDialogOutcome};
+/// # let mut status = String::new();
+/// # cpui::doctest::show(move |ui| {
+/// if ui.button("Export…").clicked() {
+///     ui.show_file_dialog("export", FileDialog::save_file().file_name("Report.pdf"));
+/// }
+/// match ui.file_dialog_outcome("export") {
+///     Some(FileDialogOutcome::Chosen([path])) => status = format!("Saving {}", path.display()),
+///     Some(FileDialogOutcome::Unavailable) => status = "No file dialog on this system".into(),
+///     _ => {}
+/// }
+/// # });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileDialogOutcome<'a> {
+    /// The chosen paths, one when saving or choosing one.
+    Chosen(&'a [PathBuf]),
+    /// Closed without choosing.
+    Cancelled,
+    /// The system could not show it, or it failed.
+    Unavailable,
+}
+
 fn dialog_id(key: impl Hash) -> Id {
     Id::ROOT.with(("file dialog", key))
 }
@@ -271,14 +301,29 @@ impl Ui<'_> {
     /// }
     /// # });
     /// ```
-    pub fn show_file_dialog(&mut self, key: impl Hash, dialog: FileDialog) {
+    pub fn show_file_dialog(&mut self, key: impl Hash, mut dialog: FileDialog) {
+        // Linux dialogs have no title of their own; elsewhere the system's names the dialog.
+        if cfg!(all(
+            unix,
+            not(any(target_vendor = "apple", target_os = "android"))
+        )) && dialog.title.is_none()
+        {
+            let locale = self.ctx.locale();
+            dialog.title = Some(
+                match dialog.kind {
+                    FileDialogKind::OpenFolder => locale.open_folder,
+                    FileDialogKind::SaveFile => locale.save_file,
+                    _ => locale.open_file,
+                }
+                .to_owned(),
+            );
+        }
         self.ctx.file_dialog = Some((dialog_id(key), dialog));
     }
 
-    /// Returns this frame's result of the file dialog opened with `key`.
-    ///
-    /// Returns the chosen paths (one when saving), an empty slice on cancellation, or `None`
-    /// when this frame has no result for `key`.
+    /// Returns paths on completion. NoteBoard consumes an empty slice on cancellation
+    /// or failure so pending saves and pickers can release their state. See
+    /// [`Ui::file_dialog_outcome`] to distinguish those outcomes.
     ///
     /// # Examples
     ///
@@ -295,7 +340,24 @@ impl Ui<'_> {
     /// # });
     /// ```
     pub fn file_dialog_result(&self, key: impl Hash) -> Option<&[PathBuf]> {
-        let (id, paths) = self.ctx.input.file_dialog.as_ref()?;
-        (*id == dialog_id(key)).then_some(paths.as_slice())
+        match self.file_dialog_outcome(key)? {
+            FileDialogOutcome::Chosen(paths) => Some(paths),
+            FileDialogOutcome::Cancelled | FileDialogOutcome::Unavailable => Some(&[]),
+        }
+    }
+
+    /// Returns how the file dialog opened with `key` closed, in the frame it closes.
+    ///
+    /// See [`FileDialogOutcome`] for an example.
+    pub fn file_dialog_outcome(&self, key: impl Hash) -> Option<FileDialogOutcome<'_>> {
+        let (id, input) = (dialog_id(key), &self.ctx.input);
+        if input.file_dialog_unavailable == Some(id) {
+            return Some(FileDialogOutcome::Unavailable);
+        }
+        let (_, paths) = input.file_dialog.as_ref().filter(|(closed, _)| *closed == id)?;
+        Some(match paths.as_slice() {
+            [] => FileDialogOutcome::Cancelled,
+            paths => FileDialogOutcome::Chosen(paths),
+        })
     }
 }

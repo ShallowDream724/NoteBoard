@@ -1,30 +1,60 @@
 use super::*;
 
 #[test]
-fn typing_replaces_the_selection() {
-    let mut text = "hello world".to_owned();
-    let mut cursor = Cursor::span(6, 11);
-    replace(&mut text, &mut cursor, "你好");
-    assert_eq!((text.as_str(), cursor), ("hello 你好", Cursor::at(12)));
+fn backspace_and_delete_take_whole_graphemes_or_the_selection() {
+    let text = "a👍🏽b";
+    let emoji = 1..text.len() - 1;
+    assert_eq!(backward(text, Cursor::at(emoji.end)), emoji);
+    assert_eq!(forward(text, Cursor::at(emoji.start)), emoji);
+    assert_eq!(
+        forward(text, Cursor::at(text.len())),
+        text.len()..text.len()
+    );
+    assert_eq!(backward(text, Cursor::span(5, 1)), 1..5);
 }
 
+/// Typing and deleting join one step while the caret stays where the last edit left it and
+/// within a second; a step of its own never joins, and an edit after undo drops the redo.
 #[test]
-fn backspace_and_delete_remove_whole_graphemes_or_the_selection() {
-    let mut text = "a👍🏽b".to_owned();
-    let mut cursor = Cursor::at(text.len() - 1);
-    assert!(backspace(&mut text, &mut cursor));
-    assert_eq!((text.as_str(), cursor), ("ab", Cursor::at(1)));
-    assert!(delete(&mut text, &mut cursor));
-    assert_eq!(text, "a");
-    assert!(
-        !delete(&mut text, &mut cursor),
-        "nothing to delete at the end"
+fn undo_steps() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let (mut history, mut text, mut cursor) = (History::default(), String::new(), Cursor::at(0));
+    let edits = [
+        (0..0, "a", Join::Typing, 0),
+        (1..1, "b", Join::Typing, 100),
+        (2..2, "c", Join::Typing, 200),
+        (1..3, "", Join::Deleting, 300),
+        (0..1, "", Join::Deleting, 400),
+        // A second later, typing starts a step of its own, as does a paste right after it.
+        (0..0, "x", Join::Typing, 1500),
+        (1..1, "yz", Join::Never, 1510),
+    ];
+    for (range, insert, join, ms) in edits {
+        history.replace(&mut text, &mut cursor, range, insert, join, at(ms));
+    }
+    assert_eq!(text, "xyz");
+    let mut undone = Vec::new();
+    while history.undo(&mut text, &mut cursor) {
+        undone.push((text.clone(), cursor));
+    }
+    assert_eq!(
+        undone,
+        [
+            ("x".to_owned(), Cursor::at(1)),
+            (String::new(), Cursor::at(0)),
+            ("abc".to_owned(), Cursor::at(3)),
+            (String::new(), Cursor::at(0)),
+        ]
     );
-
-    let mut text = "删除选中的字".to_owned();
-    let mut cursor = Cursor::span(15, 6);
-    assert!(backspace(&mut text, &mut cursor));
-    assert_eq!((text.as_str(), cursor), ("删除字", Cursor::at(6)));
+    assert!(history.redo(&mut text, &mut cursor) && history.redo(&mut text, &mut cursor));
+    assert_eq!((text.as_str(), cursor), ("", Cursor::at(0)));
+    history.replace(&mut text, &mut cursor, 0..0, "q", Join::Typing, at(2000));
+    assert!(!history.redo(&mut text, &mut cursor));
+    // Text replaced from outside the history cannot be undone into.
+    text = "replaced".to_owned();
+    assert!(!history.undo(&mut text, &mut cursor));
+    assert_eq!(text, "replaced");
 }
 
 #[test]

@@ -35,6 +35,7 @@ pub struct Collapsible<'u, 'a> {
     ui: &'u mut Ui<'a>,
     title: Range<u32>,
     default_open: bool,
+    open: Option<&'u mut bool>,
 }
 
 impl<'a> Ui<'a> {
@@ -56,11 +57,33 @@ impl<'a> Ui<'a> {
             ui: self,
             title,
             default_open: false,
+            open: None,
         }
     }
 }
 
-impl<'a> Collapsible<'_, 'a> {
+impl<'u, 'a> Collapsible<'u, 'a> {
+    /// Keeps whether the section is expanded in `open` instead: the user's clicks change it, and
+    /// so can the app, as to show a field with an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut advanced = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Show the port").clicked() {
+    ///     advanced = true;
+    /// }
+    /// ui.collapsible("Advanced").open(&mut advanced).children(|ui| {
+    ///     ui.text("Port 8080");
+    /// });
+    /// # });
+    /// ```
+    pub fn open(mut self, open: &'u mut bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+
     /// Whether the section starts expanded the first time it appears.
     ///
     /// # Examples
@@ -95,14 +118,25 @@ impl<'a> Collapsible<'_, 'a> {
         let ui = self.ui;
         let id = ui.next_id(Kind::Collapse);
         let frame = ui.ctx.frames;
-        let entry = ui.ctx.toggles.entry(id).or_insert((self.default_open, frame));
-        entry.1 = frame;
-        let mut open = entry.0;
+        let bound = self.open;
+        let mut open = match &bound {
+            Some(open) => **open,
+            None => {
+                let entry = ui.ctx.toggles.entry(id).or_insert((self.default_open, frame));
+                entry.1 = frame;
+                entry.0
+            }
+        };
         let response = ui.respond(id);
         let (focused, ring) = ui.take_focus(id, KeySet::ACTIVATE);
         if response.clicked || ui.activated(focused) {
             open = !open;
-            ui.ctx.toggles.insert(id, (open, frame));
+            if bound.is_none() {
+                ui.ctx.toggles.insert(id, (open, frame));
+            }
+        }
+        if let Some(bound) = bound {
+            *bound = open;
         }
         let theme = ui.ctx.theme;
         let turn = ui.ctx.animate_slower(id, 0, if open { 1.0 } else { 0.0 }, REVEAL);

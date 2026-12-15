@@ -353,7 +353,8 @@ impl Keymap {
             let mut first = true;
             for &(shortcut, _) in self.bindings.iter().filter(|(_, a)| *a == key) {
                 text.push_str(if first { " " } else { ", " });
-                shortcut.write_spec(&mut text);
+                // Bound from text, so its key has a name.
+                shortcut.write_text(&mut text);
                 first = false;
             }
             text.push('\n');

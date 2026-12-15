@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlCanvasElement;
 use winit::platform::web::WindowAttributesExtWebSys;
@@ -55,19 +56,22 @@ pub(crate) fn clipboard_text() -> Option<String> {
 /// Also writes the system clipboard, which the browser may refuse.
 pub(crate) fn set_clipboard_text(text: &str) {
     COPIED.set(Some(text.to_owned()));
-    let _ = write_system_clipboard(text);
+    write_system_clipboard(text);
 }
 
-/// `navigator.clipboard.writeText(text)`, through reflection as web-sys gates the type.
-fn write_system_clipboard(text: &str) -> Result<(), JsValue> {
-    let get = |object: &JsValue, name: &str| js_sys::Reflect::get(object, &JsValue::from_str(name));
-    let clipboard = get(&get(&js_sys::global(), "navigator")?, "clipboard")?;
-    let write: js_sys::Function = get(&clipboard, "writeText")?.dyn_into()?;
-    let written = write.call1(&clipboard, &JsValue::from_str(text))?;
-    // A refused write must not show up as an unhandled rejection.
-    let catch: js_sys::Function = get(&written, "catch")?.dyn_into()?;
-    catch.call1(&written, &js_sys::Function::new_no_args(""))?;
-    Ok(())
+/// `navigator.clipboard.writeText(text)`. A page outside a secure context has no clipboard.
+fn write_system_clipboard(text: &str) {
+    thread_local! {
+        /// A refused write must not show up as an unhandled rejection.
+        static IGNORE: Closure<dyn FnMut(JsValue)> = Closure::new(|_| {});
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let clipboard = window.navigator().clipboard();
+    if !clipboard.is_undefined() {
+        IGNORE.with(|ignore| drop(clipboard.write_text(text).catch(ignore)));
+    }
 }
 
 /// Local (year, month, day).

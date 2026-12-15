@@ -5,8 +5,10 @@ use std::ops::Range;
 
 use cpui_render::Color;
 
-use super::{Element, IconName, Kind, Response, Ui, Widget};
+use super::{Element, IconName, IconSource, Kind, Response, Ui, Widget};
 use crate::element::Content;
+use crate::id::Id;
+use crate::input::KeySet;
 use crate::style::{Align, Style};
 use crate::theme::Theme;
 
@@ -145,8 +147,8 @@ macro_rules! tones {
             #[doc = concat!($example, ".icon(IconName::Star);")]
             /// # });
             /// ```
-            pub fn icon(self, icon: IconName) -> Self {
-                self.with(|w| w.icon = Some(icon))
+            pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+                self.with(|w| w.icon = Some(icon.into()))
             }
         }
     };
@@ -166,7 +168,8 @@ macro_rules! tones {
 pub struct Badge {
     text: Range<u32>,
     tone: Tone,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
+    closable: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -188,6 +191,7 @@ impl<'a> Ui<'a> {
             text,
             tone: Tone::Neutral,
             icon: None,
+            closable: false,
         };
         Element::new(self, badge)
     }
@@ -195,23 +199,90 @@ impl<'a> Ui<'a> {
 
 tones!(Badge, "ui.badge(\"Beta\")");
 
+impl Element<'_, '_, Badge> {
+    /// Adds a button that closes the badge, as on the tags of an item or the filters of a
+    /// search. The application owns whether it shows: stop showing it once
+    /// [`closed`](Self::closed) reports the button pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut tags = vec!["urgent", "design"];
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().gap(6).children(|ui| {
+    ///     tags.retain(|tag| !ui.badge(tag).closable().closed());
+    /// });
+    /// # });
+    /// ```
+    pub fn closable(self) -> Self {
+        self.with(|badge| badge.closable = true)
+    }
+
+    /// Shows the badge and returns whether its [close button](Self::closable) was pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let closed = ui.badge("In stock").success().closable().closed();
+    /// # });
+    /// ```
+    pub fn closed(self) -> bool {
+        self.response().closed()
+    }
+}
+
 impl Widget for Badge {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Badge);
-        let response = ui.respond(id);
+        let mut response = ui.respond(id);
         let t = ui.ctx.theme;
         let (bg, fg) = self.tone.colors(&t);
         let style = Style::row().px(8).py(2).gap(4).bg(bg).rounded(9999);
+        // The close button's circle is as far from the end as from the top and bottom.
+        let style = if self.closable { style.pr(2) } else { style };
         let node = ui.open(style, Content::Box);
-        ui.ctx.widgets.push((id, node));
+        ui.decoration(id, node);
         if let Some(icon) = self.icon {
-            ui.icon_leaf(icon, t.font_size_sm + 1.0, fg);
+            ui.icon_slot(&icon, t.font_size_sm + 1.0, fg);
         }
         ui.text_leaf_range(self.text.clone(), t.font_size_sm, fg, false);
+        if self.closable {
+            response.closed = ui.badge_close(id.with("close"), self.text.clone(), fg);
+        }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Label);
         access.value = self.text;
         response
+    }
+}
+
+impl Ui<'_> {
+    /// The button `id` closing the badge showing `text` in the color `color`, a circle as tall as
+    /// the text: a regular button would make the badge taller. Returns whether it was pressed.
+    fn badge_close(&mut self, id: Id, text: Range<u32>, color: Color) -> bool {
+        let response = self.respond(id);
+        let (focused, ring) = self.take_focus(id, KeySet::ACTIVATE);
+        let (t, disabled) = (self.ctx.theme, self.disabled);
+        let hover = self.ctx.animate(id, 0, f32::from(response.hovered));
+        let tint = if response.pressed { 0.2 } else { 0.12 * hover };
+        let size = self.glyph_height(t.font_size_sm);
+        let style = Style::row()
+            .size(size, size)
+            .center()
+            .rounded(size / 2.0)
+            .bg(color.alpha(tint))
+            .dimmed(&t, disabled)
+            .focus_ring(&t, ring);
+        let button = self.open(style, Content::Box);
+        self.interactive(id, button);
+        self.icon_leaf(IconName::Close, t.font_size_sm - 2.0, color);
+        self.ctx.tree.close();
+        // Named alike on every badge, and told apart by the text of the one it closes.
+        let label = self.push_text(self.ctx.locale().close);
+        let access = self.describe(id, button, accesskit::Role::Button);
+        (access.label, access.description, access.disabled) = (label, text, disabled);
+        response.clicked || self.activated(focused)
     }
 }
 
@@ -229,7 +300,8 @@ pub struct Alert {
     text: Range<u32>,
     title: Option<Range<u32>>,
     tone: Tone,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
+    closable: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -250,6 +322,7 @@ impl<'a> Ui<'a> {
             title: None,
             tone: Tone::Neutral,
             icon: None,
+            closable: false,
         };
         Element::new(self, alert)
     }
@@ -272,12 +345,42 @@ impl Element<'_, '_, Alert> {
         self.spec().title = Some(range);
         self
     }
+
+    /// Adds a button that closes the alert. The application owns whether it shows: stop showing
+    /// it once [`closed`](Self::closed) reports the button pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut finished = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// if finished && ui.alert("The upload finished.").success().closable().closed() {
+    ///     finished = false;
+    /// }
+    /// # });
+    /// ```
+    pub fn closable(self) -> Self {
+        self.with(|alert| alert.closable = true)
+    }
+
+    /// Shows the alert and returns whether its [close button](Self::closable) was pressed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let closed = ui.alert("The disk is almost full.").warning().closable().closed();
+    /// # });
+    /// ```
+    pub fn closed(self) -> bool {
+        self.response().closed()
+    }
 }
 
 impl Widget for Alert {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Badge);
-        let response = ui.respond(id);
+        let mut response = ui.respond(id);
         let t = ui.ctx.theme;
         let (bg, fg) = self.tone.colors(&t);
         let style = Style::row()
@@ -290,20 +393,36 @@ impl Widget for Alert {
             .rounded(t.radius);
         let node = ui.open(style, Content::Box);
         ui.ctx.widgets.push((id, node));
-        let icon = self.icon.unwrap_or(self.tone.icon());
+        let icon = self.icon.unwrap_or(self.tone.icon().into());
         // Beside the first line of the text, in the middle of that line.
-        let line = ui.line_height(t.font_size);
+        let line = ui.glyph_height(t.font_size);
         ui.open(Style::row().h(line).items_center(), Content::Box);
-        ui.icon_leaf(icon, t.font_size + 2.0, fg);
+        ui.icon_slot(&icon, t.font_size + 2.0, fg);
         ui.ctx.tree.close();
+        // The column may be narrower than a word too long for the line, as in a path, and text
+        // that fills it then breaks that word instead of pushing past the alert.
+        let column = ui.ctx.tree.nodes.len();
         ui.nested(id, |ui| {
             ui.column().w_fill().gap(2).text_color(fg).children(|ui| {
                 if let Some(title) = self.title.clone() {
-                    ui.text_from(title).font_bold();
+                    ui.text_from(title).font_bold().w_fill();
                 }
-                ui.text_from(self.text.clone());
+                ui.text_from(self.text.clone()).w_fill();
             });
         });
+        ui.ctx.tree.nodes[column].yields = true;
+        if self.closable {
+            // On the first line, taking no more height than it, with its icon against the padding.
+            let overhang = (t.control_height_sm - line) / 2.0;
+            let slot = Style::row().my(-overhang).mr(-t.spacing / 2.0);
+            ui.open(slot, Content::Box);
+            let close = ui.ctx.locale().close;
+            response.closed = ui.nested(id.with("close"), |ui| {
+                let button = ui.button(close).icon(IconName::Close).icon_only();
+                button.ghost().small().tooltip(close).clicked()
+            });
+            ui.ctx.tree.close();
+        }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Alert);
         access.value = self.text;
@@ -352,7 +471,7 @@ impl<'a> Ui<'a> {
     pub(super) fn spinner_leaf(&mut self, size: f32, color: Color) {
         let elapsed = (self.ctx.now()).saturating_duration_since(self.ctx.epoch).as_secs_f32();
         let head = (elapsed * TURNS_PER_SECOND * SPOKES as f32).floor() as usize % SPOKES;
-        self.canvas(size, size).paint(|p| {
+        self.canvas(size, size).decoration().paint(|p| {
             let c = size / 2.0;
             for i in 0..SPOKES {
                 let angle = i as f32 / SPOKES as f32 * std::f32::consts::TAU;
@@ -443,7 +562,7 @@ impl Widget for Kbd {
         let cap = t.font_size_sm + 8.0;
         let style = Style::row().h(cap).min_w(cap).px(5).center().bg(t.muted).rounded(t.radius_sm);
         let node = ui.open(style, Content::Box);
-        ui.ctx.widgets.push((id, node));
+        ui.decoration(id, node);
         ui.nested(id, |ui| {
             // The interface's face: its key symbols sit on the line with the letters.
             let text = ui.text_from(self.text.clone()).text_sm().font_medium();
@@ -470,7 +589,7 @@ pub struct Empty<'u, 'a> {
     ui: &'u mut Ui<'a>,
     title: Range<u32>,
     description: Option<Range<u32>>,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
     shown: bool,
 }
 
@@ -514,8 +633,8 @@ impl<'a> Empty<'_, 'a> {
     /// ui.empty("Inbox zero").icon(IconName::Check);
     /// # });
     /// ```
-    pub fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
+    pub fn icon(mut self, icon: impl Into<IconSource>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 
@@ -552,20 +671,24 @@ impl<'a> Empty<'_, 'a> {
     fn build<R>(&mut self, f: impl FnOnce(&mut Ui<'a>) -> R, actions: bool) -> R {
         self.shown = true;
         let t = self.ui.ctx.theme;
-        let (title, description, icon) = (self.title.clone(), self.description.clone(), self.icon);
+        let (title, description, icon) = (
+            self.title.clone(),
+            self.description.clone(),
+            self.icon.clone(),
+        );
         let outer = Style::column().fill().center().p(t.spacing * 3.0);
         self.ui.container(outer).children(|ui| {
-            let inner = Style::column().max_w(400).items_center();
+            let inner = Style::column().max_w(t.wider(400.0)).items_center();
             ui.container(inner).children(|ui| {
                 // The icon sits in a tile, as a picture of what is missing.
                 if let Some(icon) = icon {
                     let tile = Style::row().w(40).h(40).center().rounded(t.radius_lg).bg(t.muted);
                     ui.container(tile).children(|ui| {
-                        ui.icon_leaf(icon, 22.0, t.foreground);
+                        ui.icon_slot(&icon, 22.0, t.foreground);
                     });
                     ui.container(Style::default().h(t.spacing * 2.0));
                 }
-                let title = ui.text_from(title).text_size(t.font_size_heading).font_medium();
+                let title = ui.text_from(title).text_px(t.font_size_heading).font_medium();
                 title.text_align(Align::Center);
                 if let Some(text) = description {
                     ui.container(Style::default().h(t.spacing * 0.75));
@@ -584,7 +707,7 @@ impl<'a> Empty<'_, 'a> {
 
 impl Drop for Empty<'_, '_> {
     fn drop(&mut self) {
-        if !self.shown {
+        if !self.shown && !std::thread::panicking() {
             self.build(|_| {}, false);
         }
     }

@@ -35,7 +35,7 @@ impl Harness {
     }
 
     fn shortcut(&mut self, key: impl Into<cpui::KeyCode>) {
-        self.context.input.shortcuts.push(Shortcut::command(key));
+        self.context.input.push_shortcut(Shortcut::command(key));
         self.frame();
         self.frame();
     }

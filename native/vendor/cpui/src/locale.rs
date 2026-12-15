@@ -25,13 +25,13 @@ pub struct Locale {
     pub ok: &'static str,
     /// Alert dialog cancel button.
     pub cancel: &'static str,
-    /// Touch menu: cut.
+    /// Edit menu: cut.
     pub cut: &'static str,
-    /// Touch menu: copy.
+    /// Edit menu: copy.
     pub copy: &'static str,
-    /// Touch menu: paste.
+    /// Edit menu: paste.
     pub paste: &'static str,
-    /// Touch menu: select all.
+    /// Edit menu: select all.
     pub select_all: &'static str,
     /// Number input step-down button.
     pub decrease: &'static str,
@@ -49,6 +49,8 @@ pub struct Locale {
     pub search: &'static str,
     /// Combobox without matches.
     pub no_results: &'static str,
+    /// Combobox: the row that creates the typed text as a new option, with `{text}`.
+    pub create: &'static str,
     /// Month names, January first.
     pub months: [&'static str; 12],
     /// Short weekday names, Monday first.
@@ -61,16 +63,58 @@ pub struct Locale {
     pub previous_month: &'static str,
     /// Calendar next-month button.
     pub next_month: &'static str,
+    /// Whether a time input counts to 12 with a morning and afternoon, not to 24.
+    pub twelve_hour_clock: bool,
+    /// Whether the morning or afternoon comes before the time, not after it.
+    pub day_period_first: bool,
+    /// Morning on the 12-hour clock.
+    pub am: &'static str,
+    /// Afternoon on the 12-hour clock.
+    pub pm: &'static str,
+    /// Name of a time input's hours.
+    pub hour: &'static str,
+    /// Name of a time input's minutes.
+    pub minute: &'static str,
+    /// Name of a time input's choice between morning and afternoon.
+    pub day_period: &'static str,
+    /// Pagination: the group's name.
+    pub pagination: &'static str,
+    /// Pagination: the previous page button.
+    pub previous_page: &'static str,
+    /// Pagination: the next page button.
+    pub next_page: &'static str,
+    /// Pagination: a page button's name, with `{page}`.
+    pub page: &'static str,
+    /// Pagination: the current page's button name, with `{page}`.
+    pub current_page: &'static str,
+    /// Breadcrumb: the path's name.
+    pub breadcrumb: &'static str,
+    /// Steps: the list's name.
+    pub steps: &'static str,
+    /// Steps: a step that is done, with `{step}` for its name.
+    pub step_done: &'static str,
+    /// Steps: a step that failed, with `{step}` for its name.
+    pub step_failed: &'static str,
     /// Empty date picker placeholder.
     pub pick_date: &'static str,
     /// Empty date range picker placeholder.
     pub pick_date_range: &'static str,
+    /// The low thumb of a range slider.
+    pub minimum: &'static str,
+    /// The high thumb of a range slider.
+    pub maximum: &'static str,
     /// Color picker: the saturation and brightness area.
     pub saturation_brightness: &'static str,
     /// Color picker: the hue bar.
     pub hue: &'static str,
     /// Color picker: the opacity bar.
     pub opacity: &'static str,
+    /// File dialog title for opening files, where the system gives none (Linux).
+    pub open_file: &'static str,
+    /// File dialog title for choosing a folder, where the system gives none (Linux).
+    pub open_folder: &'static str,
+    /// File dialog title for saving, where the system gives none (Linux).
+    pub save_file: &'static str,
 }
 
 impl Locale {
@@ -100,6 +144,7 @@ impl Locale {
             hide_password: "Hide password",
             search: "Search…",
             no_results: "No results",
+            create: "Create “{text}”",
             months: [
                 "January",
                 "February",
@@ -119,11 +164,32 @@ impl Locale {
             week_starts_on_sunday: true,
             previous_month: "Previous month",
             next_month: "Next month",
+            twelve_hour_clock: true,
+            day_period_first: false,
+            am: "AM",
+            pm: "PM",
+            hour: "Hour",
+            minute: "Minute",
+            day_period: "AM/PM",
+            pagination: "Pagination",
+            previous_page: "Previous page",
+            next_page: "Next page",
+            page: "Page {page}",
+            current_page: "Page {page}, current",
+            breadcrumb: "Breadcrumb",
+            steps: "Steps",
+            step_done: "{step}, done",
+            step_failed: "{step}, failed",
             pick_date: "Pick a date",
             pick_date_range: "Pick a date range",
+            minimum: "Minimum",
+            maximum: "Maximum",
             saturation_brightness: "Saturation and brightness",
             hue: "Hue",
             opacity: "Opacity",
+            open_file: "Open File",
+            open_folder: "Open Folder",
+            save_file: "Save File",
         }
     }
 
@@ -152,6 +218,7 @@ impl Locale {
             hide_password: "隐藏密码",
             search: "搜索…",
             no_results: "没有匹配的选项",
+            create: "创建“{text}”",
             months: [
                 "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
                 "12月",
@@ -161,11 +228,32 @@ impl Locale {
             week_starts_on_sunday: false,
             previous_month: "上个月",
             next_month: "下个月",
+            twelve_hour_clock: false,
+            day_period_first: true,
+            am: "上午",
+            pm: "下午",
+            hour: "小时",
+            minute: "分钟",
+            day_period: "上午/下午",
+            pagination: "分页",
+            previous_page: "上一页",
+            next_page: "下一页",
+            page: "第 {page} 页",
+            current_page: "第 {page} 页，当前页",
+            breadcrumb: "面包屑导航",
+            steps: "步骤",
+            step_done: "{step}，已完成",
+            step_failed: "{step}，失败",
             pick_date: "选择日期",
             pick_date_range: "选择日期范围",
+            minimum: "最小值",
+            maximum: "最大值",
             saturation_brightness: "饱和度和亮度",
             hue: "色相",
             opacity: "不透明度",
+            open_file: "打开文件",
+            open_folder: "打开文件夹",
+            save_file: "保存文件",
         }
     }
 }
@@ -196,6 +284,7 @@ impl Locale {
             hide_password: "隱藏密碼",
             search: "搜尋…",
             no_results: "沒有符合的選項",
+            create: "建立「{text}」",
             months: [
                 "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
                 "12月",
@@ -205,11 +294,32 @@ impl Locale {
             week_starts_on_sunday: true,
             previous_month: "上個月",
             next_month: "下個月",
+            twelve_hour_clock: true,
+            day_period_first: true,
+            am: "上午",
+            pm: "下午",
+            hour: "小時",
+            minute: "分鐘",
+            day_period: "上午/下午",
+            pagination: "分頁",
+            previous_page: "上一頁",
+            next_page: "下一頁",
+            page: "第 {page} 頁",
+            current_page: "第 {page} 頁，目前頁",
+            breadcrumb: "麵包屑導覽",
+            steps: "步驟",
+            step_done: "{step}，已完成",
+            step_failed: "{step}，失敗",
             pick_date: "選擇日期",
             pick_date_range: "選擇日期範圍",
+            minimum: "最小值",
+            maximum: "最大值",
             saturation_brightness: "飽和度與亮度",
             hue: "色相",
             opacity: "不透明度",
+            open_file: "開啟檔案",
+            open_folder: "開啟資料夾",
+            save_file: "儲存檔案",
         }
     }
 
@@ -238,6 +348,7 @@ impl Locale {
             hide_password: "パスワードを隠す",
             search: "検索…",
             no_results: "一致する項目はありません",
+            create: "「{text}」を作成",
             months: [
                 "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
                 "12月",
@@ -247,11 +358,32 @@ impl Locale {
             week_starts_on_sunday: true,
             previous_month: "前の月",
             next_month: "次の月",
+            twelve_hour_clock: false,
+            day_period_first: true,
+            am: "午前",
+            pm: "午後",
+            hour: "時",
+            minute: "分",
+            day_period: "午前/午後",
+            pagination: "ページネーション",
+            previous_page: "前のページ",
+            next_page: "次のページ",
+            page: "{page} ページ",
+            current_page: "{page} ページ（現在）",
+            breadcrumb: "パンくずリスト",
+            steps: "ステップ",
+            step_done: "{step}（完了）",
+            step_failed: "{step}（失敗）",
             pick_date: "日付を選択",
             pick_date_range: "期間を選択",
+            minimum: "最小値",
+            maximum: "最大値",
             saturation_brightness: "彩度と明度",
             hue: "色相",
             opacity: "不透明度",
+            open_file: "ファイルを開く",
+            open_folder: "フォルダを開く",
+            save_file: "ファイルを保存",
         }
     }
 
@@ -280,6 +412,7 @@ impl Locale {
             hide_password: "암호 숨기기",
             search: "검색…",
             no_results: "일치하는 항목 없음",
+            create: "“{text}” 만들기",
             months: [
                 "1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월",
                 "12월",
@@ -289,11 +422,32 @@ impl Locale {
             week_starts_on_sunday: true,
             previous_month: "이전 달",
             next_month: "다음 달",
+            twelve_hour_clock: true,
+            day_period_first: true,
+            am: "오전",
+            pm: "오후",
+            hour: "시",
+            minute: "분",
+            day_period: "오전/오후",
+            pagination: "페이지네이션",
+            previous_page: "이전 페이지",
+            next_page: "다음 페이지",
+            page: "{page} 페이지",
+            current_page: "{page} 페이지(현재)",
+            breadcrumb: "이동 경로",
+            steps: "단계",
+            step_done: "{step}(완료)",
+            step_failed: "{step}(실패)",
             pick_date: "날짜 선택",
             pick_date_range: "기간 선택",
+            minimum: "최솟값",
+            maximum: "최댓값",
             saturation_brightness: "채도 및 밝기",
             hue: "색상",
             opacity: "불투명도",
+            open_file: "파일 열기",
+            open_folder: "폴더 열기",
+            save_file: "파일 저장",
         }
     }
 

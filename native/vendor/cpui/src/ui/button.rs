@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::ops::Range;
 
-use super::{Element, IconName, Kind, Response, Size, Ui, Widget};
+use super::{Element, IconSource, Kind, Response, Size, Ui, Widget};
 use crate::Color;
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
@@ -61,11 +61,13 @@ pub struct Button {
     width: Sizing,
     variant: ButtonVariant,
     size: Size,
-    icon: Option<IconName>,
-    icon_end: Option<IconName>,
+    icon: Option<IconSource>,
+    icon_end: Option<IconSource>,
     icon_only: bool,
     loading: bool,
+    focusable_when_disabled: bool,
     metrics: Option<ButtonMetrics>,
+    weight: crate::FontWeight,
     colors: Option<ButtonColors>,
     /// The action triggered on click and its first key.
     action: Option<(ActionKey, Option<Shortcut>)>,
@@ -119,7 +121,9 @@ impl<'a> Ui<'a> {
             icon_end: None,
             icon_only: false,
             loading: false,
+            focusable_when_disabled: false,
             metrics: None,
+            weight: crate::FontWeight::NORMAL,
             colors: None,
             action: None,
         };
@@ -128,6 +132,11 @@ impl<'a> Ui<'a> {
 }
 
 impl Element<'_, '_, Button> {
+    /// Chooses the font weight of the button label.
+    pub fn font_weight(self, weight: crate::FontWeight) -> Self {
+        self.with(|b| b.weight = weight)
+    }
+
     /// Sets the control's logical-pixel height, horizontal padding, radius and glyph sizes.
     /// An icon-only button with custom metrics accepts a fixed width via [`Self::w`].
     pub fn metrics(
@@ -322,8 +331,8 @@ impl Element<'_, '_, Button> {
     /// ui.button("Delete").icon(IconName::Trash).danger();
     /// # });
     /// ```
-    pub fn icon(self, icon: IconName) -> Self {
-        self.with(|b| b.icon = Some(icon))
+    pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|b| b.icon = Some(icon.into()))
     }
 
     /// Shows the icon `icon` after the text.
@@ -336,8 +345,8 @@ impl Element<'_, '_, Button> {
     /// ui.button("Next").icon_end(IconName::ChevronRight);
     /// # });
     /// ```
-    pub fn icon_end(self, icon: IconName) -> Self {
-        self.with(|b| b.icon_end = Some(icon))
+    pub fn icon_end(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|b| b.icon_end = Some(icon.into()))
     }
 
     /// Shows only the icon; the text stays the accessible name. Without an icon the text shows.
@@ -368,6 +377,25 @@ impl Element<'_, '_, Button> {
     /// ```
     pub fn loading(self, loading: bool) -> Self {
         self.with(|b| b.loading = loading).disabled(loading)
+    }
+
+    /// Keeps this button focusable while disabled, without allowing activation. Use this when
+    /// the user needs to find an unavailable action and read its explanation. A tooltip still
+    /// shows on keyboard focus, and [`tab_stop(false)`](Element::tab_stop) still skips it.
+    /// A disabled enclosing container still prevents focus.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Stop reading")
+    ///     .disabled(true)
+    ///     .focusable_when_disabled(true)
+    ///     .tooltip("Nothing is playing");
+    /// # });
+    /// ```
+    pub fn focusable_when_disabled(self, on: bool) -> Self {
+        self.with(|button| button.focusable_when_disabled = on)
     }
 
     /// Triggers `action` on click; handle it in [`Ui::action`], together with the action's keys.
@@ -410,9 +438,16 @@ impl Widget for Button {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Button);
         let disabled = ui.disabled;
-        let mut response = ui.respond(id);
-        let (focused, ring) = ui.take_focus(id, KeySet::ACTIVATE);
-        response.clicked |= ui.activated(focused);
+        let focus_only = disabled && !ui.disabled_by_parent && self.focusable_when_disabled;
+        let mut response = ui.respond_with_focus(id, !disabled || focus_only);
+        let (focused, ring) = if focus_only {
+            ui.focus_state(id, KeySet::ACTIVATE)
+        } else {
+            ui.take_focus(id, KeySet::ACTIVATE)
+        };
+        if !disabled && ui.activated(focused) {
+            response.activate();
+        }
         if response.clicked
             && let Some((action, _)) = self.action
         {
@@ -531,20 +566,35 @@ impl Widget for Button {
         }
         let node = ui.open(style, Content::Box);
         ui.interactive(id, node);
+        if focus_only {
+            ui.widget(id, node, true);
+            ui.ctx.focusables.push((id, node));
+        }
         if self.loading {
             ui.spinner_leaf(icon_size, text);
         } else if let Some(icon) = icon {
-            ui.icon_leaf(icon, icon_size, text);
+            ui.icon_slot(&icon, icon_size, text);
         }
         if !icon_only {
-            ui.text_leaf_range(self.text.clone(), metrics.text_size, text, false);
+            ui.text_node(super::TextSpec {
+                text: self.text.clone(),
+                font: crate::Font::ui(metrics.text_size).weight(self.weight),
+                color: text,
+                wrap: false,
+                line_clamp: None,
+                shrink: false,
+                line_height: None,
+                align: crate::Align::Start,
+                width: Sizing::Fit,
+            });
             if let Some(icon) = self.icon_end {
-                ui.icon_leaf(icon, icon_size, text);
+                ui.icon_slot(&icon, icon_size, text);
             }
         }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);
         (access.label, access.disabled) = (self.text, disabled);
+        access.focus_only = focus_only;
         access.shortcut = self.action.and_then(|(_, key)| key);
         response
     }

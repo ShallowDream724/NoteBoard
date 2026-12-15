@@ -23,6 +23,7 @@ pub struct Checkbox<'v> {
     checked: &'v mut bool,
     text: Range<u32>,
     indeterminate: bool,
+    box_size: Option<f32>,
 }
 
 impl<'a> Ui<'a> {
@@ -47,12 +48,18 @@ impl<'a> Ui<'a> {
             checked,
             text,
             indeterminate: false,
+            box_size: None,
         };
         Element::new(self, checkbox)
     }
 }
 
 impl Element<'_, '_, Checkbox<'_>> {
+    /// Sets the square indicator's side length in logical pixels.
+    pub fn box_size(self, size: f32) -> Self {
+        self.with(|c| c.box_size = Some(size.max(1.0)))
+    }
+
     /// Shows a dash instead of the check mark while `indeterminate` is true.
     ///
     /// The box is then neither checked nor unchecked, like a "select all" box when only some of
@@ -96,7 +103,7 @@ impl Widget for Checkbox<'_> {
         let style = Style::row().gap(8).dimmed(&theme, disabled);
         let node = ui.open(style, Content::Box);
         ui.interactive(id, node);
-        let size = theme.font_size + 2.0;
+        let size = self.box_size.unwrap_or(theme.font_size + 2.0);
         ui.leaf(
             // The ring goes around the box, not the label.
             Style::default()
@@ -111,7 +118,9 @@ impl Widget for Checkbox<'_> {
                 hover,
             },
         );
-        ui.text_leaf_range(self.text.clone(), theme.font_size, theme.foreground, false);
+        if !self.text.is_empty() {
+            ui.text_leaf_range(self.text.clone(), theme.font_size, theme.foreground, false);
+        }
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::CheckBox);
         (access.label, access.toggled) = (self.text, Some(*self.checked));

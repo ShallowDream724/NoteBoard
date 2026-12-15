@@ -17,20 +17,20 @@ const LANGUAGES: [(&str, &str); 2] = [("en-US", "English"), ("zh-CN", "简体中
 #[derive(Default)]
 struct Notes {
     files: u32,
-    language: Option<usize>,
+    language: usize,
 }
 
 impl App for Notes {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.column().p(24).gap(16).children(|ui| {
-            let changed = ui.toggle_group(&mut self.language).outline().small().children(|g| {
+            let changed = ui.segmented(&mut self.language).small().children(|g| {
                 for (i, (_, name)) in LANGUAGES.iter().enumerate() {
                     g.item(i, name);
                 }
             });
-            if changed && let Some(i) = self.language {
+            if changed {
                 // The dialog's Cancel button, a framework text, switches too.
-                ui.set_language(LANGUAGES[i].0);
+                ui.set_language(LANGUAGES[self.language].0);
                 ui.set_title(t!("title"));
             }
             ui.heading(t!("title"));
@@ -64,7 +64,7 @@ fn main() -> Result<(), cpui::Error> {
     translations().install();
     let current = cpui::i18n::language().unwrap_or_default();
     let app = Notes {
-        language: LANGUAGES.iter().position(|(tag, _)| *tag == current),
+        language: LANGUAGES.iter().position(|(tag, _)| *tag == current).unwrap_or(0),
         ..Notes::default()
     };
     cpui::run(Options::new(t!("title").to_string()).size(420, 260), app)

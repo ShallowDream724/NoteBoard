@@ -12,36 +12,78 @@ fn lines(text: &str, width: f32) -> Vec<&str> {
 }
 
 #[test]
+fn units_without_trailing_spaces_are_measured_once() {
+    let mut measured = Vec::new();
+    let mut width_of = |unit: &str| {
+        measured.push(unit.to_owned());
+        w(unit)
+    };
+    measure("中英文", &mut width_of);
+    break_lines("中英文", 20.0, &mut width_of, |_| {});
+    // Once to measure the text and once to break it.
+    assert_eq!(measured, ["中", "英", "文", "中", "英", "文"]);
+}
+
+#[test]
+fn a_tab_is_measured_from_the_start_of_its_line() {
+    // Tab stops 40 pixels apart.
+    let tabbed = |s: &str| {
+        let past = |x: f32, c| match c {
+            '\t' => ((x / 40.0).floor() + 1.0) * 40.0,
+            _ => x + 10.0,
+        };
+        s.chars().fold(0.0, past)
+    };
+    let text = "x \ty";
+    assert_eq!(measure(text, tabbed).0, 50.0);
+    let mut out = Vec::new();
+    break_lines(text, 50.0, tabbed, |r| out.push(&text[r]));
+    assert_eq!(out, [text]);
+    assert_eq!(
+        truncate(text, 0..text.len(), 50.0, &mut { tabbed }),
+        text.len()
+    );
+    // Tabs at the end of a line do not count toward its width, as spaces do not.
+    let text = "x y\t\tz";
+    out.clear();
+    break_lines(text, 30.0, tabbed, |r| out.push(&text[r]));
+    assert_eq!(out, ["x y", "z"]);
+}
+
+#[test]
 fn latin_breaks_at_spaces_and_trims_trailing_space() {
     assert_eq!(lines("hello world foo", 120.0), ["hello world", "foo"]);
     assert_eq!(lines("hello world foo", 50.0), ["hello", "world", "foo"]);
 }
 
 #[test]
-fn cjk_breaks_between_characters() {
+fn editable_wrapping_keeps_trailing_spaces() {
+    fn editable(text: &str, width: f32) -> Vec<&str> {
+        let mut out = Vec::new();
+        break_editable_lines(text, width, w, |r| out.push(&text[r]));
+        out
+    }
+    assert_eq!(editable("hello ", 120.0), ["hello "]);
+    assert_eq!(editable("   ", 120.0), ["   "]);
+    assert_eq!(editable("hello \nworld", 120.0), ["hello ", "world"]);
+    assert_eq!(editable("hello   world", 50.0), ["hello   ", "world"]);
+}
+
+/// Lines break by the Unicode rules: between CJK characters, beside Latin words, after hyphens
+/// and at zero-width spaces, never at no-break spaces or within numbers, and never before closing
+/// or after opening punctuation, which moves to the next line with its neighbour.
+#[test]
+fn breaks_follow_the_unicode_rules() {
+    let units = |text| -> Vec<&str> { units(text, 0).map(|r| &text[r]).collect() };
     assert_eq!(
-        lines("只画看得见的部分", 30.0),
-        ["只画看", "得见的", "部分"]
+        units("用 Rust 写CPU合成"),
+        ["用 ", "Rust ", "写", "CPU", "合", "成"]
     );
-}
-
-#[test]
-fn closing_punctuation_never_starts_a_line() {
-    // "，" cannot start a line, so "吗" moves down with it.
+    assert_eq!(units("well-known"), ["well-", "known"]);
+    assert_eq!(units("a\u{200b}b"), ["a\u{200b}", "b"]);
+    assert_eq!(units("10\u{a0}km 1,000.5"), ["10\u{a0}km ", "1,000.5"]);
     assert_eq!(lines("你好吗，世界", 30.0), ["你好", "吗，世", "界"]);
-    assert_eq!(lines("（括号）里", 30.0), ["（括", "号）里"]);
-}
-
-#[test]
-fn opening_bracket_never_ends_a_line() {
-    // "「" cannot end a line, so it moves down with "三".
     assert_eq!(lines("一二「三四」", 30.0), ["一二", "「三", "四」"]);
-}
-
-#[test]
-fn mixed_latin_and_cjk() {
-    assert_eq!(lines("CPU合成", 30.0), ["CPU", "合成"]);
-    assert_eq!(lines("用 Rust 写", 40.0), ["用", "Rust", "写"]);
 }
 
 #[test]
@@ -56,6 +98,27 @@ fn too_long_unit_is_split_by_grapheme() {
 }
 
 #[test]
+fn a_split_unit_keeps_closing_punctuation_off_the_next_line() {
+    // A word too wide for its line splits before the mark, which stays with its last letter.
+    assert_eq!(lines("aaaaaaaa）", 80.0), ["aaaaaaa", "a）"]);
+    assert_eq!(lines("aaaaaaaa。", 80.0), ["aaaaaaa", "a。"]);
+    // Marks stacked together move back together.
+    assert_eq!(lines("aaaaaa）」", 60.0), ["aaaaa", "a）」"]);
+    // With no letter to move, the mark cannot stay: the split goes where it must.
+    assert_eq!(lines("a)", 5.0), ["a", ")"]);
+    // Tracked text splits the same way.
+    let text = "aaaaaa）」";
+    let mut out = Vec::new();
+    let mut breaks = Vec::new();
+    let mut emit = |range| {
+        out.push(&text[range]);
+        false
+    };
+    wrap_tracked(text, 0..text.len(), 60.0, &mut w, &mut breaks, &mut emit);
+    assert_eq!(out, ["aaaaa", "a）」"]);
+}
+
+#[test]
 fn graphemes_are_never_split() {
     let text = "👍🏽👍🏽👍🏽";
     let got = lines(text, 10.0);
@@ -67,10 +130,15 @@ fn graphemes_are_never_split() {
 
 #[test]
 fn truncate_keeps_whole_graphemes_and_drops_trailing_spaces() {
-    assert_eq!(truncate("abcdef", 30.0, w), 3);
-    assert_eq!(truncate("ab cdef", 30.0, w), 2);
-    assert_eq!(truncate("中文字", 25.0, w), "中文".len());
-    assert_eq!(truncate("👍🏽x", 5.0, w), 0);
+    let cut = |text: &str, width| truncate(text, 0..text.len(), width, &mut w);
+    assert_eq!(cut("abcdef", 30.0), 3);
+    assert_eq!(cut("ab cdef", 30.0), 2);
+    assert_eq!(cut("中文字", 25.0), "中文".len());
+    assert_eq!(cut("👍🏽x", 5.0), 0);
+    // The width can fit the first scalar of the emoji, but not its full grapheme.
+    let text = "AV👩‍💻X";
+    let end = fit_graphemes(text, 0..text.len(), 30.0, &mut w);
+    assert_eq!(&text[..end], "AV");
 }
 
 #[test]
@@ -88,6 +156,16 @@ fn leading_spaces_stay_with_the_first_word() {
     assert_eq!(lines("    hiya", 60.0), ["    hi", "ya"]);
     // Later breaks are at spaces.
     assert_eq!(lines("  ab cd", 50.0), ["  ab", "cd"]);
+
+    let text = "    hiya";
+    let mut out = Vec::new();
+    let mut breaks = Vec::new();
+    let mut emit = |range| {
+        out.push(&text[range]);
+        false
+    };
+    wrap_tracked(text, 0..text.len(), 30.0, &mut w, &mut breaks, &mut emit);
+    assert_eq!(out, ["    h", "iya"]);
 }
 
 #[test]
@@ -112,7 +190,10 @@ fn punctuation_squeezed_across_units_counts_once_joined() {
     break_lines(text, 35.0, squeezed, |r| out.push(&text[r]));
     assert_eq!(out, [text]);
     assert_eq!(measure(text, squeezed).0, 35.0);
-    assert_eq!(truncate(text, 35.0, squeezed), text.len());
+    assert_eq!(
+        truncate(text, 0..text.len(), 35.0, &mut squeezed),
+        text.len()
+    );
     // A break at the seam does not carry the squeeze over.
     let mut out = Vec::new();
     break_lines(text, 30.0, squeezed, |r| out.push(&text[r]));
@@ -123,7 +204,7 @@ fn punctuation_squeezed_across_units_counts_once_joined() {
 #[cfg(feature = "word-break")]
 #[test]
 fn scripts_without_spaces_break_between_words() {
-    let words = |text| -> Vec<&str> { units(text).map(|r| &text[r]).collect() };
+    let words = |text| -> Vec<&str> { units(text, 0).map(|r| &text[r]).collect() };
     assert_eq!(words("สวัสดีครับ"), ["สวัสดี", "ครับ"]);
     assert_eq!(words("ສະບາຍດີພາສາລາວ"), ["ສະບາຍດີ", "ພາສາ", "ລາວ"]);
     assert_eq!(words("ភាសាខ្មែរជា").len(), 2);
@@ -142,7 +223,7 @@ fn scripts_without_spaces_break_between_words() {
 #[cfg(not(feature = "word-break"))]
 #[test]
 fn scripts_without_spaces_split_anywhere_without_the_feature() {
-    assert_eq!(units("สวัสดีครับ").count(), 1);
+    assert_eq!(units("สวัสดีครับ", 0).count(), 1);
 }
 
 /// Random edits wrapped again incrementally give the lines of wrapping from scratch.
@@ -166,6 +247,7 @@ fn rewrapping_after_edits_matches_wrapping_from_scratch() {
         "é",
         "x y z ",
         "🙂",
+        "\t",
     ];
     let piece = |next: &mut dyn FnMut(usize) -> usize| pieces[next(pieces.len())];
     for _ in 0..200 {
@@ -186,8 +268,35 @@ fn rewrapping_after_edits_matches_wrapping_from_scratch() {
             text.replace_range(a..b, &inserted);
             wrapped.rewrap(&text, width, (0, 0), w, &mut kept);
             let mut fresh = Vec::new();
-            break_lines(&text, width, w, |r| fresh.push((r.start, r.end)));
+            break_editable_lines(&text, width, w, |r| fresh.push((r.start, r.end)));
             assert_eq!(kept, fresh, "{text:?} at {width}");
         }
     }
+}
+
+/// Every character 10 pixels wide; no break inside the bytes it holds.
+struct Glued(std::ops::Range<usize>);
+
+impl Measure for Glued {
+    fn width(&mut self, text: &str, range: std::ops::Range<usize>) -> f32 {
+        w(&text[range])
+    }
+
+    fn glued(&self, at: usize) -> bool {
+        self.0.start < at && at < self.0.end
+    }
+}
+
+#[test]
+fn glued_text_moves_to_the_next_line_whole() {
+    let text = "see ada lovelace now";
+    let mut out = Vec::new();
+    break_lines(text, 120.0, Glued(4..16), |r| out.push(&text[r]));
+    assert_eq!(out, ["see", "ada lovelace", "now"]);
+    // The narrowest the text can be is the glued part.
+    assert_eq!(measure(text, Glued(4..16)), (200.0, 120.0));
+    // Wider than a line, it is split by grapheme, as a long word is.
+    let mut out = Vec::new();
+    break_lines(text, 80.0, Glued(4..16), |r| out.push(&text[r]));
+    assert_eq!(out, ["see", "ada love", "lace now"]);
 }

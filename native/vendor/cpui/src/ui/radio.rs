@@ -36,7 +36,7 @@ impl Ui<'_> {
         let mut at = items.iter().position(|&id| Some(id) == ctx.focus)?;
         ctx.claim_keys(if ends { ENDS } else { ARROWS });
         let (n, start) = (items.len(), at);
-        for &key in &ctx.input.keys {
+        for &key in ctx.input.widget_keys() {
             at = match key {
                 Key::Up | Key::Left => (at + n - 1) % n,
                 Key::Down | Key::Right => (at + 1) % n,
@@ -149,11 +149,11 @@ impl<V: PartialEq> Widget for Radio<'_, V> {
         if !disabled {
             ui.ctx.widgets.push((id, node));
             let first = !group.was_selected && group.target.is_none() && group.items.is_empty();
-            if focused || selected || first {
-                ui.focus_order(id, node);
-            }
+            ui.focus_item(id, node, focused || selected || first);
             group.items.push(id);
             group.selected |= selected;
+        } else {
+            ui.focus_order(id, node);
         }
         ui.ctx.locals.insert(key, (group as Box<dyn std::any::Any>, pass));
         ui.leaf(
@@ -167,6 +167,237 @@ impl<V: PartialEq> Widget for Radio<'_, V> {
         let access = ui.describe(id, node, accesskit::Role::RadioButton);
         (access.label, access.toggled) = (self.text, Some(selected));
         access.disabled = disabled;
+        response
+    }
+}
+
+/// A radio group being declared, created by [`Ui::radio_group`].
+///
+/// # Examples
+///
+/// ```
+/// # let mut plan = 0;
+/// # cpui::doctest::show(move |ui| {
+/// ui.radio_group(&mut plan).horizontal().children(|group| {
+///     group.item(0, "Free");
+///     group.item(1, "Pro");
+/// });
+/// # });
+/// ```
+#[must_use = "a radio group is declared by `children`"]
+pub struct RadioGroup<'u, 'a, V> {
+    ui: &'u mut Ui<'a>,
+    value: &'u mut V,
+    horizontal: bool,
+    label: Option<Range<u32>>,
+    aria_description: Option<Range<u32>>,
+}
+
+/// Declares the radios of a [`RadioGroup`], passed to the closure of [`RadioGroup::children`].
+pub struct RadioGroupUi<'u, 'a, 'v, V> {
+    ui: &'u mut Ui<'a>,
+    value: &'v mut V,
+    changed: bool,
+}
+
+/// One radio of a group, declared with [`RadioGroupUi::item`] and set up through [`Element`].
+pub struct RadioItem<'g, V> {
+    current: &'g mut V,
+    changed: &'g mut bool,
+    value: V,
+    text: Range<u32>,
+}
+
+impl<V> std::fmt::Debug for RadioGroup<'_, '_, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioGroup").finish_non_exhaustive()
+    }
+}
+
+impl<V> std::fmt::Debug for RadioGroupUi<'_, '_, '_, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioGroupUi").finish_non_exhaustive()
+    }
+}
+
+impl<V> std::fmt::Debug for RadioItem<'_, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioItem").finish_non_exhaustive()
+    }
+}
+
+impl<'a> Ui<'a> {
+    /// Radio buttons stacked in a column, of which one is chosen: it sets `value` to the value of
+    /// the one clicked. Screen readers read them as one named group, which a
+    /// [`field`](Ui::field) around it names too.
+    ///
+    /// The keyboard works as for [`radio`](Ui::radio), which also stands alone. Use the group
+    /// for the layout and the name of the whole set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut theme = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// let changed = ui.radio_group(&mut theme).children(|group| {
+    ///     group.item(0, "System");
+    ///     group.item(1, "Light");
+    ///     group.item(2, "Dark");
+    /// });
+    /// if changed {
+    ///     // Apply the theme.
+    /// }
+    /// # });
+    /// ```
+    pub fn radio_group<'u, V: PartialEq>(&'u mut self, value: &'u mut V) -> RadioGroup<'u, 'a, V> {
+        RadioGroup {
+            ui: self,
+            value,
+            horizontal: false,
+            label: None,
+            aria_description: None,
+        }
+    }
+}
+
+impl<'a, V: PartialEq> RadioGroup<'_, 'a, V> {
+    /// Lays the radios out in a row, wrapping when it is full, instead of a column.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut size = 1;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.radio_group(&mut size).horizontal().children(|group| {
+    ///     group.item(0, "Small");
+    ///     group.item(1, "Medium");
+    ///     group.item(2, "Large");
+    /// });
+    /// # });
+    /// ```
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
+    /// Names the group for screen readers, as a form label would.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut plan = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.radio_group(&mut plan).aria_label("Plan").children(|group| {
+    ///     group.item(0, "Free");
+    ///     group.item(1, "Pro");
+    /// });
+    /// # });
+    /// ```
+    pub fn aria_label(mut self, text: impl Display) -> Self {
+        self.label = Some(self.ui.push_text(text));
+        self
+    }
+
+    /// Tells assistive technology more than the name does, without drawing anything.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut plan = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.radio_group(&mut plan).aria_description("Billed monthly").children(|group| {
+    ///     group.item(0, "Free");
+    /// });
+    /// # });
+    /// ```
+    pub fn aria_description(mut self, text: impl Display) -> Self {
+        self.aria_description = Some(self.ui.push_text(text));
+        self
+    }
+
+    /// Declares the radios with `f`, and returns whether one was chosen this frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut plan = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.radio_group(&mut plan).children(|group| {
+    ///     group.item(0, "Free");
+    ///     group.item(1, "Pro").disabled(true);
+    /// });
+    /// # });
+    /// ```
+    pub fn children(self, f: impl FnOnce(&mut RadioGroupUi<'_, 'a, '_, V>)) -> bool {
+        let Self {
+            ui,
+            value,
+            horizontal,
+            label,
+            aria_description,
+        } = self;
+        let t = ui.ctx.theme;
+        let style = match horizontal {
+            true => Style::row().flex_wrap().gap(t.spacing * 2.0),
+            false => Style::column().gap(t.spacing),
+        };
+        let node = ui.open(style, Content::Box);
+        let id = ui.next_id(Kind::Container);
+        let items = ui.ctx.access.len();
+        let mut group = RadioGroupUi {
+            ui,
+            value,
+            changed: false,
+        };
+        f(&mut group);
+        let RadioGroupUi { ui, changed, .. } = group;
+        ui.ctx.tree.close();
+        // The radios are its parts, so that a field names the whole.
+        for access in &mut ui.ctx.access[items..] {
+            access.owner.get_or_insert(id);
+        }
+        let access = ui.describe(id, node, accesskit::Role::RadioGroup);
+        access.label = label.unwrap_or_default();
+        access.description = aria_description.unwrap_or_default();
+        changed
+    }
+}
+
+impl<'a, 'v, V: PartialEq> RadioGroupUi<'_, 'a, 'v, V> {
+    /// A radio for `value`, named by `text`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut plan = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.radio_group(&mut plan).children(|group| {
+    ///     group.item(0, "Free");
+    ///     group.item(1, "Team").disabled(true);
+    /// });
+    /// # });
+    /// ```
+    pub fn item(&mut self, value: V, text: impl Display) -> Element<'_, 'a, RadioItem<'_, V>> {
+        let text = self.ui.push_text(text);
+        let item = RadioItem {
+            current: &mut *self.value,
+            changed: &mut self.changed,
+            value,
+            text,
+        };
+        Element::new(&mut *self.ui, item)
+    }
+}
+
+impl<V: PartialEq> Widget for RadioItem<'_, V> {
+    fn show(self, ui: &mut Ui<'_>) -> Response {
+        let radio = Radio {
+            current: self.current,
+            value: self.value,
+            text: self.text,
+        };
+        let response = radio.show(ui);
+        *self.changed |= response.changed;
         response
     }
 }

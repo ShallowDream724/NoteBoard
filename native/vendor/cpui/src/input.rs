@@ -23,6 +23,8 @@ pub enum Key {
     Backspace,
     /// Forward delete.
     Delete,
+    /// Insert.
+    Insert,
     /// Left arrow.
     Left,
     /// Right arrow.
@@ -41,6 +43,10 @@ pub enum Key {
     Copy,
     /// Cut (Command / Ctrl + X).
     Cut,
+    /// Undo (Command / Ctrl + Z).
+    Undo,
+    /// Redo (Command / Ctrl + Shift + Z, or Control + Y outside Apple platforms).
+    Redo,
     /// Home, or Command + Left on macOS.
     Home,
     /// End, or Command + Right on macOS.
@@ -83,9 +89,10 @@ pub enum Key {
     F12,
 }
 
-const KEY_NAMES: [(&str, Key); 28] = [
+const KEY_NAMES: [(&str, Key); 29] = [
     ("backspace", Key::Backspace),
     ("delete", Key::Delete),
+    ("insert", Key::Insert),
     ("left", Key::Left),
     ("right", Key::Right),
     ("up", Key::Up),
@@ -136,6 +143,8 @@ impl KeySet {
             Key::SelectAll,
             Key::Copy,
             Key::Cut,
+            Key::Undo,
+            Key::Redo,
             Key::Home,
             Key::End,
             Key::Enter,
@@ -158,18 +167,26 @@ impl KeySet {
         KeySet(self.0 | other.0)
     }
 
+    pub(crate) const fn except(self, other: KeySet) -> KeySet {
+        KeySet(self.0 & !other.0)
+    }
+
     pub(crate) fn contains(self, key: Key) -> bool {
         self.0 & (1 << key as u64) != 0
+    }
+
+    pub(crate) fn claims_text(self) -> bool {
+        self.0 & TEXT != 0
     }
 
     /// The editing key is in the set, or the set has text and `shortcut` types text.
     pub(crate) fn covers(self, shortcut: Shortcut) -> bool {
         shortcut.editing().is_some_and(|key| self.contains(key))
-            || (self.0 & TEXT != 0 && shortcut.types_text())
+            || (self.claims_text() && shortcut.types_text())
     }
 }
 
-/// The pointer shape.
+/// The pointer shape. Where the system has no such shape, the arrow shows instead.
 ///
 /// # Examples
 ///
@@ -192,6 +209,8 @@ pub enum CursorIcon {
     Pointer,
     /// I-beam, for text.
     Text,
+    /// Vertical I-beam, for vertical text.
+    VerticalText,
     /// Open hand.
     Grab,
     /// Closed hand.
@@ -200,6 +219,38 @@ pub enum CursorIcon {
     ResizeHorizontal,
     /// Vertical resize.
     ResizeVertical,
+    /// Diagonal resize, top-left to bottom-right.
+    ResizeNwse,
+    /// Diagonal resize, top-right to bottom-left.
+    ResizeNesw,
+    /// Column divider resize.
+    ResizeColumn,
+    /// Row divider resize.
+    ResizeRow,
+    /// Four-way move.
+    Move,
+    /// Panning in any direction.
+    AllScroll,
+    /// Crosshair, for precise selection.
+    Crosshair,
+    /// Table cell selection.
+    Cell,
+    /// Arrow with a busy indicator.
+    Progress,
+    /// Busy indicator.
+    Wait,
+    /// Dragging will copy.
+    Copy,
+    /// Dragging will create a link or alias.
+    Alias,
+    /// A context menu is available.
+    ContextMenu,
+    /// Help or information is available.
+    Help,
+    /// Zoom in.
+    ZoomIn,
+    /// Zoom out.
+    ZoomOut,
     /// Not allowed.
     NotAllowed,
 }
@@ -264,8 +315,8 @@ pub enum KeyCode {
     Char(char),
     /// A named key.
     ///
-    /// The editing actions (`WordLeft`, `WordRight`, `SelectAll`, `Copy`, `Cut`) never appear here.
-    /// Bind the keys that produce them, such as `mod-a`.
+    /// The editing actions (`WordLeft`, `WordRight`, `SelectAll`, `Copy`, `Cut`, `Undo`, `Redo`)
+    /// never appear here. Bind the keys that produce them, such as `mod-a`.
     Named(Key),
 }
 
@@ -347,6 +398,7 @@ fn key_label(key: Key) -> &'static str {
     let (apple, other) = match key {
         Key::Backspace => ("⌫", "Backspace"),
         Key::Delete => ("⌦", "Delete"),
+        Key::Insert => ("Insert", "Insert"),
         Key::Left | Key::WordLeft => ("←", "Left"),
         Key::Right | Key::WordRight => ("→", "Right"),
         Key::Up => ("↑", "Up"),
@@ -362,6 +414,7 @@ fn key_label(key: Key) -> &'static str {
         Key::SelectAll => ("A", "A"),
         Key::Copy => ("C", "C"),
         Key::Cut => ("X", "X"),
+        Key::Undo | Key::Redo => ("Z", "Z"),
         Key::F1 => ("F1", "F1"),
         Key::F2 => ("F2", "F2"),
         Key::F3 => ("F3", "F3"),
@@ -469,8 +522,8 @@ impl Shortcut {
     ///
     /// `mod` is Command on macOS and iOS and Control elsewhere. `cmd` only exists on macOS and iOS.
     /// The others are `ctrl`, `alt` and `shift`. Keys are characters, `f1` to `f12`, `enter`,
-    /// `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`,
-    /// `end`, `pageup` and `pagedown`. Returns `None` for an unknown modifier or key.
+    /// `escape`, `tab`, `space`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`,
+    /// `home`, `end`, `pageup` and `pagedown`. Returns `None` for an unknown modifier or key.
     ///
     /// # Examples
     ///
@@ -504,8 +557,43 @@ impl Shortcut {
         Some(shortcut)
     }
 
-    /// Inverse of [`Shortcut::parse`].
-    pub(crate) fn write_spec(self, out: &mut String) {
+    /// The text [`Shortcut::parse`] reads back as this shortcut, such as `mod-shift-s`, as a keymap
+    /// writes it: for a library that registers system-wide shortcuts or menu accelerators, which
+    /// then needs names for these keys only. Command on macOS and iOS, and Control elsewhere, is
+    /// `mod`.
+    ///
+    /// Returns `None` for a key without a name, such as [`Key::SelectAll`] or a space character.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Key, Shortcut};
+    ///
+    /// let save_as = Shortcut::command('s').shift();
+    /// assert_eq!(save_as.to_text().as_deref(), Some("mod-shift-s"));
+    /// assert_eq!(Shortcut::parse("mod-shift-s"), Some(save_as));
+    /// assert_eq!(Shortcut::new(Key::SelectAll).to_text(), None);
+    /// ```
+    pub fn to_text(self) -> Option<String> {
+        let mut text = String::new();
+        self.write_text(&mut text).then_some(text)
+    }
+
+    /// Writes [`Self::to_text`] to `out` and returns true, or returns false for a key without a
+    /// name and writes nothing.
+    pub(crate) fn write_text(self, out: &mut String) -> bool {
+        let mut char = [0; 4];
+        let key = match self.key {
+            // Lowercase, as parsing makes it.
+            KeyCode::Char(key) if !key.is_whitespace() => {
+                &*key.to_ascii_lowercase().encode_utf8(&mut char)
+            }
+            KeyCode::Char(_) => return false,
+            KeyCode::Named(key) => match KEY_NAMES.iter().find(|(_, k)| *k == key) {
+                Some(&(name, _)) => name,
+                None => return false,
+            },
+        };
         let Mods {
             cmd,
             ctrl,
@@ -526,13 +614,8 @@ impl Shortcut {
                 out.push('-');
             }
         }
-        match self.key {
-            KeyCode::Char(key) => out.push(key),
-            KeyCode::Named(key) => {
-                let name = KEY_NAMES.iter().find(|(_, k)| *k == key).map(|(name, _)| *name);
-                out.push_str(name.unwrap_or("?"));
-            }
-        }
+        out.push_str(key);
+        true
     }
 
     /// Shortcuts with Command exist only on Apple platforms.
@@ -541,10 +624,18 @@ impl Shortcut {
     }
 
     pub(crate) fn editing(self) -> Option<Key> {
-        let Mods { cmd, ctrl, alt, .. } = self.mods;
+        let Mods {
+            cmd,
+            ctrl,
+            alt,
+            shift,
+        } = self.mods;
         let command = self.mods.command();
         let word = if apple() { alt } else { ctrl };
         match self.key {
+            // Outside Apple platforms, Control + Insert copies and Shift + Delete cuts.
+            KeyCode::Named(Key::Insert) if !apple() && ctrl && !shift => Some(Key::Copy),
+            KeyCode::Named(Key::Delete) if !apple() && shift && !ctrl => Some(Key::Cut),
             KeyCode::Named(Key::Left) if apple() && cmd => Some(Key::Home),
             KeyCode::Named(Key::Right) if apple() && cmd => Some(Key::End),
             KeyCode::Named(Key::Left) if word => Some(Key::WordLeft),
@@ -554,7 +645,19 @@ impl Shortcut {
             KeyCode::Char('a') if command => Some(Key::SelectAll),
             KeyCode::Char('c') if command => Some(Key::Copy),
             KeyCode::Char('x') if command => Some(Key::Cut),
+            KeyCode::Char('z') if command && shift => Some(Key::Redo),
+            KeyCode::Char('z') if command => Some(Key::Undo),
+            KeyCode::Char('y') if command && !apple() => Some(Key::Redo),
             KeyCode::Char(_) => None,
+        }
+    }
+
+    /// Pastes: Command or Control + V, or Shift + Insert outside Apple platforms.
+    pub(crate) fn pastes(self) -> bool {
+        match self.key {
+            KeyCode::Char('v') => self.mods.command(),
+            KeyCode::Named(Key::Insert) => !apple() && self.mods.shift && !self.mods.ctrl,
+            _ => false,
         }
     }
 
@@ -562,7 +665,7 @@ impl Shortcut {
     pub(crate) fn types_text(self) -> bool {
         let Mods { cmd, ctrl, alt, .. } = self.mods;
         match self.key {
-            KeyCode::Char('v') if self.mods.command() => true,
+            _ if self.pastes() => true,
             KeyCode::Char(_) => !cmd && !ctrl && (apple() || !alt),
             KeyCode::Named(_) => false,
         }
@@ -573,10 +676,54 @@ fn parse_key(text: &str) -> Option<KeyCode> {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
         (Some(key), None) if !key.is_whitespace() => Some(KeyCode::from(key)),
-        _ => KEY_NAMES
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(text))
-            .map(|&(_, key)| KeyCode::Named(key)),
+        _ => Key::named(text).map(KeyCode::Named),
+    }
+}
+
+impl Key {
+    /// The key of a name in [`Shortcut::parse`], such as `left`, ignoring case.
+    pub(crate) fn named(name: &str) -> Option<Key> {
+        let mut names = KEY_NAMES.iter();
+        names.find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|&(_, key)| key)
+    }
+}
+
+/// How far a finger moves before its press becomes a drag, which scrolls, or after a long press
+/// moves a dragged value, in logical pixels.
+pub(crate) const TOUCH_SLOP: f32 = 8.0;
+
+/// A pinch zooming by `factor` about `center`: two fingers moving apart or together, or Command
+/// (Control outside Apple platforms) with the wheel.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::Sizing;
+/// # let mut zoom = 1.0f32;
+/// # cpui::doctest::show(move |ui| {
+/// let map = ui.canvas(Sizing::FILL, 240).paint(|_| {});
+/// if let Some(pinch) = ui.pinch_on(&map) {
+///     zoom = (zoom * pinch.factor).clamp(0.25, 8.0);
+/// }
+/// # });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pinch {
+    /// How much it zooms: above 1 in, below 1 out.
+    pub factor: f32,
+    /// The point that stays in place, in logical pixels: from the window's top left in
+    /// [`Input::pinch`], from the widget's top left from [`Ui::pinch_on`](crate::Ui::pinch_on).
+    pub center: (f32, f32),
+}
+
+impl Input {
+    /// Adds a pinch by `factor` about `center` to this frame's.
+    pub(crate) fn pinch_by(&mut self, factor: f32, center: (f32, f32)) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let factor = self.pinch.map_or(1.0, |p| p.factor) * factor;
+        self.pinch = Some(Pinch { factor, center });
     }
 }
 
@@ -591,7 +738,7 @@ fn parse_key(text: &str) -> Option<KeyCode> {
 /// ctx.input.pointer = Some((120.0, 40.0));
 /// ctx.input.scroll = -24.0;
 /// ctx.input.text.push_str("hello");
-/// ctx.input.keys.push(Key::Enter);
+/// ctx.input.push_key(Key::Enter);
 /// ```
 #[derive(Debug, Default)]
 #[non_exhaustive]
@@ -606,15 +753,41 @@ pub struct Input {
     pub down: bool,
     /// Secondary button pressed.
     pub secondary: bool,
+    /// Middle button pressed.
+    pub middle_pressed: bool,
+    /// Middle button released.
+    pub middle_released: bool,
+    /// Middle button held.
+    pub middle_down: bool,
+    /// The Back button of a mouse or a keyboard pressed.
+    pub back: bool,
+    /// The Forward button of a mouse or a keyboard pressed.
+    pub forward: bool,
     /// The press was cancelled (a touch became a drag). Its release is not a click.
     pub cancel: bool,
     /// Vertical scroll in logical pixels, positive downwards.
     pub scroll: f32,
     /// Horizontal scroll in logical pixels, positive rightwards.
     pub scroll_x: f32,
+    /// The scroll comes from the notches of a mouse wheel, whole lines at a time, and eases over
+    /// a moment instead of jumping. Scrolls from a trackpad or another precise device do not.
+    pub scroll_notches: bool,
+    /// A trackpad gesture began this frame: a finger touched it, where the platform tells. The
+    /// scroll that follows starts in the innermost area that can move, and keeps to it. Without
+    /// it, a pause between scrolls starts a gesture.
+    pub scroll_began: bool,
+    /// When the first scroll of this frame arrived, `None` for the frame time. A wheel's glide
+    /// starts from it, not from when the frame reads it.
+    pub scroll_at: Option<crate::platform::Instant>,
+    /// A pinch of two fingers on a touch screen or a macOS or Windows trackpad this frame, about a
+    /// point in logical pixels from the window's top left. Widgets read it with
+    /// [`Ui::pinch_on`](crate::Ui::pinch_on), which also takes Command (Control outside Apple
+    /// platforms) with the wheel as a pinch.
+    pub pinch: Option<Pinch>,
     /// The scroll is a finger drag. Content keeps scrolling after release.
     pub touch_scroll: bool,
-    /// A finger: a long press sets [`secondary`](Input::secondary), or selects a word.
+    /// The pointer is a touch, which does not hover: a long press sets
+    /// [`secondary`](Input::secondary), or selects a word.
     pub touch: bool,
     /// Editing keys pressed.
     pub keys: Vec<Key>,
@@ -635,23 +808,255 @@ pub struct Input {
     pub dropped: Vec<std::path::PathBuf>,
     /// Files are being dragged over the window.
     pub file_hover: bool,
+    /// Text, such as a selection or a link, dropped onto the window from another program.
+    pub dropped_text: Option<String>,
+    /// Text is being dragged over the window.
+    pub text_hover: bool,
+    /// How a drag out of the window to another program ended, from
+    /// [`FrameOutput::drag_out`](crate::FrameOutput::drag_out).
+    pub drag_ended: Option<crate::DragEnd>,
     /// The [`FrameOutput::file_dialog`](crate::FrameOutput::file_dialog) id and chosen paths of a
     /// closed file dialog. The paths are empty if it was cancelled.
     pub file_dialog: Option<(crate::Id, Vec<std::path::PathBuf>)>,
+    /// The [`FrameOutput::file_dialog`](crate::FrameOutput::file_dialog) id of a file dialog the
+    /// system could not show, or that failed.
+    pub file_dialog_unavailable: Option<crate::Id>,
     /// Frame time, `None` for now. Fix it in tests for reproducible transitions.
     pub time: Option<crate::platform::Instant>,
+    /// The wheel came with Control held by its own account, as a Windows touchpad pinch does.
+    pub(crate) wheel_control: bool,
+    /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
+    key_text: Vec<(Key, usize)>,
+    /// Text and keys held back for a later pass, as in `text` and `key_text`.
+    held_text: String,
+    held_keys: Vec<(Key, usize)>,
+    /// The current keyboard input held while a programmatic focus request is validated.
+    held_focus: HeldFocusInput,
+}
+
+#[derive(Debug, Default)]
+struct HeldFocusInput {
+    text: String,
+    keys: Vec<Key>,
+    paste: bool,
+    phase: FocusInputPhase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FocusInputPhase {
+    #[default]
+    Ready,
+    Held,
+    Replaying,
+    Spent,
+}
+
+impl FocusInputPhase {
+    fn for_widget<T>(self, live: T, held: T) -> T {
+        if self == Self::Replaying { held } else { live }
+    }
 }
 
 impl Input {
+    /// Adds an editing key pressed after the text typed so far.
+    ///
+    /// Keys and text apply in the order they arrived: Backspace and then `x` replace the
+    /// character before the caret, and text typed after Tab goes to the next widget. Text that
+    /// follows a key is taken in a later pass of the frame, once the key has taken effect. A key
+    /// pushed onto [`keys`](Input::keys) directly comes after the text typed before the first
+    /// key added with this method.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Context, Key, Theme};
+    ///
+    /// let mut ctx = Context::new(Theme::light());
+    /// ctx.input.push_key(Key::Backspace);
+    /// ctx.input.text.push('x');
+    /// assert_eq!(ctx.input.keys, [Key::Backspace]);
+    /// ```
+    pub fn push_key(&mut self, key: Key) {
+        self.keys.push(key);
+        self.key_text.push((key, self.text.len()));
+    }
+
+    /// Adds a key pressed with the modifier keys held, as a window delivers it: the shortcut
+    /// itself, the editing key it stands for, as Command or Control with Z stands for
+    /// [`Key::Undo`], and the space the Space key types.
+    ///
+    /// Other text is not added: what a character key types, or what a shortcut that pastes puts
+    /// in, comes in [`text`](Input::text). Shift and the command key held past the press are
+    /// [`shift`](Input::shift) and [`command`](Input::command).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Context, Key, Shortcut, Theme};
+    ///
+    /// let mut ctx = Context::new(Theme::light());
+    /// ctx.input.push_shortcut(Shortcut::command('z'));
+    /// assert_eq!(ctx.input.shortcuts, [Shortcut::command('z')]);
+    /// assert_eq!(ctx.input.keys, [Key::Undo]);
+    /// ```
+    pub fn push_shortcut(&mut self, shortcut: Shortcut) {
+        self.shortcuts.push(shortcut);
+        if shortcut.pastes() {
+            return;
+        }
+        if let Some(key) = shortcut.editing() {
+            self.push_key(key);
+            if key == Key::Space {
+                self.text.push(' ');
+            }
+        }
+    }
+
+    /// Holds back what arrived after the first key that later input has to follow: a key with
+    /// text after it, or Tab with anything after it. Space is not one, as its text comes with it.
+    pub(crate) fn hold_later(&mut self) {
+        let (text, recorded) = (&self.text, &self.key_text);
+        let split = recorded.iter().enumerate().position(|(n, &(key, at))| {
+            if key == Key::Space {
+                return false;
+            }
+            let later = &recorded[n + 1..];
+            let next = (later.iter().find(|&&(k, _)| k != Key::Space)).map_or(text.len(), |k| k.1);
+            next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
+        });
+        let Some(n) = split else {
+            return;
+        };
+        let at = self.key_text[n].1;
+        let later = &self.key_text[n + 1..];
+        // The held keys are the last of `keys` that match them; keys pushed directly stay.
+        let mut end = self.keys.len();
+        for &(key, _) in later.iter().rev() {
+            if let Some(i) = self.keys[..end].iter().rposition(|&k| k == key) {
+                self.keys.remove(i);
+                end = i;
+            }
+        }
+        self.held_keys.extend(later.iter().map(|&(key, from)| (key, from - at)));
+        self.key_text.truncate(n + 1);
+        self.held_text.push_str(&self.text[at..]);
+        self.text.truncate(at);
+    }
+
+    /// Holds the current keyboard input (but not the shortcut that asked for focus). It is
+    /// restored before input that was already held for a later action such as Tab.
+    pub(crate) fn hold_for_focus(&mut self, claimed: KeySet) -> bool {
+        if self.held_focus.phase != FocusInputPhase::Ready {
+            return false;
+        }
+        let paste = self.shortcuts.iter().any(|shortcut| shortcut.pastes());
+        let has_text = !self.text.is_empty() || paste;
+        // Do not replay input that an earlier widget in this build already took.
+        if (!has_text && self.keys.is_empty())
+            || (has_text && claimed.claims_text())
+            || self.keys.iter().any(|&key| claimed.contains(key))
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.text, &mut self.held_focus.text);
+        std::mem::swap(&mut self.keys, &mut self.held_focus.keys);
+        self.key_text.clear();
+        self.shortcuts.retain(|shortcut| !shortcut.pastes());
+        self.held_focus.paste = paste;
+        self.held_focus.phase = FocusInputPhase::Held;
+        true
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        self.has_held_focus() || !self.held_text.is_empty() || !self.held_keys.is_empty()
+    }
+
+    pub(crate) fn has_held_focus(&self) -> bool {
+        self.held_focus.phase == FocusInputPhase::Held
+    }
+
+    // Focus replay is delivered only to the keyboard handler, not to the app's event stream.
+    pub(crate) fn widget_keys(&self) -> &[Key] {
+        self.held_focus.phase.for_widget(&self.keys, &self.held_focus.keys)
+    }
+
+    pub(crate) fn widget_keys_mut(&mut self) -> &mut Vec<Key> {
+        self.held_focus.phase.for_widget(&mut self.keys, &mut self.held_focus.keys)
+    }
+
+    pub(crate) fn widget_text(&self) -> &str {
+        self.held_focus.phase.for_widget(&self.text, &self.held_focus.text)
+    }
+
+    pub(crate) fn widget_text_mut(&mut self) -> &mut String {
+        self.held_focus.phase.for_widget(&mut self.text, &mut self.held_focus.text)
+    }
+
+    pub(crate) fn widget_pasted(&self) -> bool {
+        if self.held_focus.phase == FocusInputPhase::Replaying {
+            self.held_focus.paste
+        } else {
+            self.shortcuts.iter().any(|shortcut| shortcut.pastes())
+        }
+    }
+
+    pub(crate) fn keyboard_origin(&self) -> bool {
+        !self.shortcuts.is_empty()
+            || !self.keys.is_empty()
+            || !self.held_focus.keys.is_empty()
+            || self.held_focus.paste
+    }
+
+    /// Restores the input held back by [`hold_later`](Self::hold_later), after
+    /// [`end_frame`](Self::end_frame). Returns whether there was any.
+    pub(crate) fn release_held(&mut self) -> bool {
+        if self.has_held_focus() {
+            self.held_focus.phase = FocusInputPhase::Replaying;
+            return true;
+        }
+        if self.held_text.is_empty() && self.held_keys.is_empty() {
+            return false;
+        }
+        std::mem::swap(&mut self.text, &mut self.held_text);
+        std::mem::swap(&mut self.key_text, &mut self.held_keys);
+        self.keys.extend(self.key_text.iter().map(|&(key, _)| key));
+        true
+    }
+
     /// Clears per-frame events. Keeps the pointer position, held state and preedit.
     pub(crate) fn end_frame(&mut self) {
+        if self.held_focus.phase == FocusInputPhase::Replaying {
+            self.held_focus.phase = FocusInputPhase::Spent;
+            self.held_focus.text.clear();
+            self.held_focus.keys.clear();
+            self.held_focus.paste = false;
+        }
         (self.pressed, self.released, self.cancel) = (false, false, false);
         self.secondary = false;
+        (self.middle_pressed, self.middle_released) = (false, false);
+        (self.back, self.forward) = (false, false);
         (self.scroll, self.scroll_x, self.touch_scroll) = (0.0, 0.0, false);
+        (self.scroll_notches, self.scroll_began, self.scroll_at) = (false, false, None);
+        (self.pinch, self.wheel_control) = (None, false);
         self.keys.clear();
+        self.key_text.clear();
         self.dropped.clear();
-        self.file_dialog = None;
+        self.dropped_text = None;
+        (self.file_dialog, self.file_dialog_unavailable) = (None, None);
+        self.drag_ended = None;
         self.shortcuts.clear();
         self.text.clear();
     }
+
+    /// Resets the focus hold for the next frame, unless validation is still pending.
+    pub(crate) fn finish_frame(&mut self) {
+        self.end_frame();
+        if !self.has_held_focus() {
+            self.held_focus.phase = FocusInputPhase::Ready;
+            self.release_held();
+        }
+    }
 }
+
+#[cfg(test)]
+mod tests;

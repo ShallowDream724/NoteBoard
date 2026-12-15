@@ -3,14 +3,7 @@
 use super::Context;
 use crate::edit::Cursor;
 use crate::id::Id;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditCommand {
-    Cut,
-    Copy,
-    Paste,
-    SelectAll,
-}
+use crate::theme::Theme;
 
 /// Window x, line top and line bottom of a selection end.
 pub(crate) type End = (f32, f32, f32);
@@ -25,6 +18,8 @@ pub(crate) struct TouchSelection {
     pub(crate) ends: [Option<End>; 2],
     /// Only a caret: no handles; the menu has paste and select all.
     pub(crate) collapsed: bool,
+    /// The theme `owner` was built under, for the handles and the menu.
+    pub(crate) theme: Option<Theme>,
     /// `owner` wrote the ends this pass.
     pub(crate) written: bool,
     /// Text long-pressed this frame.
@@ -36,8 +31,6 @@ pub(crate) struct TouchSelection {
     pub(crate) drag: Option<(usize, (f32, f32))>,
     /// Offset from the finger to the end's line middle.
     grab: (f32, f32),
-    /// Menu command, handled by `owner`.
-    pub(crate) command: Option<EditCommand>,
 }
 
 impl TouchSelection {
@@ -46,9 +39,16 @@ impl TouchSelection {
         self.handles.contains(&Some(id)) || self.menu.contains(&id)
     }
 
-    /// Called by `owner`; both ends are the caret if `collapsed`.
-    pub(crate) fn write(&mut self, editable: bool, ends: [Option<End>; 2], collapsed: bool) {
+    /// Called by `owner`, built under `theme`; both ends are the caret if `collapsed`.
+    pub(crate) fn write(
+        &mut self,
+        theme: Theme,
+        editable: bool,
+        ends: [Option<End>; 2],
+        collapsed: bool,
+    ) {
         (self.editable, self.ends, self.collapsed) = (editable, ends, collapsed);
+        self.theme = Some(theme);
         self.written = true;
     }
 }
@@ -57,8 +57,8 @@ impl Context {
     /// Frame start: long press and handle drags. A mouse press leaves touch selection.
     pub(super) fn touch_begin(&mut self) {
         let input = &self.input;
+        self.edit_command = None;
         let touch = &mut self.touch;
-        touch.command = None;
         touch.long_press = None;
         if input.pressed && !input.touch {
             touch.owner = None;

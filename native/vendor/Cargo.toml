@@ -1,0 +1,116 @@
+[workspace]
+resolver = "3"
+# CPUI 39fdfe8ddd05b12c5b149a082a6388a0e3002e99, with NoteBoard's local integration.
+members = ["cpui", "cpui-icons", "cpui-render"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/DEEIX-AI/cpui"
+homepage = "https://cpui.io"
+authors = ["Chenyme", "DEEIX AI"]
+
+[workspace.dependencies]
+cpui = { path = "cpui", version = "0.3.0" }
+cpui-render = { path = "cpui-render", version = "0.3.0" }
+cpui-icons = { path = "cpui-icons", version = "0.3.0", default-features = false }
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+# Text shaping.
+harfrust = "0.16.2"
+# Font tables, glyph outlines with hinting, color and bitmap glyphs.
+skrifa = "0.50"
+# Path rasterization.
+zeno = "0.3.3"
+# General categories and emoji properties of characters.
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category", "emoji"] }
+# Inflates the PNG images of emoji bitmap glyphs.
+miniz_oxide = "0.9"
+memmap2 = "0.9"
+libc = "0.2"
+fontconfig = { version = "0.11", features = ["dlopen"] }
+yeslogic-fontconfig-sys = { version = "6.0", features = ["dlopen"] }
+windows-sys = "0.59"
+# WinRT projections, for toast notifications.
+windows = "0.62"
+# What `windows`'s `implement` macro expands to.
+windows-core = "0.62"
+# The session bus, for notifications on Linux; already in every Linux build through the
+# accessibility layer (`accesskit_unix`). Keep the same major version and features, or a second
+# copy is built.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+async-channel = "2"
+futures-lite = { version = "2", default-features = false }
+unicode-segmentation = "1"
+# Word boundaries of scripts written without spaces (Thai, Lao, Khmer, Myanmar).
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
+unicode-bidi = "0.3"
+# The system's preferred languages.
+sys-locale = "0.3"
+# Translations in Fluent files, behind the `i18n` feature.
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+fluent-langneg = "0.13"
+unic-langid = "0.9"
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+ndk = { version = "0.9", default-features = false }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "neon", "x86"] }
+image-webp = "0.2"
+accesskit = "0.25"
+accesskit_winit = "0.34"
+accesskit_consumer = "0.39"
+x11rb = { version = "0.13", default-features = false }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"] }
+jni = "0.22"
+objc2 = "0.6"
+# Objective-C blocks, for completion handlers.
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false }
+objc2-core-text = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-quartz-core = { version = "0.3", default-features = false }
+objc2-io-surface = { version = "0.3", default-features = false }
+web-time = "1"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+# Public items need docs.
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+undocumented_unsafe_blocks = "warn"
+doc_markdown = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimize dependencies and pixel compositing in dev builds, or interaction is too slow to judge.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.cpui-render]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

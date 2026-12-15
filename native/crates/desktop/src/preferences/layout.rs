@@ -80,7 +80,6 @@ pub(super) fn body(
         .children(|ui| {
             if compact {
                 ui.scroll()
-                    .focus_offscreen()
                     .flex_row()
                     .w_fill()
                     .h(52)
@@ -100,7 +99,6 @@ pub(super) fn body(
                     .children(|_| {});
             } else {
                 ui.scroll()
-                    .focus_offscreen()
                     .w(nav_width - 1.)
                     .h(height)
                     .px(8)
@@ -136,7 +134,6 @@ pub(super) fn body(
             let body_height = height - if compact { 53. } else { 0. };
             ui.key(*page as u8, |ui| {
                 ui.scroll()
-                    .focus_offscreen()
                     .w(body_width)
                     .h(body_height)
                     .bg(if palette.paper == palette.bar {

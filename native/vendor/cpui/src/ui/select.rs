@@ -30,13 +30,16 @@ pub struct Select<'v, V, T> {
     options: &'v [(V, T)],
     width: Option<Sizing>,
     size: Size,
+    off: (u32, u32),
 }
 
 impl<'a> Ui<'a> {
     /// A select showing the option whose value equals `value`.
     ///
-    /// Options are value and text pairs; clicking lists them to choose from. While focused, up and
-    /// down change the choice. The default width fits the longest option.
+    /// Options are value and text pairs; pressing the select lists them to choose from, and
+    /// letting go on one, with the button held down since the press, chooses it, while a click
+    /// leaves the list open. While focused, up and down change the choice. The default width fits
+    /// the longest option.
     ///
     /// # Examples
     ///
@@ -64,12 +67,32 @@ impl<'a> Ui<'a> {
             options,
             width: None,
             size: Size::Medium,
+            off: (0, 0),
         };
         Element::new(self, select)
     }
 }
 
 impl<V: PartialEq + Clone, T: Display> Element<'_, '_, Select<'_, V, T>> {
+    /// Disables the options of these values: they are dimmed, cannot be chosen, and the arrow
+    /// keys pass over them. The app may still choose one of them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut format = "png";
+    /// # cpui::doctest::show(move |ui| {
+    /// let formats = [("png", "PNG"), ("webp", "WebP")];
+    /// ui.select(&mut format, &formats).disabled_options(&["webp"]);
+    /// # });
+    /// ```
+    pub fn disabled_options(mut self, values: &[V]) -> Self {
+        let mut options: &[(V, T)] = &[];
+        self = self.with(|s| options = s.options);
+        let off = self.ui.note_off(options, values);
+        self.with(|s| s.off = off)
+    }
+
     /// The width; a plain length is a fixed width.
     ///
     /// # Examples
@@ -132,20 +155,23 @@ impl<V: PartialEq + Clone, T: Display> Element<'_, '_, Select<'_, V, T>> {
 
 impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
+        ui.ctx.composite = true;
         let Select {
             value,
             options,
             width,
             size,
+            off,
         } = self;
         let arrows = KeySet::of(&[Key::Up, Key::Down]);
-        let mut button = ui.popup_button(KeySet::ACTIVATE.union(arrows));
+        let mut button = ui.popup_button(KeySet::ACTIVATE.union(arrows), true);
         let t = ui.ctx.theme;
         let mut current = options.iter().position(|(v, _)| v == value);
         // Closed, the arrows step through the options.
         if button.focused && !button.open && !options.is_empty() {
             let changed;
-            (current, changed) = ui.arrow_choice((Key::Up, Key::Down), current, options.len());
+            let keys = (Key::Up, Key::Down);
+            (current, changed) = ui.arrow_choice(keys, None, current, options.len(), off);
             button.response.changed |= changed;
             if let Some(i) = current
                 && changed
@@ -163,10 +189,10 @@ impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
         let (node, shown) = ui.popup_button_box(&button, (width, size.height(&t), px, gap), |ui| {
             let shown = match current {
                 Some(i) => {
-                    let text = ui.text(&options[i].1).text_size(font).text_color(t.foreground);
+                    let text = ui.widget_text(&options[i].1).text_px(font).text_color(t.foreground);
                     text.truncate().node()
                 }
-                None => ui.text("").text_size(font).truncate().node(),
+                None => ui.widget_text("").text_px(font).truncate().node(),
             };
             ui.spacer();
             chevron(ui);
@@ -179,46 +205,64 @@ impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
         }
         // The arrows move focus into the list, so Escape brings it back.
         ui.popup_dismiss(&mut button, true);
-        if button.open {
+        let list = button.response.id.with("options");
+        let open = button.open;
+        let shown_by = ui.float_shown(list, open);
+        if shown_by > 0.0 {
             let anchor = button.response.last_rect;
             let mut chosen = None;
-            let place = Place::Below(anchor);
-            let style = |s: Style| s.w(anchor.w);
-            let list = button.response.id.with("options");
+            let place = Place::Below(anchor).following(button.response.id);
+            let style = |s: Style| s.w(anchor.w).opacity(shown_by);
             // The arrows move focus among the options built, wrapping from the first to the
             // last: those, the chosen one, and the focused one with its neighbours are kept.
             let near = ui.local((list, "focused"), || None::<usize>);
             let mut focused = None;
             // An option is a row tall, or its text's line if taller.
-            let height = t.row_height.max(ui.line_height(t.font_size));
-            ui.menu_panel(place, style, accesskit::Role::ListBox, |ui| {
-                let mut rows = ui.begin_culled(list, height);
-                for (i, (_, label)) in options.iter().enumerate() {
-                    let ends = i == 0 || i + 1 == options.len();
-                    let by_focus = near.is_some_and(|f| f.abs_diff(i) <= 1);
-                    if !ui.culled_row(&mut rows, ends || by_focus || Some(i) == current) {
-                        continue;
+            let height = t.row_height.max(ui.glyph_height(t.font_size));
+            ui.inert_unless(open, |ui| {
+                ui.menu_panel(place, style, accesskit::Role::ListBox, |ui| {
+                    let mut rows = ui.begin_culled(list, height);
+                    let on = |&i: &usize| !ui.is_off(off, i);
+                    let len = options.len();
+                    // The first and last the arrows reach, and the ones beside the focused one.
+                    let kept = [
+                        (0..len).find(on),
+                        (0..len).rfind(on),
+                        near,
+                        near.and_then(|f| (0..f).rfind(on)),
+                        near.and_then(|f| (f + 1..len).find(on)),
+                    ];
+                    for (i, (_, label)) in options.iter().enumerate() {
+                        let needed = kept.contains(&Some(i)) || Some(i) == current;
+                        if !ui.culled_row(&mut rows, needed) {
+                            continue;
+                        }
+                        let text = ui.push_text(label);
+                        let row = MenuRow {
+                            text,
+                            checked: Some(Some(i) == current),
+                            ..MenuRow::default()
+                        };
+                        let outer = ui.disabled;
+                        ui.disabled |= ui.is_off(off, i);
+                        let row = ui.key(i, |ui| ui.menu_row(row));
+                        ui.disabled = outer;
+                        ui.set_position(i);
+                        if row.clicked {
+                            chosen = Some(i);
+                        }
+                        if row.focused {
+                            focused = Some(i);
+                        }
                     }
-                    let text = ui.push_text(label);
-                    let row = MenuRow {
-                        text,
-                        checked: Some(Some(i) == current),
-                        ..MenuRow::default()
-                    };
-                    let row = ui.key(i, |ui| ui.menu_row(row));
-                    ui.set_position(i);
-                    if row.clicked {
-                        chosen = Some(i);
-                    }
-                    if row.focused {
-                        focused = Some(i);
-                    }
-                }
-                ui.end_culled(rows);
+                    ui.end_culled(rows);
+                })
             });
-            ui.set_size(options.len());
-            ui.local_mut((list, "focused"), || None, |kept| *kept = focused);
-            if let Some(i) = chosen {
+            if open {
+                ui.set_size(options.len());
+                ui.local_mut((list, "focused"), || None, |kept| *kept = focused);
+            }
+            if let Some(i) = chosen.filter(|_| open) {
                 button.response.changed = Some(i) != current;
                 *value = options[i].0.clone();
                 ui.popup_close(&button);
@@ -266,6 +310,7 @@ pub(super) fn widest<'l, T: Display + 'l>(
     }
 }
 
+/// The arrow at the end of a select or combobox field, a part of the field.
 pub(super) fn chevron(ui: &mut Ui<'_>) {
     let (w, h) = CHEVRON;
     ui.canvas(w, h).paint(|p| {
@@ -273,4 +318,5 @@ pub(super) fn chevron(ui: &mut Ui<'_>) {
         p.line((1.0, 1.0), (w / 2.0, h - 1.0), 1.5, c);
         p.line((w / 2.0, h - 1.0), (w - 1.0, 1.0), 1.5, c);
     });
+    ui.part_of_parent();
 }

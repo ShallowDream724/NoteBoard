@@ -1,9 +1,10 @@
 //! Toggle group: toggles for one choice, or several, among a few.
 
 use std::fmt::Display;
+use std::ops::Range;
 
 use super::toggle::{Face, INSET};
-use super::{Element, IconName, Response, Size, Ui, Widget};
+use super::{Element, IconSource, Response, Size, Ui, Widget};
 use crate::element::Content;
 use crate::id::Id;
 use crate::style::Style;
@@ -48,6 +49,8 @@ pub struct ToggleGroup<'u, 'a, V> {
     chosen: Chosen<'u, V>,
     outline: bool,
     size: Size,
+    label: Option<Range<u32>>,
+    aria_description: Option<Range<u32>>,
 }
 
 /// Declares the toggles of a [`ToggleGroup`], passed to the closure of
@@ -122,6 +125,8 @@ impl<'a> Ui<'a> {
             chosen: Chosen::One(value),
             outline: false,
             size: Size::Medium,
+            label: None,
+            aria_description: None,
         }
     }
 
@@ -151,6 +156,8 @@ impl<'a> Ui<'a> {
             chosen: Chosen::Many(values),
             outline: false,
             size: Size::Medium,
+            label: None,
+            aria_description: None,
         }
     }
 }
@@ -210,6 +217,41 @@ impl<'a, V: PartialEq> ToggleGroup<'_, 'a, V> {
         self
     }
 
+    /// Names the group for screen readers, as a form label would.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut align = Some(0);
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.toggle_group(&mut align).aria_label("Alignment").children(|group| {
+    ///     group.item(0, "Left");
+    ///     group.item(1, "Right");
+    /// });
+    /// # });
+    /// ```
+    pub fn aria_label(mut self, text: impl Display) -> Self {
+        self.label = Some(self.ui.push_text(text));
+        self
+    }
+
+    /// Tells assistive technology more than the name does, without drawing anything.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut align = Some(0);
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.toggle_group(&mut align).aria_description("Applies to the paragraph").children(|group| {
+    ///     group.item(0, "Left");
+    /// });
+    /// # });
+    /// ```
+    pub fn aria_description(mut self, text: impl Display) -> Self {
+        self.aria_description = Some(self.ui.push_text(text));
+        self
+    }
+
     /// Declares the toggles with `f`, and returns whether one was pressed or released this
     /// frame.
     ///
@@ -253,6 +295,7 @@ impl<'a, V: PartialEq> ToggleGroup<'_, 'a, V> {
         let focus = ui.ctx.focus.filter(|f| roving.last.contains(f));
         // Entering the group lands on the first pressed toggle, or the first.
         roving.stop = focus.or(roving.was_pressed).or(roving.last.first().copied());
+        let items = ui.ctx.access.len();
         let mut group = ToggleGroupUi {
             ui,
             chosen: &mut self.chosen,
@@ -271,7 +314,13 @@ impl<'a, V: PartialEq> ToggleGroup<'_, 'a, V> {
         let frame = ui.ctx.frames;
         ui.ctx.locals.insert(key, (roving as Box<dyn std::any::Any>, frame));
         ui.ctx.tree.close();
-        ui.describe(id, node, accesskit::Role::Group);
+        // The toggles are its parts, so that a field names the whole.
+        for access in &mut ui.ctx.access[items..] {
+            access.owner.get_or_insert(id);
+        }
+        let access = ui.describe(id, node, accesskit::Role::Group);
+        access.label = self.label.unwrap_or_default();
+        access.description = self.aria_description.unwrap_or_default();
         changed
     }
 }
@@ -327,8 +376,8 @@ impl<V: PartialEq> Element<'_, '_, ToggleItem<'_, '_, V>> {
     /// });
     /// # });
     /// ```
-    pub fn icon(self, icon: IconName) -> Self {
-        self.with(|item| item.face.icon = Some(icon))
+    pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|item| item.face.icon = Some(icon.into()))
     }
 
     /// Shows only the icon, in a square. The text still names the toggle to screen readers; add

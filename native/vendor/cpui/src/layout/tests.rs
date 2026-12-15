@@ -120,11 +120,25 @@ fn scroll_offsets_children_and_records_extent() {
         t.leaf(fixed(100.0, 20.0), (0.0, 0.0));
     }
     t.close();
-    t.nodes[list as usize].scroll = 30.0;
+    t.nodes[list as usize].scroll = (0, 30);
     t.layout();
-    assert_eq!(t.nodes[list as usize].extent, 218.0);
+    assert_eq!(t.nodes[list as usize].extent, (100.0, 218.0));
     assert_eq!(t.nodes[1].rect.y, -30.0);
     assert_eq!(t.nodes[2].rect.y, -8.0);
+}
+
+#[test]
+fn content_far_down_a_scroll_area_keeps_its_fractions() {
+    let mut t = Tree::default();
+    let list = t.open(fixed(100.0, 50.0).gap(0.3));
+    t.leaf(fixed(100.0, 3_000_000.0), (0.0, 0.0));
+    let a = t.leaf(fixed(100.0, 1.1), (0.0, 0.0));
+    let b = t.leaf(fixed(100.0, 1.0), (0.0, 0.0));
+    t.close();
+    t.nodes[list as usize].scroll = (0, 3_000_000);
+    t.layout();
+    let gap = t.nodes[b as usize].rect.y - t.nodes[a as usize].rect.y;
+    assert!((gap - 1.4).abs() < 0.01, "{gap}");
 }
 
 #[test]
@@ -139,7 +153,7 @@ fn clipped_container_does_not_grow_with_content() {
     t.layout();
     assert_eq!(t.nodes[list as usize].rect.h, 260.0);
     assert_eq!(t.nodes[list as usize].rect.w, 100.0);
-    assert_eq!(t.nodes[list as usize].extent, 20_000.0);
+    assert_eq!(t.nodes[list as usize].extent.1, 20_000.0);
 }
 
 #[test]
@@ -156,24 +170,19 @@ fn subtree_end_marks_contiguous_range() {
 }
 
 #[test]
-fn rebuilding_reuses_capacity() {
-    let mut t = Tree::default();
-    for _ in 0..2 {
-        t.clear();
-        t.open(Style::column());
-        for _ in 0..100 {
-            t.leaf(Style::default(), (1.0, 1.0));
-        }
+fn a_size_that_is_not_a_number_counts_as_none() {
+    for size in [f32::NAN, f32::INFINITY] {
+        let mut t = Tree::default();
+        t.open(Style::column().w(200));
+        let bar = t.open(Style::row().w(size));
+        let fill = t.leaf(Style::default().w(Sizing::Grow(1.0)).h(4), (0.0, 0.0));
+        t.close();
+        let part = t.leaf(Style::default().w(Sizing::Percent(size)).h(4), (0.0, 0.0));
         t.layout();
+        for node in [bar, fill, part] {
+            assert_eq!(t.nodes[node as usize].rect.w, 0.0, "{size}");
+        }
     }
-    let capacity = t.nodes.capacity();
-    t.clear();
-    t.open(Style::column());
-    for _ in 0..100 {
-        t.leaf(Style::default(), (1.0, 1.0));
-    }
-    t.layout();
-    assert_eq!(t.nodes.capacity(), capacity);
 }
 
 #[test]
@@ -298,7 +307,7 @@ fn a_float_moves_by_its_offset() {
 #[test]
 fn wrapping_row_breaks_lines_and_grows_in_height() {
     let mut t = Tree::default();
-    let root = t.open(Style::column().w(100.0));
+    t.open(Style::column().w(100.0));
     let row = t.open(Style::row().flex_wrap().gap(10.0).justify_start().items_start());
     let a = t.leaf(fixed(40.0, 10.0), (0.0, 0.0));
     let b = t.leaf(fixed(40.0, 20.0), (0.0, 0.0));
@@ -313,7 +322,6 @@ fn wrapping_row_breaks_lines_and_grows_in_height() {
     assert_eq!(rect(&t, c), (0.0, 30.0, 40.0, 10.0));
     assert_eq!(rect(&t, row), (0.0, 0.0, 100.0, 40.0));
     assert_eq!(rect(&t, after), (0.0, 40.0, 10.0, 10.0));
-    let _ = root;
 }
 
 #[test]
@@ -664,6 +672,28 @@ fn horizontal_and_vertical_gaps_can_differ() {
 }
 
 #[test]
+fn a_line_break_ends_the_line_and_what_grows_takes_only_its_rest() {
+    let mut t = Tree::default();
+    t.open(Style::row().flex_wrap().w(100.0).gap(8.0).justify_start().items_start());
+    t.leaf(fixed(40.0, 10.0), (0.0, 0.0));
+    let grow = t.leaf(
+        Style::default().w(Sizing::Grow(1.0)).h(Sizing::Fixed(10.0)),
+        (0.0, 0.0),
+    );
+    let line_break = t.leaf(Style::default().absolute(), (0.0, 0.0));
+    t.nodes[line_break as usize].breaks = true;
+    let next = t.leaf(
+        Style::default().w(Sizing::Grow(1.0)).h(Sizing::Fixed(10.0)),
+        (0.0, 0.0),
+    );
+    t.close();
+    t.layout();
+    assert_eq!(rect(&t, grow).2, 52.0);
+    // The next line is a height and a gap down, as when a line wraps by itself, and has its own room.
+    assert_eq!(rect(&t, next), (0.0, 18.0, 100.0, 10.0));
+}
+
+#[test]
 fn lower_priorities_give_way_first_when_a_row_does_not_fit() {
     // Three texts of width 100 and minimum 20 in 200: 100 to give up.
     let build = |priorities: [f32; 3]| {
@@ -767,4 +797,49 @@ fn stretch_fills_the_height_of_each_line_in_wrapping_rows_and_grids() {
     assert_eq!(rect(&t, tall).3, 40.0);
     assert_eq!(rect(&t, stretched).3, 40.0);
     assert_eq!(rect(&t, fixed_height).3, 15.0);
+}
+
+#[test]
+fn margins_add_space_around_a_child() {
+    let mut t = Tree::default();
+    t.open(Style::column().w(100.0).items_start());
+    let row = t.open(Style::row().items_start());
+    let a = t.leaf(fixed(20.0, 10.0).m(5.0), (0.0, 0.0));
+    let b = t.leaf(fixed(10.0, 10.0).mx(3.0), (0.0, 0.0));
+    t.close();
+    let fill = t.leaf(
+        Style::default().w_fill().h(Sizing::Fixed(5.0)).mx(10.0),
+        (0.0, 0.0),
+    );
+    t.layout();
+    assert_eq!(rect(&t, row), (0.0, 0.0, 46.0, 20.0));
+    assert_eq!(rect(&t, a), (5.0, 5.0, 20.0, 10.0));
+    assert_eq!(rect(&t, b), (33.0, 0.0, 10.0, 10.0));
+    // A filling child fills what its margins leave.
+    assert_eq!(rect(&t, fill), (10.0, 20.0, 80.0, 5.0));
+}
+
+#[test]
+fn absolute_children_take_no_space_and_sit_by_their_insets() {
+    let mut t = Tree::default();
+    let root = t.open(Style::row().p(10.0).items_start());
+    let a = t.leaf(fixed(20.0, 20.0), (0.0, 0.0));
+    let badge = t.leaf(
+        fixed(10.0, 10.0).absolute().top(-4.0).right(-4.0),
+        (0.0, 0.0),
+    );
+    let cover = t.leaf(Style::default().absolute().inset(0.0), (0.0, 0.0));
+    let centered = t.leaf(
+        fixed(10.0, 10.0).absolute().justify_self_center().self_center(),
+        (0.0, 0.0),
+    );
+    let b = t.leaf(fixed(20.0, 20.0), (0.0, 0.0));
+    t.layout();
+    assert_eq!(rect(&t, root), (0.0, 0.0, 60.0, 40.0));
+    assert_eq!(rect(&t, a), (10.0, 10.0, 20.0, 20.0));
+    assert_eq!(rect(&t, b), (30.0, 10.0, 20.0, 20.0));
+    assert_eq!(rect(&t, badge), (54.0, -4.0, 10.0, 10.0));
+    // Set against both edges, it stretches between them; set against none, it aligns.
+    assert_eq!(rect(&t, cover), (0.0, 0.0, 60.0, 40.0));
+    assert_eq!(rect(&t, centered), (25.0, 15.0, 10.0, 10.0));
 }

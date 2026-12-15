@@ -163,6 +163,30 @@ fn the_action_button_triggers_the_action_and_closes_the_toast() {
 }
 
 #[test]
+fn the_close_button_closes_the_toast_without_its_action() {
+    let mut d = Driver::new();
+    d.run(|ui| {
+        ui.toast("Note deleted").action("Undo", Command::Undo);
+    });
+    d.after(0.0);
+    // Pointing at the toast shows its close button.
+    d.ctx.input.pointer = Some(center(&d, d.toasts()[0].id));
+    d.after(0.0);
+    let mut labels: Vec<_> = (d.ctx.accessibility().nodes.into_iter())
+        .filter(|(_, n)| n.role() == accesskit::Role::Button)
+        .map(|(_, n)| n.label().unwrap_or_default().to_owned())
+        .collect();
+    labels.sort();
+    assert_eq!(labels, [d.ctx.locale.close, "Undo"]);
+
+    let close = d.toasts()[0].buttons[1].expect("has a close button");
+    d.click(center(&d, close));
+    d.after(0.0);
+    assert_eq!(d.app.undone, 0);
+    assert!(d.titles().is_empty());
+}
+
+#[test]
 fn a_toast_with_an_action_shows_for_eight_seconds() {
     let mut d = Driver::new();
     let start = d.time;
@@ -233,6 +257,34 @@ fn toasts_show_where_the_position_says_newest_nearest_the_edge() {
     assert!(new.y < 40.0 && new.x < 40.0 && old.bottom() > new.bottom());
     let (_, new) = rects(ToastPosition::TopCenter);
     assert!((new.x + new.w / 2.0 - 400.0).abs() < 1.0);
+}
+
+#[test]
+fn top_toasts_keep_below_the_title_bar_and_the_apps_own_bars() {
+    use super::ToastPosition;
+    use crate::style::Edges;
+    use crate::window::TitleBarInsets;
+    let top = |bar: f32, own: f32| {
+        let mut d = Driver::new();
+        d.ctx.set_title_bar_insets(TitleBarInsets::new(78.0, 0.0, bar));
+        d.run(move |ui| {
+            ui.set_toast_position(ToastPosition::TopCenter);
+            ui.set_toast_insets(Edges {
+                top: own,
+                ..Edges::default()
+            });
+            ui.toast("Saved").persistent();
+        });
+        d.after(0.0);
+        d.ctx.full_rect_of(d.toasts()[0].id).expect("is shown").y
+    };
+    let plain = top(0.0, 0.0);
+    assert_eq!(
+        top(28.0, 0.0) - plain,
+        28.0,
+        "below an integrated title bar"
+    );
+    assert_eq!(top(28.0, 40.0) - plain, 40.0, "below the deeper of the two");
 }
 
 #[test]

@@ -2,13 +2,18 @@ use std::ops::RangeInclusive;
 
 use cpui_render::{Color, Rect};
 
-use super::{Element, Kind, Num, Painter, Response, Ui, Widget};
+use super::{Canvas, Element, Kind, Num, Painter, Response, Ui, Widget};
+use crate::element::Content;
 use crate::input::{Key, KeySet};
-use crate::style::Sizing;
+use crate::style::{Length, Sizing, Style};
 
 const THUMB: f32 = 16.0;
 /// Thickness of slider tracks and progress bars.
 const TRACK: f32 = 6.0;
+/// The share of a progress bar that moves along it while the length of the work is unknown.
+const SWEEP: f32 = 0.4;
+/// The seconds that part takes to cross the bar.
+const SWEEP_SECONDS: f32 = 1.5;
 /// The keys a focused thumb claims; see [`nudged`].
 const KEYS: KeySet = KeySet::of(&[
     Key::Left,
@@ -36,6 +41,7 @@ pub struct Slider<'v, N> {
     /// Greater than 0.
     step: Option<N>,
     width: Sizing,
+    height: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -66,11 +72,17 @@ impl<'a> Ui<'a> {
             range,
             step: None,
             width: Sizing::FILL,
+            height: THUMB,
         };
         Element::new(self, slider)
     }
 
-    /// A progress bar filled to `fraction` (0–1), taking the remaining width by default.
+    /// A progress bar filled to `fraction` (0–1), taking the remaining width by default. It eases
+    /// to a new value, and a press on it goes to what it is in, such as a clickable row.
+    ///
+    /// `None` is for work whose length is not known yet, such as a download before its size
+    /// arrives: a part of the bar moves along it, redrawing continuously, until there is a
+    /// fraction to fill it to.
     ///
     /// # Examples
     ///
@@ -80,13 +92,20 @@ impl<'a> Ui<'a> {
     /// ui.progress(done as f64 / total as f64);
     /// # });
     /// ```
-    pub fn progress(&mut self, fraction: f64) -> Element<'_, 'a, Progress> {
+    ///
+    /// ```
+    /// # let (received, size) = (512.0, None::<f64>);
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.progress(size.map(|size| received / size));
+    /// # });
+    /// ```
+    pub fn progress(&mut self, fraction: impl Into<Option<f64>>) -> Element<'_, 'a, Progress> {
+        let fraction = fraction.into().map(|fraction| match fraction.is_nan() {
+            true => 0.0,
+            false => fraction.clamp(0.0, 1.0),
+        });
         let progress = Progress {
-            fraction: if fraction.is_nan() {
-                0.0
-            } else {
-                fraction.clamp(0.0, 1.0)
-            },
+            fraction,
             width: Sizing::FILL,
         };
         Element::new(self, progress)
@@ -138,6 +157,22 @@ impl<N: Num> Element<'_, '_, Slider<'_, N>> {
     pub fn w_fill(self) -> Self {
         self.w(Sizing::FILL)
     }
+
+    /// Sets the minimum layout and pointer-target height in logical pixels. The track and thumb
+    /// stay centered without growing. Heights below the thumb diameter (16), or non-finite
+    /// heights, use the default height.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut volume = 50_u8;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.slider(&mut volume, 0..=100).min_h(40);
+    /// # });
+    /// ```
+    pub fn min_h(self, height: impl Length) -> Self {
+        self.with(|slider| slider.height = slider_height(height))
+    }
 }
 
 /// A progress bar, declared with [`Ui::progress`].
@@ -151,7 +186,8 @@ impl<N: Num> Element<'_, '_, Slider<'_, N>> {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
-    fraction: f64,
+    /// `None` while the length of the work is unknown.
+    fraction: Option<f64>,
     width: Sizing,
 }
 
@@ -190,19 +226,32 @@ impl Element<'_, '_, Progress> {
 impl Widget for Progress {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let fraction = self.fraction;
-        let filled = fraction as f32;
-        let response = ui.canvas(self.width, TRACK).paint(|p| {
+        // Eases to a new value, from nothing once the length is known.
+        let filled = (ui.ctx).animate(ui.peek_id(Kind::Canvas), 0, fraction.unwrap_or(0.0) as f32);
+        // Where the moving part starts and ends, as shares of the bar.
+        let (start, end) = match fraction {
+            Some(_) => (0.0, filled),
+            None => {
+                let elapsed = (ui.ctx.now()).saturating_duration_since(ui.ctx.epoch).as_secs_f32();
+                let start = (elapsed / SWEEP_SECONDS).fract() * (1.0 + SWEEP) - SWEEP;
+                ui.ctx.repaint = true;
+                (start.max(0.0), (start + SWEEP).min(1.0))
+            }
+        };
+        let response = ui.canvas(self.width, TRACK).decoration().paint(|p| {
             let (w, h) = p.size();
             let theme = *p.theme();
             p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, theme.muted);
-            if fraction > 0.0 {
-                let fill = (w * filled).max(h);
-                p.rounded(Rect::new(0.0, 0.0, fill, h), h / 2.0, theme.accent);
+            if end > start {
+                // No narrower than its round ends, and within the bar.
+                let fill = (w * (end - start)).max(h);
+                let bar = Rect::new((w * start).min(w - fill).max(0.0), 0.0, fill, h);
+                p.rounded(bar, h / 2.0, theme.accent);
             }
         });
         if let Some(&(id, node)) = ui.ctx.widgets.last() {
             let access = ui.describe(id, node, accesskit::Role::ProgressIndicator);
-            access.numeric = Some((fraction, 0.0, 1.0, None));
+            access.numeric = fraction.map(|fraction| (fraction, 0.0, 1.0, None));
         }
         response
     }
@@ -215,6 +264,7 @@ impl<N: Num> Widget for Slider<'_, N> {
             range,
             step,
             width,
+            height,
         } = self;
         let disabled = ui.disabled;
         let (lo, hi) = N::bounds(&range);
@@ -238,25 +288,15 @@ impl<N: Num> Widget for Slider<'_, N> {
             value = value_at(x, before.last_rect, (lo, hi), step);
         }
         let t = fraction_of(value, lo, hi);
-        let hover = before.hovered || before.pressed;
-        let mut response = ui.canvas(width, THUMB).paint(|p| {
-            let (w, h) = p.size();
-            let theme = *p.theme();
-            let accent = if disabled {
-                theme.border_strong
-            } else {
-                theme.accent
-            };
-            let y = (h - TRACK) / 2.0;
-            let x = t * (w - THUMB) + THUMB / 2.0;
-            p.rounded(Rect::new(0.0, y, w, TRACK), TRACK / 2.0, theme.muted);
-            p.rounded(Rect::new(0.0, y, x, TRACK), TRACK / 2.0, accent);
+        let hover = ui.ctx.fade(id, 0, before.hovered || before.pressed, 1.0);
+        let mut response = slider_canvas(ui, width, height).paint(|p| {
+            let (track, accent) = slider_track(p, disabled);
+            let x = thumb_x(t, track.w);
+            p.rounded(Rect { w: x, ..track }, TRACK / 2.0, accent);
             thumb(p, x, accent, ring, hover);
         });
         if let Some(&(_, node)) = ui.ctx.widgets.last() {
-            if !disabled {
-                ui.focus_order(id, node);
-            }
+            ui.focus_order(id, node);
             let access = ui.describe(id, node, accesskit::Role::Slider);
             let numeric = (value.to_f64(), start, hi.to_f64(), step.map(Num::to_f64));
             access.numeric = Some(numeric);
@@ -289,6 +329,7 @@ pub struct RangeSlider<'v, N> {
     /// Greater than 0.
     step: Option<N>,
     width: Sizing,
+    height: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -321,6 +362,7 @@ impl<'a> Ui<'a> {
             range,
             step: None,
             width: Sizing::FILL,
+            height: THUMB,
         };
         Element::new(self, slider)
     }
@@ -372,16 +414,34 @@ impl<N: Num> Element<'_, '_, RangeSlider<'_, N>> {
     pub fn w_fill(self) -> Self {
         self.w(Sizing::FILL)
     }
+
+    /// Sets the minimum layout and pointer-target height in logical pixels. The track and both
+    /// thumbs stay centered without growing. Heights below the thumb diameter (16), or non-finite
+    /// heights, use the default height.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let (mut low, mut high) = (20_u8, 80_u8);
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.range_slider(&mut low, &mut high, 0..=100).min_h(40);
+    /// # });
+    /// ```
+    pub fn min_h(self, height: impl Length) -> Self {
+        self.with(|slider| slider.height = slider_height(height))
+    }
 }
 
 impl<N: Num> Widget for RangeSlider<'_, N> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
+        ui.ctx.composite = true;
         let RangeSlider {
             low: low_target,
             high: high_target,
             range,
             step,
             width,
+            height,
         } = self;
         let disabled = ui.disabled;
         let (lo, hi) = N::bounds(&range);
@@ -395,6 +455,8 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
         // The low thumb uses the canvas id and the high one its own, so each takes focus.
         let id = ui.peek_id(Kind::Canvas);
         let upper = id.with("high");
+        // For assistive technology, the two as one: the low thumb has the widget's own id.
+        let whole = id.with("whole");
         let before = ui.respond(id);
         // Grab the nearer thumb; if they coincide, choose by the pointer's side.
         let pressing = !disabled && ui.ctx.input.pressed && ui.ctx.hot == Some(id);
@@ -435,46 +497,54 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
             }
         }
         let (t_low, t_high) = (fraction_of(low, lo, hi), fraction_of(high, lo, hi));
-        let hover = before.hovered || before.pressed;
-        let rings = (ring_low, ring_high);
-        let mut response = ui.canvas(width, THUMB).paint(|p| {
-            let (w, h) = p.size();
-            let theme = *p.theme();
-            let accent = if disabled {
-                theme.border_strong
-            } else {
-                theme.accent
-            };
-            let y = (h - TRACK) / 2.0;
-            let x = |t: f32| t * (w - THUMB) + THUMB / 2.0;
-            let (x_low, x_high) = (x(t_low), x(t_high));
-            p.rounded(Rect::new(0.0, y, w, TRACK), TRACK / 2.0, theme.muted);
-            p.rect(Rect::new(x_low, y, x_high - x_low, TRACK), accent);
-            let thumbs = [(x_low, rings.0, !grab_high), (x_high, rings.1, grab_high)];
-            for top in [false, true] {
-                for &(x, ring, grabbed) in &thumbs {
-                    if grabbed == top {
-                        thumb(p, x, accent, ring, hover && grabbed);
-                    }
-                }
+        let held = before.hovered || before.pressed;
+        let hover_low = ui.ctx.fade(id, 0, held && !grab_high, 1.0);
+        let hover_high = ui.ctx.fade(upper, 0, held && grab_high, 1.0);
+        let around = ui.open(Style::column().w(width).h(height), Content::Box);
+        let mut response = slider_canvas(ui, width, height).paint(|p| {
+            let (track, accent) = slider_track(p, disabled);
+            let (x_low, x_high) = (thumb_x(t_low, track.w), thumb_x(t_high, track.w));
+            p.rect(Rect::new(x_low, track.y, x_high - x_low, TRACK), accent);
+            let mut thumbs = [
+                (x_low, ring_low, hover_low),
+                (x_high, ring_high, hover_high),
+            ];
+            if !grab_high {
+                thumbs.swap(0, 1);
+            }
+            for (x, ring, hover) in thumbs {
+                thumb(p, x, accent, ring, hover);
             }
         });
         if let Some(&(_, node)) = ui.ctx.widgets.last() {
-            if !disabled {
-                ui.focus_order(id, node);
-                ui.focus_order(upper, node);
-            }
+            ui.focus_order(id, node);
+            ui.focus_order(upper, node);
             let step = step.map(Num::to_f64);
+            let locale = ui.ctx.locale;
             let ends = [
-                (id, (low.to_f64(), lo.to_f64(), high.to_f64(), step)),
-                (upper, (high.to_f64(), low.to_f64(), hi.to_f64(), step)),
+                (
+                    id,
+                    locale.minimum,
+                    (low.to_f64(), lo.to_f64(), high.to_f64(), step),
+                ),
+                (
+                    upper,
+                    locale.maximum,
+                    (high.to_f64(), low.to_f64(), hi.to_f64(), step),
+                ),
             ];
-            for (id, numeric) in ends {
-                let access = ui.describe(id, node, accesskit::Role::Slider);
+            for (thumb, name, numeric) in ends {
+                let name = ui.push_text(name);
+                let access = ui.describe(thumb, node, accesskit::Role::Slider);
+                (access.label, access.owner) = (name, Some(whole));
                 access.numeric = Some(numeric);
                 access.disabled = disabled;
             }
         }
+        ui.ctx.tree.close();
+        // After its thumbs, so that what is said of the widget goes to the whole.
+        let group = ui.describe(whole, around, accesskit::Role::Group);
+        (group.owner, group.disabled) = (Some(id), disabled);
         response.changed = !low.same(previous.0) || !high.same(previous.1);
         if response.changed {
             (*low_target, *high_target) = (low, high);
@@ -486,7 +556,7 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
 /// The value after key presses. Arrows move by the step, or 1% of the range without one.
 fn nudged<N: Num>(ui: &Ui<'_>, mut value: N, (lo, hi): (N, N), step: Option<N>) -> N {
     let span = hi.to_f64() - lo.to_f64();
-    for &key in &ui.ctx.input.keys {
+    for &key in ui.ctx.input.widget_keys() {
         let up = match key {
             Key::Left | Key::Down => false,
             Key::Right | Key::Up => true,
@@ -524,6 +594,26 @@ fn value_at<N: Num>(x: f32, rect: Rect, (lo, hi): (N, N), step: Option<N>) -> N 
     }
 }
 
+// A disabled slider still draws and has bounds, but must not take presses from its parent.
+fn slider_canvas<'u, 'a>(ui: &'u mut Ui<'a>, width: Sizing, height: f32) -> Canvas<'u, 'a> {
+    let disabled = ui.disabled;
+    let canvas = ui.canvas(width, height);
+    if disabled {
+        canvas.pointer_events_none()
+    } else {
+        canvas
+    }
+}
+
+fn slider_height(height: impl Length) -> f32 {
+    let height = height.px();
+    if height.is_finite() {
+        height.max(THUMB)
+    } else {
+        THUMB
+    }
+}
+
 fn position_at(x: f32, rect: Rect) -> f32 {
     ((x - rect.x - THUMB / 2.0) / (rect.w - THUMB).max(1.0)).clamp(0.0, 1.0)
 }
@@ -538,7 +628,25 @@ fn fraction_of<N: Num>(value: N, lo: N, hi: N) -> f32 {
     }
 }
 
-fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: bool) {
+fn slider_track(p: &mut Painter<'_>, disabled: bool) -> (Rect, Color) {
+    let (w, h) = p.size();
+    let theme = *p.theme();
+    let track = Rect::new(0.0, (h - TRACK) / 2.0, w, TRACK);
+    p.rounded(track, TRACK / 2.0, theme.muted);
+    let accent = if disabled {
+        theme.border_strong
+    } else {
+        theme.accent
+    };
+    (track, accent)
+}
+
+fn thumb_x(fraction: f32, width: f32) -> f32 {
+    fraction * (width - THUMB) + THUMB / 2.0
+}
+
+/// A thumb at `x`, its rim thinner as `hover` goes from 0 to 1.
+fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: f32) {
     let (_, h) = p.size();
     let theme = *p.theme();
     let thumb = Rect::new(x - THUMB / 2.0, (h - THUMB) / 2.0, THUMB, THUMB);
@@ -547,7 +655,7 @@ fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: bool) {
         p.rounded(halo, halo.w / 2.0, theme.ring.alpha(theme.ring.a * ring));
     }
     p.rounded(thumb, THUMB / 2.0, accent);
-    let inner = 2.0 + f32::from(u8::from(!hover));
+    let inner = 3.0 - hover;
     let core = Rect::new(
         thumb.x + inner,
         thumb.y + inner,

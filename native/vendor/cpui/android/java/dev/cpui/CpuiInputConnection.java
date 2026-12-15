@@ -2,23 +2,28 @@ package dev.cpui;
 
 import android.text.Editable;
 import android.text.Selection;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 
 /**
- * 输入法的连接：组字中的文字作为 CPUI 的预编辑文字，组字结束的文字提交给 CPUI 后清空缓冲区。
- * 缓冲区为空时要求删除光标前的文字，转为退格。
+ * The connection of the input method: text being composed is CPUI's preedit text, and composed
+ * text is committed to CPUI and cleared from the buffer. A request to delete before the caret of
+ * an empty buffer becomes a backspace.
  */
 final class CpuiInputConnection extends BaseInputConnection {
     private static final int COMMIT = 0;
     private static final int PREEDIT = 1;
     private static final int BACKSPACE = 2;
     private static final int ENTER = 3;
+    /** The text is the name of a CPUI key, such as `left`. */
+    private static final int KEY = 4;
 
     private final CpuiInputView view;
     private int batch;
     private String preedit = "";
 
-    /** 把一个文字输入事件交给 CPUI；由 CPUI 在加载时注册。 */
+    /** Hands a text input event to CPUI, which registers it when it loads. */
     private static native void textEvent(int kind, String text);
 
     CpuiInputConnection(CpuiInputView view) {
@@ -26,7 +31,7 @@ final class CpuiInputConnection extends BaseInputConnection {
         this.view = view;
     }
 
-    /** 清空缓冲区和组字状态，不通知 CPUI。 */
+    /** Clears the buffer and the composition without telling CPUI. */
     void reset() {
         getEditable().clear();
         preedit = "";
@@ -97,13 +102,78 @@ final class CpuiInputConnection extends BaseInputConnection {
         return true;
     }
 
+    /**
+     * A key the input method sends as a key event: Enter and Backspace as
+     * {@link #performEditorAction} and {@link #deleteSurroundingText}; an editing key such as an
+     * arrow, and a key with a character such as a digit, first end the composition and then go to
+     * CPUI or are committed as text, as when pressed in a text field. A key that is handled is
+     * consumed along with its release; the rest go on as before, among them those held with Ctrl
+     * or Meta.
+     */
+    @Override
+    public boolean sendKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        String name = keyName(code);
+        int c = event.getUnicodeChar(event.getMetaState());
+        boolean command = event.isCtrlPressed() || event.isMetaPressed();
+        boolean character = c != 0 && (c & KeyCharacterMap.COMBINING_ACCENT) == 0 && !command;
+        boolean enter = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        if (!enter && code != KeyEvent.KEYCODE_DEL && name == null && !character) {
+            return super.sendKeyEvent(event);
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) {
+            return true;
+        }
+        if (enter) {
+            sync();
+            send(ENTER, "");
+        } else if (code == KeyEvent.KEYCODE_DEL) {
+            deleteSurroundingText(1, 0);
+        } else if (name != null) {
+            finishComposingText();
+            send(KEY, name);
+        } else {
+            finishComposingText();
+            commitText(new String(Character.toChars(c)), 1);
+        }
+        return true;
+    }
+
+    /** The name of the CPUI key, or null for a key that does not edit. */
+    private static String keyName(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return "left";
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return "right";
+            case KeyEvent.KEYCODE_DPAD_UP:
+                return "up";
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                return "down";
+            case KeyEvent.KEYCODE_MOVE_HOME:
+                return "home";
+            case KeyEvent.KEYCODE_MOVE_END:
+                return "end";
+            case KeyEvent.KEYCODE_PAGE_UP:
+                return "pageup";
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+                return "pagedown";
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return "delete";
+            case KeyEvent.KEYCODE_TAB:
+                return "tab";
+            default:
+                return null;
+        }
+    }
+
     @Override
     public void closeConnection() {
         super.closeConnection();
         sync();
     }
 
-    /** 不在批量编辑中时同步缓冲区，并原样返回 `result`。 */
+    /** Syncs the buffer unless in a batch edit, and returns `result` as it is. */
     private boolean changed(boolean result) {
         if (batch == 0) {
             sync();
@@ -111,14 +181,17 @@ final class CpuiInputConnection extends BaseInputConnection {
         return result;
     }
 
-    /** 缓冲区光标前缺少的 `count` 个字符转为退格。 */
+    /** The `count` characters missing before the caret of the buffer become backspaces. */
     private void backspace(int count) {
         for (int i = 0; i < count; i++) {
             send(BACKSPACE, "");
         }
     }
 
-    /** 提交组字区间以外的文字并从缓冲区删去，组字中的文字作为预编辑文字，再把新状态告诉输入法。 */
+    /**
+     * Commits the text outside the composing span and removes it from the buffer, gives the text
+     * being composed as the preedit text, and tells the input method the new state.
+     */
     private void sync() {
         Editable text = getEditable();
         int start = getComposingSpanStart(text);

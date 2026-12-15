@@ -45,7 +45,6 @@ pub(super) struct Picker {
     loading: Option<mpsc::Receiver<&'static [Family]>>,
     category: Category,
     query: String,
-    current: Option<&'static str>,
 }
 
 impl Picker {
@@ -156,9 +155,10 @@ impl Picker {
                     .w_fill()
                     .response();
                 let open = ui.popover(&trigger).w(284.).children(|ui| {
-                    let opening = trigger.clicked() || self.current != Some(label);
+                    // CPUI also paints the outgoing popover while it fades.
+                    // Only a fresh activation may reset the shared search.
+                    let opening = trigger.clicked();
                     if opening {
-                        self.current = Some(label);
                         self.category = category;
                         self.query.clear();
                     }
@@ -168,9 +168,6 @@ impl Picker {
                     }
                     choice
                 });
-                if open.is_none() && self.current == Some(label) {
-                    self.current = None;
-                }
                 if let Some(Some(choice)) = open {
                     *value = choice;
                     return true;
