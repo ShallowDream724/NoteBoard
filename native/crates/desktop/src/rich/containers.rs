@@ -191,13 +191,17 @@ impl Draw<'_, '_> {
                                     );
                                 });
                             } else {
-                                ui.column().w_fill().overflow_hidden().children(|ui| {
+                                // A clipped column has no intrinsic height. Reserve the same
+                                // line box as the icon, including when editing is disabled.
+                                ui.column().w_fill().min_w(0).h(size * 1.5).overflow_hidden().children(|ui| {
                                     if self.content.read_only {
                                         ui.text(title)
                                             .text_color(color)
                                             .text_size(size)
                                             .font(cpui::FontKind::Custom(0))
                                             .line_height(size * 1.5)
+                                            .w_fill()
+                                            .truncate()
                                             .font_weight(cpui::FontWeight(650));
                                     } else {
                                         let clear = background.alpha(0.0);
@@ -1033,6 +1037,49 @@ mod tests {
         context.input.released = true;
         context.frame(target, pane);
         context.frame(target, pane);
+    }
+
+    #[test]
+    fn callout_paints_its_preset_title_next_to_the_icon() {
+        let theme = ThemeName::ChenGuang;
+        let mut pane = Pane {
+            theme,
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, "> [!NOTE]\n> 备注适合放补充说明，不打断正文。\n\n> [!TIP]\n> 提示内容\n\n> [!IMPORTANT]\n> 重要信息\n\n> [!WARNING]\n> 警告\n\n> [!CAUTION]\n> 谨慎操作"),
+            action: None,
+        };
+        let mut context = Context::new(theme.theme());
+        let scale = 2.;
+        let mut target = Offscreen::new(640., 500., scale).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut pane); }
+        let snapshot = target.snapshot();
+        if let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") {
+            let pixels = snapshot.pixels.iter().flat_map(|p| {
+                let [a, r, g, b] = p.to_be_bytes();
+                [r, g, b, a]
+            }).collect();
+            image::RgbaImage::from_raw(snapshot.width, snapshot.height, pixels).unwrap()
+                .save(std::path::PathBuf::from(dir).join("callout-titles.png")).unwrap();
+        }
+        let tree = context.accessibility();
+        let titles: Vec<_> = tree.nodes.iter().filter_map(|(_, node)| {
+            (node.label() == Some("编辑提示块标题")).then(|| node.bounds()).flatten()
+        }).collect();
+        assert_eq!(titles.len(), 5);
+        // Hit rectangles survive clipping, so check for actual ink inside each title.
+        for rect in titles {
+            let px = |v: f64| (v * f64::from(scale)).round() as usize;
+            let ink = (px(rect.y0)..px(rect.y1)).any(|y| {
+                let row = y * snapshot.width as usize;
+                snapshot.pixels[row + px(rect.x0)..row + px(rect.x1)].iter().any(|pixel| {
+                    let [_, r, g, b] = pixel.to_be_bytes();
+                    r.min(g).min(b) < 128
+                })
+            });
+            assert!(ink, "missing callout title at {rect:?}");
+        }
+        click(&mut context, &mut target, &mut pane, "编辑提示块标题");
+        assert!(context.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("提示块标题")));
     }
 
     #[test]
