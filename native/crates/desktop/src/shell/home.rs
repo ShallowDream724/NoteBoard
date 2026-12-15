@@ -8,7 +8,7 @@ use crate::{
     Palette,
     app::{
         Desktop, display_path,
-        home::{MORE, NewDocument, PRIMARY},
+        home::{MORE, NewDocument, PRIMARY, RecentItem},
     },
 };
 
@@ -39,13 +39,10 @@ impl Desktop {
         let colors = Colors::from(palette);
         let mut action = None;
         let more = ui.local("home-more-formats", || false);
-        let resume = ui.local("home-resume-workspace", || false);
-        let recent = ui.local("home-recent-files", || true);
+        let history = self.recent_history();
         let disabled = self.files.busy || self.home.busy();
         let pure_markdown = self.preferences.values().editor.pure_markdown;
-        let workspaces = self.preferences.values().file.restore_session
-            && self.home.workspaces.iter().any(|root| root.root.is_some());
-        let mut toggles = [false; 3];
+        let mut toggle_more = false;
         let page_width = (width - if width < 620. { 32. } else { 72. }).clamp(144., 872.);
         let wide = page_width >= 660.;
         let gap = (page_width * 0.064).clamp(32., 60.);
@@ -101,7 +98,7 @@ impl Desktop {
                                     )
                                     .or(action.take());
                                     ui.column().h(2);
-                                    toggles[0] = more_formats(ui, rail, more, &colors);
+                                    toggle_more = more_formats(ui, rail, more, &colors);
                                     if more {
                                         action = formats(
                                             ui,
@@ -164,96 +161,22 @@ impl Desktop {
                                     });
                                 });
                                 ui.column().w(main).children(|ui| {
-                                    if workspaces {
-                                        toggles[1] =
-                                            history_summary(ui, "继续工作区", resume, &colors);
-                                        if resume {
-                                            for root in self
-                                                .home
-                                                .workspaces
-                                                .iter()
-                                                .filter_map(|item| item.root.as_deref())
-                                            {
-                                                recent_row(
-                                                    ui,
-                                                    main,
-                                                    root,
-                                                    &colors,
-                                                    disabled,
-                                                    &mut action,
-                                                    true,
-                                                );
-                                            }
-                                        }
+                                    if !history.workspaces.is_empty() {
+                                        history_group(ui, main, &history.workspaces, true, &colors, disabled, &mut action);
                                         ui.column().h(12);
                                     }
-                                    ui.row().w_fill().flex_wrap().items_center().children(|ui| {
-                                        if self.navigation.recent.is_empty() {
-                                            ui.row()
-                                                .h(34)
-                                                .px(9)
-                                                .children(|ui| title(ui, "最近文件", &colors));
-                                        } else {
-                                            toggles[2] =
-                                                history_summary(ui, "最近文件", recent, &colors);
-                                        }
-                                        ui.column().w_fill();
-                                        if tool(
-                                            ui,
-                                            Symbol::Star,
-                                            "打开收藏夹",
-                                            "收藏夹",
-                                            83.,
-                                            disabled,
-                                            &colors,
-                                        ) {
-                                            action = Some(Action::Favorites);
-                                        }
-                                        if tool(
-                                            ui,
-                                            Symbol::Archive,
-                                            "打开暂存区",
-                                            "暂存区",
-                                            83.,
-                                            disabled,
-                                            &colors,
-                                        ) {
-                                            action = Some(Action::Staging);
-                                        }
-                                    });
-                                    ui.column().h(6);
-                                    if self.navigation.recent.is_empty() {
+                                    history_group(ui, main, &history.files, false, &colors, disabled, &mut action);
+                                    if history.files.is_empty() {
                                         empty_history(ui, main, wide, &colors);
-                                    } else if recent {
-                                        for path in &self.navigation.recent {
-                                            recent_row(
-                                                ui,
-                                                main,
-                                                path,
-                                                &colors,
-                                                disabled,
-                                                &mut action,
-                                                false,
-                                            );
-                                        }
                                     }
                                 });
                             });
                         });
                     });
             });
-        for ((id, initial), toggled) in [
-            ("home-more-formats", false),
-            ("home-resume-workspace", false),
-            ("home-recent-files", true),
-        ]
-        .into_iter()
-        .zip(toggles)
-        {
-            if toggled {
-                ui.local_mut(id, || initial, |open| *open = !*open);
-                ui.request_repaint();
-            }
+        if toggle_more {
+            ui.local_mut("home-more-formats", || false, |open| *open = !*open);
+            ui.request_repaint();
         }
         if let Some(action) = action {
             self.home_action(action, ui);
@@ -499,10 +422,13 @@ fn separator(ui: &mut Ui<'_>, colors: &Colors) {
     ui.row().w_fill().h(1).bg(colors.border);
 }
 
+const TITLE_SIZE: f32 = 15.;
+
 fn title(ui: &mut Ui<'_>, label: &str, colors: &Colors) {
     ui.text(label)
-        .text_size(15)
+        .text_size(TITLE_SIZE)
         .font_semibold()
+        .truncate()
         .text_color(colors.heading);
 }
 
@@ -530,16 +456,78 @@ fn more_formats(ui: &mut Ui<'_>, width: f32, open: bool, colors: &Colors) -> boo
     activated(ui, &hit)
 }
 
+fn history_group(
+    ui: &mut Ui<'_>,
+    width: f32,
+    items: &[RecentItem<'_>],
+    workspace: bool,
+    colors: &Colors,
+    disabled: bool,
+    action: &mut Option<Action>,
+) {
+    let (label, limit) = if workspace { ("最近工作区", 2) } else { ("最近文件", 5) };
+    ui.key(label, |ui| {
+        let available = items.iter().filter(|row| !row.open).count();
+        let open = ui.local("expanded", || None::<bool>).unwrap_or(available > 0);
+        let all = available == 0 || ui.local("all", || false);
+        let mut toggle = false;
+        ui.row().w_fill().flex_wrap().items_center().children(|ui| {
+            if items.is_empty() {
+                ui.row().h(34).px(9).children(|ui| title(ui, label, colors));
+            } else {
+                toggle = history_summary(ui, label, open, colors);
+            }
+            if !workspace {
+                ui.column().w_fill();
+                if tool(ui, Symbol::Star, "打开收藏夹", "收藏夹", 83., disabled, colors) {
+                    *action = Some(Action::Favorites);
+                }
+                if tool(ui, Symbol::Archive, "打开暂存区", "暂存区", 83., disabled, colors) {
+                    *action = Some(Action::Staging);
+                }
+            }
+        });
+        if toggle {
+            ui.local_mut("expanded", || None, |state| *state = Some(!open));
+            ui.request_repaint();
+        }
+        if !open {
+            return;
+        }
+        ui.column().h(4);
+        let count = if all { items.len() } else { limit };
+        for item in items.iter().filter(|row| all || !row.open).take(count) {
+            recent_row(ui, width, item.path, colors, disabled, action, workspace);
+        }
+        if available > 0 && items.len() > limit.min(available) {
+            let text = if all { "显示较少" } else { "查看全部" };
+            if ui.button(text)
+                .aria_label(format!("{text}{label}"))
+                .ghost()
+                .metrics(28., 9., 6., 12., 14.)
+                .colors(colors.paper.alpha(0.), colors.hover, colors.active, colors.secondary, colors.ink)
+                .clicked()
+            {
+                ui.local_mut("all", || false, |show| *show = !all);
+                ui.request_repaint();
+            }
+        }
+    });
+}
+
 fn history_summary(ui: &mut Ui<'_>, label: &str, open: bool, colors: &Colors) -> bool {
-    let hit = button(ui, label, (104., 34.), colors, false, |ui| {
+    let (pad, gap, icon) = (9., 7., 14.);
+    let font = cpui::Font::ui(TITLE_SIZE).weight(cpui::FontWeight::SEMIBOLD);
+    let width = ui.measure_text(font, label).ceil() + 2. * pad + gap + icon;
+    let hit = button(ui, label, (width, 34.), colors, false, |ui| {
         ui.row()
-            .size(104., 34.)
-            .px(9)
-            .gap(7)
+            .size(width, 34.)
+            .px(pad)
+            .gap(gap)
             .items_center()
             .children(|ui| {
                 title(ui, label, colors);
-                super::disclosure::indicator(ui, open, 14., colors.secondary);
+                super::disclosure::indicator(ui, open, icon, colors.secondary);
             });
     });
     activated(ui, &hit)

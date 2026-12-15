@@ -30,6 +30,12 @@ fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
         .into_iter()
         .map(|file| PathBuf::from("D:/文档").join(file))
         .collect();
+        if !sidebar {
+            harness.app.home.workspaces = ["设计", "项目", "研究"].map(|folder| crate::session::Session {
+                root: Some(PathBuf::from("D:/文档").join(folder)),
+                ..Default::default()
+            }).into();
+        }
         harness.frame();
         harness.frame();
         harness.snapshot(image);
@@ -54,6 +60,18 @@ fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
                 rect.x0 >= 0. && rect.x1 <= f64::from(width) && rect.y1 < 780.,
                 "{label} at {rect:?} outside {width}×800"
             );
+        }
+        if !sidebar {
+            let shown = |app: &Harness, name: &str| app.context.accessibility().nodes.iter()
+                .any(|(_, node)| node.label() == Some(name));
+            assert!(shown(&harness, "设计") && shown(&harness, "项目"));
+            assert!(!shown(&harness, "研究") && !shown(&harness, "读书笔记.md"));
+            harness.click_label("查看全部最近工作区");
+            assert!(shown(&harness, "研究"));
+            harness.click_label("最近工作区");
+            assert!(!shown(&harness, "设计"));
+            harness.click_label("查看全部最近文件");
+            assert!(shown(&harness, "读书笔记.md"));
         }
     }
 }
@@ -86,7 +104,9 @@ fn home_continues_workspace_without_replacing_an_open_edit_and_removes_history_o
     assert!(harness.app.active_tab().is_none());
     assert_eq!(harness.app.home.workspaces[0].tabs.len(), 1);
     scroll_home_to_bottom(&mut harness);
-    harness.click_label("继续工作区");
+    let history = harness.app.recent_history();
+    assert!(history.workspaces[0].open && history.files[0].open);
+    harness.click_label("最近工作区");
     scroll_home_to_bottom(&mut harness);
     harness.click_label("项目工作区");
     assert_eq!(harness.app.active, Some(id));
@@ -109,10 +129,11 @@ fn home_continues_workspace_without_replacing_an_open_edit_and_removes_history_o
         .iter()
         .any(|(_, node)| node.label() == Some("移除 项目工作区 的记录"))
     {
-        harness.click_label("继续工作区");
+        harness.click_label("最近工作区");
         scroll_home_to_bottom(&mut harness);
     }
     harness.click_label("移除 项目工作区 的记录");
+    harness.click_label("最近文件");
     harness.click_label("移除 项目原稿.txt 的记录");
     assert!(harness.app.home.workspaces.is_empty());
     assert!(harness.app.navigation.recent.is_empty());

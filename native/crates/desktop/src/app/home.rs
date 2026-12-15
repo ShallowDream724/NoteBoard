@@ -21,6 +21,17 @@ const SPECIALTY_PICKER: &str = "new-specialty-file";
 const WORKSPACE_LIMIT: usize = 24;
 
 #[derive(Clone, Copy)]
+pub(crate) struct RecentItem<'a> {
+    pub path: &'a Path,
+    pub open: bool,
+}
+
+pub(crate) struct RecentHistory<'a> {
+    pub workspaces: Vec<RecentItem<'a>>,
+    pub files: Vec<RecentItem<'a>>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct NewDocument {
     pub name: &'static str,
     pub extension: &'static str,
@@ -380,6 +391,37 @@ impl Desktop {
         }
     }
 
+    /// Project the saved lists without opening files or changing their order on disk.
+    pub(crate) fn recent_history(&self) -> RecentHistory<'_> {
+        use super::external::path_key;
+        let open: HashSet<_> = self.tabs.iter()
+            .filter(|tab| !tab.parked)
+            .filter_map(|tab| tab.path.as_deref().map(path_key))
+            .collect();
+        let root = self.tree.root.as_deref().map(path_key);
+        let mut workspaces = Vec::new();
+        if self.preferences.values().file.restore_session {
+            let mut seen = HashSet::new();
+            for session in &self.home.workspaces {
+                let Some(path) = session.root.as_deref() else { continue };
+                let key = path_key(path);
+                // A different folder also restores the tree, even if its files are open.
+                let current = root.as_ref() == Some(&key);
+                if seen.insert(key) {
+                    workspaces.push(RecentItem {
+                        path,
+                        open: current && session.tabs.iter().all(|tab| open.contains(&path_key(&tab.path))),
+                    });
+                }
+            }
+        }
+        let files = self.navigation.recent.iter().map(|path| RecentItem {
+            path,
+            open: open.contains(&path_key(path)),
+        }).collect();
+        RecentHistory { workspaces, files }
+    }
+
     pub(super) fn remember_workspace(&mut self) {
         if !self.preferences.values().file.restore_session {
             return;
@@ -424,7 +466,7 @@ impl Desktop {
             sidebar_width: Some(self.sidebar_width),
         });
         if let Err(error) = self.home.replace_workspace(&root, session) {
-            eprintln!("无法保存继续工作区记录：{error}");
+            eprintln!("无法保存最近工作区记录：{error}");
         }
     }
 

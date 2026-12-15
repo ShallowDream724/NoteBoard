@@ -608,7 +608,7 @@ pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left) == path_key(right)
 }
 
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     let path = path.to_string_lossy();
     #[cfg(windows)]
     {
