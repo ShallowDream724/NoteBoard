@@ -5,7 +5,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import App from './App';
+import { loadCanvasImage, notifyImagePainted } from './features/specialty/imageStartup';
 import './styles/globals.css';
 import './styles/scrollbar.css';
 import { applyCachedTheme, applyCachedTypography } from './core/theme/applyTheme';
@@ -29,14 +29,28 @@ const disposeMediaGestures = installMediaGestureBoundary(document);
 if (import.meta.hot) import.meta.hot.dispose(disposeMediaGestures);
 
 const root = createRoot(document.getElementById('root')!);
-if (isTauri() && getCurrentWindow().label === 'nb-native-specialty') {
-  const SpecialtyWindow = React.lazy(() => import('./features/specialty/SpecialtyWindow'));
-  root.render(<React.Suspense fallback={null}><SpecialtyWindow /></React.Suspense>);
-} else {
-  root.render(<React.StrictMode><App /></React.StrictMode>);
+const specialty = isTauri() && getCurrentWindow().label === 'nb-native-specialty';
+const imageOnly = specialty && (window as Window & { __NB_IMAGE_CANVAS__?: boolean }).__NB_IMAGE_CANVAS__ === true;
+async function start() {
+  if (imageOnly) {
+    // Read the original while the browser loads the canvas and its styles.
+    const launch = loadCanvasImage();
+    const { NativeImageCanvas } = await import('./features/specialty/ImageCanvasWindow');
+    root.render(<NativeImageCanvas launch={launch} />);
+  } else if (specialty) {
+    const { default: SpecialtyWindow } = await import('./features/specialty/SpecialtyWindow');
+    root.render(<SpecialtyWindow />);
+  } else {
+    const { default: App } = await import('./App');
+    root.render(<React.StrictMode><App /></React.StrictMode>);
+  }
+
+  requestAnimationFrame(() => perfMark('root_first_frame_raf'));
 }
 
-// 🔴 性能诊断：React 首帧提交的 rAF 代理标记（不等于 shell 可见，仅用于阶段归因）
-requestAnimationFrame(() => {
-  perfMark('root_first_frame_raf');
+void start().catch((reason: unknown) => {
+  root.render(<div role="alert" ref={node => { if (node && imageOnly) notifyImagePainted(); }}>
+    加载失败：{String(reason)}
+    {specialty && <button onClick={() => void getCurrentWindow().destroy()}>关闭</button>}
+  </div>);
 });

@@ -36,6 +36,7 @@ const EXPORT_RESULT_NAME: &str = "result.json";
 const MAX_EXPORT_RESULT_BYTES: u64 = 8 * 1024 * 1024;
 const BOARD_PRESENTATION: PCWSTR = w!("NoteBoard.Specialty.BoardPresentation");
 const BOARD_SWITCH_TAB: PCWSTR = w!("NoteBoard.Specialty.BoardSwitchTab");
+const IMAGE_PAINTED: PCWSTR = w!("NoteBoard.Specialty.ImagePainted");
 const UPDATE_CLOSE_READY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReady");
 const UPDATE_CLOSE_REQUEST: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseRequest");
 const UPDATE_CLOSE_REPLY: PCWSTR = w!("NoteBoard.Specialty.UpdateCloseReply");
@@ -400,6 +401,11 @@ impl SpecialtySurface {
 
     pub fn has_child_window(&self) -> bool {
         self.child_window().is_some()
+    }
+
+    /// The authenticated image window has drawn its canvas or a recoverable error.
+    pub fn image_painted(&self) -> bool {
+        !self.has_exited() && !unsafe { GetPropW(self.host, IMAGE_PAINTED) }.is_invalid()
     }
 
     pub fn take_error(&self) -> Option<String> {

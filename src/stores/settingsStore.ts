@@ -109,7 +109,7 @@ interface SettingsStore {
   saveError: string | null;
 
   // ── 初始化 ──
-  init: () => Promise<void>;
+  init: (options?: { syncDocumentPolicies?: boolean }) => Promise<void>;
 
   // ── 主题 ──
   setThemeMode: (mode: ThemeMode) => Promise<void>;
@@ -190,6 +190,7 @@ export class SettingsReplica {
 export const useSettingsStore = create<SettingsStore>((set, get) => {
   const replica = new SettingsReplica(DEFAULT_SETTINGS);
   let initialization: Promise<void> | undefined;
+  let syncDocumentPolicies = true;
   let tail: Promise<void> = Promise.resolve();
   let themeBinding = '';
   const publish = (force = false) => {
@@ -212,7 +213,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => {
         resolvedTheme => set({ resolvedTheme }),
       );
     }
-    if (settings.file !== previous.file) void import('./documentStore').then(({ useDocumentStore }) => {
+    if (syncDocumentPolicies && settings.file !== previous.file) void import('./documentStore').then(({ useDocumentStore }) => {
       useDocumentStore.getState().syncSavePolicies();
     }).catch(() => {});
   };
@@ -244,8 +245,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => {
   return {
     setShortcuts: async overrides => { const error = await submit({ shortcuts: { overrides } }); if (error) throw new Error(error); },
     settings: DEFAULT_SETTINGS, resolvedTheme: 'chen-guang', initialized: false, saveError: null,
-    init: () => {
+    init: (options) => {
       if (initialization) return initialization;
+      syncDocumentPolicies = options?.syncDocumentPolicies ?? true;
       initialization = (async () => {
         // Register first: a broadcast during load is merged before its snapshot,
         // and an older load response can never replace a newer revision.

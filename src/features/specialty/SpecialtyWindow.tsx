@@ -20,7 +20,7 @@ import {
   writeDocumentWithBarrier,
 } from '../session/documentSession';
 import { hasUnsavedWork } from '../staging/stagingPolicy';
-import type { ImageCanvasSource } from './ImageCanvasWindow';
+import type { ImageCanvasSource } from './imageStartup';
 import { updateCloseReply, useSpecialtyClose } from './updateClose';
 import './specialty.css';
 

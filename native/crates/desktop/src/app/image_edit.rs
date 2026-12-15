@@ -192,8 +192,10 @@ impl Desktop {
             }
         };
         let title = tab.title.clone();
+        let frame = crate::rich::image_canvas::cached_frame(ui, &pending.target.source, tab.resource_path());
         let editor = self.next_tab_id();
         self.tabs.push(Tab::image_editor(editor, &title));
+        self.specialties.stage_image(editor, frame);
         self.specialties.document_images.insert(editor, pending);
         self.activate(editor, ui);
     }

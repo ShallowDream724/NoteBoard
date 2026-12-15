@@ -158,6 +158,14 @@ impl FilePreview {
             && matches!(&self.content, Content::Image(image) if image.loaded())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn image_frame(&self) -> Option<cpui::Bitmap> {
+        match &self.content {
+            Content::Image(image) => image.frame(),
+            Content::Pdf(_) => None,
+        }
+    }
+
     pub(crate) fn svg_source_mode(&self) -> Option<bool> {
         self.svg.as_ref().map(|s| s.visible)
     }

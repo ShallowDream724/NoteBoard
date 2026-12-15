@@ -177,6 +177,11 @@ impl ImageView {
         self.bitmap.is_some() && self.error.is_none()
     }
 
+    #[cfg(windows)]
+    pub(super) fn frame(&self) -> Option<Bitmap> {
+        self.bitmap.clone()
+    }
+
     pub(super) fn status(&self, format: &str) -> String {
         self.bitmap.as_ref().map_or_else(
             || format.to_owned(),

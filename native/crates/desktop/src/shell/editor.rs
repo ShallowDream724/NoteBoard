@@ -117,11 +117,20 @@ impl Desktop {
                     }
                     return None;
                 }
-                let canvas = ui
-                    .canvas(width, height)
-                    .aria_label("独立编辑器")
-                    .paint(|painter| {
-                        painter.rect(Rect::new(0.0, 0.0, width, height), palette.paper)
+                let loading = self.specialties.image_loading(id, ui);
+                let (_, canvas) = ui
+                    .container(Style::column().size(width, height).center().gap(16).bg(palette.paper))
+                    .children_with_response(|ui| {
+                        if loading {
+                            if let Some(frame) = self.specialties.opening_frame(id) {
+                                let (w, h) = frame.size();
+                                let fit = ((width - 64.).max(1.) / w as f32)
+                                    .min((height - 112.).max(1.) / h as f32)
+                                    .min(1.);
+                                ui.image(frame).size(w as f32 * fit, h as f32 * fit);
+                            }
+                            ui.text("正在打开图片编辑器…").text_size(13).muted();
+                        }
                     });
                 return Some(EmbeddedPane {
                     id,

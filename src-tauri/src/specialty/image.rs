@@ -20,6 +20,8 @@ const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DRAFT_BYTES: u64 = 32 * 1024 * 1024;
 const DRAFT_HEADER: &str = "noteboard-image-draft 1";
 
+pub(super) type FirstRead = tauri::async_runtime::JoinHandle<Result<Vec<u8>, String>>;
+
 #[derive(Clone)]
 pub(super) struct ImageInput {
     path: Arc<PathBuf>,
@@ -92,6 +94,11 @@ impl ImageInput {
                 .as_ref()
                 .map(|document| document.directory.to_string_lossy().into_owned()),
         }
+    }
+
+    pub(super) fn prefetch(&self) -> FirstRead {
+        let input = self.clone();
+        tauri::async_runtime::spawn_blocking(move || input.read())
     }
 
     fn read(&self) -> Result<Vec<u8>, String> {
@@ -270,14 +277,23 @@ fn image_input(window: &WebviewWindow, session: &Session) -> Result<ImageInput, 
 }
 
 #[tauri::command]
+pub(super) fn native_specialty_image_painted(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+) -> Result<(), String> {
+    image_input(&window, &session)?;
+    session.host.image_painted()
+}
+
+#[tauri::command]
 pub(super) async fn native_specialty_image_read(
     window: WebviewWindow,
     session: State<'_, Session>,
 ) -> Result<Response, String> {
     let input = image_input(&window, &session)?;
-    tauri::async_runtime::spawn_blocking(move || input.read().map(Response::new))
-        .await
-        .map_err(|error| error.to_string())?
+    // Consume the prefetched buffer once. A reload must see the current file.
+    let read = session.first_image.lock().await.take().unwrap_or_else(|| input.prefetch());
+    read.await.map_err(|error| error.to_string())?.map(Response::new)
 }
 
 #[tauri::command]

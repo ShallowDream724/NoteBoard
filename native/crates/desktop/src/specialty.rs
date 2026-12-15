@@ -2,7 +2,7 @@ use crate::{
     platform::{preview_bounds, window_handle},
     tab::TabId,
 };
-use cpui::{Key, Rect, Ui, Waker};
+use cpui::{Bitmap, Key, Rect, Ui, Waker};
 use noteboard_web_surface::{
     ExportResult, PreviewBounds, PrintKind, PrintSnapshot, SpecialtySurface, UpdateCloseAction,
     UpdateCloseReply,
@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct SpecialtyViews {
     surfaces: HashMap<TabId, Child>,
+    opening_image: Option<(TabId, Bitmap)>,
     pub errors: HashMap<TabId, String>,
     pub prints: HashMap<TabId, PrintRequest>,
     pub images: HashMap<TabId, PathBuf>,
@@ -39,6 +40,15 @@ struct Child {
     surface: SpecialtySurface,
     bounds: (i32, i32, i32, i32),
     visible: bool,
+    image_deadline: Option<Instant>,
+}
+
+// Keep the native preview in view until the image editor has painted. A
+// visible child just outside its parent's clip still gets compositor frames.
+// A missing notification (e.g. an older companion) must not strand the tab.
+fn staged(mut bounds: PreviewBounds) -> PreviewBounds {
+    bounds.x = -bounds.width - 16;
+    bounds
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +74,23 @@ struct Presentation {
 }
 
 impl SpecialtyViews {
+    pub fn stage_image(&mut self, id: TabId, frame: Option<Bitmap>) {
+        self.opening_image = frame.map(|bitmap| (id, bitmap));
+    }
+
+    pub fn image_loading(&self, id: TabId, ui: &mut Ui<'_>) -> bool {
+        if let Some(child) = self.surfaces.get(&id) {
+            let Some(deadline) = child.image_deadline else { return false };
+            ui.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            return true;
+        }
+        self.images.contains_key(&id) || self.document_images.contains_key(&id)
+    }
+
+    pub fn opening_frame(&self, id: TabId) -> Option<&Bitmap> {
+        self.opening_image.as_ref().filter(|(tab, _)| *tab == id).map(|(_, frame)| frame)
+    }
+
     pub fn begin_update_close(&mut self) -> Result<(), String> {
         if self.closing_window || self.waiting_for.is_some() || self.update_close.is_some() {
             return Err("请先完成当前窗口的关闭操作。".into());
@@ -262,9 +289,12 @@ impl SpecialtyViews {
             waker.wake();
             return Ok(());
         };
-        let bounds = preview_bounds(hwnd, rect);
-        let key = rect_key(&bounds);
+        let mut bounds = preview_bounds(hwnd, rect);
         if let Some(entry) = self.surfaces.get_mut(&id) {
+            if entry.image_deadline.is_some() {
+                bounds = staged(bounds);
+            }
+            let key = rect_key(&bounds);
             if entry.bounds != key {
                 entry.surface.set_bounds(bounds)?;
                 entry.bounds = key;
@@ -276,6 +306,13 @@ impl SpecialtyViews {
             return Ok(());
         }
         let companion = std::env::var_os("NOTEBOARD_CPUI_COMPANION").map(PathBuf::from);
+        let image_deadline = if self.document_images.contains_key(&id) || self.images.contains_key(&id) {
+            bounds = staged(bounds);
+            Some(Instant::now() + Duration::from_secs(10))
+        } else {
+            None
+        };
+        let key = rect_key(&bounds);
         let wake = move || waker.wake();
         let surface = if let Some(print) = self.prints.get(&id) {
             let snapshot = PrintSnapshot {
@@ -310,6 +347,7 @@ impl SpecialtyViews {
                 surface,
                 bounds: key,
                 visible: true,
+                image_deadline,
             },
         );
         Ok(())
@@ -318,6 +356,14 @@ impl SpecialtyViews {
     pub fn poll(&mut self) -> Vec<(TabId, Option<ExportResult>)> {
         let mut ended = Vec::new();
         self.surfaces.retain(|&id, entry| {
+            if let Some(deadline) = entry.image_deadline
+                && (entry.surface.image_painted() || Instant::now() >= deadline)
+            {
+                entry.image_deadline = None;
+                if self.opening_image.as_ref().is_some_and(|(tab, _)| *tab == id) {
+                    self.opening_image = None;
+                }
+            }
             if entry.surface.take_close_cancelled() && self.waiting_for == Some(id) {
                 self.waiting_for = None;
                 self.closing_window = false;
@@ -354,6 +400,9 @@ impl SpecialtyViews {
     }
 
     pub fn forget(&mut self, id: TabId) {
+        if self.opening_frame(id).is_some() {
+            self.opening_image = None;
+        }
         self.errors.remove(&id);
         self.prints.remove(&id);
         self.images.remove(&id);

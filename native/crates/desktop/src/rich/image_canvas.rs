@@ -2,6 +2,24 @@ use std::path::{Path, PathBuf};
 
 use super::assets::{self, Key};
 
+// Share the already decoded frame while the editor starts. Never initiate
+// another fetch, decode, or copy of a large inline image for this transition.
+pub(crate) fn cached_frame(
+    ui: &cpui::Ui<'_>,
+    src: &std::sync::Arc<str>,
+    owner: Option<&Path>,
+) -> Option<cpui::Bitmap> {
+    let key = if src.starts_with("data:") {
+        Key::Data(src.clone())
+    } else {
+        Key::photo(src, owner).ok()?
+    };
+    match assets::request(ui, key, false) {
+        assets::Preview::Ready(image) => Some(image.bitmap.clone()),
+        _ => None,
+    }
+}
+
 pub(crate) fn prepare_source(
     src: &str,
     owner: Option<&Path>,

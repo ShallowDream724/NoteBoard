@@ -16,6 +16,8 @@ interface Props {
   onZoom(factor: number): void;
   disabled: boolean;
   onScale?(displayScale: number): void;
+  onFirstDraw?(): void;
+  onDrawError?(message: string): void;
 }
 
 function positionedRect(rect: Rect, scale: number): CSSProperties {
@@ -26,7 +28,8 @@ function outputPoint(event: { clientX: number; clientY: number }, surface: HTMLE
   return { x: (event.clientX - box.left) / box.width * size.width, y: (event.clientY - box.top) / box.height * size.height };
 }
 
-export function ImageCanvasStage({ controller, resource, zoom, onZoom, disabled, onScale }: Props) {
+export function ImageCanvasStage({ controller, resource, zoom, onZoom, disabled, onScale, onFirstDraw, onDrawError }: Props) {
+  const drawn = useRef(false);
   const eraseCursor = useRef<EraseCursorHandle>(null);
   const stageRef = useRef<HTMLDivElement>(null), surfaceRef = useRef<HTMLDivElement>(null), canvasRef = useRef<HTMLCanvasElement>(null), textRef = useRef<HTMLTextAreaElement>(null);
   const activePointer = useRef<number | null>(null), keepTextOnBlur = useRef(false), lastScale = useRef<number | null>(null);
@@ -65,18 +68,28 @@ export function ImageCanvasStage({ controller, resource, zoom, onZoom, disabled,
   }, [scale, onScale, viewport.width, viewport.height]);
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || resource.disposed) return;
-    const frame = requestAnimationFrame(() => {
+    if (!canvas || resource.disposed || !viewport.width || !viewport.height) return;
+    const draw = () => {
       if (resource.disposed) return;
       const density = Math.min(window.devicePixelRatio || 1, 4096 / Math.max(displayWidth, displayHeight));
       const width = Math.max(1, Math.round(displayWidth * density)), height = Math.max(1, Math.round(displayHeight * density));
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
-      const context = canvas.getContext('2d');
-      if (context) renderImageEdit(context, resource, controller.getRenderRecipe());
-    });
+      try {
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('无法创建图片预览画布');
+        renderImageEdit(context, resource, controller.getRenderRecipe());
+      } catch (reason) {
+        onDrawError?.(String(reason));
+        return;
+      }
+      if (!drawn.current) { drawn.current = true; onFirstDraw?.(); }
+    };
+    // A clipped or background WebView can pause animation frames until revealed.
+    if (onFirstDraw && !drawn.current) { draw(); return; }
+    const frame = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(frame);
-  }, [controller, resource, recipe, version, displayWidth, displayHeight]);
+  }, [controller, resource, recipe, version, displayWidth, displayHeight, viewport.width, viewport.height, onFirstDraw, onDrawError]);
   useEffect(() => {
     const canvas = canvasRef.current;
     return () => { if (canvas) { canvas.width = 0; canvas.height = 0; } };

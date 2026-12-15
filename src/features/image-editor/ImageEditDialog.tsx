@@ -28,12 +28,13 @@ const TOOLS = [
 ] as const;
 const isTyping = (target: EventTarget | null) => target instanceof HTMLElement && (!!target.closest('input,textarea,select,[contenteditable=true]'));
 
-export function ImageEditDialog({ options, register, close, held, cancelWaiting }: {
+export function ImageEditDialog({ options, register, close, held, cancelWaiting, onReady }: {
   options: ImageEditorOptions;
   register(controller: ImageEditorController): void;
   close(reason: ImageEditorClose, token: number | null): void;
   held?: boolean;
   cancelWaiting?: () => void;
+  onReady?: () => void;
 }) {
   const [preferences] = useState(() => new ImagePreferenceSession(
     () => useSettingsStore.getState().settings.imageEditor ?? {},
@@ -102,6 +103,7 @@ export function ImageEditDialog({ options, register, close, held, cancelWaiting 
     return () => { alive.current = false; abort.abort(); exportAbort.current?.abort(); canvas.dispose(); resource.current?.dispose(); resource.current = null; };
   }, [options.key, options.src, register, canvas]);
   useEffect(() => { canvas.setRatio(); }, [ratio, canvas]);
+  useEffect(() => { if (!loading && error) onReady?.(); }, [loading, error, onReady]);
   const recipe = history?.present.recipe;
   const size = recipe ? getOutputSize(recipe) : { width: 0, height: 0 };
   const selectedOperation = recipe ? canvas.selectedOperation() : undefined;
@@ -212,7 +214,7 @@ export function ImageEditDialog({ options, register, close, held, cancelWaiting 
         <div className="nb-ie-actions"><button title="撤销 Ctrl+Z" aria-label="撤销图片编辑" disabled={!history?.past.length || busy} onClick={undo}><Undo2 size={18}/></button><button title="重做 Ctrl+Shift+Z" aria-label="重做图片编辑" disabled={!history?.future.length || busy} onClick={redo}><Redo2 size={18}/></button><span className="nb-ie-divider"/><button title="顺时针旋转" aria-label="顺时针旋转" disabled={!recipe || busy} onClick={() => transformImage('rotate-cw')}><RotateCw size={18}/></button><button title="水平镜像" aria-label="水平镜像" disabled={!recipe || busy} onClick={() => transformImage('flip-horizontal')}><FlipHorizontal2 size={18}/></button><button title="垂直镜像" aria-label="垂直镜像" disabled={!recipe || busy} onClick={() => transformImage('flip-vertical')}><FlipVertical2 size={18}/></button><span className="nb-ie-divider"/><button aria-label="关闭图片编辑" disabled={writing} title={busy && !writing ? '取消导出' : '关闭'} onClick={() => requestClose()}><X size={20}/></button></div>
       </header>
       <div className="nb-ie-body"><nav className="nb-ie-tools" aria-label="图片编辑工具">{TOOLS.map(([value, label, Icon]) => <button key={value} title={label} aria-label={label} aria-pressed={tool === value} disabled={!recipe || busy} onClick={() => choose(value)}><Icon size={19}/><span>{label}</span></button>)}</nav>
-        {loading || !recipe || !resource.current ? <div className="nb-ie-stage"><div className="nb-ie-loading">{loading ? '正在打开图片…' : '图片无法打开'}</div></div> : <ImageCanvasStage controller={canvas} resource={resource.current} zoom={zoom} onZoom={factor => setZoom(value => Math.max(.25, Math.min(8, value * factor)))} disabled={busy} onScale={setDisplayScale}/>}
+        {loading || !recipe || !resource.current ? <div className="nb-ie-stage"><div className="nb-ie-loading">{loading ? '正在打开图片…' : '图片无法打开'}</div></div> : <ImageCanvasStage controller={canvas} resource={resource.current} zoom={zoom} onZoom={factor => setZoom(value => Math.max(.25, Math.min(8, value * factor)))} disabled={busy} onScale={setDisplayScale} onFirstDraw={onReady} onDrawError={setError}/>}
         <aside className="nb-ie-properties"><ImageToolProperties tool={activeTool} style={style} selected={selectedOperation} onChange={changeStyle} disabled={busy || !recipe} ratio={ratio} onRatio={setRatio}
           onBeginChange={() => { preferences.begin(); canvas.beginPropertyChange(); }} onEndChange={() => { canvas.endPropertyChange(); preferences.end(); }}
           onResetCrop={() => canvas.resetCrop()} onApplyCrop={() => endCrop(true)} onCancelCrop={() => endCrop(false)} cropSize={canvas.getCropBounds() ?? undefined}

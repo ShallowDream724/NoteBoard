@@ -68,6 +68,7 @@ enum Payload {
 struct Session {
     host: Host,
     input: Input,
+    first_image: Mutex<Option<image::FirstRead>>,
     baseline: Mutex<Option<DocumentPayload>>,
     export_reply: Option<PathBuf>,
 }
@@ -189,6 +190,13 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         input,
         export_reply,
     } = request;
+    // Only a user-initiated, authenticated image edit starts a read. Overlap
+    // disk IO and the version hash with WebView2 creation and asset loading.
+    let first_image = match &input {
+        Input::Image(image) => Some(image.prefetch()),
+        _ => None,
+    };
+    let image_canvas = first_image.is_some();
     // This process mounts just its assigned editor. PDF rendering may create an
     // additional invisible webview with its existing isolated job ID.
     context.config_mut().app.windows.clear();
@@ -203,6 +211,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         .manage(Session {
             host,
             input,
+            first_image: Mutex::new(first_image),
             baseline: Mutex::new(None),
             export_reply,
         })
@@ -210,7 +219,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         .manage(export::pandoc::PandocJobs::default())
         .setup(move |app| {
             let (width, height) = host.client_size().map_err(std::io::Error::other)?;
-            let window =
+            let builder =
                 WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
                     .title("NoteBoard")
                     .decorations(false)
@@ -228,8 +237,13 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
                             .as_ref()
                             .is_some_and(|origin| url.origin() == *origin)
                     })
-                    .visible(false)
-                    .build()?;
+                    .visible(false);
+            let window = if image_canvas {
+                builder.initialization_script("window.__NB_IMAGE_CANVAS__ = true;")
+            } else {
+                builder
+            }
+            .build()?;
             window.set_position(PhysicalPosition::new(0, 0))?;
             window.set_size(PhysicalSize::new(width, height))?;
             window.show()?;
@@ -245,6 +259,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             native_specialty_board_switch_tab,
             native_specialty_print_preview,
             native_specialty_export_complete,
+            image::native_specialty_image_painted,
             image::native_specialty_image_read,
             image::native_specialty_image_draft,
             image::native_specialty_store_image_draft,

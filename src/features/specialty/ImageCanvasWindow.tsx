@@ -3,22 +3,32 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeImageEdit } from '../../core/ipc/commands';
+import { ToastContainer } from '../../components/Toast';
+import { TooltipProvider } from '../../components/Tooltip';
+import { useSettingsStore } from '../../stores/settingsStore';
 import { showToast } from '../../stores/toastStore';
 import { ImageEditDialog } from '../image-editor/ImageEditDialog';
 import { archiveImageDraft, restoreImageDraft } from '../image-editor/draftArchive';
 import { getImageEditorDraft, updateImageEditorDraft } from '../image-editor/sessions';
 import type { ImageEditorClose, ImageEditorController, ImageEditorOptions, ImageEditorSaveMetadata } from '../image-editor/types';
 import { updateCloseReply, useSpecialtyClose } from './updateClose';
+import { loadCanvasImage, notifyImagePainted, type ImageCanvasSource } from './imageStartup';
+import './specialty.css';
 
-export interface ImageCanvasSource {
-  path: string;
-  name: string;
-  mimeType: string;
-  documentOutput?: string | null;
+type Launch = ReturnType<typeof loadCanvasImage>;
+
+export function NativeImageCanvas({ launch }: { launch: Launch }) {
+  return <TooltipProvider>
+    <ImageCanvasWindow launch={launch} />
+    <ToastContainer />
+  </TooltipProvider>;
 }
 
-export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource }) {
-  const [source, setSource] = useState<Blob>();
+export default function ImageCanvasWindow({ image: knownImage, launch }:
+  { image: ImageCanvasSource; launch?: never } | { launch: Launch; image?: never }) {
+  const [loaded, setLoaded] = useState<{ image: ImageCanvasSource; source: Blob }>();
+  const image = loaded?.image;
+  const onReady = launch ? notifyImagePainted : undefined;
   const [error, setError] = useState('');
   const controller = useRef<ImageEditorController | null>(null);
   const finishing = useRef(false);
@@ -43,25 +53,32 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
   useEffect(() => {
     let live = true;
     async function load() {
-      const bytes = await invoke<ArrayBuffer>('native_specialty_image_read');
+      const [result] = await Promise.all([
+        launch ?? loadCanvasImage(knownImage),
+        launch && useSettingsStore.getState().init({ syncDocumentPolicies: false }),
+      ]);
       if (!live) return;
+      if (!result.ok) { setError(result.error); return; }
+      const { image, source, draft, warning } = result;
+      if (warning) showToast('无法恢复图片暂存：' + warning, 'warning');
       try {
-        const draft = await invoke<string | null>('native_specialty_image_draft');
-        if (live && draft) updateImageEditorDraft(image.path, restoreImageDraft(draft));
+        if (draft) updateImageEditorDraft(image.path, restoreImageDraft(draft));
       } catch (reason) {
-        if (live) showToast('无法恢复图片暂存：' + String(reason), 'warning');
+        showToast('无法恢复图片暂存：' + String(reason), 'warning');
       }
-      if (live) setSource(new Blob([bytes], { type: image.mimeType }));
+      setLoaded({ image, source });
     }
     void load().catch((reason: unknown) => { if (live) setError(String(reason)); });
     return () => { live = false; };
-  }, [image]);
+  }, [knownImage, launch]);
+  useEffect(() => { if (error) onReady?.(); }, [error, onReady]);
 
   const store = useCallback(async (reason: ImageEditorClose) => {
+    if (!image) return;
     const history = reason === 'suspend' ? getImageEditorDraft(image.path) : undefined;
     const draft = history ? archiveImageDraft(history) : null;
     await invoke<void>('native_specialty_store_image_draft', { draft, commitDocument: reason === 'saved' && documentSaved.current });
-  }, [image.path]);
+  }, [image]);
 
   const close = useCallback((reason: ImageEditorClose, token: number | null) => {
     if (token !== null) {
@@ -140,7 +157,7 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
   });
 
   const options = useMemo<ImageEditorOptions | undefined>(() => {
-    if (!source) return undefined;
+    if (!loaded || !image) return undefined;
     const write = async (path: string, blob: Blob, signal?: AbortSignal) => {
       if (signal?.aborted) return false;
       const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -162,7 +179,7 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
     };
     return {
       key: image.path,
-      src: source,
+      src: loaded.source,
       name: image.name,
       saveLabel: image.documentOutput ? '保存到文档' : '另存为',
       onCloseCancelled: cancelClose,
@@ -173,12 +190,12 @@ export default function ImageCanvasWindow({ image }: { image: ImageCanvasSource 
         return saved;
       } : saveCopy,
     };
-  }, [source, image, cancelClose]);
+  }, [loaded, image, cancelClose]);
 
   if (!options) return <div className="specialty-status" role={error ? 'alert' : 'status'}>
     {error || '正在打开图片…'}
     {waiting && <button type="button" onClick={cancelClose}>取消更新</button>}
     {error && <button type="button" disabled={held} onClick={() => void getCurrentWindow().destroy()}>关闭</button>}
   </div>;
-  return <ImageEditDialog options={options} register={register} close={close} held={held} cancelWaiting={waiting ? cancelClose : undefined} />;
+  return <ImageEditDialog options={options} register={register} close={close} held={held} cancelWaiting={waiting ? cancelClose : undefined} onReady={onReady} />;
 }

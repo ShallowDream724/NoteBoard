@@ -77,6 +77,10 @@ impl Host {
         self.signal(w!("NoteBoard.Specialty.CloseCancelled"), Some(1))
     }
 
+    pub(super) fn image_painted(self) -> Result<(), String> {
+        self.signal(w!("NoteBoard.Specialty.ImagePainted"), Some(1))
+    }
+
     pub(super) fn update_close_ready(self) -> Result<(), String> {
         self.signal(UPDATE_CLOSE_READY, Some(1))
     }

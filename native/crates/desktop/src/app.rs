@@ -1045,8 +1045,10 @@ impl Desktop {
             return;
         }
         let title = tab.title.clone();
+        let frame = tab.preview.as_ref().and_then(|image| image.image_frame());
         let editor_id = self.next_tab_id();
         self.tabs.push(Tab::image_editor(editor_id, &title));
+        self.specialties.stage_image(editor_id, frame);
         self.specialties.images.insert(editor_id, path);
         self.activate(editor_id, ui);
     }
