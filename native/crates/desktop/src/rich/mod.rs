@@ -1137,14 +1137,20 @@ impl Draw<'_, '_> {
                 .text_sm();
             return;
         }
-        if node["attrs"]["concealed"].as_bool() == Some(true)
-            && !self.editor.find_hit.as_ref().is_some_and(|(start, _)|
-                start.block_index == self.index && start.path.starts_with(&self.path))
-        {
-            ui.column().w_fill().blur(4.0).children(|ui| self.styled_node(ui, node, depth));
-        } else {
+        let inherited = self.editor.mask_search_context;
+        if !inherited && node["attrs"]["concealed"].as_bool() != Some(true) {
             self.styled_node(ui, node, depth);
+            return;
         }
+        // Only the matching branch needs a finer mask. Sibling blocks keep
+        // their ordinary container filter, including non-text content.
+        let on_path = self.editor.find_hit.as_ref().is_some_and(|(start, _)|
+            start.block_index == self.index && start.path.starts_with(&self.path));
+        self.editor.mask_search_context = on_path;
+        ui.column().w_fill().blur(if on_path { 0. } else { 4. }).children(|ui| {
+            self.styled_node(ui, node, depth);
+        });
+        self.editor.mask_search_context = inherited;
     }
 
     fn styled_node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {

@@ -30,6 +30,7 @@ pub(super) struct Editor {
     pub(super) bindings: crate::preferences::Bindings,
     selection: Option<(SemanticAnchor, SemanticAnchor)>,
     pub(super) find_hit: Option<Selection>,
+    pub(super) mask_search_context: bool,
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
@@ -410,10 +411,11 @@ impl Editor {
         path: &[usize],
         nodes: &[Value],
         dpi: u16,
-        style: TextStyle<'_>,
+        mut style: TextStyle<'_>,
         palette: Palette,
         mut draft: Option<(&mut super::rendered_blocks::Draft, Rect)>,
     ) -> Option<InlineClick> {
+        style.base.concealed |= self.mask_search_context;
         let width = ui.available_width().max(1.0);
         let mut displayed = Cow::Borrowed(nodes);
         let source = draft.as_mut().and_then(|(draft, _)| {
@@ -1414,6 +1416,7 @@ impl Region {
                     .map(|(first, last, _)| (start.max(first), end.min(last)))
                     .filter(|(first, last)| first < last)
                     .unwrap_or((end, end));
+                let masked = run.concealed && Some(fragment.child) != hovered && Some(fragment.child) != focused;
                 if kind(node) == "mathInline" {
                     if formula(formulas, fragment.child).is_none() {
                         let font = Font::mono(run.size);
@@ -1428,6 +1431,10 @@ impl Region {
                                 palette.muted
                             },
                         );
+                    }
+                    if masked {
+                        let left = line.stops[start].x;
+                        p.blur(Rect::new(line.origin + left, y, line.stops[end].x - left, height), 4.);
                     }
                     continue;
                 }
@@ -1457,7 +1464,7 @@ impl Region {
                         p.line((x, strike_y), (end_x, strike_y), 1.0, color);
                     }
                 }
-                if run.concealed && Some(fragment.child) != hovered && Some(fragment.child) != focused {
+                if masked {
                     let mut mask = |a: usize, b: usize| {
                         if a < b {
                             let left = line.stops[a].x;

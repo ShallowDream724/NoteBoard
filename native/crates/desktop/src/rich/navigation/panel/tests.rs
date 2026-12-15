@@ -121,6 +121,23 @@ fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
     assert_eq!(nav.matches.len(), 2);
     assert!(nav.matches.iter().all(|hit| !hit.label.contains("答案")));
     assert!(note.0.editor.find_hit.is_none());
+    // Sample well past the filter radius. A whole-block reveal would turn
+    // the blurred answer back into high-contrast text next to the match.
+    let suffix = |note: &Note, target: &Offscreen| {
+        let end = &note.0.navigation.matches[1].selection.1;
+        let rect = note.0.editor.caret_rect(end).unwrap();
+        let image = target.snapshot();
+        let mut darkest = 255;
+        for y in rect.y as usize..rect.bottom() as usize {
+            let start = y * image.width as usize + rect.x as usize;
+            for pixel in &image.pixels[start + 24..start + 80] {
+                darkest = darkest.min((pixel >> 16) & 255);
+            }
+        }
+        darkest
+    };
+    let masked = suffix(&note, &target);
+    assert!(masked < 255);
     for expected in [1, 2, 1] {
         ctx.input.keys.push(Key::Enter);
         frames(&mut ctx, &mut target, &mut note);
@@ -128,6 +145,7 @@ fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
         assert_eq!((a.block_index, b.block_index), (expected, expected));
         assert_eq!(a.path == b.path, expected == 2);
         assert_eq!(note.0.editor.selection(), original.as_ref());
+        assert!(suffix(&note, &target).abs_diff(masked) <= 2);
     }
     ctx.input.keys.push(Key::Escape);
     frames(&mut ctx, &mut target, &mut note);
