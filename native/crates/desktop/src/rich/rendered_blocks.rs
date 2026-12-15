@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{Palette, diagram_templates, source::embedded::Decorations};
 use cpui::{CursorIcon, IconName, Key as InputKey, Ui};
+use noteboard_document::{Document, SemanticAnchor};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ pub(super) struct Draft {
     pub(super) text: String,
     pub(super) inline: Option<super::selection::FormulaEditor>,
     pub(super) was_focused: bool,
+    kind: Source,
     pending: Option<(usize, bool)>,
     height: f32,
     resize: Option<(f32, f32)>,
@@ -24,13 +26,14 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub(super) fn inserted_math(at: &noteboard_document::SemanticAnchor, start: usize) -> Self {
+    fn new(at: &SemanticAnchor, start: usize, kind: Source, source: &str) -> Self {
         Self {
             block: at.block_index,
             path: at.path.clone(),
-            text: String::new(),
+            text: source.into(),
             inline: None,
             was_focused: false,
+            kind,
             pending: Some((start, false)),
             height: 0.0,
             resize: None,
@@ -39,31 +42,60 @@ impl Draft {
         }
     }
 
+    pub(super) fn inserted_math(at: &SemanticAnchor, start: usize) -> Self {
+        Self::new(at, start, Source::Math, "")
+    }
+
+    pub(super) fn is_diagram(&self) -> bool {
+        self.kind != Source::Math
+    }
+
+    pub(super) fn changed(&self, document: &Document) -> bool {
+        document.block_slice().get(self.block).and_then(|block| self.node(block))
+            .is_none_or(|node| attr(node, self.kind.field()) != self.text)
+    }
+
+    pub(super) fn open(document: &Document, at: &SemanticAnchor) -> Option<Self> {
+        let node = document.rich_subtree_node(at)?;
+        let kind = Source::of(node)?;
+        let source = attr(node, kind.field());
+        let mut draft = Self::new(at, document.block_slice()[at.block_index].range.start, kind, source);
+        if super::kind(node) == "mathInline" {
+            draft.inline = Some(super::selection::FormulaEditor::new(source));
+        }
+        Some(draft)
+    }
+
+    fn node<'a>(&self, block: &'a noteboard_document::Block) -> Option<&'a Value> {
+        block.node.as_ref()
+            .and_then(|root| self.path.iter().try_fold(root, |node, &i| super::children(node).get(i)))
+            .filter(|node| Source::of(node) == Some(self.kind)
+                && self.inline.is_some() == (super::kind(node) == "mathInline"))
+    }
+
+    pub(super) fn commit(&self, document: &Document) -> Result<Option<RichAction>, String> {
+        let block = document.block_slice().get(self.block).ok_or("编辑中的块已变化")?;
+        let node = self.node(block).ok_or("编辑中的块已变化")?;
+        if attr(node, self.kind.field()) == self.text {
+            return Ok(None);
+        }
+        self.rewrite(block, self.kind.field()).map(Some).ok_or_else(|| "无法更新块源码".into())
+    }
+
     // Markdown may normalize default attributes on a successful rewrite. Resolve the same
-    // positioned formula and verify the committed source rather than the serialized tree.
+    // positioned node and verify the committed source rather than the serialized tree.
     pub(super) fn acknowledge(&mut self, blocks: &[noteboard_document::Block]) -> bool {
         let Some((start, history)) = self.pending.take() else {
             return false;
         };
-        let expected = if self.inline.is_some() {
-            "mathInline"
-        } else {
-            "mathBlock"
-        };
         let Some(node) = blocks
             .get(self.block)
             .filter(|block| block.range.start == start)
-            .and_then(|block| block.node.as_ref())
-            .and_then(|root| {
-                self.path
-                    .iter()
-                    .try_fold(root, |node, &i| super::children(node).get(i))
-            })
-            .filter(|node| super::kind(node) == expected)
+            .and_then(|block| self.node(block))
         else {
             return false;
         };
-        let source = attr(node, "latex");
+        let source = attr(node, self.kind.field());
         if history && self.text != source {
             self.text = source.into();
             if let Some(editor) = &mut self.inline {
@@ -101,6 +133,16 @@ enum Source {
 }
 
 impl Source {
+    fn of(node: &Value) -> Option<Self> {
+        match super::kind(node) {
+            "mathBlock" | "mathInline" => Some(Self::Math),
+            "mermaidBlock" => Some(Self::Mermaid),
+            "plantumlBlock" => Some(Self::PlantUml),
+            "infographicBlock" => Some(Self::Infographic),
+            _ => None,
+        }
+    }
+
     fn language(self) -> &'static str {
         match self {
             Self::Math => "latex",
@@ -236,7 +278,7 @@ impl Draw<'_, '_> {
                 ui.set_cursor(CursorIcon::Pointer);
             }
             if block.clicked() || image_response.is_some_and(|response| response.clicked()) {
-                self.begin_source(ui, formula);
+                self.begin_source_at(ui, self.path.clone());
             }
         }
     }
@@ -354,7 +396,7 @@ impl Draw<'_, '_> {
             edit || body.double_clicked() || image_edit
         });
         if edit {
-            self.begin_source(ui, source);
+            self.begin_source_at(ui, self.path.clone());
         }
     }
 
@@ -366,51 +408,25 @@ impl Draw<'_, '_> {
                 .is_some_and(|draft| draft.block == self.index && draft.path == self.path)
     }
 
-    fn begin_source(&mut self, ui: &mut Ui<'_>, source: &str) {
-        self.begin_source_at(ui, self.path.clone(), source, None);
-    }
-
-    pub(super) fn begin_inline_formula(&mut self, ui: &mut Ui<'_>, child: usize, source: &str) {
+    pub(super) fn begin_inline_formula(&mut self, ui: &mut Ui<'_>, child: usize) {
         let path = self.path.iter().copied().chain([child]).collect();
-        self.begin_source_at(
-            ui,
-            path,
-            source,
-            Some(super::selection::FormulaEditor::new(source)),
-        );
+        self.begin_source_at(ui, path);
     }
 
-    fn begin_source_at(
-        &mut self,
-        ui: &mut Ui<'_>,
-        path: Vec<usize>,
-        source: &str,
-        inline: Option<super::selection::FormulaEditor>,
-    ) {
-        if self.content.read_only {
+    fn begin_source_at(&mut self, ui: &mut Ui<'_>, path: Vec<usize>) {
+        if self.content.read_only || !ui.input().preedit.is_empty() {
             return;
         }
         if self.block.node.is_none() {
             *self.action = Some(RichAction::Edit(self.block.range.clone()));
             return;
         }
-        if self.source_draft.is_some() {
-            ui.toast("请先完成当前的源码编辑");
-            return;
-        }
-        self.editor.defer_focus();
-        *self.source_draft = Some(Draft {
-            block: self.index,
+        // Resolve after all mounted editors have consumed this frame's input, in either draw order.
+        *self.action = Some(RichAction::BeginSource(SemanticAnchor {
+            block_index: self.index,
             path,
-            text: source.to_owned(),
-            inline,
-            was_focused: false,
-            pending: None,
-            height: 0.0,
-            resize: None,
-            decorations: None,
-            preview: None,
-        });
+            byte_in_value: 0,
+        }));
         ui.request_repaint();
     }
 
@@ -488,7 +504,8 @@ impl Draw<'_, '_> {
         let escape = super::cancelled_input(ui, &editor);
         let apply = editor.focused() && editor.submitted();
         let formula_blurred =
-            !diagram && draft.was_focused && !editor.focused() && !composing && !resize;
+            !diagram && draft.was_focused && !editor.focused() && !composing && !resize
+                && !ui.input().down;
         draft.was_focused |= editor.focused();
         if !diagram {
             let remove = editor.focused()
@@ -518,9 +535,11 @@ impl Draw<'_, '_> {
                     .leave_block_formula(self.index, self.path.clone());
             }
         } else if save || apply {
-            if let Some(action) = draft.rewrite(self.block, kind.field()) {
-                *self.action = Some(action);
+            if !composing {
+                *self.action = Some(RichAction::FinishSource);
+                ui.request_repaint();
             }
+            return;
         } else if !cancel && !escape {
             return;
         }
@@ -716,12 +735,14 @@ mod tests {
             let loaded = self.tab.ready_mut().unwrap();
             let note = loaded.note.as_mut().unwrap();
             let revision = loaded.source.revision();
+            let caret = loaded.source.caret();
+            let selection = loaded.source.selection();
             let action = note.view.show(
                 ui,
                 &note.document,
                 revision,
-                0,
-                0,
+                caret,
+                if caret == selection.start { selection.end } else { selection.start },
                 self.theme.palette(),
                 620.,
                 None,
@@ -812,6 +833,138 @@ mod tests {
         }).collect();
         image::RgbaImage::from_raw(frame.width, frame.height, rgba).unwrap()
             .save(std::path::PathBuf::from(dir).join(name)).unwrap();
+    }
+
+    #[test]
+    fn saving_an_open_diagram_keeps_its_text_and_one_undo_step() {
+        let source = authored_block(&json!({
+            "type":"mermaidBlock","attrs":{"code":"graph LR\nA-->B"}
+        }));
+        let mut app = Pane::new(&source);
+        let loaded = app.tab.ready_mut().unwrap();
+        handle_rich_action(loaded, RichAction::BeginSource(SemanticAnchor::block(0))).unwrap();
+        assert!(!loaded.pending_source_edit());
+        loaded.note.as_mut().unwrap().view.source_draft.as_mut().unwrap().text =
+            "graph LR\nA-->新节点".into();
+        assert!(loaded.pending_source_edit() && loaded.edited());
+        let saved = loaded.save_text().unwrap();
+        assert!(saved.contains("新节点"));
+        assert!(!loaded.pending_source_edit());
+        assert!(loaded.source.undo());
+        assert_eq!(loaded.source.text(), source);
+    }
+
+    #[test]
+    fn switch_diagram_to_formula_and_back_keeps_focus_history_and_cancel() {
+        let diagram = authored_block(&json!({
+            "type":"mermaidBlock", "attrs":{"code":"graph LR\nA-->B","background":"#eeeeee"}
+        }));
+        let source = format!("{diagram}\n\n$$\nx^2\n$$\n\n后续正文。");
+        let mut app = Pane::new(&source);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !has_control(&cx, "x^2") {
+            assert!(Instant::now() < deadline, "公式位图未就绪");
+            cx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut cx, &mut surface, &mut app, "编辑 Mermaid 图表源码");
+        let unfinished = "graph LR\nA[尚未写完";
+        enter(&mut cx, &mut surface, &mut app, unfinished);
+        assert_eq!(app.version, 0);
+        click(&mut cx, &mut surface, &mut app, "x^2");
+        assert!(has_control(&cx, "块公式源码"));
+        assert_eq!(app.version, 1);
+        let first = app.note().document.block_slice()[0].node.as_ref().unwrap();
+        assert_eq!(attr(first, "code"), unfinished);
+        assert_eq!(attr(first, "background"), "#eeeeee");
+        enter(&mut cx, &mut surface, &mut app, "y+1");
+        assert_eq!(app.version, 2);
+        click(&mut cx, &mut surface, &mut app, "编辑 Mermaid 图表源码");
+        assert_eq!(app.note().view.source_draft.as_ref().unwrap().text, unfinished);
+        enter(&mut cx, &mut surface, &mut app, "这次放弃");
+        click(&mut cx, &mut surface, &mut app, "取消");
+        assert!(app.note().view.source_draft.is_none());
+        assert_eq!(app.version, 2);
+        assert_eq!(attr(app.note().document.block_slice()[1].node.as_ref().unwrap(), "latex"), "y+1");
+        let loaded = app.tab.ready_mut().unwrap();
+        handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
+        assert_eq!(attr(loaded.note.as_ref().unwrap().document.block_slice()[0].node.as_ref().unwrap(), "code"), unfinished);
+        handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
+        assert_eq!(app.note().document.source(), source);
+    }
+
+    #[test]
+    fn switch_diagram_to_prose_keeps_the_clicked_caret() {
+        let diagram = authored_block(&json!({
+            "type":"infographicBlock","attrs":{"code":"items: ["}
+        }));
+        let mut app = Pane::new(&format!("{diagram}\n\n后续正文。"));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        cx.frame(&mut surface, &mut app);
+        cx.frame(&mut surface, &mut app);
+        click(&mut cx, &mut surface, &mut app, "编辑信息图源码");
+        enter(&mut cx, &mut surface, &mut app, "items: [changed");
+        click(&mut cx, &mut surface, &mut app, "正文段落");
+        assert!(app.note().view.source_draft.is_none());
+        assert_eq!(app.version, 1);
+        cx.input.text = "追加".into();
+        cx.frame(&mut surface, &mut app);
+        assert!(app.note().document.source().trim_end().ends_with("后续正文。追加"));
+        assert_eq!(attr(app.note().document.block_slice()[0].node.as_ref().unwrap(), "code"), "items: [changed");
+    }
+
+    #[test]
+    fn switch_between_nested_sources_preserves_siblings_and_rejects_stale_paths() {
+        let source = authored_block(&json!({"type":"blockquote","content":[
+            {"type":"infographicBlock","attrs":{"code":"items: ["}},
+            {"type":"paragraph","content":[{"type":"mathInline","attrs":{"latex":"z"}}]},
+            {"type":"mermaidBlock","attrs":{"code":"graph LR"}}
+        ]}));
+        let mut app = Pane::new(&source);
+        let loaded = app.tab.ready_mut().unwrap();
+        let open = |path| RichAction::BeginSource(SemanticAnchor {
+            block_index: 0, path, byte_in_value: 0,
+        });
+        handle_rich_action(loaded, open(vec![2])).unwrap();
+        handle_rich_action(loaded, open(vec![0])).unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        assert_eq!(note.document.source(), source);
+        let draft = note.view.source_draft.as_mut().unwrap();
+        draft.text = "items: []".into();
+        draft.path = vec![9];
+        assert!(handle_rich_action(loaded, open(vec![1, 0])).is_err());
+        let draft = loaded.note.as_mut().unwrap().view.source_draft.as_mut().unwrap();
+        assert_eq!(draft.text, "items: []");
+        draft.path = vec![0];
+        handle_rich_action(loaded, open(vec![1, 0])).unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        let draft = note.view.source_draft.as_mut().unwrap();
+        assert!(draft.acknowledge(note.document.block_slice()));
+        assert!(draft.inline.is_some());
+        assert_eq!(draft.text, "z");
+        let children = super::super::children(note.document.block_slice()[0].node.as_ref().unwrap());
+        assert_eq!(attr(&children[0], "code"), "items: []");
+        assert_eq!(attr(&children[2], "code"), "graph LR");
+    }
+
+    #[test]
+    fn switch_from_raw_panel_follows_block_after_new_paragraphs() {
+        let mut app = Pane::new("原文\n\n$$\nx\n$$");
+        let loaded = app.tab.ready_mut().unwrap();
+        let range = loaded.note.as_ref().unwrap().document.block_slice()[0].range.clone();
+        handle_rich_action(loaded, RichAction::Edit(range)).unwrap();
+        let block = loaded.block.as_mut().unwrap();
+        block.source.replace(0..0, "新增段落。\n\n");
+        handle_rich_action(loaded, RichAction::BeginSource(SemanticAnchor::block(1))).unwrap();
+        assert!(loaded.block.is_none());
+        let note = loaded.note.as_ref().unwrap();
+        let draft = note.view.source_draft.as_ref().unwrap();
+        assert_eq!(draft.block, 2);
+        assert_eq!(draft.text, "x");
+        assert!(note.document.source().starts_with("新增段落。\n\n原文"));
     }
 
     #[test]

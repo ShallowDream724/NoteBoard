@@ -49,6 +49,8 @@ use std::{
     sync::Arc,
 };
 pub(crate) use transactions::handle_rich_action;
+#[cfg(windows)]
+pub(crate) use transactions::switch_block;
 
 pub(crate) struct RichView {
     presentation: Presentation,
@@ -69,6 +71,7 @@ pub(crate) struct RichView {
     form: Option<Form>,
     caption_draft: Option<Box<captions::Draft>>,
     source_draft: Option<rendered_blocks::Draft>,
+    leaving_source: bool,
     scroll_target: Option<usize>,
     target_end: Option<usize>,
     center: Option<Center>,
@@ -175,6 +178,7 @@ impl RichView {
             form: None,
             caption_draft: None,
             source_draft: None,
+            leaving_source: false,
             scroll_target: None,
             target_end: None,
             center: None,
@@ -871,15 +875,26 @@ impl RichView {
             ui.request_repaint();
         }
         let restart = self.numbering_preview.finish_if_closed(ui, document.revision());
-        if let Some(RichAction::BeginCaption(at)) = action {
-            if let Some(draft) = captions::Draft::new(document, at) {
-                self.editor.select_table_structure();
-                self.caption_draft = Some(Box::new(draft));
-                ui.request_repaint();
-            }
-            return None;
+        // Pressing an inline formula first moves the prose caret. Don't reflow its
+        // paragraph until the release has decided which editor should get focus.
+        let input = ui.input();
+        if input.cancel || input.pressed {
+            self.leaving_source = false;
+        }
+        if !input.down && input.preedit.is_empty() && action.is_none()
+            && (self.leaving_source || input.released && self.source_draft.is_some()
+                && self.editor.keyboard_block().is_some())
+        {
+            action = Some(RichAction::FinishSource);
         }
         action.or(restart)
+    }
+
+    fn open_caption(&mut self, document: &Document, at: SemanticAnchor) {
+        if let Some(draft) = captions::Draft::new(document, at) {
+            self.editor.select_table_structure();
+            self.caption_draft = Some(Box::new(draft));
+        }
     }
 
     fn update_center(&mut self, ui: &mut Ui<'_>, document: &Document, version: u64) {

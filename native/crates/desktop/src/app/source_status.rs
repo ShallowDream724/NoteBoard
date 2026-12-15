@@ -49,8 +49,9 @@ impl Desktop {
         let Some(loaded) = tab.ready() else {
             return false;
         };
-        if loaded.block.is_some() || loaded.source.is_composing() {
-            self.report("请先完成当前编辑。", false);
+        if loaded.source.is_composing()
+            || loaded.block.as_ref().is_some_and(|block| block.source.is_composing())
+        {
             return false;
         }
         if require_write
@@ -62,7 +63,7 @@ impl Desktop {
             self.report("文件是只读的。", true);
             return false;
         }
-        true
+        self.commit_editor_input(id)
     }
 
     pub(crate) fn choose_encoding(

@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
 
 pub(crate) enum RichAction {
+    BeginSource(SemanticAnchor),
+    FinishSource,
     BeginCaption(SemanticAnchor),
     History {
         redo: bool,

@@ -164,7 +164,7 @@ impl Draw<'_, '_> {
                 );
                 match click {
                     Some(InlineClick::EditFormula(child)) => {
-                        self.begin_inline_formula(ui, child, attr(&nodes[child], "latex"));
+                        self.begin_inline_formula(ui, child);
                     }
                     Some(InlineClick::FinishFormula { close, remove }) => {
                         let Some(draft) = self.source_draft.as_mut() else {

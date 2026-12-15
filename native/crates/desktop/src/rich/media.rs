@@ -1396,7 +1396,12 @@ mod tests {
                 560.,
                 None,
             ) {
-                self.action = Some(action);
+                if let RichAction::BeginCaption(at) = action {
+                    self.rich.open_caption(&self.document, at);
+                    ui.request_repaint();
+                } else {
+                    self.action = Some(action);
+                }
             }
         }
     }

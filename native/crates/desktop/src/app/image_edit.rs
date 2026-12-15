@@ -159,10 +159,21 @@ impl Desktop {
         Ok(true)
     }
 
-    pub(crate) fn edit_document_image(&mut self, id: TabId, target: Target, ui: &Ui<'_>) {
+    pub(crate) fn edit_document_image(&mut self, id: TabId, mut target: Target, ui: &Ui<'_>) {
         if self.files.busy || self.saving.contains(&id) {
             return;
         }
+        let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else { return };
+        let mut at = noteboard_document::SemanticAnchor {
+            block_index: target.index,
+            path: target.path.clone(),
+            byte_in_value: 0,
+        };
+        if let Err(error) = crate::rich::switch_block(loaded, &mut at) {
+            self.report(error, true);
+            return;
+        }
+        target.index = at.block_index;
         if let Some((&editor, _)) = self
             .specialties
             .document_images
@@ -173,15 +184,6 @@ impl Desktop {
             return;
         }
         let Some(tab) = self.tab(id) else { return };
-        if tab.ready().is_some_and(|loaded| {
-            loaded
-                .block
-                .as_ref()
-                .is_some_and(|block| !block.source.is_saved())
-        }) {
-            self.report("请先应用或取消当前代码块的修改。", false);
-            return;
-        }
         let pending = match Pending::new(tab, target, ui) {
             Ok(pending) => pending,
             Err(error) => {

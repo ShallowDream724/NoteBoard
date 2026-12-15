@@ -731,7 +731,8 @@ impl Desktop {
                     settings.auto_save_other
                 };
                 let loaded = tab.ready()?;
-                (enabled && loaded.block.is_none() && !loaded.source.is_composing())
+                (enabled && loaded.block.is_none() && !loaded.source.is_composing()
+                    && !loaded.pending_source_edit())
                     .then_some((tab.id, loaded.source.revision()))
             })
             .collect();

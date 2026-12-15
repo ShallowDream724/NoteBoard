@@ -496,6 +496,7 @@ impl LoadedTab {
     pub(crate) fn edited(&self) -> bool {
         !self.source.is_saved()
             || self.block.as_ref().is_some_and(|block| !block.source.is_saved())
+            || self.pending_source_edit()
     }
 
     pub fn awaiting_markdown(&self) -> bool {
@@ -537,7 +538,9 @@ impl LoadedTab {
     }
 
     pub fn save_text(&mut self) -> Result<String, String> {
-        self.apply_block();
+        if self.block.is_some() || self.pending_source_edit() {
+            self.finish_block_edit()?;
+        }
         self.sync_note()?;
         let text = if let Some(note) = &self.note {
             note.document

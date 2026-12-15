@@ -2,9 +2,94 @@ use super::{AnnotationTarget, RichAction};
 use crate::tab::LoadedTab;
 use noteboard_document::{Document, EditError, SemanticAnchor};
 use serde_json::Value;
+use std::ops::Range;
+
+impl LoadedTab {
+    pub(crate) fn pending_source_edit(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| {
+            note.view.source_draft.as_ref().is_some_and(|draft| draft.changed(&note.document))
+        })
+    }
+
+    pub(crate) fn finish_block_edit(&mut self) -> Result<(), String> {
+        finish_source(self).map(|_| ())
+    }
+}
+
+// Source panels can change the block count. Resolve the clicked block by its shifted
+// source position before reusing its child path, even when several blocks look alike.
+pub(crate) fn switch_block(loaded: &mut LoadedTab, at: &mut SemanticAnchor) -> Result<(), String> {
+    let stale = "所选块已变化";
+    let document = &loaded.note.as_ref().ok_or(stale)?.document;
+    let mut start = document.block_slice().get(at.block_index).ok_or(stale)?.range.start;
+    let kind = super::kind(document.rich_subtree_node(at).ok_or(stale)?).to_owned();
+    if let Some((edited, len)) = finish_source(loaded)? {
+        if edited.end <= start {
+            start = start - edited.len() + len;
+        }
+        let document = &loaded.note.as_ref().ok_or(stale)?.document;
+        at.block_index = document.block_slice().binary_search_by_key(&start, |b| b.range.start)
+            .map_err(|_| stale)?;
+        if !document.rich_subtree_node(at).is_some_and(|node| super::kind(node) == kind) {
+            return Err(stale.into());
+        }
+    }
+    Ok(())
+}
+
+fn finish_source(loaded: &mut LoadedTab) -> Result<Option<(Range<usize>, usize)>, String> {
+    if let Some(note) = &mut loaded.note {
+        note.view.leaving_source = false;
+    }
+    let selection = loaded.source.selection();
+    let backwards = loaded.source.caret() == selection.start;
+    let (range, len) = if let Some(change) = loaded.apply_block() {
+        loaded.sync_note()?;
+        change
+    } else {
+        let Some(note) = &mut loaded.note else { return Ok(None) };
+        let Some(draft) = &note.view.source_draft else { return Ok(None) };
+        let Some(action) = draft.commit(&note.document)? else {
+            note.view.source_draft = None;
+            return Ok(None);
+        };
+        let range = note.document.block_slice()[draft.block].range.clone();
+        let outside = note.document.source().len() - range.len();
+        // Keep the original draft mounted until the document accepts the rewrite.
+        write_semantic_edit(loaded, action)?;
+        let note = loaded.note.as_mut().unwrap();
+        note.view.source_draft = None;
+        (range, note.document.source().len().saturating_sub(outside))
+    };
+    let shift = |byte: usize| {
+        if byte >= range.end { byte - range.len() + len } else { byte }
+    };
+    if selection.end <= range.start || selection.start >= range.end {
+        let (start, end) = (shift(selection.start), shift(selection.end));
+        loaded.source.select_range(if backwards { end..start } else { start..end });
+    }
+    Ok(Some((range, len)))
+}
 
 pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
     let (mut range, replacement) = match action {
+        RichAction::BeginSource(mut at) => {
+            switch_block(loaded, &mut at)?;
+            let note = loaded.note.as_mut().unwrap();
+            let draft = super::rendered_blocks::Draft::open(&note.document, &at)
+                .ok_or("所选块已变化")?;
+            note.view.editor.select_table_structure();
+            note.view.caption_draft = None;
+            note.view.source_draft = Some(draft);
+            return Ok(());
+        }
+        RichAction::BeginCaption(mut at) => {
+            switch_block(loaded, &mut at)?;
+            let note = loaded.note.as_mut().unwrap();
+            note.view.open_caption(&note.document, at);
+            return Ok(());
+        }
+        RichAction::FinishSource => return loaded.finish_block_edit(),
         RichAction::History { redo } => {
             let source = loaded
                 .block
@@ -21,6 +106,9 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
         RichAction::Replace { range, replacement } => (range, Some(replacement)),
         RichAction::MoveSelection(range) => {
             loaded.source.select_range(range);
+            if let Some(note) = &mut loaded.note {
+                note.view.leaving_source = loaded.block.is_some() || note.view.source_draft.is_some();
+            }
             return Ok(());
         }
         RichAction::Rejected(error) => return Err(error),
@@ -81,13 +169,12 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
         draft.focus = true;
         return Ok(());
     }
-    if let Some((edited, new_len)) = loaded.apply_block() {
+    if let Some((edited, new_len)) = finish_source(loaded)? {
         if edited.end <= range.start {
             range = (range.start - edited.len() + new_len)..(range.end - edited.len() + new_len);
         } else if edited.start < range.end {
-            return loaded.sync_note();
+            return Err("所选块已变化".into());
         }
-        loaded.sync_note()?;
     }
     if let Some(replacement) = replacement {
         loaded.source.replace(range, &replacement);
@@ -102,11 +189,32 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
     Ok(())
 }
 
-fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
-    if loaded.apply_block().is_some() {
+fn apply_semantic_edit(loaded: &mut LoadedTab, mut action: RichAction) -> Result<(), String> {
+    // Controls such as task checkboxes can edit a block without first moving the
+    // caret. Commit deferred diagram text before another rewrite can invalidate it.
+    let diagram = loaded.note.as_ref().and_then(|note| note.view.source_draft.as_ref())
+        .is_some_and(super::rendered_blocks::Draft::is_diagram);
+    if (diagram || loaded.block.is_some()) && let RichAction::RewriteBlock { range, .. } = &mut action {
+        if let Some((edited, len)) = finish_source(loaded)? && edited.end <= range.start {
+            *range = (range.start - edited.len() + len)..(range.end - edited.len() + len);
+        }
+    } else if diagram {
+        finish_source(loaded)?;
+    } else if loaded.block.is_some()
+        && let RichAction::ReplaceSelection { from, to, .. }
+            | RichAction::PasteSelection { from, to, .. } = &mut action
+        && from.block_index == to.block_index
+    {
+        switch_block(loaded, from)?;
+        to.block_index = from.block_index;
+    } else if loaded.apply_block().is_some() {
         loaded.sync_note()?;
         return Err("块源码修改已应用。请重新选择正文编辑位置。".into());
     }
+    write_semantic_edit(loaded, action)
+}
+
+fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
     let Some(note) = &mut loaded.note else {
         return Ok(());
     };
