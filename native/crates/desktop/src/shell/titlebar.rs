@@ -50,14 +50,14 @@ fn ink(palette: Palette) -> Color {
 pub(super) fn action<'ui, 'frame>(
     ui: &'ui mut Ui<'frame>,
     label: &str,
-    icon: IconName,
+    icon: impl Into<cpui::IconSource>,
     palette: Palette,
 ) -> Element<'ui, 'frame, Button> {
     ui.button(label)
         .icon(icon)
         .icon_only()
         .ghost()
-        .metrics(ACTION, 0.0, 6.0, TAB_FONT, 15.0)
+        .metrics(ACTION, 0.0, 6.0, TAB_FONT, 16.0)
         .colors(
             palette.titlebar.alpha(0.0),
             hover(palette),
@@ -238,7 +238,7 @@ impl Desktop {
                     }
                     #[cfg(windows)]
                     if export
-                        && action(ui, "导出", IconName::FileOpen, palette)
+                        && action(ui, "导出", &crate::glyphs::Glyph::FileOutput.bitmap(ink(palette)), palette)
                             .disabled(!self.can_export_document())
                             .tooltip("导出  Ctrl+E")
                             .clicked()

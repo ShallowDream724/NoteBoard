@@ -196,7 +196,7 @@ fn large_table_drag_extends_one_selection_across_row_windows() {
         source.push_str(&format!("| Row {i:03}{detail} | Ready |\n"));
     }
     let (mut context, mut target, mut pane) = harness(&source);
-    assert_continuous(&context, "选择行", 32);
+    assert_continuous(&context, "拖动调整行高", 32);
     let byte = source.find("Row 137").unwrap() + 2;
     let mut anchor = pane.document.semantic_anchor_at(byte).unwrap();
     anchor.byte_in_value = 0;
@@ -210,13 +210,7 @@ fn large_table_drag_extends_one_selection_across_row_windows() {
         )
     });
     assert!((caret.y - HEIGHT * 0.5).abs() < 32.0);
-    assert_continuous(&context, "选择行", 32);
-    assert!(
-        bounds(&context, "选择整个表格")
-            .iter()
-            .all(|rect| rect.bottom() < 0.0),
-        "header controls scroll with the table"
-    );
+    assert_continuous(&context, "拖动调整行高", 32);
 
     context.input.pointer = Some((caret.x - 8.0, caret.y + 4.0));
     context.frame(&mut target, &mut pane);
@@ -262,5 +256,5 @@ fn large_table_drag_extends_one_selection_across_row_windows() {
         .unwrap();
     let caret = pane.view.editor.caret_rect(&end).unwrap();
     assert!(caret.y > 0.0 && caret.y < HEIGHT);
-    assert_continuous(&context, "选择行", 32);
+    assert_continuous(&context, "拖动调整行高", 32);
 }

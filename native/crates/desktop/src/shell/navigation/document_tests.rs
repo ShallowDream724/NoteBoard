@@ -109,6 +109,7 @@ fn quick_access_for_markdown_navigates_headings_and_bookmarks_on_the_active_tab(
         note.view.restore_selection(revision, (start, end));
     }
     harness.frame();
+    harness.click_label("书签");
     harness.click_label("添加书签");
     {
         let loaded = harness.app.tab_mut(id).unwrap().ready_mut().unwrap();

@@ -107,7 +107,7 @@ impl Document {
         Ok(self.with_rich_annotation_bodies(selected))
     }
 
-    pub(super) fn with_rich_annotation_bodies(&self, mut selected: Vec<Value>) -> Vec<Value> {
+    pub(crate) fn with_rich_annotation_bodies(&self, mut selected: Vec<Value>) -> Vec<Value> {
         let mut ids = BTreeSet::new();
         for node in &selected {
             collect_references(node, &mut ids);
@@ -247,7 +247,7 @@ fn collect_references<'a>(node: &'a Value, ids: &mut BTreeSet<&'a str>) {
 }
 
 /// Split off the hidden store before the pasted text is joined to its edges.
-pub(super) fn prepare<'a>(
+pub(crate) fn prepare<'a>(
     document: &Document,
     nodes: &'a [Value],
 ) -> (Cow<'a, [Value]>, Vec<Value>) {

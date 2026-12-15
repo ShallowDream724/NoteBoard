@@ -18,6 +18,7 @@ pub struct RichTextSnapshot {
     pub text: Option<String>,
     pub html: Option<Vec<u8>>,
     pub document_slice: Option<Vec<u8>>,
+    pub table_selection: Option<Vec<u8>>,
     pub image: Option<ClipboardImage>,
 }
 
@@ -58,6 +59,12 @@ fn document_slice_format() -> u32 {
     unsafe { RegisterClipboardFormatW(windows::core::w!("application/x-noteboard-document-slice")) }
 }
 
+fn table_selection_format() -> u32 {
+    unsafe {
+        RegisterClipboardFormatW(windows::core::w!("application/x-noteboard-table-selection"))
+    }
+}
+
 pub fn read_rich_text() -> io::Result<RichTextSnapshot> {
     let _clipboard = Clipboard::open_inner(0).map_err(io::Error::other)?;
     let text = read_bytes(UNICODE_TEXT, MAX_RICH_FORMAT * 2)?.map(|bytes| {
@@ -80,6 +87,7 @@ pub fn read_rich_text() -> io::Result<RichTextSnapshot> {
         text,
         html: read_utf8_bytes(html_format())?,
         document_slice,
+        table_selection: read_utf8_bytes(table_selection_format())?,
         image,
     })
 }
@@ -187,6 +195,16 @@ pub fn write_rich_text(
     html: &[u8],
     document_slice: &[u8],
 ) -> Result<(), String> {
+    write_rich_table(owner, text, html, document_slice, None)
+}
+
+pub fn write_rich_table(
+    owner: usize,
+    text: &str,
+    html: &[u8],
+    document_slice: &[u8],
+    table: Option<&[u8]>,
+) -> Result<(), String> {
     let html_format = html_format();
     let document_slice_format = document_slice_format();
     if html_format == 0 || document_slice_format == 0 {
@@ -205,11 +223,16 @@ pub fn write_rich_text(
     let mut text = OwnedGlobal::from_bytes(&text)?;
     let mut html = OwnedGlobal::from_bytes(html)?;
     let mut document = OwnedGlobal::from_bytes(document_slice)?;
+    let mut table = table.map(OwnedGlobal::from_bytes).transpose()?;
     let _clipboard = Clipboard::open(owner)?;
     unsafe { EmptyClipboard() }.map_err(|error| error.to_string())?;
     text.give_to_clipboard(UNICODE_TEXT)?;
     html.give_to_clipboard(html_format)?;
-    document.give_to_clipboard(document_slice_format)
+    document.give_to_clipboard(document_slice_format)?;
+    if let Some(table) = &mut table {
+        table.give_to_clipboard(table_selection_format())?;
+    }
+    Ok(())
 }
 
 fn read_utf8_bytes(format: u32) -> io::Result<Option<Vec<u8>>> {

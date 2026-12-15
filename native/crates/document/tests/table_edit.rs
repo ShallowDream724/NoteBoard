@@ -131,6 +131,138 @@ const LEGACY: &str = r##"<!-- noteboard-document {"version":1,"tableStyle":"thre
 |  |  | 尾 |"##;
 
 #[test]
+fn clipboard_rows_and_columns_insert_before_the_destination_and_preserve_merged_bands() {
+    use noteboard_document::TableScope;
+    let mut doc = Document::open(Format::Markdown, LEGACY);
+    let area = TableArea {
+        rows: 1..3,
+        columns: 0..3,
+    };
+    let (plain, nodes) = doc.table_clipboard_slice(1, &[], &area).unwrap();
+    assert_eq!(plain, "甲 乙\t右\n尾");
+    doc.edit_table(
+        1,
+        &[],
+        TableEdit::Paste {
+            area: TableArea {
+                rows: 2..3,
+                columns: 2..3,
+            },
+            scope: TableScope::Row,
+            nodes,
+        },
+    )
+    .unwrap();
+    let blocks = doc.blocks();
+    let rows = blocks[1].node.as_ref().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[1]["attrs"]["height"], 57);
+    assert_eq!(rows[1]["content"][0]["attrs"]["rowspan"], 2);
+    assert_eq!(rows[1]["content"][0]["attrs"]["background"], "#bfdbfe");
+    assert_eq!(rows[3]["content"][0]["attrs"]["rowspan"], 2);
+    assert!(doc.undo());
+    assert_eq!(doc.source(), LEGACY);
+    let (_, nodes) = doc
+        .table_clipboard_slice(
+            1,
+            &[],
+            &TableArea {
+                rows: 0..3,
+                columns: 2..3,
+            },
+        )
+        .unwrap();
+    doc.edit_table(
+        1,
+        &[],
+        TableEdit::Paste {
+            area: TableArea {
+                rows: 0..1,
+                columns: 1..2,
+            },
+            scope: TableScope::Column,
+            nodes,
+        },
+    )
+    .unwrap();
+    let blocks = doc.blocks();
+    let table = blocks[1].node.as_ref().unwrap();
+    assert_eq!(
+        table["content"][1]["content"][0]["content"][0]["content"][0]["text"],
+        "右"
+    );
+    assert_eq!(
+        table["content"][1]["content"][1]["attrs"]["colwidth"],
+        json!([90, 135])
+    );
+    assert!(doc.undo());
+    assert_eq!(doc.source(), LEGACY);
+}
+
+#[test]
+fn moving_a_merged_band_preserves_widths_heights_styles_and_undo() {
+    let mut doc = Document::open(Format::Markdown, LEGACY);
+    assert!(
+        doc.edit_table(
+            1,
+            &[],
+            TableEdit::MoveRows {
+                rows: 2..3,
+                boundary: 0
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        doc.edit_table(
+            1,
+            &[],
+            TableEdit::MoveColumns {
+                columns: 2..3,
+                boundary: 1
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(doc.source(), LEGACY);
+    doc.edit_table(
+        1,
+        &[],
+        TableEdit::MoveColumns {
+            columns: 0..2,
+            boundary: 3,
+        },
+    )
+    .unwrap();
+    let moved = doc.source().to_owned();
+    doc.edit_table(
+        1,
+        &[],
+        TableEdit::MoveRows {
+            rows: 1..3,
+            boundary: 0,
+        },
+    )
+    .unwrap();
+    let blocks = doc.blocks();
+    let table = blocks[1].node.as_ref().unwrap();
+    let row = &table["content"][0];
+    assert_eq!(row["attrs"]["height"], 57);
+    let merged = &row["content"][1];
+    assert_eq!(merged["attrs"]["rowspan"], 2);
+    assert_eq!(merged["attrs"]["colspan"], 2);
+    assert_eq!(merged["attrs"]["background"], "#bfdbfe");
+    assert_eq!(merged["attrs"]["colwidth"], json!([90, 135]));
+    assert_eq!(row["content"][0]["content"][0]["content"][0]["text"], "右");
+    assert!(doc.undo());
+    assert_eq!(doc.source(), moved);
+    assert!(doc.undo());
+    assert_eq!(doc.source(), LEGACY);
+}
+
+#[test]
 fn legacy_markdown_metadata_roundtrips_through_style_span_and_dimension_edits() {
     let mut document = Document::open(Format::Markdown, LEGACY);
     let original = document.blocks();

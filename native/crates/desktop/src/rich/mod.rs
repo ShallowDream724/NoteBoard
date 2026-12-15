@@ -5,11 +5,13 @@ mod assets;
 mod code;
 mod block_controls;
 mod block_handle_view;
+#[cfg(test)]
+mod blur_tests;
 mod callout_completion;
 mod commands;
 mod containers;
 mod editing;
-mod glyphs;
+use crate::glyphs;
 mod heading_fold;
 mod infographic;
 mod diagrams;
@@ -49,6 +51,7 @@ pub(crate) use transactions::handle_rich_action;
 
 pub(crate) struct RichView {
     presentation: Presentation,
+    top_format_menu_open: std::cell::Cell<bool>,
     read_only: bool,
     annotation_body: bool,
     #[cfg(test)]
@@ -86,6 +89,7 @@ struct Center {
 
 #[derive(Clone, Copy)]
 struct Content<'a> {
+    document: &'a Document,
     #[cfg(windows)]
     edit_images: bool,
     presentation: Presentation,
@@ -151,6 +155,7 @@ impl RichView {
     pub fn new() -> Self {
         Self {
             presentation: Presentation::default(),
+            top_format_menu_open: std::cell::Cell::new(false),
             read_only: false,
             annotation_body: false,
             #[cfg(test)]
@@ -173,7 +178,7 @@ impl RichView {
             block_controls: block_controls::Controls::default(),
             numbering_preview: numbering::Preview::default(),
             insert: None,
-            navigation: navigation::Navigation::default(),
+            navigation: navigation::Navigation::document(),
             annotation: None,
         }
     }
@@ -216,6 +221,7 @@ impl RichView {
     }
 
     pub(crate) fn scroll_to_source(&mut self, byte: usize) {
+        self.navigation.placement = navigation::Placement::Center;
         self.scroll_target = Some(byte);
         self.target_end = None;
         self.viewer = None;
@@ -341,8 +347,16 @@ impl RichView {
         if !self.read_only && !self.annotation_body {
             self.navigation.attach(document_path);
         }
-        if !self.navigation.visible() {
-            return self.show_body(
+        let docked = !self.read_only && !self.annotation_body && self.presentation.docked_navigation && self.navigation.pinned();
+        if !docked {
+            // Document navigation floats over prose. Selection tools and their
+            // menus are declared later so they retain hit priority on overlap.
+            let navigation = if self.annotation_body || self.read_only || self.viewer.is_some() || self.dialog_open(ui) {
+                None
+            } else {
+                ui.key("floating-document-navigation", |ui| self.draw_document_navigation(ui, document, source_version, source_caret, palette, false, area_height))
+            };
+            let action = self.show_body(
                 ui,
                 document,
                 source_version,
@@ -352,24 +366,7 @@ impl RichView {
                 area_height,
                 document_path,
             );
-        }
-        if !self.presentation.docked_navigation {
-            return ui.stack().w_fill().h(area_height).children(|ui| {
-                let action = self.show_body(
-                    ui,
-                    document,
-                    source_version,
-                    source_caret,
-                    source_anchor,
-                    palette,
-                    area_height,
-                    document_path,
-                );
-                ui.column().justify_self_end().self_start().children(|ui| {
-                    self.show_navigation(ui, document, source_version, area_height, palette);
-                });
-                action
-            });
+            return navigation.or(action);
         }
         ui.row().w_fill().h(area_height).children(|ui| {
             let action = ui.column().w_fill().children(|ui| {
@@ -384,24 +381,8 @@ impl RichView {
                     document_path,
                 )
             });
-            self.show_navigation(ui, document, source_version, area_height, palette);
-            action
+            self.draw_document_navigation(ui, document, source_version, source_caret, palette, true, area_height).or(action)
         })
-    }
-
-    fn show_navigation(
-        &mut self,
-        ui: &mut Ui<'_>,
-        document: &Document,
-        version: u64,
-        height: f32,
-        palette: Palette,
-    ) {
-        if let Some(range) = self.navigation.show(ui, document, version, height, palette) {
-            self.scroll_to_source(range.start);
-            self.target_end = Some(range.end);
-            ui.request_repaint();
-        }
     }
 
     fn show_body(
@@ -476,11 +457,14 @@ impl RichView {
             return None;
         }
         self.update_center(ui, document, source_version);
+        self.update_find_hit(source_version, document);
         let mut action = None;
         let mut heading_toggle = None;
         let mut presentation = self.presentation;
+        let navigation_placement = self.navigation.placement;
         presentation.font_revision = ui.font_revision();
         let content = Content {
+            document,
             #[cfg(windows)]
             edit_images: !self.read_only && !self.annotation_body,
             presentation,
@@ -509,7 +493,8 @@ impl RichView {
             .and_then(|block| shown.binary_search(&block).ok());
         let focus_path = focus
             .filter(|_| keep_open)
-            .and_then(|_| self.editor.selection().map(|(_, head)| head.path.clone()));
+            .and_then(|_| self.editor.selection().map(|(_, head)| &head.path)
+                .or_else(|| self.editor.selected_boundary_path().map(|at| &at.path)).cloned());
         let table_drag = std::mem::take(&mut self.table_cell_drag);
         let drag = self.editor.drag_scroll_distance(ui, self.scroll.viewport)
             + if table_drag {
@@ -530,7 +515,10 @@ impl RichView {
             .bg(palette.paper)
             .children_with_response(|ui| {
                 ui.key("rich-scroll", |ui| {
-                    let available = ui.available_width();
+                    let scrollbar = !self.read_only && !self.annotation_body
+                        && ui.local("document-overflows", || false);
+                    let gutter = if scrollbar { 10.0 } else { 0.0 };
+                    let available = (ui.available_width() - gutter).max(1.0);
                     let (width, top, bottom) = if self.annotation_body {
                         ((available - 48.0).max(1.0), 38.0, 72.0)
                     } else if self.read_only {
@@ -539,6 +527,10 @@ impl RichView {
                     } else {
                         presentation.page(available)
                     };
+                    let has_boundary = |slot: usize| !self.read_only && shown.get(slot)
+                        .is_some_and(|&index| blocks[index].is_structural_block());
+                    let first_gap = if has_boundary(0) { top.min(20.0) } else { 0.0 };
+                    let end_gap = if has_boundary(shown.len().saturating_sub(1)) { bottom.min(20.0) } else { 0.0 };
                     let layout = scroll::Layout {
                         width,
                         top,
@@ -546,13 +538,17 @@ impl RichView {
                         font_size: presentation.size,
                         line_height: presentation.line_height,
                         font_revision: presentation.font_revision,
+                        editing: !self.read_only,
                         flags: (
                             presentation.math,
                             presentation.mermaid,
                             self.three_line_tables,
                         ),
                     };
-                    let mut viewport = ui.scroll().w_fill().h(height);
+                    let mut viewport = ui.scroll().w_fill().h(height).pr(gutter);
+                    if !self.read_only && !self.annotation_body {
+                        viewport = viewport.scrollbar(cpui::Scrollbar::Auto);
+                    }
                     let previous = viewport.scroll_offset();
                     let offset = previous.unwrap_or(self.scroll.offset);
                     let (mut position, reflow) = self.scroll.update(
@@ -564,7 +560,11 @@ impl RichView {
                         document.source().len(),
                     );
                     if let Some(center) = &self.center {
-                        position = self.scroll.centered(center.slot, center.within, height);
+                        position = match navigation_placement {
+                            navigation::Placement::Center => self.scroll.centered(center.slot, center.within, height),
+                            navigation::Placement::Heading => self.scroll.centered(center.slot, Some(center.within.unwrap_or(0.)), 0.) - 40.0_f32.min(height / 6.),
+                            navigation::Placement::ReadingOffset(offset) => offset,
+                        };
                     } else if scroll_delta != 0.0 {
                         position += scroll_delta;
                     } else if let Some(focus) = focus {
@@ -577,15 +577,18 @@ impl RichView {
                     if previous.is_none_or(|old| (old - position).abs() > 0.25) {
                         viewport = viewport.scroll_to_offset(position);
                     }
-                    viewport.children(|ui| {
+                    let (_, area) = viewport.children_with_response(|ui| {
                         ui.column()
                             .w_fill()
                             .max_w(width)
                             .self_center()
-                            .pt(top)
-                            .pb(bottom)
+                            .pt(top - first_gap)
+                            .pb(bottom - end_gap)
                             .text_color(palette.ink)
                             .children(|ui| {
+                                if first_gap > 0.0 {
+                                    self.editor.boundary_row(ui, shown[0], false, first_gap, true, palette);
+                                }
                                 if reflow {
                                     ui.request_repaint();
                                 }
@@ -693,20 +696,25 @@ impl RichView {
                                                 blocked_handle_regions: block_controls.then_some(&mut self.block_controls.blocked),
                                                 handle_anchors: block_controls.then_some(&mut self.block_controls.visual_anchors),
                                             };
-                                            let gap = scroll::block_gap(shown.get(slot + 1).map(|&i| &blocks[i]));
+                                            let gap = scroll::block_gap(block, shown.get(slot + 1).map(|&i| &blocks[i]), layout);
+                                            let boundary = has_boundary(slot) && has_boundary(slot + 1);
                                             let rect = ui
                                                 .column()
                                                 .w_fill()
-                                                .pb(gap)
+                                                .pb(if boundary { 0.0 } else { gap })
                                                 .children(|ui| {
                                                     let fold = (!self.read_only && !self.annotation_body)
                                                         .then(|| content.heading_folds.section(index).is_some());
                                                     let (rect, toggled) = draw.block(ui, fold);
+                                                    if boundary {
+                                                        draw.editor.boundary_row(ui, index, true, gap, true, palette);
+                                                    }
                                                     if toggled {
                                                         heading_toggle = Some(index);
                                                     }
                                                     rect
                                                 });
+                                            draw.editor.paint_boundary_selection(ui, &SemanticAnchor::block(index), rect, palette);
                                             if block_controls && rect.h > 0.0
                                                 && block.node.as_ref().is_some_and(|node| kind(node) != "nativeError")
                                             {
@@ -767,8 +775,20 @@ impl RichView {
                                 if trailing > 0.0 {
                                     ui.column().h(trailing);
                                 }
+                                if end_gap > 0.0 {
+                                    self.editor.boundary_row(ui, *shown.last().unwrap(), true, end_gap, false, palette);
+                                }
                             });
                     });
+                    if !self.read_only && !self.annotation_body && !reflow
+                        && let Some(metrics) = ui.scroll_metrics(&area)
+                    {
+                        let overflows = metrics.max_offset() > 0.5;
+                        if metrics.viewport > 0.0 && overflows != scrollbar {
+                            ui.local_mut("document-overflows", || false, |state| *state = overflows);
+                            ui.request_repaint();
+                        }
+                    }
                 });
             });
         self.scroll.viewport = body.rect();
@@ -986,7 +1006,7 @@ impl Draw<'_, '_> {
                     } else {
                         0.0
                     };
-                    if markers::show(ui, markers::Kind::Bookmark, x, y, self.content.palette) {
+                    if markers::show(ui, markers::Kind::Bookmark, x, y, Palette { accent: badge.color, ..self.content.palette }) {
                         *self.action = Some(RichAction::Navigate(
                             navigation::NavigationAction::OpenBookmark(badge.index),
                         ));
@@ -1101,39 +1121,41 @@ impl Draw<'_, '_> {
     }
 
     fn node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        if !self.path.is_empty() && self.editor.selected_boundary_node().is_some_and(|at| at.block_index == self.index && at.path == self.path) {
+            let (_, row) = ui.column().w_fill().children_with_response(|ui| self.bounded_node(ui, node, depth));
+            let at = SemanticAnchor { block_index: self.index, path: self.path.clone(), byte_in_value: 0 };
+            self.editor.paint_boundary_selection(ui, &at, row.rect(), self.content.palette);
+            return;
+        }
+        self.bounded_node(ui, node, depth);
+    }
+
+    fn bounded_node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
         if depth > 72 {
             ui.text("此块嵌套较深，可打开块编辑查看内容")
                 .text_color(self.content.palette.muted)
                 .text_sm();
             return;
         }
-        let name = kind(node);
-        if node["attrs"]["concealed"].as_bool() == Some(true) {
-            let revealed = self.disclosures.get(self.block.range.start, &self.path).revealed;
-            if ui
-                .button(if revealed {
-                    "隐藏内容"
-                } else {
-                    "显示隐藏内容"
-                })
-                .ghost()
-                .small()
-                .clicked()
-            {
-                self.disclosures.edit(self.block.range.start, &self.path).revealed = !revealed;
-                ui.request_repaint();
-            }
-            if !revealed {
-                return;
-            }
+        if node["attrs"]["concealed"].as_bool() == Some(true)
+            && !self.editor.find_hit.as_ref().is_some_and(|(start, _)|
+                start.block_index == self.index && start.path.starts_with(&self.path))
+        {
+            ui.column().w_fill().blur(4.0).children(|ui| self.styled_node(ui, node, depth));
+        } else {
+            self.styled_node(ui, node, depth);
         }
+    }
+
+    fn styled_node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
+        let name = kind(node);
         if matches!(name, "paragraph" | "heading" | "orderedList" | "bulletList" | "taskList") {
             let foreground = parse_color(attr(node, "blockTextColor"));
-            let background = parse_color(attr(node, "blockBackground"));
+            let background = parse_color(attr(node, "blockBackground"))
+                .map(|color| toolbar::screen_fill(color, self.content.palette));
             if foreground.is_some() || background.is_some() {
                 let original = self.content.palette;
-                let ink = foreground
-                    .or_else(|| background.map(|color| containers::readable_ink(color, original.paper)))
+                let ink = containers::authored_ink(foreground, background, original)
                     .unwrap_or(original.ink);
                 self.content.palette.ink = ink;
                 self.content.palette.heading = ink;
@@ -1254,7 +1276,9 @@ impl Draw<'_, '_> {
                     }
                 }).is_some()
             });
+        let scoped = matches!(kind(node), "blockquote" | "githubAlert" | "disclosure" | "annotationBody");
         for (i, child) in children(node).iter().enumerate() {
+            if scoped { self.nested_gap(ui, children(node), i, true); }
             ui.key(i, |ui| {
                 if body_controls {
                     let (_, region) = ui.column().w_fill().children_with_response(|ui| {
@@ -1266,6 +1290,28 @@ impl Draw<'_, '_> {
                 }
             });
         }
+        if scoped { self.nested_gap(ui, children(node), children(node).len(), true); }
+    }
+
+    fn nested_gap(&mut self, ui: &mut Ui<'_>, nodes: &[Value], slot: usize, paragraph_spacing: bool) {
+        let left = slot.checked_sub(1).and_then(|index| nodes.get(index));
+        let right = nodes.get(slot);
+        let presentation = self.content.presentation;
+        let gap = match (left, right) {
+            (Some(a), Some(b)) if paragraph_spacing => scroll::Flow::node(a).gap(Some(scroll::Flow::node(b)),
+                presentation.size, presentation.line_height, !self.content.read_only),
+            _ => 0.0,
+        };
+        if self.content.read_only || nodes.is_empty() || left.is_some_and(|n| !Block::is_structural_node(n))
+            || right.is_some_and(|n| !Block::is_structural_node(n)) {
+            if gap > 0.0 { ui.column().h(gap); }
+            return;
+        }
+        let after = left.is_some();
+        let mut path = self.path.clone();
+        path.push(slot - usize::from(after));
+        let at = SemanticAnchor { block_index: self.index, path, byte_in_value: 0 };
+        self.editor.scoped_boundary_row(ui, at, after, gap.max(8.0), right.is_some(), self.content.palette);
     }
 
     fn mount_nested(&mut self, slot: usize, rect: Rect) {
@@ -1396,11 +1442,17 @@ impl Draw<'_, '_> {
                                 .children_with_response(|ui| {
                                     if let Some(mut checked) = item["attrs"]["checked"].as_bool() {
                                         if ui.row().h(line_height).items_center().children(|ui| {
-                                            ui.checkbox(&mut checked, "")
+                                            let mut theme = ui.theme();
+                                            theme.accent_foreground = Color::hex(0xffffff);
+                                            theme.surface = palette.paper;
+                                            theme.radius_sm = 4.0;
+                                            theme.border_strong = palette.border.mix(palette.faint, 0.45);
+                                            ui.with_theme(theme, |ui| ui.checkbox(&mut checked, "")
+                                                .box_size(size * 1.05)
                                                 .aria_label("切换完成状态")
                                                 .disabled(view.content.read_only)
                                                 .tooltip("切换完成状态")
-                                                .changed()
+                                                .changed())
                                         }) {
                                             let mut path = view.path.clone();
                                             path.push(i);
@@ -1416,19 +1468,28 @@ impl Draw<'_, '_> {
                                                 .text_size(size).text_color(palette.ink);
                                         });
                                     }
-                                    ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.column().w_fill().children(|ui| {
                                         view.at_child(i, |view| {
                                             let complete = item["attrs"]["checked"].as_bool() == Some(true);
                                             for (child_index, child) in children(item).iter().enumerate() {
+                                                view.nested_gap(ui, children(item), child_index, false);
                                                 ui.key(child_index, |ui| view.at_child(child_index, |view| {
                                                     let old = std::mem::replace(
                                                         &mut view.checked_paragraph,
                                                         complete && kind(child) == "paragraph",
                                                     );
-                                                    view.node(ui, child, depth + 1);
+                                                    if matches!(kind(child), "taskList" | "orderedList" | "bulletList") {
+                                                        let task_inset = if kind(child) == "taskList" { size * 1.6 } else { 0.0 };
+                                                        ui.column().w_fill().pl(task_inset).py(size * 0.15).children(|ui| {
+                                                            view.node(ui, child, depth + 1);
+                                                        });
+                                                    } else {
+                                                        view.node(ui, child, depth + 1);
+                                                    }
                                                     view.checked_paragraph = old;
                                                 }));
                                             }
+                                            view.nested_gap(ui, children(item), children(item).len(), false);
                                         });
                                     });
                                 });
@@ -1499,6 +1560,14 @@ impl Draw<'_, '_> {
         }
     }
 
+}
+
+// CPUI may release the field during Escape dispatch. A cancellation must
+// still take precedence over the ordinary commit-on-blur path in this frame.
+fn cancelled_input(ui: &cpui::Ui<'_>, field: &cpui::Response) -> bool {
+    (field.focused() || field.lost_focus())
+        && ui.input().preedit.is_empty()
+        && ui.input().keys.contains(&cpui::Key::Escape)
 }
 
 fn kind(node: &Value) -> &str {
@@ -1605,10 +1674,10 @@ fn parse_color(input: &str) -> Option<Color> {
 }
 
 fn rule(ui: &mut Ui<'_>, palette: Palette) {
-    ui.column().w_fill().py(4).children(|ui| {
+    ui.column().w_fill().py(12).children(|ui| {
         ui.column()
             .w_fill()
-            .h(1)
+            .h(2)
             .bg(palette.border)
             .children(|_| {});
     });
@@ -1829,28 +1898,12 @@ mod tests {
         for _ in 0..5 {
             context.frame(&mut target, &mut app);
         }
-        let palette = appearance.palette();
-        let rgb = ((palette.muted.r * 255.0).round() as u32) << 16
-            | ((palette.muted.g * 255.0).round() as u32) << 8
-            | (palette.muted.b * 255.0).round() as u32;
-        let snapshot = target.snapshot();
-        let (row, count) = snapshot
-            .pixels
-            .chunks_exact(snapshot.width as usize)
-            .enumerate()
-            .map(|(row, pixels)| {
-                (
-                    row,
-                    pixels
-                        .iter()
-                        .filter(|pixel| **pixel & 0xffffff == rgb)
-                        .count(),
-                )
-            })
-            .max_by_key(|&(_, count)| count)
-            .unwrap();
-        assert!(count > 3, "the centered figure caption must be visible");
-        assert!(row.abs_diff(210) < 22, "caption at row {row}");
+        let caption = context.accessibility().nodes.iter()
+            .find(|(_, node)| node.value() == Some("定位图注位置") || node.label() == Some("定位图注位置"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("the centered figure caption must be mounted");
+        let center = (caption.y0 + caption.y1) * 0.5;
+        assert!((center - 210.0).abs() < 22.0, "caption at row {center}");
     }
 
     #[test]

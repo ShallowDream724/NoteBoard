@@ -10,10 +10,23 @@ struct Pane {
     document: Document,
     theme: ThemeName,
     action: Option<TableEdit>,
+    find: Option<String>,
 }
 
 impl App for Pane {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let find = ui.input().shortcuts.contains(&cpui::Shortcut::command('f'));
+        if find {
+            self.find = Some(String::new());
+        }
+        if let Some(search) = &mut self.find {
+            ui.overlay(cpui::Place::At(4.0, 0.0)).w(110).children(|ui| {
+                let input = ui.text_input(search).aria_label("查找字段").response();
+                if find {
+                    ui.focus(&input);
+                }
+            });
+        }
         if let Some(RichAction::Table {
             index,
             path,
@@ -73,6 +86,35 @@ fn click(context: &mut Context, target: &mut Offscreen, pane: &mut Pane, rect: R
     }
 }
 
+fn point_in_cell(context: &Context, row: usize, column: usize) -> (f32, f32) {
+    let rows = controls(context, "拖动调整行高");
+    let mut columns = controls(context, "拖动调整列宽");
+    columns.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let x = if column == 0 {
+        rows[row].x
+    } else {
+        columns[column - 1].x + columns[column - 1].w * 0.5
+    };
+    (x + 15.0, rows[row].y - 15.0)
+}
+
+fn rail(
+    context: &mut Context,
+    target: &mut Offscreen,
+    pane: &mut Pane,
+    row: usize,
+    col: usize,
+    label: &str,
+) -> Rect {
+    context.input.pointer = Some(point_in_cell(context, row, col));
+    for _ in 0..3 {
+        context.frame(target, pane);
+    }
+    let handles = controls(context, label);
+    assert_eq!(handles.len(), 1, "one floating handle per axis");
+    handles[0]
+}
+
 fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen, Pane) {
     let disk = Document::empty(format).serialize_source(SOURCE).unwrap();
     let mut pane = Pane {
@@ -80,6 +122,7 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         document: Document::open(format, &disk),
         theme,
         action: None,
+        find: None,
     };
     let mut context = Context::new(theme.theme());
     let mut target = Offscreen::new(width, 360.0, 1.0).unwrap();
@@ -87,6 +130,40 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         context.frame(&mut target, &mut pane);
     }
     (context, target, pane)
+}
+
+#[test]
+fn table_clipboard_shortcuts_follow_keyboard_focus_into_another_input() {
+    let (mut context, mut target, mut pane) =
+        harness(ThemeName::ChenGuang, 770.0, Format::Markdown);
+    let row = rail(&mut context, &mut target, &mut pane, 1, 0, "选择整行");
+    click(&mut context, &mut target, &mut pane, row);
+    let focus_label = |context: &Context| {
+        let tree = context.accessibility();
+        tree.nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .and_then(|(_, n)| n.label())
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(focus_label(&context), "表格选区");
+    context.input.shortcuts.push(cpui::Shortcut::command('f'));
+    context.frame(&mut target, &mut pane);
+    context.frame(&mut target, &mut pane);
+    assert_eq!(focus_label(&context), "查找字段");
+    super::super::selection::clipboard::FORBID_HOST_CLIPBOARD.with(|flag| {
+        flag.set(true);
+        context.input.keys.push(cpui::Key::Cut);
+        context.frame(&mut target, &mut pane);
+        context.input.shortcuts.push(cpui::Shortcut::command('v'));
+        context.input.text = "查找词".into();
+        context.frame(&mut target, &mut pane);
+        flag.set(false);
+    });
+    assert_eq!(pane.document.source(), SOURCE);
+    assert!(pane.action.is_none());
+    assert_eq!(pane.find.as_deref(), Some("查找词"));
 }
 
 #[test]
@@ -106,9 +183,8 @@ fn table_controls_select_rows_and_apply_document_style_in_a_narrow_pane() {
             context.frame(&mut target, &mut pane);
         }
         assert!(pane.view.statistics_selection().is_some());
-        let rows = controls(&context, "选择行");
-        assert_eq!(rows.len(), 2);
-        click(&mut context, &mut target, &mut pane, rows[1]);
+        let row = rail(&mut context, &mut target, &mut pane, 1, 0, "选择整行");
+        click(&mut context, &mut target, &mut pane, row);
         assert!(pane.view.statistics_selection().is_none());
         assert!(!controls(&context, "平均分布列宽").is_empty());
         assert!(!controls(&context, "删除选中行").is_empty());
@@ -136,9 +212,8 @@ fn table_controls_select_rows_and_apply_document_style_in_a_narrow_pane() {
 #[test]
 fn column_handle_and_cell_drag_dispatch_the_correct_delete_scope() {
     let (mut context, mut target, mut pane) = harness(ThemeName::MoYe, 430.0, Format::Markdown);
-    let columns = controls(&context, "选择列");
-    assert_eq!(columns.len(), 2);
-    click(&mut context, &mut target, &mut pane, columns[1]);
+    let column = rail(&mut context, &mut target, &mut pane, 0, 1, "选择整列");
+    click(&mut context, &mut target, &mut pane, column);
     assert!(!controls(&context, "平均分布行高").is_empty());
     let delete = controls(&context, "删除选中列")[0];
     click(&mut context, &mut target, &mut pane, delete);
@@ -147,14 +222,13 @@ fn column_handle_and_cell_drag_dispatch_the_correct_delete_scope() {
     for _ in 0..4 {
         context.frame(&mut target, &mut pane);
     }
-    let row = controls(&context, "选择行")[1];
-    let column = controls(&context, "选择列")[1];
-    let y = row.y + row.h * 0.5;
-    context.input.pointer = Some((row.right() + 4.0, y));
+    let (x, y) = point_in_cell(&context, 1, 0);
+    let (other, _) = point_in_cell(&context, 1, 1);
+    context.input.pointer = Some((x - 9.0, y));
     context.input.pressed = true;
     context.input.down = true;
     context.frame(&mut target, &mut pane);
-    context.input.pointer = Some((column.x + column.w * 0.5, y));
+    context.input.pointer = Some((other, y));
     context.frame(&mut target, &mut pane);
     context.input.down = false;
     context.input.released = true;
@@ -171,6 +245,37 @@ fn column_handle_and_cell_drag_dispatch_the_correct_delete_scope() {
             columns: 0..2
         }))
     );
+    assert!(pane.document.undo());
+    assert_eq!(pane.document.source(), SOURCE);
+}
+
+#[test]
+fn dragging_a_column_rail_reorders_without_resizing_or_losing_content() {
+    let (mut context, mut target, mut pane) = harness(ThemeName::HuPo, 740.0, Format::Markdown);
+    let handle = rail(&mut context, &mut target, &mut pane, 0, 0, "选择整列");
+    let right = controls(&context, "拖动调整列宽")
+        .into_iter()
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap();
+    let y = handle.y + handle.h * 0.5;
+    context.input.pointer = Some((handle.x + handle.w * 0.5, y));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut pane);
+    context.input.pointer = Some((right.x - 8.0, y));
+    context.frame(&mut target, &mut pane);
+    assert!(pane.action.is_none());
+    context.input.down = false;
+    context.input.released = true;
+    context.frame(&mut target, &mut pane);
+    assert_eq!(
+        pane.action,
+        Some(TableEdit::MoveColumns {
+            columns: 0..1,
+            boundary: 2
+        })
+    );
+    assert!(pane.document.source().contains("| 第二列 | 第一列 |"));
     assert!(pane.document.undo());
     assert_eq!(pane.document.source(), SOURCE);
 }
@@ -211,7 +316,7 @@ fn dragging_a_row_boundary_changes_only_that_row_in_one_undo_step() {
 fn table_text_buttons_follow_the_released_order_and_clear_from_their_own_menu() {
     let (mut context, mut target, mut pane) =
         harness(ThemeName::ChenGuang, 770.0, Format::Markdown);
-    let row = controls(&context, "选择行")[1];
+    let row = rail(&mut context, &mut target, &mut pane, 1, 0, "选择整行");
     click(&mut context, &mut target, &mut pane, row);
     let labels = [
         "粗体",

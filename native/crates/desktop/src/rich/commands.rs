@@ -12,6 +12,7 @@ pub(crate) enum InsertKind {
     Math,
     InlineMath,
     Image,
+    LocalImage,
     Collection,
     Mermaid,
     Infographic,
@@ -23,7 +24,7 @@ impl InsertKind {
         match self {
             Self::Math => "块公式",
             Self::InlineMath => "行内公式",
-            Self::Image => "图片",
+            Self::Image | Self::LocalImage => "图片",
             Self::Collection => "图片组合",
             Self::Mermaid => "Mermaid 图表",
             Self::Infographic => "信息图",
@@ -49,13 +50,13 @@ pub(super) enum Command {
     Task,
     Container(ContainerKind),
     Code,
-    Table,
+    Table(usize),
     Rule,
     Annotation,
     Insert(InsertKind),
 }
 
-pub(super) const COMMANDS: [(&str, &str, Command); 23] = [
+pub(super) const COMMANDS: [(&str, &str, Command); 25] = [
     (
         "正文段落",
         "paragraph p",
@@ -105,17 +106,19 @@ pub(super) const COMMANDS: [(&str, &str, Command); 23] = [
         Command::Container(ContainerKind::Callout),
     ),
     ("代码块", "code pre", Command::Code),
-    ("表格", "table", Command::Table),
+    ("表格 (3×3)", "table tbl biaoge bg 3x3", Command::Table(3)),
+    ("表格 (2×2)", "table2 biaoge2 bg2 2x2", Command::Table(2)),
+    ("表格 (4×4)", "table4 biaoge4 bg4 4x4", Command::Table(4)),
     ("分割线", "rule hr", Command::Rule),
     (
-        "块公式",
-        "latex math formula",
-        Command::Insert(InsertKind::Math),
+        "行内公式",
+        "math latex inline formula gongshi gs katex",
+        Command::Insert(InsertKind::InlineMath),
     ),
     (
-        "行内公式",
-        "latex inline math formula",
-        Command::Insert(InsertKind::InlineMath),
+        "块公式",
+        "blockmath mathblock latex block formula kuaijigongshi kjgs katex",
+        Command::Insert(InsertKind::Math),
     ),
     (
         "图片",
@@ -171,12 +174,18 @@ impl Command {
                 format: RichFormat::TaskList,
             },
             Self::Container(kind) => RichAction::InsertContainer { anchor: from, kind },
+            Self::Insert(InsertKind::Math) => RichAction::InsertCommandBlock {
+                from, to, node: json!({"type":"mathBlock","attrs":{"latex":""}}),
+            },
+            Self::Insert(InsertKind::InlineMath) => RichAction::InsertCommandBlock {
+                from, to, node: json!({"type":"paragraph","content":[{"type":"mathInline","attrs":{"latex":"","delimiter":"\\("}}]}),
+            },
+            Self::Table(size) => RichAction::InsertCommandBlock { from, to, node: table(size) },
             Self::Insert(kind) => RichAction::BeginInsert { from, to, kind },
             Self::Annotation => RichAction::OpenAnnotation(AnnotationTarget::Selection(from, to)),
             command => {
                 let nodes = match command {
                     Self::Code => vec![json!({"type":"codeBlock"})],
-                    Self::Table => vec![table()],
                     Self::Rule => vec![json!({"type":"horizontalRule"})],
                     _ => unreachable!(),
                 };
@@ -191,14 +200,51 @@ impl Command {
     }
 }
 
-fn table() -> Value {
-    let row = |cell: &str| {
-        json!({"type":"tableRow","content":[
-            {"type":cell,"content":[{"type":"paragraph"}]},
-            {"type":cell,"content":[{"type":"paragraph"}]},
-        ]})
-    };
-    json!({"type":"table","content":[row("tableHeader"),row("tableRow")]})
+fn table(size: usize) -> Value {
+    let rows: Vec<_> = (0..size).map(|row| {
+        let kind = if row == 0 { "tableHeader" } else { "tableCell" };
+        let cell = json!({"type":kind,"content":[{"type":"paragraph"}]});
+        json!({"type":"tableRow","content":vec![cell; size]})
+    }).collect();
+    json!({"type":"table","content":rows})
+}
+
+#[cfg(test)]
+mod insertion_tests {
+    use super::*;
+    use crate::{format::{FileFormat, FileKind}, tab::{Tab, TabContent}};
+
+    #[test]
+    fn slash_table_sizes_and_formulas_restore_the_inserted_editor() {
+        for (query, expected, size) in [
+            ("table", "table", 3), ("table2", "table", 2), ("table4", "table", 4),
+            ("math", "mathInline", 0), ("blockmath", "mathBlock", 0),
+        ] {
+            let TabContent::Ready(mut tab) = Tab::draft(0, FileFormat::draft(FileKind::Markdown)).content else { unreachable!() };
+            let start = SemanticAnchor { block_index: 0, path: vec![], byte_in_value: 0 };
+            let mut slash = Slash::new((start.clone(), start), true);
+            slash.update(query, &[]);
+            let SlashOutcome::Apply(action) = slash.update("", &[Key::Enter]) else { panic!("missing /{query}") };
+            crate::rich::handle_rich_action(&mut tab, action).unwrap();
+            tab.sync_note().unwrap();
+            let note = tab.note.as_mut().unwrap();
+            assert_eq!(note.document.block_slice().len(), 1, "/{query}");
+            let (_, caret) = note.view.editor.selection().unwrap();
+            let block = &note.document.block_slice()[0];
+            if size > 0 {
+                assert_eq!(caret.path, [0, 0, 0], "/{query}");
+                let rows = super::super::children(block.node.as_ref().unwrap());
+                assert_eq!(rows.len(), size);
+                assert!(rows.iter().all(|row| super::super::children(row).len() == size));
+            } else {
+                let draft = note.view.source_draft.as_mut().unwrap();
+                assert!(draft.acknowledge(note.document.block_slice()), "/{query}");
+                assert_eq!(draft.inline.is_some(), expected == "mathInline");
+                let node = note.document.rich_subtree_node(caret).unwrap();
+                assert_eq!(node["type"], expected);
+            }
+        }
+    }
 }
 
 pub(super) struct Slash {
@@ -241,7 +287,7 @@ impl Slash {
             self.index = 0;
         }
         if keys.contains(&Key::Down) || keys.contains(&Key::Up) {
-            let count = self.matches().count().min(10);
+            let count = self.matches().count();
             if count > 0 {
                 let step = if keys.contains(&Key::Down) {
                     1
@@ -293,7 +339,7 @@ impl Slash {
                     .text_size(13)
                     .text_color(palette.muted);
                 let mut choice = None;
-                for (index, (label, command)) in self.matches().take(10).enumerate() {
+                for (index, (label, command)) in self.matches().enumerate().skip(self.index.saturating_sub(9)).take(10) {
                     let btn = ui.button(label).small().w_fill();
                     let btn = if index == self.index {
                         btn.outline()
@@ -360,10 +406,23 @@ pub(super) struct InsertDraft {
 
 impl InsertDraft {
     pub(super) fn showing(&self, ui: &Ui<'_>) -> bool {
+        if matches!(self.kind, InsertKind::LocalImage) {
+            return !self.open || ui.file_dialog_result("rich-insert-local-image").is_none();
+        }
         !self.open || ui.is_dialog_open(INSERT_DIALOG)
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui<'_>, path: Option<&Path>) -> Option<RichAction> {
+        if matches!(self.kind, InsertKind::LocalImage) {
+            if !self.open {
+                self.open = true;
+                ui.show_file_dialog("rich-insert-local-image", image_picker());
+            }
+            let chosen = ui.file_dialog_result("rich-insert-local-image")?.first()?;
+            self.source = image_reference(path, chosen);
+            let (from, to) = self.target.clone();
+            return Some(RichAction::PasteSelection { from, to, nodes: self.nodes(), fallback: String::new() });
+        }
         if !self.open {
             self.open = true;
             ui.open_dialog(INSERT_DIALOG);
@@ -398,21 +457,14 @@ impl InsertDraft {
                             if ui.button("选择本地图片…").small().outline().clicked() {
                                 ui.show_file_dialog(
                                     "insert-image-source",
-                                    cpui::FileDialog::open_file().filter(
-                                        "图片",
-                                        &["png", "jpg", "jpeg", "gif", "svg", "webp"],
-                                    ),
+                                    image_picker(),
                                 );
                             }
                             if let Some(chosen) = ui
                                 .file_dialog_result("insert-image-source")
                                 .and_then(|paths| paths.first())
                             {
-                                let display = path
-                                    .and_then(Path::parent)
-                                    .and_then(|root| chosen.strip_prefix(root).ok())
-                                    .unwrap_or(chosen);
-                                let display = display.to_string_lossy().replace('\\', "/");
+                                let display = image_reference(path, chosen);
                                 if matches!(self.kind, InsertKind::Collection)
                                     && !self.source.is_empty()
                                 {
@@ -532,7 +584,7 @@ impl InsertDraft {
             InsertKind::InlineMath => json!({"type":"paragraph","content":[
                 {"type":"mathInline","attrs":{"latex":source,"delimiter":"\\("}}
             ]}),
-            InsertKind::Image => {
+            InsertKind::Image | InsertKind::LocalImage => {
                 json!({"type":"image","attrs":{"src":source,"alt":"","captionStyle":"figure","caption":title}})
             }
             InsertKind::Collection => {
@@ -547,4 +599,13 @@ impl InsertDraft {
         };
         vec![node]
     }
+}
+
+fn image_picker() -> cpui::FileDialog {
+    cpui::FileDialog::open_file().filter("图片", &["png", "jpg", "jpeg", "gif", "svg", "webp"])
+}
+
+fn image_reference(document: Option<&Path>, chosen: &Path) -> String {
+    document.and_then(Path::parent).and_then(|root| chosen.strip_prefix(root).ok())
+        .unwrap_or(chosen).to_string_lossy().replace('\\', "/")
 }

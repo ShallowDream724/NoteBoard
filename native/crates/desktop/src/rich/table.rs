@@ -7,6 +7,8 @@ use std::{ops::Range, sync::Arc};
 
 #[path = "table_controls.rs"]
 mod controls;
+#[path = "table_handles.rs"]
+mod handles;
 pub(super) use controls::block_actions;
 
 #[cfg(test)]
@@ -14,7 +16,7 @@ pub(super) use controls::block_actions;
 mod tests;
 
 const MAX_COLUMNS: usize = 256;
-const RAIL: f32 = 16.0;
+const RAIL: f32 = 22.0;
 
 pub(super) fn drag_scroll_distance(ui: &Ui<'_>, viewport: Rect) -> f32 {
     let input = ui.input();
@@ -37,13 +39,9 @@ impl Draw<'_, '_> {
         }
         let palette = self.content.palette;
         let editable = !self.content.read_only;
-        let header_count = rows
+        let header_rule = children(&rows[0])
             .iter()
-            .take_while(|row| {
-                !children(row).is_empty()
-                    && children(row).iter().all(|cell| kind(cell) == "tableHeader")
-            })
-            .count();
+            .any(|cell| kind(cell) == "tableHeader");
         let layout = ui.local(("table-layout", self.version), || {
             Arc::new(Layout::read(rows))
         });
@@ -64,6 +62,7 @@ impl Draw<'_, '_> {
         let mut row_drag: Option<RowDrag> = ui.local(row_drag_key, || None);
         let input = ui.input();
         let pointer = input.pointer;
+        let on_toolbar = state.popup || pointer.is_some_and(|(x, y)| state.toolbar.contains(x, y));
         let (pressed, down, released, shift) =
             (input.pressed, input.down, input.released, input.shift);
         let escape = input.keys.contains(&Key::Escape);
@@ -72,9 +71,11 @@ impl Draw<'_, '_> {
             row_drag = None;
             state.selection = None;
             state.cell_drag = false;
+            state.press_cell = None;
             state.dismissed = true;
         }
         if pressed {
+            state.press_cell = None;
             let outside = pointer.is_some_and(|(x, y)| {
                 !state.bounds.contains(x, y) && !state.toolbar.contains(x, y)
             });
@@ -88,9 +89,22 @@ impl Draw<'_, '_> {
 
         let three_line = self.content.three_line_tables;
         let gap = if three_line { 0.0 } else { 1.0 };
-        let rail = if editable { RAIL } else { 0.0 };
         let available = ui.available_width().max(1.0);
-        let base_widths = column_widths(&layout.widths, available - rail, gap);
+        let font_size = self.content.presentation.size;
+        let width_key = (
+            "natural-column-widths",
+            self.version,
+            self.content.presentation.font_revision,
+            font_size.to_bits(),
+        );
+        let natural = ui
+            .local(width_key, || None::<Arc<Vec<f32>>>)
+            .unwrap_or_else(|| {
+                let natural = Arc::new(layout.natural_widths(ui, rows, font_size));
+                ui.local_mut(width_key, || None, |value| *value = Some(natural.clone()));
+                natural
+            });
+        let base_widths = column_widths(&layout.widths, &natural, available, gap, font_size);
         let adjacent = self.content.presentation.adjacent_columns;
         let dragged_widths = resize
             .as_ref()
@@ -107,13 +121,12 @@ impl Draw<'_, '_> {
                 .map(|path| (path[0], path[1]))
         });
         let mut geometry = Geometry::default();
-        let font_size = self.content.presentation.size;
         let top_rule = |row| {
             if !three_line {
                 1.0
             } else if row == 0 {
                 2.0
-            } else if row == header_count {
+            } else if row == 1 && header_rule {
                 1.0
             } else {
                 0.0
@@ -135,64 +148,15 @@ impl Draw<'_, '_> {
             });
         let window = virtual_rows
             .as_ref()
-            .map(|rows| self.row_window(rows, rail, self.retained_row()));
+            .map(|rows| self.row_window(rows, 0.0, self.retained_row()));
         let ranges = window
             .as_ref()
             .map_or([0..rows.len(), 0..0], |window| window.ranges.clone());
+        let mut horizontal_scroll = None;
         let (_, response) = ui.column().w_fill().children_with_response(|ui| {
             let mut draw = |ui: &mut Ui<'_>| {
-                let table = super::aligned(ui.column().w(width + rail), alignment);
+                let table = super::aligned(ui.column().w(width), alignment);
                 table.children(|ui| {
-                    if editable {
-                        ui.row().h(RAIL).gap(gap).children(|ui| {
-                            ui.key("all-cells", |ui| {
-                                if selection_handle(
-                                    ui,
-                                    "选择整个表格",
-                                    RAIL + gap,
-                                    RAIL,
-                                    true,
-                                    false,
-                                    state.selection.as_ref().is_some_and(|selection| {
-                                        selection.kind == Selection::Table
-                                    }),
-                                    palette,
-                                ) {
-                                    state.select(Selection::Table, full_area(dimensions), false);
-                                }
-                            });
-                            for (column, &width) in widths.iter().enumerate() {
-                                ui.key(("column-selection", column), |ui| {
-                                    let active =
-                                        state.selection.as_ref().is_some_and(|selection| {
-                                            selection.kind == Selection::Column
-                                                && selection.area().columns.contains(&column)
-                                        });
-                                    if selection_handle(
-                                        ui,
-                                        "选择列",
-                                        width,
-                                        RAIL,
-                                        true,
-                                        state.hovered_column == Some(column),
-                                        active,
-                                        palette,
-                                    ) {
-                                        let columns =
-                                            complete_axis(&layout.column_boundaries, column);
-                                        state.select(
-                                            Selection::Column,
-                                            TableArea {
-                                                rows: 0..rows.len(),
-                                                columns,
-                                            },
-                                            shift,
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                    }
                     let (_, grid) = ui.stack().w_fill().children_with_response(|ui| {
                         ui.column().w_fill().children(|ui| {
                             let mut written = 0;
@@ -211,7 +175,7 @@ impl Draw<'_, '_> {
                                     let inset = virtual_rows
                                         .as_ref()
                                         .zip(window.as_ref())
-                                        .map_or(self.row_inset + rail, |(rows, window)| {
+                                        .map_or(self.row_inset, |(rows, window)| {
                                             window.inset + rows.space(0, row)
                                         });
                                     let (_, response) = self.with_row_inset(inset, |view| {
@@ -236,53 +200,6 @@ impl Draw<'_, '_> {
                                                 .w_fill()
                                                 .items_stretch()
                                                 .children_with_response(|ui| {
-                                                    if editable {
-                                                        let active = state
-                                                            .selection
-                                                            .as_ref()
-                                                            .is_some_and(|selection| {
-                                                                selection.kind == Selection::Row
-                                                                    && selection
-                                                                        .area()
-                                                                        .rows
-                                                                        .contains(&row)
-                                                            });
-                                                        let rail_height = state
-                                                            .row_heights
-                                                            .binary_search_by_key(
-                                                                &row,
-                                                                |&(row, _)| row,
-                                                            )
-                                                            .ok()
-                                                            .map_or(min_height + top_rule, |i| {
-                                                                state.row_heights[i].1
-                                                            });
-                                                        ui.column().w(RAIL).h(0).children(|ui| {
-                                                            if selection_handle(
-                                                                ui,
-                                                                "选择行",
-                                                                RAIL,
-                                                                rail_height,
-                                                                false,
-                                                                state.hovered_row == Some(row),
-                                                                active,
-                                                                palette,
-                                                            ) {
-                                                                let rows = complete_axis(
-                                                                    &layout.row_boundaries,
-                                                                    row,
-                                                                );
-                                                                state.select(
-                                                                    Selection::Row,
-                                                                    TableArea {
-                                                                        rows,
-                                                                        columns: 0..widths.len(),
-                                                                    },
-                                                                    shift,
-                                                                );
-                                                            }
-                                                        });
-                                                    }
                                                     ui.row()
                                                         .w(width)
                                                         .gap(gap)
@@ -391,7 +308,6 @@ impl Draw<'_, '_> {
                                 }
                             }
                             ui.row().children(|ui| {
-                                ui.column().w(rail).children(|_| {});
                                 ui.column()
                                     .w(width)
                                     .h(if three_line { 2.0 } else { 1.0 })
@@ -414,11 +330,12 @@ impl Draw<'_, '_> {
                                             row_drag.as_ref().is_some_and(|drag| drag.row == row);
                                         if row_handle(
                                             ui,
-                                            rail,
+                                            0.0,
                                             width,
                                             rect.bottom() - state.grid.y,
                                             active,
                                         ) && pressed
+                                            && !on_toolbar
                                             && row_drag.is_none()
                                             && resize.is_none()
                                             && let Some((_, start)) = pointer
@@ -434,7 +351,7 @@ impl Draw<'_, '_> {
                                     });
                                 }
                             }
-                            let mut edge = rail + gap;
+                            let mut edge = gap;
                             for (column, &width) in widths.iter().enumerate() {
                                 edge += width;
                                 ui.key(("resize-column", column), |ui| {
@@ -443,6 +360,7 @@ impl Draw<'_, '_> {
                                     let height = state.grid.h.max(33.0);
                                     if column_handle(ui, edge, height, active, palette)
                                         && pressed
+                                        && !on_toolbar
                                         && resize.is_none()
                                         && row_drag.is_none()
                                         && let Some((start, _)) = pointer
@@ -463,13 +381,68 @@ impl Draw<'_, '_> {
                     geometry.grid = grid.rect();
                 });
             };
-            if width + rail > available + 0.5 {
-                ui.scroll().flex_row().w_fill().pb(10).children(&mut draw);
+            if width > available + 0.5 {
+                let (_, response) = ui
+                    .scroll()
+                    .flex_row()
+                    .w_fill()
+                    .pb(10)
+                    .children_with_response(&mut draw);
+                horizontal_scroll = Some(response);
             } else {
                 draw(ui);
             }
-            super::aligned(ui.column().w(width.min(available)).pt(8), alignment)
-                .children(|ui| self.caption(ui, node));
+            super::aligned(
+                ui.column()
+                    .w(width.min(available))
+                    .pt(if editable { 14.0 } else { 6.0 }),
+                alignment,
+            )
+            .children(|ui| {
+                let empty = attr(node, "caption").is_empty()
+                    && node["attrs"]["captionContent"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty);
+                if editable && empty {
+                    let show = pointer.is_some_and(|(x, y)| {
+                        x >= state.grid.x
+                            && x < state.grid.right()
+                            && y >= state.grid.y
+                            && y < state.grid.bottom() + 38.0
+                    });
+                    ui.column().w_fill().items_center().children(|ui| {
+                        let clear = Color::hex(0).alpha(0.0);
+                        if ui
+                            .button("添加表注")
+                            .aria_label("添加表注")
+                            .w(64)
+                            .metrics(24.0, 8.0, 4.0, 12.0, 14.0)
+                            .ghost()
+                            .colors(
+                                clear,
+                                palette.hover,
+                                palette.active,
+                                if show { palette.faint } else { clear },
+                                palette.muted,
+                            )
+                            .clicked()
+                        {
+                            self.open_form(
+                                ui,
+                                Form::caption(self.block, self.raw, self.path.clone()),
+                            );
+                        }
+                    });
+                } else {
+                    let (_, caption) = ui
+                        .column()
+                        .w_fill()
+                        .children_with_response(|ui| self.caption(ui, node));
+                    if editable && caption.clicked() {
+                        self.open_form(ui, Form::caption(self.block, self.raw, self.path.clone()));
+                    }
+                }
+            });
         });
         if let Some(rows) = virtual_rows {
             self.cache_rows(ui, rows, geometry.grid);
@@ -478,15 +451,19 @@ impl Draw<'_, '_> {
         let clip = frame.intersect(response.rect());
         if geometry.grid.h > 0.0 {
             self.mount_handle_anchor(super::block_handle_view::Anchor {
-                left: (geometry.grid.x + rail).max(clip.x) - 22.0,
+                left: geometry.grid.x.max(clip.x) - 22.0,
                 top: geometry.grid.y.max(response.rect().y),
                 first_line_height: None,
             });
         }
         let point = pointer
             .map(|(x, y)| {
-                if state.cell_drag && !pressed && clip.h > 2.0 {
-                    (x, y.clamp(clip.y + 1.0, clip.bottom() - 1.0))
+                let visible = clip.intersect(geometry.grid);
+                if state.cell_drag && !pressed && visible.h > 2.0 && visible.w > 2.0 {
+                    (
+                        x.clamp(visible.x + 1.0, visible.right() - 1.0),
+                        y.clamp(visible.y + 1.0, visible.bottom() - 1.0),
+                    )
                 } else {
                     (x, y)
                 }
@@ -498,40 +475,58 @@ impl Draw<'_, '_> {
                 .iter()
                 .find(|cell| cell.response.rect().contains(x, y))
         });
-        let hovered_row = point.and_then(|(x, y)| {
-            geometry
-                .rows
-                .iter()
-                .find_map(|(row, rect)| rect.contains(x, y).then_some(*row))
-        });
-        let hovered_column = hovered_cell
-            .map(|cell| cell.area.columns.start)
-            .or_else(|| {
-                let (x, y) = point?;
-                if y < geometry.grid.y - rail || y > geometry.grid.bottom() {
-                    return None;
-                }
-                let mut edge = geometry.grid.x + rail + gap;
-                widths.iter().position(|width| {
-                    let left = edge;
-                    edge += width + gap;
-                    x >= left && x < edge
-                })
-            });
+        let handles = if editable && resize.is_none() && row_drag.is_none() && !state.cell_drag {
+            handles::show(
+                ui,
+                &mut state,
+                &geometry,
+                &layout,
+                widths,
+                gap,
+                clip,
+                frame,
+                palette,
+                self.version,
+                self.editor.pointer_on_boundary(),
+            )
+        } else {
+            handles::Outcome::default()
+        };
+        if let Some(operation) = handles.operation {
+            self.apply_table_edit(operation);
+        }
         if editable
+            && !handles.owns_pointer
             && resize.is_none()
             && row_drag.is_none()
             && let Some((x, y)) = point
+            && !state.toolbar.contains(x, y)
+            && !state.popup
             && let Some(cell) = hovered_cell
         {
-            if pressed && cell.response.hovered() {
+            if pressed || (released && state.press_cell.is_some()) {
+                state.last_cell = Some(cell.origin);
+            }
+            if pressed {
+                state.press_cell = Some(cell.area.clone());
                 if cell.in_padding(x, y) {
                     state.select(Selection::Cells, cell.area.clone(), shift);
                     state.cell_drag = true;
                 } else {
                     state.selection = None;
                 }
-            } else if state.cell_drag
+            } else if (down || released)
+                && !state.cell_drag
+                && state
+                    .press_cell
+                    .as_ref()
+                    .is_some_and(|area| area != &cell.area)
+            {
+                let anchor = state.press_cell.take().unwrap();
+                state.select(Selection::Cells, anchor, shift);
+                state.cell_drag = true;
+            }
+            if state.cell_drag
                 && (down || released)
                 && let Some(selection) = &mut state.selection
             {
@@ -543,13 +538,118 @@ impl Draw<'_, '_> {
             self.editor.select_table_structure();
             ui.request_repaint();
         }
+        if editable
+            && !state.dismissed
+            && !state.popup
+            && self.form.is_none()
+            && let Some(selection) = &state.selection
+        {
+            let area = selection.area();
+            let owner = ui.key("table-selection-keyboard", |ui| {
+                ui.canvas(0.0, 0.0)
+                    .focusable()
+                    .aria_label("表格选区")
+                    .paint(|_| {})
+            });
+            if std::mem::take(&mut state.request_focus) {
+                ui.focus(&owner);
+            }
+            if owner.focused() && layout.contains(&area, rows.len()) {
+                let input = ui.input();
+                let cut = input.keys.contains(&Key::Cut)
+                    || input.shortcuts.contains(&cpui::Shortcut::command('x'));
+                if cut
+                    || input.keys.contains(&Key::Copy)
+                    || input.shortcuts.contains(&cpui::Shortcut::command('c'))
+                {
+                    use noteboard_document::TableScope;
+                    let scope = match (
+                        area.columns.len() == widths.len(),
+                        area.rows.len() == rows.len(),
+                    ) {
+                        (true, true) => TableScope::Table,
+                        (true, false) => TableScope::Row,
+                        (false, true) => TableScope::Column,
+                        _ => TableScope::Cells,
+                    };
+                    let copied = self
+                        .content
+                        .document
+                        .table_clipboard_slice(self.index, &self.path, &area)
+                        .map_err(|e| e.to_string())
+                        .and_then(|(plain, nodes)| {
+                            super::selection::clipboard::write_scope(
+                                ui,
+                                plain,
+                                &nodes,
+                                self.content.path,
+                                Some(scope),
+                            )
+                        });
+                    if let Err(message) = copied {
+                        *self.action = Some(RichAction::Rejected(message));
+                    } else if cut {
+                        self.apply_table_edit(match scope {
+                            TableScope::Table => TableEdit::DeleteTable,
+                            TableScope::Row => TableEdit::DeleteRows(area.rows),
+                            TableScope::Column => TableEdit::DeleteColumns(area.columns),
+                            TableScope::Cells => TableEdit::Clear(area),
+                        });
+                        state.selection = None;
+                    }
+                } else if input.shortcuts.contains(&cpui::Shortcut::command('v'))
+                    && input.preedit.is_empty()
+                {
+                    let plain = input.text.clone();
+                    let anchor = noteboard_document::SemanticAnchor {
+                        block_index: self.index,
+                        path: self.path.clone(),
+                        byte_in_value: 0,
+                    };
+                    let target = super::selection::clipboard::TableTarget {
+                        index: self.index,
+                        path: self.path.clone(),
+                        area,
+                        explicit: true,
+                    };
+                    *self.action = super::selection::clipboard::paste_at(
+                        &mut self.editor.pending_paste,
+                        ui,
+                        self.content.document,
+                        anchor.clone(),
+                        anchor,
+                        plain,
+                        self.content.path,
+                        Some(target),
+                    );
+                }
+            }
+        }
         if released {
             state.cell_drag = false;
+            state.press_cell = None;
         }
-        *self.table_cell_drag |= state.cell_drag && down;
+        if down
+            && (state.cell_drag || handles.horizontal)
+            && let Some(scroll) = &horizontal_scroll
+            && let Some(metrics) = ui.scroll_metrics(scroll)
+            && let Some((x, _)) = pointer
+        {
+            let margin = 40.0_f32.min(clip.w * 0.25);
+            let delta = x - x.clamp(clip.x + margin, clip.right() - margin);
+            if delta.abs() > 0.1 {
+                ui.set_scroll_offset(
+                    scroll,
+                    (metrics.offset + delta.clamp(-14.0, 14.0)).clamp(0.0, metrics.max_offset()),
+                );
+                ui.request_repaint();
+            }
+        }
+        *self.table_cell_drag |= (state.cell_drag || handles.scrolling) && down;
         if editable
             && !state.dismissed
             && !state.cell_drag
+            && state.axis_drag.is_none()
             && resize.is_none()
             && row_drag.is_none()
             && self.form.is_none()
@@ -560,8 +660,23 @@ impl Draw<'_, '_> {
                 .filter(|selection| layout.contains(&selection.area(), rows.len()));
             let active = explicit
                 .map(|selection| {
-                    let anchor = geometry.selection_anchor(selection, clip);
-                    (selection.area(), selection.kind, anchor)
+                    let anchor = state
+                        .last_cell
+                        .and_then(|origin| {
+                            geometry
+                                .cells
+                                .iter()
+                                .find(|cell| cell.origin == origin && !cell.continuation)
+                                .map(|cell| cell.response.rect())
+                        })
+                        .or_else(|| geometry.selection_anchor(selection, clip));
+                    let area = selection.area();
+                    let kind = if area == full_area(dimensions) {
+                        Selection::Table
+                    } else {
+                        selection.kind
+                    };
+                    (area, kind, anchor)
                 })
                 .or_else(|| {
                     let origin = caret?;
@@ -583,6 +698,7 @@ impl Draw<'_, '_> {
                     anchor.intersect(clip),
                     geometry.grid,
                     controls::Target {
+                        version: self.version,
                         area,
                         kind,
                         dimensions,
@@ -615,6 +731,9 @@ impl Draw<'_, '_> {
                 state.toolbar = Rect::default();
                 state.popup = false;
             }
+        } else {
+            state.toolbar = Rect::default();
+            state.popup = false;
         }
         if released && let Some(drag) = resize.take() {
             if let Some((x, _)) = pointer
@@ -623,7 +742,7 @@ impl Draw<'_, '_> {
                 let widths = drag
                     .widths_at(x, adjacent)
                     .into_iter()
-                    .map(persisted_width)
+                    .map(|width| persisted_width(width + gap))
                     .collect();
                 self.apply_table_edit(TableEdit::ResizeColumns(widths));
             }
@@ -640,24 +759,9 @@ impl Draw<'_, '_> {
             }
             ui.request_repaint();
         }
-        let row_heights: Vec<_> = geometry
-            .rows
-            .iter()
-            .filter(|(_, rect)| rect.h > 1.0)
-            .map(|&(row, rect)| (row, rect.h))
-            .collect();
-        if resize.is_some()
-            || row_drag.is_some()
-            || selection_changed
-            || state.hovered_row != hovered_row
-            || state.hovered_column != hovered_column
-            || state.row_heights != row_heights
-        {
+        if resize.is_some() || row_drag.is_some() || selection_changed {
             ui.request_repaint();
         }
-        state.hovered_row = hovered_row;
-        state.hovered_column = hovered_column;
-        state.row_heights = row_heights;
         state.bounds = response.rect();
         state.grid = geometry.grid;
         ui.local_mut(resize_key, || None, |value| *value = resize);
@@ -688,7 +792,8 @@ impl Draw<'_, '_> {
         let standard = !self.content.three_line_tables;
         let fill = (!header && standard)
             .then(|| parse_color(attr(cell, "background")))
-            .flatten();
+            .flatten()
+            .map(|color| super::toolbar::screen_fill(color, palette));
         let surface = fill.unwrap_or(if header && standard {
             palette.code
         } else {
@@ -715,15 +820,15 @@ impl Draw<'_, '_> {
                     };
                     cell_view.children(|ui| {
                         if !frame.continuation {
-                            self.table_cell(ui, cell, placed, depth, fill.is_some());
+                            self.table_cell(ui, cell, placed, depth, fill);
                         }
                     });
                     if frame.selected {
                         ui.column()
                             .w_fill()
                             .h_fill()
-                            .bg(palette.accent.alpha(0.15))
-                            .border(1, palette.accent.alpha(0.4))
+                            .bg(Color::hex(0x3b82f6).alpha(0.15))
+                            .border(1, Color::hex(0x3b82f6).alpha(0.4))
                             .children(|_| {});
                     }
                 });
@@ -737,11 +842,19 @@ impl Draw<'_, '_> {
         cell: &Value,
         placed: &Placed,
         depth: usize,
-        filled: bool,
+        fill: Option<Color>,
     ) {
         let palette = self.content.palette;
-        if filled {
-            self.content.palette.ink = Color::hex(0x172033);
+        if let Some(surface) = fill {
+            self.content.palette.paper = surface;
+            self.content.palette.ink = super::toolbar::screen_ink(
+                if palette.dark {
+                    palette.ink
+                } else {
+                    Color::hex(0x172033)
+                },
+                surface,
+            );
         }
         let align = attr(cell, "align");
         let align = if align.is_empty() {
@@ -825,12 +938,14 @@ impl CellSelection {
 
 #[derive(Clone, Default)]
 struct Interaction {
+    request_focus: bool,
+    last_rail_point: Option<((f32, f32), std::time::Instant)>,
     selection: Option<CellSelection>,
     cell_drag: bool,
+    press_cell: Option<TableArea>,
+    last_cell: Option<(usize, usize)>,
     dismissed: bool,
-    hovered_row: Option<usize>,
-    hovered_column: Option<usize>,
-    row_heights: Vec<(usize, f32)>,
+    axis_drag: Option<handles::Gesture>,
     popup: bool,
     bounds: Rect,
     toolbar: Rect,
@@ -839,6 +954,7 @@ struct Interaction {
 
 impl Interaction {
     fn select(&mut self, kind: Selection, area: TableArea, extend: bool) {
+        self.request_focus = true;
         if extend
             && let Some(selection) = &mut self.selection
             && selection.kind == kind
@@ -864,13 +980,11 @@ struct Geometry {
 
 impl Geometry {
     fn selection_anchor(&self, selection: &CellSelection, viewport: Rect) -> Option<Rect> {
-        if matches!(selection.kind, Selection::Cells | Selection::Column)
-            && let Some(rect) = self.cells.iter().find_map(|cell| {
-                let rect = cell.response.rect().intersect(viewport);
-                (intersects(&cell.area, &selection.head) && rect.w > 1.0 && rect.h > 1.0)
-                    .then_some(rect)
-            })
-        {
+        if let Some(rect) = self.cells.iter().rev().find_map(|cell| {
+            let rect = cell.response.rect().intersect(viewport);
+            (intersects(&cell.area, &selection.head) && rect.w > 1.0 && rect.h > 1.0)
+                .then_some(rect)
+        }) {
             return Some(rect);
         }
         self.rows.iter().find_map(|(row, rect)| {
@@ -902,45 +1016,6 @@ impl VisibleCell {
             || y < rect.y + 7.0
             || y >= rect.bottom() - 7.0
     }
-}
-
-fn selection_handle(
-    ui: &mut Ui<'_>,
-    label: &str,
-    w: f32,
-    h: f32,
-    horizontal: bool,
-    visible: bool,
-    active: bool,
-    palette: Palette,
-) -> bool {
-    let handle = ui.canvas(w, h).focusable().aria_label(label).paint(|p| {
-        let response = p.response();
-        let color = if active || response.hovered() || response.focused() {
-            palette.accent
-        } else if visible {
-            palette.border
-        } else {
-            return;
-        };
-        let bounds = if label == "选择整个表格" {
-            Rect::new(4.0, 4.0, (w - 7.0).max(1.0), h - 7.0)
-        } else if horizontal {
-            Rect::new(1.0, h - 14.0, (w - 2.0).max(1.0), 8.0)
-        } else {
-            Rect::new(w - 14.0, 1.0, 8.0, (h - 2.0).max(1.0))
-        };
-        p.rounded(bounds, 3.0, color);
-    });
-    if handle.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-        ui.tooltip(&handle, label);
-    }
-    if handle.clicked() {
-        ui.request_repaint();
-        return true;
-    }
-    false
 }
 
 #[derive(Clone)]
@@ -994,9 +1069,9 @@ impl ColumnDrag {
         let column = widths[self.column];
         let neighbor = widths.get(self.column + 1).copied().filter(|_| adjacent);
         let mut min = 40.0_f32.min(column) - column;
-        let mut max = 1800.0_f32.max(column) - column;
+        let mut max = 10000.0_f32.max(column) - column;
         if let Some(neighbor) = neighbor {
-            min = min.max(neighbor - 1800.0_f32.max(neighbor));
+            min = min.max(neighbor - 10000.0_f32.max(neighbor));
             max = max.min(neighbor - 40.0_f32.min(neighbor));
         }
         let delta = (x - self.start).clamp(min, max);
@@ -1081,6 +1156,41 @@ struct Layout {
 }
 
 impl Layout {
+    fn natural_widths(&self, ui: &Ui<'_>, rows: &[Value], size: f32) -> Vec<f32> {
+        // Web 1.0.5 isolates long tables and shares the available width between
+        // automatic columns. Only a small table needs intrinsic text measurement.
+        if rows.len() >= 100 || rows.len() * self.widths.len() >= 600 {
+            return Vec::new();
+        }
+        let mut natural = vec![40.0_f32; self.widths.len()];
+        let body = cpui::Font::new(cpui::FontKind::Custom(0), size);
+        for (row, cells) in self.rows.iter().enumerate() {
+            for cell in cells.iter().filter(|cell| cell.row == row) {
+                let node = &children(&rows[row])[cell.index];
+                let font = if kind(node) == "tableHeader" {
+                    body.bold()
+                } else {
+                    body
+                };
+                let desired = children(node)
+                    .iter()
+                    .map(|block| {
+                        let mut text = String::new();
+                        cell_text(block, &mut text);
+                        text.lines()
+                            .map(|line| ui.measure_text(font, line))
+                            .fold(0.0, f32::max)
+                    })
+                    .fold(0.0, f32::max)
+                    + 24.0;
+                for width in &mut natural[cell.col..cell.col + cell.span] {
+                    *width = width.max(desired / cell.span as f32);
+                }
+            }
+        }
+        natural
+    }
+
     fn read(rows: &[Value]) -> Self {
         let mut active: Vec<Placed> = Vec::new();
         let mut widths: Vec<Option<f32>> = Vec::new();
@@ -1126,7 +1236,8 @@ impl Layout {
                             .as_f64()
                             .filter(|width| width.is_finite() && *width > 0.0)
                         {
-                            *slot = Some(slot.unwrap_or(0.0).max(width.clamp(20.0, 1800.0) as f32));
+                            *slot =
+                                Some(slot.unwrap_or(0.0).max(width.clamp(20.0, 10000.0) as f32));
                         }
                     }
                 }
@@ -1175,12 +1286,55 @@ impl Layout {
     }
 }
 
-fn column_widths(hints: &[Option<f32>], available: f32, gap: f32) -> Vec<f32> {
-    let remaining =
-        available - hints.iter().flatten().sum::<f32>() - gap * (hints.len() + 1) as f32;
-    let unset = hints.iter().filter(|width| width.is_none()).count().max(1);
-    let fallback = (remaining / unset as f32).max(40.0);
-    hints.iter().map(|hint| hint.unwrap_or(fallback)).collect()
+fn cell_text(node: &Value, text: &mut String) {
+    if let Some(value) = node["text"].as_str() {
+        text.push_str(value);
+    } else if kind(node) == "hardBreak" {
+        text.push('\n');
+    } else {
+        for child in children(node) {
+            cell_text(child, text);
+        }
+    }
+}
+
+fn column_widths(
+    hints: &[Option<f32>],
+    natural: &[f32],
+    available: f32,
+    gap: f32,
+    size: f32,
+) -> Vec<f32> {
+    let unset = hints.iter().filter(|width| width.is_none()).count();
+    let gaps = gap * (hints.len() + 1) as f32;
+    let budget = available - gaps - hints.iter().flatten().map(|w| w - gap).sum::<f32>();
+    let minimum = (size * 8.0 - gap) * unset as f32;
+    let wanted: f32 = hints
+        .iter()
+        .enumerate()
+        .filter(|(_, hint)| hint.is_none())
+        .map(|(i, _)| natural.get(i).copied().unwrap_or(40.0))
+        .sum();
+    let auto = if natural.is_empty() {
+        budget.max(minimum)
+    } else {
+        wanted.min(budget).max(minimum)
+    };
+    let spare = auto - 40.0 * unset as f32;
+    let weight = wanted - 40.0 * unset as f32;
+    hints
+        .iter()
+        .enumerate()
+        .map(|(i, hint)| {
+            hint.map(|width| width - gap).unwrap_or_else(|| {
+                if weight > 0.0 {
+                    40.0 + spare * ((natural[i] - 40.0) / weight)
+                } else {
+                    auto / unset.max(1) as f32
+                }
+            })
+        })
+        .collect()
 }
 
 fn span_width(widths: &[f32], columns: Range<usize>, gap: f32) -> f32 {
@@ -1189,7 +1343,7 @@ fn span_width(widths: &[f32], columns: Range<usize>, gap: f32) -> f32 {
 }
 
 fn persisted_width(width: f32) -> u16 {
-    width.round().clamp(20.0, 1800.0) as u16
+    width.round().clamp(20.0, 10000.0) as u16
 }
 
 pub(super) fn row_min_height(row: &Value, font: f32) -> f32 {

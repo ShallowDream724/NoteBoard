@@ -204,6 +204,14 @@ impl DelimitedTable {
         Some(self.records.get(row)?.line)
     }
 
+    /// All authored fields of a record, without the preview window's truncation.
+    pub fn row_values(&self, row: usize) -> Option<impl Iterator<Item = Cow<'_, str>>> {
+        Some(
+            self.fields(*self.records.get(row)?)
+                .map(|field| decode(field, usize::MAX).text),
+        )
+    }
+
     pub fn window(&self, rows: Range<usize>, columns: Range<usize>) -> Vec<WindowRow<'_>> {
         let rows = bounded(rows, self.summary.rows, 128);
         let columns = bounded(columns, self.summary.columns, 64);

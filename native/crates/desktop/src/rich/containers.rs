@@ -73,13 +73,9 @@ impl Draw<'_, '_> {
         } else {
             (0x3b82f6, 0.08, 0x64748b)
         };
-        let background = parse_color(attr(node, "blockBackground"))
-            .unwrap_or_else(|| palette.paper.mix(Color::hex(tint), opacity));
-        let ink = parse_color(attr(node, "blockTextColor"))
-            .or_else(|| {
-                parse_color(attr(node, "blockBackground"))
-                    .map(|color| readable_ink(color, palette.paper))
-            })
+        let fill = parse_color(attr(node, "blockBackground")).map(|c| super::toolbar::screen_fill(c, palette));
+        let background = fill.unwrap_or_else(|| palette.paper.mix(Color::hex(tint), opacity));
+        let ink = authored_ink(parse_color(attr(node, "blockTextColor")), fill, palette)
             .unwrap_or(Color::hex(body_ink));
         ui.row()
             .w_fill()
@@ -96,7 +92,7 @@ impl Draw<'_, '_> {
                     .pl(16)
                     .pr(16)
                     .children(|ui| {
-                        ui.column().w_fill().gap(16).children(|ui| {
+                        ui.column().w_fill().children(|ui| {
                             self.container_body(ui, node, depth, ContainerKind::Quote, ink, false);
                         });
                         if !self.content.read_only && !self.path.is_empty() && !has_nested_handle {
@@ -113,9 +109,9 @@ impl Draw<'_, '_> {
         let palette = self.content.palette;
         let preset = CalloutKind::from_name(attr(node, "kind")).unwrap_or(CalloutKind::Note);
         let accent = preset_color(preset, palette);
-        let custom_background = parse_color(attr(node, "backgroundColor"));
-        let body_ink = parse_color(attr(node, "textColor"))
-            .or_else(|| custom_background.map(|color| readable_ink(color, palette.paper)));
+        let custom_background = parse_color(attr(node, "backgroundColor"))
+            .map(|color| super::toolbar::screen_fill(color, palette));
+        let body_ink = authored_ink(parse_color(attr(node, "textColor")), custom_background, palette);
         let background = custom_background.unwrap_or_else(|| {
             palette
                 .paper
@@ -147,14 +143,15 @@ impl Draw<'_, '_> {
             .py(size * 0.8)
             .gap(size * 0.3)
             .children_with_response(|ui| {
-                ui.row().w_fill().items_start().gap(7).children(|ui| {
+                ui.stack().w_fill().children(|ui| {
+                    ui.row().w_fill().items_start().gap(size * 0.6).children(|ui| {
                     if let Some(edit) =
                         callout_icon(ui, node, preset, color, size, self.content.read_only)
                     {
                         self.container_edit(ContainerKind::Callout, edit);
                     }
                     if title.is_empty() {
-                        ui.column().w_fill().gap(7).children(|ui| {
+                        ui.column().w_fill().children(|ui| {
                             self.container_body(
                                 ui,
                                 node,
@@ -170,7 +167,9 @@ impl Draw<'_, '_> {
                                 ui.text(title)
                                     .text_color(color)
                                     .text_size(size)
-                                    .font_semibold();
+                                    .font(cpui::FontKind::Custom(0))
+                                    .line_height(size * 1.5)
+                                    .font_weight(cpui::FontWeight(650));
                             } else {
                                 let clear = background.alpha(0.0);
                                 let response = ui
@@ -183,7 +182,8 @@ impl Draw<'_, '_> {
                                         color,
                                         color,
                                     )
-                                    .metrics(23.0, 1.0, 4.0, size, size)
+                                    .metrics(size * 1.5, 0.0, 4.0, size, size)
+                                    .font_weight(cpui::FontWeight(650))
                                     .aria_label("编辑提示块标题")
                                     .tooltip("编辑提示块标题")
                                     .response();
@@ -195,7 +195,10 @@ impl Draw<'_, '_> {
                             }
                         });
                     }
+                    });
                     if !self.content.read_only {
+                        ui.row().justify_self_end().self_start()
+                            .offset(size - 5.0, 5.0 - size * 0.8).children(|ui| {
                         let focused = ui.local("callout-palette-focused", || false);
                         let anchor = action_button_with_visibility(
                             ui,
@@ -215,10 +218,11 @@ impl Draw<'_, '_> {
                         if let Some(edit) = appearance_popover(ui, &anchor, node, preset, palette) {
                             self.container_edit(ContainerKind::Callout, edit);
                         }
+                        });
                     }
                 });
                 if !title.is_empty() {
-                    ui.column().w_fill().gap(7).children(|ui| {
+                    ui.column().w_fill().children(|ui| {
                         self.container_body(
                             ui,
                             node,
@@ -256,10 +260,13 @@ impl Draw<'_, '_> {
             .get(self.block.range.start, &self.path)
             .expanded
             .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
+        let size = self.content.presentation.size;
         let (_, region) = ui.column()
             .w_fill()
             .border(1, palette.border)
             .rounded(8)
+            .bg(palette.paper.mix(palette.ink, 0.04))
+            .p(1)
             .children_with_response(|ui| {
                 ui.row()
                     .w_fill()
@@ -267,31 +274,34 @@ impl Draw<'_, '_> {
                     .gap(5)
                     .px(12)
                     .py(7)
-                    .bg(palette.paper.mix(palette.ink, 0.04))
+                    .min_h(40)
                     .children(|ui| {
-                        let toggle = if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        };
+                        let glyph = if open { super::glyphs::Glyph::Expanded } else { super::glyphs::Glyph::Collapsed };
+                        let toggle = glyph.bitmap(palette.muted);
                         let toggle_label = if open { "收起内容" } else { "展开内容" };
-                        if action_button(ui, palette, toggle, toggle_label).clicked() {
+                        let hovered = ui.container_rect().zip(ui.input().pointer)
+                            .is_some_and(|(rect, (x, y))| rect.contains(x, y));
+                        if ui.button(toggle_label).ghost().icon(&toggle).icon_only()
+                            .metrics(26.0, 0.0, 5.0, size, 14.0).w(26)
+                            .tooltip(toggle_label).clicked() {
                             self.disclosures.edit(self.block.range.start, &self.path).expanded = Some(!open);
                             ui.request_repaint();
                         }
                         if self.content.read_only || annotation_body {
                             ui.text(label)
                                 .w_fill()
+                                .font(cpui::FontKind::Custom(0))
+                                .text_size(size * 0.94)
                                 .font_semibold()
                                 .text_color(palette.ink);
                         } else {
-                            if let Some(title) = disclosure_title(ui, label) {
+                            if let Some(title) = disclosure_title(ui, label, size * 0.94) {
                                 self.container_edit(
                                     ContainerKind::Disclosure,
                                     ContainerEdit::Title(Some(title)),
                                 );
                             }
-                            let anchor = action_button(ui, palette, IconName::More, "折叠块操作");
+                            let anchor = action_button_with_visibility(ui, palette, IconName::More, "折叠块操作", hovered);
                             if let Some(edit) = block_menu(ui, &anchor, ContainerKind::Disclosure) {
                                 self.container_edit(ContainerKind::Disclosure, edit);
                             }
@@ -308,7 +318,6 @@ impl Draw<'_, '_> {
                         .pl(43)
                         .pr(20)
                         .py(16)
-                        .gap(7)
                         .bg(palette.paper.mix(palette.ink, 0.015))
                         .children(|ui| {
                             if annotation_body {
@@ -359,11 +368,14 @@ impl Draw<'_, '_> {
                 ContainerKind::Callout => "在提示块末尾继续输入",
                 ContainerKind::Disclosure => "在折叠块末尾继续输入",
             };
+            let clear = palette.paper.alpha(0.0);
             if ui
-                .button(label)
-                .icon(IconName::Plus)
+                .button("")
+                .aria_label(label)
                 .ghost()
-                .small()
+                .w_fill()
+                .metrics(self.content.presentation.size * 1.5, 0.0, 3.0, 12.0, 12.0)
+                .colors(clear, clear, clear, clear, clear)
                 .clicked()
             {
                 self.container_edit(kind, ContainerEdit::AppendParagraph);
@@ -413,18 +425,21 @@ fn action_button_with_visibility(
         .response()
 }
 
-fn disclosure_title(ui: &mut Ui<'_>, label: &str) -> Option<String> {
+fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32) -> Option<String> {
     let (mut value, was_focused) =
         ui.local(("disclosure-title", label), || (label.to_owned(), false));
-    let field = ui
+    let mut theme = ui.theme();
+    theme.font_size = size;
+    let field = ui.column().w_fill().p(2).children(|ui| ui.with_theme(theme, |ui| ui
         .text_input(&mut value)
-        .small()
+        .unframed()
+        .font_weight(cpui::FontWeight::SEMIBOLD)
         .w_fill()
         .aria_label("折叠块标题")
         .placeholder("标题")
         .max_length(500)
-        .response();
-    let escape = ui.key_pressed_on(&field, cpui::Key::Escape);
+        .response()));
+    let escape = super::cancelled_input(ui, &field);
     if escape {
         value = label.to_owned();
     }
@@ -517,8 +532,8 @@ fn callout_icon(
         .ghost()
         .aria_label(label)
         .tooltip(label)
-        .w(size * 1.4)
-        .metrics(23.0, 0.0, 4.0, size, size * 1.15)
+        .w(size * 1.3)
+        .metrics(size * 1.5, 0.0, 4.0, size, size * 1.15)
         .colors(clear, color.alpha(0.09), color.alpha(0.16), color, color);
     if let Some(glyph) = glyph {
         button = button.icon(glyph).icon_only();
@@ -835,38 +850,14 @@ pub(super) fn quote_symbol(painter: &mut Painter<'_>, x: f32, y: f32, color: Col
     }
 }
 
-pub(super) fn readable_ink(background: Color, paper: Color) -> Color {
-    let visible = paper.mix(background.alpha(1.0), background.a);
-    let luminance = |color: Color| {
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        linear(color.r) * 0.2126 + linear(color.g) * 0.7152 + linear(color.b) * 0.0722
-    };
-    let background = luminance(visible);
-    let contrast = |color| {
-        let ink = luminance(color);
-        (ink.max(background) + 0.05) / (ink.min(background) + 0.05)
-    };
-    let choose = |dark, light| {
-        let dark = Color::hex(dark);
-        let light = Color::hex(light);
-        if contrast(dark) >= contrast(light) {
-            dark
-        } else {
-            light
-        }
-    };
-    let soft = choose(0x18202b, 0xf8fafc);
-    if contrast(soft) >= 4.5 {
-        soft
-    } else {
-        choose(0x000000, 0xffffff)
+pub(super) fn authored_ink(ink: Option<Color>, fill: Option<Color>, palette: Palette) -> Option<Color> {
+    let base = if palette.dark { Color::hex(0x1e293b) } else { palette.paper };
+    if let Some(fill) = fill {
+        let surface = base.mix(fill, fill.a);
+        let default = if palette.dark { 0xc6cfdd } else { 0x18202b };
+        return Some(super::toolbar::screen_ink(ink.unwrap_or(Color::hex(default)), surface));
     }
+    ink.map(|ink| if palette.dark { super::toolbar::screen_ink(ink, base) } else { ink })
 }
 
 #[cfg(test)]

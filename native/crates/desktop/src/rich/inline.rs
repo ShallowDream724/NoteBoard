@@ -102,10 +102,12 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn heading(&mut self, ui: &mut Ui<'_>, nodes: &[Value], size: f32, alignment: &str) {
+        // The installed CJK stack uses its bold face for WebView's semibold headings.
+        let style = Style::base(size, true, self.content.palette.heading);
         self.draw_paragraph(
             ui,
             nodes,
-            Style::base(size, true, self.content.palette.heading),
+            style,
             1.25,
             alignment,
         );
@@ -207,7 +209,9 @@ impl Draw<'_, '_> {
                 }
             });
         } else {
-            self.inlines(ui, nodes, style.size, style.bold, alignment, style.color);
+            ui.column().w_fill().line_height(style.size * line_spacing).children(|ui| {
+                self.styled_inlines(ui, nodes, style, alignment);
+            });
         }
     }
 
@@ -220,11 +224,15 @@ impl Draw<'_, '_> {
         alignment: &str,
         color: Color,
     ) {
+        self.styled_inlines(ui, nodes, Style::base(size, bold, color), alignment);
+    }
+
+    fn styled_inlines(&mut self, ui: &mut Ui<'_>, nodes: &[Value], default: Style<'_>, alignment: &str) {
         let palette = self.content.palette;
-        let default = Style::base(size, bold, color);
+        let Style { size, bold, color, .. } = default;
         if let [node] = nodes {
             match kind(node) {
-                "text" if node["marks"].as_array().is_none_or(Vec::is_empty) => {
+                "text" if !default.strike && node["marks"].as_array().is_none_or(Vec::is_empty) => {
                     let widget = ui
                         .text(node["text"].as_str().unwrap_or_default())
                         .w_fill()
@@ -291,21 +299,7 @@ impl Draw<'_, '_> {
                             for (index, node) in line.into_iter().enumerate() {
                                 ui.key(index, |ui| {
                                     let render_style = default.with_marks(node, palette);
-                                    let revealed = render_style.concealed
-                                        && ui.local("show-concealed-text", || false);
-                                    if render_style.concealed && !revealed {
-                                        if ui.button("显示隐藏文字").ghost().small().clicked()
-                                        {
-                                            ui.local_mut(
-                                                "show-concealed-text",
-                                                || false,
-                                                |value| *value = true,
-                                            );
-                                            ui.request_repaint();
-                                        }
-                                        return;
-                                    }
-                                    match kind(node) {
+                                    let mut draw = |ui: &mut Ui<'_>| match kind(node) {
                                         "text" => {
                                             let text = node["text"].as_str().unwrap_or_default();
                                             if let Some(href) = render_style.link {
@@ -384,6 +378,11 @@ impl Draw<'_, '_> {
                                                 color,
                                             );
                                         }
+                                    };
+                                    if render_style.concealed {
+                                        ui.row().flex_wrap().blur(4.0).children(draw);
+                                    } else {
+                                        draw(ui);
                                     }
                                 });
                             }

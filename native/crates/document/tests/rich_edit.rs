@@ -14,6 +14,90 @@ fn node(document: &Document, i: usize) -> &Value {
 }
 
 #[test]
+fn nested_structural_boundaries_roundtrip_and_undo_inside_their_own_scope() {
+    let math = json!({"type":"mathBlock","attrs":{"latex":"a+b"}});
+    let table = node(&Document::open(Format::Markdown, "| H |\n|---|\n| B |"), 0).clone();
+    let children = json!([math, table]);
+    let quote = json!({"type":"blockquote","content":children});
+    let cases = [
+        (json!({"type":"disclosure","attrs":{"title":"一节"},"content":[quote]}), vec![0,0]),
+        (json!({"type":"githubAlert","attrs":{"kind":"note"},"content":children}), vec![0]),
+        (json!({"type":"orderedList","attrs":{"start":3},"content":[
+            {"type":"listItem","content":[{"type":"paragraph"},math,table]}]}), vec![0,1]),
+        (json!({"type":"taskList","content":[{"type":"taskItem","attrs":{"checked":true},
+            "content":[{"type":"paragraph"},math,table]}]}), vec![0,1]),
+    ];
+    for format in [Format::Markdown, Format::NoteBoard] {
+        for (tree, path) in &cases {
+            let mut doc = Document::empty(format);
+            doc.sync_source(&format!("{}\n\n外部", noteboard_document::authored_block(tree))).unwrap();
+            let before = doc.source().to_owned();
+            let at = anchor(0, path, 0);
+            let caret = doc.write_at_rich_boundary(&at, true, "甲\n乙").unwrap();
+            let mut second = path.clone();
+            *second.last_mut().unwrap() += 2;
+            second.push(0);
+            assert_eq!(caret, anchor(0, &second, "乙".len()));
+            assert_eq!(doc.block_slice().len(), 2);
+            let disk = doc.try_serialize().unwrap();
+            let reopened = Document::open(format, &disk);
+            assert_eq!(node(&reopened, 0), node(&doc, 0));
+            assert!(doc.undo());
+            assert_eq!(doc.source(), before);
+            doc.paste_at_rich_boundary(&at, true, std::slice::from_ref(&table), "H\nB").unwrap();
+            let pasted = at.sibling(1).unwrap();
+            assert_eq!(doc.rich_subtree_node(&pasted).unwrap()["type"], "table");
+            assert!(doc.undo());
+            assert_eq!(doc.source(), before);
+            let empty = doc.write_at_rich_boundary(&at, true, "").unwrap();
+            assert!(doc.empty_rich_boundary_paragraph(&empty));
+            let inserted = doc.insert_rich_command_block(&empty, &empty, table.clone()).unwrap();
+            assert_eq!(inserted, empty);
+            let first = doc.rich_subtree_text_range(&inserted).unwrap().0;
+            assert!(first.path.starts_with(&empty.path));
+            assert_eq!(doc.rich_subtree_node(&first).unwrap()["text"], "H");
+            assert!(doc.undo());
+            assert!(doc.empty_rich_boundary_paragraph(&empty));
+            assert_eq!(doc.remove_nested_boundary_child(&empty).unwrap(), (at, true));
+            assert_eq!(node(&doc, 0), node(&Document::open(Format::Markdown, &before), 0));
+            assert!(!doc.empty_rich_boundary_paragraph(&anchor(0, &[0,0], 0)));
+        }
+    }
+}
+
+#[test]
+fn command_blocks_and_boundary_typing_preserve_the_insertion_position() {
+    let mut doc = Document::open(Format::Markdown, "左边右边");
+    let middle = anchor(0, &[0], "左边".len());
+    let formula = json!({"type":"mathBlock","attrs":{"latex":""}});
+    let at = doc.insert_rich_command_block(&middle, &middle, formula).unwrap();
+    assert_eq!(at, anchor(1, &[], 0));
+    assert_eq!(node(&doc, 1)["type"], "mathBlock");
+    assert_eq!(doc.block_slice()[2].text, "右边");
+
+    let mut doc = Document::empty(Format::Markdown);
+    let start = anchor(0, &[], 0);
+    let table = Document::open(Format::Markdown, "| H |\n|---|\n| B |");
+    let at = doc.insert_rich_command_block(&start, &start, node(&table, 0).clone()).unwrap();
+    assert_eq!(doc.block_slice().len(), 1);
+    let (first, _) = doc.rich_subtree_text_range(&at).unwrap();
+    assert_eq!(first, anchor(0, &[0, 0, 0, 0], 0));
+    let above = doc.write_at_block_boundary(0, false, "首行").unwrap();
+    assert_eq!(above, anchor(0, &[0], "首行".len()));
+    assert_eq!(node(&doc, 1)["type"], "table");
+    let before = doc.source().to_owned();
+    assert!(doc.paste_at_rich_boundary(&anchor(1, &[], 0), true, &[json!({"type":"doc"})], "").is_err());
+    assert_eq!(doc.source(), before);
+    let below = doc.write_at_block_boundary(1, true, "").unwrap();
+    assert_eq!(below, anchor(2, &[], 0));
+    let boundary = doc.remove_empty_boundary_paragraph(below.block_index).unwrap();
+    assert_eq!(boundary, (1, true));
+    assert_eq!(doc.block_slice().len(), 2);
+    assert!(doc.undo());
+    assert!(doc.empty_boundary_paragraph(2));
+}
+
+#[test]
 fn cross_block_edit_keeps_marks_and_undoes_as_one_patch() {
     let original = "**开头**右\r\n\r\n- 中间\r\n\r\n左 [末尾](https://example.test)\r\n\r\n后文";
     let mut document = Document::open(Format::Markdown, original);

@@ -36,6 +36,7 @@ pub(crate) struct Palette {
     pub syntax_title: Color,
     pub inline_code_bg: Color,
     pub inline_code_ink: Color,
+    pub search_active: Color,
     pub paper: Color,
     pub ink: Color,
     pub muted: Color,

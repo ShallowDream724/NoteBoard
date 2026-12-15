@@ -1,0 +1,285 @@
+use super::{project_change, project_edits, selection_error};
+use crate::{
+    Block, Document, EditError, SemanticAnchor, children, markdown, node_at, node_at_mut,
+    set_children, ty,
+};
+use serde_json::Value;
+use std::ops::Range;
+
+impl Block {
+    /// Document-level structural nodes can be entered from an adjacent writing gap.
+    pub fn is_structural_block(&self) -> bool {
+        self.node.as_ref().is_some_and(Self::is_structural_node)
+    }
+
+    pub fn is_structural_node(node: &Value) -> bool {
+        !matches!(
+            ty(node),
+            "paragraph" | "heading" | "annotationStore" | "documentPresentation" | "nativeError"
+        )
+    }
+}
+
+impl SemanticAnchor {
+    pub fn block(index: usize) -> Self {
+        Self {
+            block_index: index,
+            path: vec![],
+            byte_in_value: 0,
+        }
+    }
+
+    /// Adjacent block in the same document or container.
+    pub fn sibling(&self, direction: isize) -> Option<Self> {
+        let mut next = self.clone();
+        let slot = next.path.last_mut().unwrap_or(&mut next.block_index);
+        *slot = slot.checked_add_signed(direction)?;
+        next.byte_in_value = 0;
+        Some(next)
+    }
+}
+
+impl Document {
+    /// Paste with the same clipboard semantics as a normal paragraph. The temporary writing
+    /// position and imported content become one authored edit, including annotation bodies.
+    pub fn paste_at_rich_boundary(
+        &mut self,
+        at: &SemanticAnchor,
+        after: bool,
+        nodes: &[Value],
+        fallback: &str,
+    ) -> Result<SemanticAnchor, EditError> {
+        if nodes.is_empty() {
+            return self.write_at_rich_boundary(at, after, fallback);
+        }
+        let mut staged = Document::from_markdown_source(self.source().to_owned());
+        let empty = staged.write_at_rich_boundary(at, after, "")?;
+        let caret = staged
+            .replace_rich_selection_with_nodes(&empty, &empty, nodes)
+            .or_else(|err| {
+                if fallback.is_empty() {
+                    Err(err)
+                } else {
+                    staged.replace_rich_selection(&empty, &empty, fallback)
+                }
+            })?;
+        self.adopt_projected_edit(self.revision(), staged)?;
+        Ok(caret)
+    }
+
+    /// Whether deleting this empty paragraph would expose a structural gap.
+    pub fn empty_boundary_paragraph(&self, index: usize) -> bool {
+        self.neighbor_of_empty_paragraph(index).is_some()
+    }
+
+    fn nested_boundary_parent(&self, at: &SemanticAnchor) -> Option<(&Value, usize)> {
+        let (&index, path) = at.path.split_last()?;
+        let root = self.block_slice().get(at.block_index)?.node.as_ref()?;
+        let parent = node_at(root, path)?;
+        (matches!(
+            ty(parent),
+            "disclosure"
+                | "blockquote"
+                | "githubAlert"
+                | "listItem"
+                | "taskItem"
+                | "annotationBody"
+        ) && index < children(parent).len())
+        .then_some((parent, index))
+    }
+
+    pub fn empty_rich_boundary_paragraph(&self, at: &SemanticAnchor) -> bool {
+        if at.path.is_empty() {
+            return self.empty_boundary_paragraph(at.block_index);
+        }
+        let Some((parent, i)) = self.nested_boundary_parent(at) else {
+            return false;
+        };
+        let nodes = children(parent);
+        ty(&nodes[i]) == "paragraph"
+            && children(&nodes[i]).is_empty()
+            && nodes.len() > 1
+            && !(i == 0 && matches!(ty(parent), "listItem" | "taskItem"))
+            && (i == 0 || Block::is_structural_node(&nodes[i - 1]))
+            && nodes.get(i + 1).is_none_or(Block::is_structural_node)
+    }
+
+    /// Replace children of one writing scope and preserve the rest of the authored tree.
+    fn splice_boundary_children(
+        &mut self,
+        at: &SemanticAnchor,
+        range: Range<usize>,
+        replacement: Vec<Value>,
+    ) -> Result<usize, EditError> {
+        let block = self
+            .block_slice()
+            .get(at.block_index)
+            .ok_or_else(selection_error)?;
+        let mut root = block.node.clone().ok_or_else(selection_error)?;
+        let (_, path) = at.path.split_last().ok_or_else(selection_error)?;
+        let parent = node_at_mut(&mut root, path).ok_or_else(selection_error)?;
+        let mut nodes = children(parent).to_vec();
+        nodes.splice(range, replacement);
+        if nodes.is_empty() {
+            nodes.push(markdown::node("paragraph", vec![]));
+        }
+        set_children(parent, nodes);
+        let edit = project_change(self, block.edit_range(), &[root])?;
+        let block_index = edit.indices[0];
+        edit.commit(self)?;
+        Ok(block_index)
+    }
+
+    pub fn write_at_rich_boundary(
+        &mut self,
+        at: &SemanticAnchor,
+        after: bool,
+        text: &str,
+    ) -> Result<SemanticAnchor, EditError> {
+        if at.path.is_empty() {
+            return self.write_at_block_boundary(at.block_index, after, text);
+        }
+        let (parent, i) = self
+            .nested_boundary_parent(at)
+            .ok_or_else(selection_error)?;
+        let nodes = children(parent);
+        let slot = i + usize::from(after);
+        if !Block::is_structural_node(&nodes[i])
+            || slot
+                .checked_sub(1)
+                .and_then(|i| nodes.get(i))
+                .is_some_and(|n| !Block::is_structural_node(n))
+            || nodes
+                .get(slot)
+                .is_some_and(|n| !Block::is_structural_node(n))
+        {
+            return Err(selection_error());
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let paragraphs: Vec<_> = text
+            .split('\n')
+            .map(|line| {
+                markdown::node(
+                    "paragraph",
+                    (!line.is_empty())
+                        .then(|| markdown::text(line))
+                        .into_iter()
+                        .collect(),
+                )
+            })
+            .collect();
+        let last = slot + paragraphs.len() - 1;
+        let block_index = self.splice_boundary_children(at, slot..slot, paragraphs)?;
+        let mut caret = at.clone();
+        caret.block_index = block_index;
+        *caret.path.last_mut().unwrap() = last;
+        caret.byte_in_value = text.rsplit('\n').next().unwrap().len();
+        if caret.byte_in_value > 0 {
+            caret.path.push(0);
+        }
+        Ok(caret)
+    }
+
+    /// Delete one child, returning the surviving neighbor and the edge facing the removed node.
+    pub fn remove_nested_boundary_child(
+        &mut self,
+        at: &SemanticAnchor,
+    ) -> Result<(SemanticAnchor, bool), EditError> {
+        let (parent, i) = self
+            .nested_boundary_parent(at)
+            .ok_or_else(selection_error)?;
+        if !Block::is_structural_node(&children(parent)[i])
+            && !self.empty_rich_boundary_paragraph(at)
+        {
+            return Err(selection_error());
+        }
+        let mut near = at.clone();
+        near.block_index = self.splice_boundary_children(at, i..i + 1, vec![])?;
+        *near.path.last_mut().unwrap() = i.saturating_sub(1);
+        Ok((near, i > 0))
+    }
+
+    fn neighbor_of_empty_paragraph(&self, index: usize) -> Option<(usize, bool)> {
+        let blocks = self.block_slice();
+        let paragraph = blocks.get(index)?.node.as_ref()?;
+        if ty(paragraph) != "paragraph" || !children(paragraph).is_empty() {
+            return None;
+        }
+        let visible = |(_i, b): &(usize, &Block)| {
+            !b.node
+                .as_ref()
+                .is_some_and(|n| matches!(ty(n), "annotationStore" | "documentPresentation"))
+        };
+        let left = blocks[..index].iter().enumerate().rev().find(visible);
+        let right = blocks.iter().enumerate().skip(index + 1).find(visible);
+        if left
+            .into_iter()
+            .chain(right)
+            .any(|(_, block)| !block.is_structural_block())
+        {
+            return None;
+        }
+        left.map(|(i, _)| (i, true))
+            .or_else(|| right.map(|(i, _)| (i, false)))
+    }
+
+    pub fn remove_empty_boundary_paragraph(
+        &mut self,
+        index: usize,
+    ) -> Result<(usize, bool), EditError> {
+        let (near, after) = self
+            .neighbor_of_empty_paragraph(index)
+            .ok_or_else(selection_error)?;
+        let blocks = self.block_slice();
+        let edit = project_change(self, blocks[index].edit_range(), &[])?;
+        let start = edit.unchanged_byte(blocks[near].range.start);
+        let index = edit
+            .blocks
+            .iter()
+            .position(|b| b.range.start == start && b.node == blocks[near].node)
+            .ok_or_else(selection_error)?;
+        edit.commit(self)?;
+        Ok((index, after))
+    }
+
+    /// Insert the first committed text or an empty paragraph at a structural boundary.
+    pub fn write_at_block_boundary(
+        &mut self,
+        index: usize,
+        after: bool,
+        text: &str,
+    ) -> Result<SemanticAnchor, EditError> {
+        let block = self.block_slice().get(index).ok_or_else(selection_error)?;
+        if !block.is_structural_block() {
+            return Err(selection_error());
+        }
+        let edge = if after {
+            block.edit_range().end
+        } else {
+            block.range.start
+        };
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let nodes: Vec<_> = text
+            .split('\n')
+            .map(|line| {
+                markdown::node(
+                    "paragraph",
+                    (!line.is_empty())
+                        .then(|| markdown::text(line))
+                        .into_iter()
+                        .collect(),
+                )
+            })
+            .collect();
+        // A standalone insertion needs separators on both sides of the source range.
+        let edit = project_edits(self, &[(edge..edge, &nodes)], &[], None, Some(&[]))?;
+        let block_index = *edit.indices.last().ok_or_else(selection_error)?;
+        let last_len = text.rsplit('\n').next().unwrap_or_default().len();
+        edit.commit(self)?;
+        Ok(SemanticAnchor {
+            block_index,
+            path: if last_len == 0 { vec![] } else { vec![0] },
+            byte_in_value: last_len,
+        })
+    }
+}

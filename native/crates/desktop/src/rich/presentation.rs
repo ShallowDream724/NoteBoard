@@ -79,9 +79,9 @@ impl Presentation {
     pub(super) fn page(self, available: f32) -> (f32, f32, f32) {
         let compact = available <= 720.0;
         let margin = if compact { 64.0_f32 } else { 80.0 }.min(available / 5.0);
+        let lane = (available - margin * 2.0).max(1.0);
         (
-            self.width(available)
-                .min((available - margin * 2.0).max(1.0)),
+            if available <= 960.0 { lane } else { self.width(available).min(lane) },
             self.size * if compact { 2.8 } else { 3.2 },
             self.size * self.line_height * 4.0,
         )

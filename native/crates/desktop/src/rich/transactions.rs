@@ -120,6 +120,7 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         RichAction::NestedBlockEdit { selection: Some((from, to)), .. }
         | RichAction::ToggleOrderedBlocks { selection: (from, to), .. } => note.document.source_byte_at(from).zip(note.document.source_byte_at(to)),
         RichAction::ReplaceSelection { from, to, .. }
+        | RichAction::InsertCommandBlock { from, to, .. }
         | RichAction::PasteSelection { from, to, .. }
         | RichAction::Numbering { from, to, .. }
         | RichAction::FormatSelection { from, to, .. }
@@ -133,6 +134,78 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         _ => None,
     };
     let caret = match action {
+        RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
+            note.document.remove_nested_boundary_child(&at).map(|(near, after)| {
+                for (address, end) in [(Some(near.clone()), after), (near.sibling(if after { 1 } else { -1 }), !after)] {
+                    if let Some(address) = address && let Some(node) = note.document.rich_subtree_node(&address)
+                        && !noteboard_document::Block::is_structural_node(node)
+                        && let Some((first, last)) = note.document.rich_subtree_text_range(&address) {
+                        return collapse(if end { last } else { first });
+                    }
+                }
+                note.view.editor.restore_boundary((near, after));
+                None
+            })
+        }
+        RichAction::DeleteBoundaryNode(at) => {
+            let index = at.block_index;
+            let start = note.document.block_slice().get(index)
+                .ok_or_else(|| "所选块已变化".to_owned())?.range.start;
+            note.document.edit_rich_blocks(index..index + 1, noteboard_document::BlockEdit::Delete).map(|empty| {
+                if let Some(at) = empty { return collapse(at); }
+                let blocks = note.document.block_slice();
+                let split = blocks.partition_point(|block| block.range.start < start);
+                let visible = |(_, b): &(usize, &noteboard_document::Block)| b.node.as_ref().is_some_and(|n|
+                    !matches!(super::kind(n), "documentPresentation" | "annotationStore"));
+                let left = blocks[..split].iter().enumerate().rev().find(visible);
+                let right = blocks.iter().enumerate().skip(split).find(visible);
+                for (near, end) in left.map(|near| (near, true)).into_iter().chain(right.map(|near| (near, false))) {
+                    if !near.1.is_structural_block()
+                        && let Some((first, last)) = note.document.rich_block_text_range(near.0) {
+                        return collapse(if end { last } else { first });
+                    }
+                }
+                if let Some(gap) = left.map(|(i, _)| (i, true)).or_else(|| right.map(|(i, _)| (i, false))) {
+                    note.view.editor.restore_boundary((SemanticAnchor::block(gap.0), gap.1));
+                }
+                None
+            })
+        }
+        RichAction::RemoveBoundaryParagraph(at) => {
+            note.document.remove_empty_boundary_paragraph(at.block_index).map(|(index, after)| {
+                note.view.editor.restore_boundary((SemanticAnchor::block(index), after));
+                None
+            })
+        }
+        RichAction::PasteAtBoundary { at, after, nodes, fallback } => {
+            note.document.paste_at_rich_boundary(&at, after, &nodes, &fallback).map(collapse)
+        }
+        RichAction::WriteAtBoundary { at, after, text, slash } => {
+            note.document.write_at_rich_boundary(&at, after, &text).map(|at| {
+                if slash { note.view.editor.open_slash(&at); }
+                collapse(at)
+            })
+        }
+        RichAction::InsertCommandBlock { from, to, node } => {
+            let inline = super::kind(&node) == "paragraph";
+            let math = inline || super::kind(&node) == "mathBlock";
+            let inserted = if inline {
+                note.document.replace_rich_selection_with_nodes(&from, &to, &[node])
+            } else {
+                note.document.insert_rich_command_block(&from, &to, node)
+            };
+            inserted.map(|at| {
+                if math {
+                    let start = note.document.block_slice()[at.block_index].range.start;
+                    let mut draft = super::rendered_blocks::Draft::inserted_math(&at, start);
+                    if inline { draft.inline = Some(super::selection::FormulaEditor::new("")); }
+                    note.view.source_draft = Some(draft);
+                    collapse(at)
+                } else {
+                    note.document.rich_subtree_text_range(&at).and_then(|(first, _)| collapse(first))
+                }
+            })
+        }
         RichAction::InsertBelow(anchor) => note
             .document
             .insert_rich_paragraph_after(&anchor)

@@ -6,16 +6,63 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn block_gap(next: Option<&Block>) -> f32 {
-    row_gap(next.map(|block| matches!(block.kind, BlockKind::Heading(_))))
+/// Positive vertical margins of adjacent blocks collapse to the larger one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Flow {
+    Paragraph, Heading, List, Table, Callout, Disclosure, Collection, Rule, Figure, Math,
 }
 
-fn row_gap(next_is_heading: Option<bool>) -> f32 {
-    match next_is_heading {
-        Some(true) => 24.0,
-        Some(false) => 16.0,
-        None => 0.0,
+impl Flow {
+    pub(super) fn node(node: &serde_json::Value) -> Self {
+        match super::kind(node) {
+            "heading" => Self::Heading,
+            "orderedList" | "bulletList" | "taskList" => Self::List,
+            "table" => Self::Table,
+            "githubAlert" => Self::Callout,
+            "disclosure" => Self::Disclosure,
+            "imageCollection" => Self::Collection,
+            "horizontalRule" => Self::Rule,
+            "mathBlock" => Self::Math,
+            "codeBlock" | "image" | "mermaidBlock" | "plantumlBlock" | "infographicBlock" => Self::Figure,
+            _ => Self::Paragraph,
+        }
     }
+
+    fn block(block: &Block) -> Self {
+        block.node.as_ref().map(Self::node).unwrap_or_else(|| match block.kind {
+            BlockKind::Heading(_) => Self::Heading,
+            BlockKind::List => Self::List,
+            BlockKind::Table => Self::Table,
+            BlockKind::Rule => Self::Rule,
+            BlockKind::Math => Self::Math,
+            BlockKind::Code(_) | BlockKind::Image | BlockKind::Diagram(_) => Self::Figure,
+            _ => Self::Paragraph,
+        })
+    }
+
+    fn margins(self, size: f32, line_height: f32, editing: bool) -> (f32, f32) {
+        match self {
+            Self::Paragraph => (0.0, 16.0),
+            Self::Heading => (24.0, 16.0),
+            Self::List => (0.3 * size, 0.6 * size * line_height),
+            Self::Table => (if editing { 24.0 } else { 16.0 }, 16.0),
+            Self::Callout => (0.85 * size, 0.85 * size),
+            Self::Disclosure => (size, size),
+            Self::Collection => (1.3 * size, 1.3 * size),
+            Self::Rule => (12.0, 12.0),
+            Self::Figure => (16.0, 16.0),
+            Self::Math => (0.0, 0.0),
+        }
+    }
+
+    pub(super) fn gap(self, next: Option<Self>, size: f32, line_height: f32, editing: bool) -> f32 {
+        next.map_or(0.0, |next| self.margins(size, line_height, editing).1
+            .max(next.margins(size, line_height, editing).0))
+    }
+}
+
+pub(super) fn block_gap(block: &Block, next: Option<&Block>, layout: Layout) -> f32 {
+    Flow::block(block).gap(next.map(Flow::block), layout.font_size, layout.line_height, layout.editing)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +73,7 @@ pub(super) struct Layout {
     pub font_size: f32,
     pub line_height: f32,
     pub font_revision: u64,
+    pub editing: bool,
     pub flags: (bool, bool, bool),
 }
 
@@ -35,6 +83,7 @@ struct Stamp {
     end: usize,
     text_bytes: usize,
     class: u8,
+    flow: Flow,
 }
 
 impl Stamp {
@@ -58,19 +107,21 @@ impl Stamp {
             end: block.range.end,
             text_bytes: block.text.len(),
             class,
+            flow: Flow::block(block),
         }
     }
 
     fn suffix(self, other: Self, old_len: usize, new_len: usize) -> bool {
-        self.class == other.class
+        self.class == other.class && self.flow == other.flow
             && self.text_bytes == other.text_bytes
             && self.end - self.start == other.end - other.start
             && old_len.saturating_sub(self.end) == new_len.saturating_sub(other.end)
     }
 }
 
-fn stamped_gap(next: Option<&Stamp>) -> f32 {
-    row_gap(next.map(|stamp| matches!(stamp.class, 1..=6)))
+fn stamped_gap(stamps: &[Stamp], slot: usize, layout: Layout) -> f32 {
+    stamps[slot].flow.gap(stamps.get(slot + 1).map(|next| next.flow),
+        layout.font_size, layout.line_height, layout.editing)
 }
 
 #[derive(Default)]
@@ -83,7 +134,6 @@ pub(super) struct Heights {
 pub(super) struct Disclosure {
     pub expanded: Option<bool>,
     pub code_wrap: Option<bool>,
-    pub revealed: bool,
 }
 
 #[derive(Default)]
@@ -272,7 +322,7 @@ impl Scroll {
             .iter()
             .enumerate()
             .map(|(slot, &index)| {
-                let gap = stamped_gap(stamps.get(slot + 1));
+                let gap = stamped_gap(&stamps, slot, layout);
                 let reusable = if slot < prefix {
                     Some(slot)
                 } else if slot >= new_tail {
@@ -283,7 +333,7 @@ impl Scroll {
                 if self.layout == Some(layout)
                     && let Some(old) = reusable
                 {
-                    let old_gap = stamped_gap(self.stamps.get(old + 1));
+                    let old_gap = stamped_gap(&self.stamps, old, layout);
                     self.heights.rows[old] + f64::from(gap - old_gap)
                 } else {
                     f64::from(estimate(&blocks[index], layout) + gap)
@@ -432,7 +482,7 @@ fn estimate(block: &Block, layout: Layout) -> f32 {
             let size = super::heading_size(u64::from(level)) * layout.font_size / 16.0;
             rows * size * 1.25 + if level <= 2 { size * 0.3 + 1.0 } else { 0.0 }
         }
-        BlockKind::Rule => 16.0,
+        BlockKind::Rule => 26.0,
         BlockKind::Image | BlockKind::Diagram(_) => (layout.width * 0.34).clamp(85.0, 360.0),
         BlockKind::Math => line * 2.4,
         BlockKind::List => block.node.as_ref().map_or((rows + 2.0) * line, |node| {
@@ -461,6 +511,7 @@ mod tests {
     #[test]
     fn a_late_measurement_above_the_view_keeps_the_same_reading_position() {
         let layout = Layout {
+            editing: true,
             width: 700.,
             top: 51.2,
             bottom: 108.8,

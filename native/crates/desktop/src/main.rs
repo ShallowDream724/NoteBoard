@@ -5,6 +5,7 @@ mod diagram_editor;
 mod diagram_templates;
 mod file_actions;
 mod favorites;
+mod glyphs;
 mod file_icons;
 mod file_preview;
 mod format;

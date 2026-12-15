@@ -20,7 +20,10 @@ pub use rich_format::{RichFormat, TextAlignment, TextMark};
 mod rich_restore;
 
 #[path = "rich_copy.rs"]
-mod rich_copy;
+pub(crate) mod rich_copy;
+
+#[path = "rich_boundary.rs"]
+mod rich_boundary;
 
 impl Document {
     /// Rewrite a previously selected block and its authored extensions as one edit.
@@ -54,7 +57,7 @@ impl Document {
                 markdown::node("paragraph", content.into_iter().collect())
             })
             .collect::<Vec<_>>();
-        self.replace_selection(start, end, &fragments, Some(&normalized), &[])
+        self.replace_selection(start, end, &fragments, Some(&normalized), &[], false)
     }
 
     /// Replace a visual selection with structural clipboard blocks. Paragraphs
@@ -83,8 +86,19 @@ impl Document {
         if content.is_empty() && !nodes.is_empty() {
             return Err(EditError("剪贴板中没有可粘贴的正文。".into()));
         }
-        self.replace_selection(start, end, &content, None, &bodies)
+        self.replace_selection(start, end, &content, None, &bodies, false)
     }
+
+    /// Insert an authored block at the command selection and return its own address.
+    pub fn insert_rich_command_block(
+        &mut self, start: &SemanticAnchor, end: &SemanticAnchor, block: Value,
+    ) -> Result<SemanticAnchor, EditError> {
+        if !matches!(ty(&block), "mathBlock" | "table") || !native::has_shape(&block) {
+            return Err(selection_error());
+        }
+        self.replace_selection(start, end, &[block], None, &[], true)
+    }
+
 
     /// Plain text in reading order, separated by line breaks at block boundaries.
     pub fn rich_selection_text(
@@ -121,6 +135,7 @@ impl Document {
         nodes: &[Value],
         plain: Option<&str>,
         annotation_bodies: &[Value],
+        command: bool,
     ) -> Result<SemanticAnchor, EditError> {
         let mut route = Vec::new();
         let (start, end) = ordered(start, end);
@@ -128,13 +143,13 @@ impl Document {
             if nodes.is_empty() || plain == Some("") {
                 return Ok(start.clone());
             }
-            let paste = join_edges(
+            let paste = if command { Paste { nodes: nodes.to_vec(), index: 0, offset: 0 } } else { join_edges(
                 &markdown::node("paragraph", vec![]),
                 &markdown::node("paragraph", vec![]),
                 vec![],
                 vec![],
                 nodes,
-            );
+            ) };
             return self.commit_selection(
                 self.source().len()..self.source().len(),
                 paste,
@@ -170,6 +185,21 @@ impl Document {
                 index: 0,
                 offset,
             }
+        } else if command {
+            let mut blocks = Vec::new();
+            if !left_parts.is_empty() {
+                let mut before = left_node.clone();
+                set_children(&mut before, left_parts);
+                blocks.push(before);
+            }
+            let index = blocks.len();
+            blocks.extend_from_slice(nodes);
+            if !right_parts.is_empty() {
+                let mut after = right_node.clone();
+                set_children(&mut after, right_parts);
+                blocks.push(after);
+            }
+            Paste { nodes: blocks, index, offset: 0 }
         } else {
             join_edges(left_node, right_node, left_parts, right_parts, nodes)
         };
@@ -242,7 +272,7 @@ impl Document {
             byte_in_value: 0,
         };
         let mut offset = paste.offset;
-        for (index, child) in children(target).iter().enumerate() {
+        for (index, child) in children(target).iter().enumerate().filter(|_| text_block(target)) {
             let length = part_len(child);
             if offset <= length {
                 anchor.path.push(index);
@@ -543,7 +573,7 @@ pub(crate) fn project_changes(
     project_changes_with_annotations(document, changes, &[])
 }
 
-fn project_changes_with_annotations(
+pub(crate) fn project_changes_with_annotations(
     document: &Document,
     changes: &[(Range<usize>, &[Value])],
     annotation_bodies: &[Value],

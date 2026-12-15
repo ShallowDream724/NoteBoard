@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::{io, path::Path};
 
 pub struct Snapshot {
+    table: Option<Vec<u8>>,
     plain: String,
     html: Option<Vec<u8>>,
     document: Option<Vec<u8>>,
@@ -50,6 +51,7 @@ impl Snapshot {
                         .is_none_or(|current| current == &plain);
                 if matches {
                     return Ok(Self {
+                        table: snapshot.table_selection,
                         plain: snapshot.text.unwrap_or(plain),
                         html: snapshot.html,
                         document: snapshot.document_slice,
@@ -61,6 +63,7 @@ impl Snapshot {
             Err(_) => {}
         }
         Ok(Self {
+            table: None,
             plain,
             html: None,
             document: None,
@@ -71,15 +74,55 @@ impl Snapshot {
 
     pub fn is_large(&self) -> bool {
         #[cfg(windows)]
-        if self.image.is_some() { return true; }
+        if self.image.is_some() {
+            return true;
+        }
         let size = self.plain.len()
+            + self.table.as_ref().map_or(0, Vec::len)
             + self.html.as_ref().map_or(0, Vec::len)
             + self.document.as_ref().map_or(0, Vec::len);
-        size > 24_000 || [&self.html, &self.document].into_iter().flatten().any(|bytes| bytes.windows(11).any(|slice| slice.eq_ignore_ascii_case(b"data:image/")))
-            || self.plain.as_bytes().windows(11).any(|slice| slice.eq_ignore_ascii_case(b"data:image/"))
+        size > 24_000
+            || [&self.html, &self.document]
+                .into_iter()
+                .flatten()
+                .any(|bytes| {
+                    bytes
+                        .windows(11)
+                        .any(|slice| slice.eq_ignore_ascii_case(b"data:image/"))
+                })
+            || self
+                .plain
+                .as_bytes()
+                .windows(11)
+                .any(|slice| slice.eq_ignore_ascii_case(b"data:image/"))
     }
 
     pub fn decode(self, destination: Option<&Path>) -> io::Result<DecodedPaste> {
+        self.decode_table(destination).0
+    }
+
+    pub fn decode_table(
+        self,
+        destination: Option<&Path>,
+    ) -> (
+        io::Result<DecodedPaste>,
+        Option<noteboard_document::TableScope>,
+    ) {
+        if self.plain.len() <= structured::MAX_BYTES
+            && let Some((scope, envelope)) = self.table.as_deref().and_then(table_envelope)
+            && let Ok(mut nodes) = structured::decode(&envelope, destination)
+        {
+            let result = images::stage_inline(&mut nodes).map(|_| DecodedPaste {
+                plain: self.plain,
+                nodes: Some(nodes),
+                structured: true,
+            });
+            return (result, Some(scope));
+        }
+        (self.decode_document(destination), None)
+    }
+
+    fn decode_document(self, destination: Option<&Path>) -> io::Result<DecodedPaste> {
         if self.plain.len() > structured::MAX_BYTES {
             return Err(io::Error::other("剪贴板正文过大，请分段粘贴。"));
         }
@@ -99,13 +142,21 @@ impl Snapshot {
         }
         let result = import_content(&self.plain, self.html.as_deref());
         #[cfg(windows)]
-        if matches!(result, Ok((None, _)) | Err(_)) && let Some(image) = self.image {
+        if matches!(result, Ok((None, _)) | Err(_))
+            && let Some(image) = self.image
+        {
             let source = images::stage_bitmap(image)?;
             let node = serde_json::json!({"type":"image", "attrs":{"src":source, "alt":"图片"}});
-            return Ok(DecodedPaste { plain: self.plain, nodes: Some(vec![node]), structured: true });
+            return Ok(DecodedPaste {
+                plain: self.plain,
+                nodes: Some(vec![node]),
+                structured: true,
+            });
         }
         let (mut nodes, structured) = result?;
-        if let Some(nodes) = &mut nodes { images::stage_inline(nodes)?; }
+        if let Some(nodes) = &mut nodes {
+            images::stage_inline(nodes)?;
+        }
         Ok(DecodedPaste {
             plain: self.plain,
             nodes,
@@ -120,6 +171,16 @@ pub fn write_document_slice(
     nodes: &[Value],
     document: Option<&Path>,
 ) -> io::Result<()> {
+    write_slice(owner, plain, nodes, document, None)
+}
+
+pub fn write_slice(
+    owner: usize,
+    plain: &str,
+    nodes: &[Value],
+    document: Option<&Path>,
+    scope: Option<noteboard_document::TableScope>,
+) -> io::Result<()> {
     if plain.len() > structured::MAX_BYTES {
         return Err(io::Error::other("剪贴板正文过大，请分段复制。"));
     }
@@ -127,16 +188,72 @@ pub fn write_document_slice(
     let payload = structured::encode(nodes, directory.as_ref())?;
     let html = export::html_format(nodes, directory.as_ref())?;
     #[cfg(windows)]
-    return noteboard_workspace::win_clipboard::write_rich_text(owner, plain, &html, &payload)
+    {
+        let table = scope
+            .map(|scope| -> io::Result<Vec<u8>> {
+                let slice: Value = serde_json::from_slice(&payload[..payload.len() - 1])?;
+                let mut bytes = serde_json::to_vec(
+                    &serde_json::json!({"version":1,"scope":scope,"slice":slice}),
+                )?;
+                if bytes.len() >= structured::MAX_BYTES {
+                    return Err(io::Error::other("表格选区过大，请分段复制。"));
+                }
+                bytes.push(0);
+                Ok(bytes)
+            })
+            .transpose()?;
+        return noteboard_workspace::win_clipboard::write_rich_table(
+            owner,
+            plain,
+            &html,
+            &payload,
+            table.as_deref(),
+        )
         .map_err(io::Error::other);
+    }
     #[cfg(not(windows))]
     {
-        let _ = (owner, html, payload);
+        let _ = (owner, html, payload, scope);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "需要 Windows 系统剪贴板。",
         ))
     }
+}
+
+fn table_envelope(bytes: &[u8]) -> Option<(noteboard_document::TableScope, Vec<u8>)> {
+    if bytes.len() > structured::MAX_BYTES {
+        return None;
+    }
+    let raw: Value = serde_json::from_slice(bytes.strip_suffix(&[0]).unwrap_or(bytes)).ok()?;
+    if raw["version"] != 1 {
+        return None;
+    }
+    let scope = serde_json::from_value(raw["scope"].clone()).ok()?;
+    let mut slice = raw.get("slice")?.clone();
+    let content = slice.get_mut("content")?.as_array_mut()?;
+    let mut stores = Vec::new();
+    content.retain(|node| {
+        if node["type"] == "annotationStore" {
+            stores.push(node.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if content.is_empty() {
+        return None;
+    }
+    if content.iter().all(|node| node["type"] == "tableRow") {
+        let rows = std::mem::take(content);
+        content.push(serde_json::json!({"type":"table","content":rows}));
+    }
+    if content.len() != 1 || content[0]["type"] != "table" {
+        return None;
+    }
+    content.extend(stores);
+    slice["version"] = 1.into();
+    Some((scope, serde_json::to_vec(&slice).ok()?))
 }
 
 pub fn import_html(bytes: &[u8]) -> io::Result<Vec<Value>> {
@@ -195,6 +312,7 @@ mod tests {
         );
         assert!(!selection.fragment.contains("补充内容"));
         let external = Snapshot {
+            table: None,
             #[cfg(windows)]
             image: None,
             plain: "中文 <x>".into(),
@@ -204,8 +322,12 @@ mod tests {
         .decode(None)
         .unwrap();
         assert!(external.structured);
-        assert_eq!(external.nodes.unwrap()[0]["content"][0]["marks"][0]["type"], "bold");
+        assert_eq!(
+            external.nodes.unwrap()[0]["content"][0]["marks"][0]["type"],
+            "bold"
+        );
         let decoded = Snapshot {
+            table: None,
             #[cfg(windows)]
             image: None,
             plain: "中文 <x>".into(),
@@ -215,6 +337,25 @@ mod tests {
         .decode(None)
         .unwrap();
         assert_eq!(decoded.nodes, Some(nodes));
+    }
+
+    #[test]
+    fn web_table_rows_decode_with_scope_and_fall_back_to_the_document_flavor() {
+        let row = json!({"type":"tableRow","content":[{"type":"tableCell","attrs":{"background":"#bfdbfe"},"content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}]});
+        let make = |scope: &str| {
+            Snapshot {
+            table:Some(serde_json::to_vec(&json!({"version":1,"scope":scope,"slice":{"content":[row.clone()],"openStart":1,"openEnd":1}})).unwrap()),
+            plain:"A".into(),html:None,document:Some(structured::encode(&[json!({"type":"paragraph","content":[]})],None).unwrap()),
+            #[cfg(windows)] image:None,
+        }
+        };
+        let (data, scope) = make("row").decode_table(None);
+        assert_eq!(scope, Some(noteboard_document::TableScope::Row));
+        let nodes = data.unwrap().nodes.unwrap();
+        assert_eq!(nodes[0]["content"][0], row);
+        let (data, scope) = make("invalid").decode_table(None);
+        assert_eq!(scope, None);
+        assert_eq!(data.unwrap().nodes.unwrap()[0]["type"], "paragraph");
     }
 
     #[test]

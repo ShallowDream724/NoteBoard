@@ -90,14 +90,18 @@ impl RichView {
                 .semantic_anchor_at(source_caret)
                 .map(|caret| (caret.clone(), caret))
         });
-        numbering_control(
+        let action = numbering_control(
             ui,
             document,
             selection,
             palette,
             &self.numbering_preview,
             Side::Bottom,
-        )
+        );
+        if ui.local("number-menu-open", || false) {
+            self.top_format_menu_open.set(true);
+        }
+        action
     }
 
     pub(crate) fn finish_numbering_preview(&self, revision: u64) -> Option<RichAction> {
@@ -227,9 +231,6 @@ fn numbering_control_for(
                 .metrics(210., 4., 8., 32.)
                 .hover_open(true)
                 .children(|ui| {
-                    if let Some(draft) = preview.0.borrow_mut().as_mut() {
-                        draft.seen = seen;
-                    }
                     let next = context.as_ref().and_then(|ctx| ctx.next);
                     let continued = menu_row(
                         ui,
@@ -337,6 +338,11 @@ fn numbering_control_for(
                 })
                 .is_some()
         });
+    // CPUI still draws the menu while it fades out. Only an open, interactive
+    // menu owns a restart preview, so Escape can discard it in the same frame.
+    if opened && let Some(draft) = preview.0.borrow_mut().as_mut() {
+        draft.seen = seen;
+    }
     ui.local_mut("number-menu-open", || false, |v| *v = opened);
     ui.local_mut("restart-start", String::new, |v| *v = start);
     if operation.is_some() {

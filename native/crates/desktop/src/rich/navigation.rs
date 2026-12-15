@@ -1,7 +1,6 @@
 use super::{RichView, children, kind, text_of};
 use crate::Palette;
 use crate::navigation::{Destination, DestinationKind, JUMP_HISTORY_LIMIT, preview};
-use cpui::{IconName, Ui};
 use noteboard_document::{Document, SemanticAnchor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,26 +32,39 @@ enum Panel {
 #[derive(Default)]
 pub(super) struct Navigation {
     panel: Option<Panel>,
+    surface: panel::Surface,
     bookmarks: Bookmarks,
     query: String,
     focus_query: bool,
     outline_for: Option<u64>,
     outline: Vec<Entry>,
     matches_for: Option<(u64, String)>,
-    matches: Vec<Entry>,
-    selected_match: usize,
+    matches: Vec<FindHit>,
+    selected_match: Option<usize>,
+    center_match: bool,
+    before_find: Option<Panel>,
     selected_bookmark: Option<usize>,
     focus_bookmark: bool,
     marker_revision: Option<u64>,
     markers: BTreeMap<usize, Vec<BookmarkMarker>>,
     quick_for: Option<u64>,
     quick_destinations: Vec<Destination>,
-    quick_history: VecDeque<(u64, usize, usize)>,
+    quick_history: VecDeque<(u64, usize, usize, f32)>,
+    pub(super) placement: Placement,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Placement {
+    #[default]
+    Center,
+    Heading,
+    ReadingOffset(f32),
 }
 
 pub(super) struct BookmarkMarker {
     pub index: usize,
+    pub color: cpui::Color,
     pub endpoint: Option<SemanticAnchor>,
     pub range: Option<Range<usize>>,
 }
@@ -61,6 +73,7 @@ struct Entry {
     label: String,
     range: Range<usize>,
     depth: usize,
+    heading: Option<(usize, Vec<usize>)>,
 }
 
 #[derive(Default)]
@@ -83,9 +96,47 @@ struct Bookmark {
     label: String,
     #[serde(default)]
     explicit_range: bool,
+    #[serde(default)]
+    color: u8,
 }
 
 impl RichView {
+    /// Searching highlights a semantic range without moving the editing
+    /// selection or giving the document the search field's keystrokes.
+    pub(super) fn update_find_hit(&mut self, version: u64, document: &Document) {
+        let nav = &mut self.navigation;
+        let center = std::mem::take(&mut nav.center_match);
+        if nav.panel != Some(Panel::Find)
+            || nav.matches_for.as_ref().is_none_or(|(rev, _)| *rev != version)
+            || nav.selected_match.is_none()
+        {
+            self.editor.find_hit = None;
+            return;
+        }
+        if !center {
+            return;
+        }
+        let Some(hit) = nav.selected_match.and_then(|i| nav.matches.get(i)) else { return };
+        let selection = hit.selection.clone();
+        let anchor = selection.0.clone();
+        nav.placement = Placement::Center;
+        self.editor.defer_focus();
+        self.editor.find_hit = Some(selection);
+        if self.heading_folds.reveal(anchor.block_index) {
+            self.refresh_visible_blocks(document.block_slice());
+        }
+        if let Ok(slot) = self.visible_blocks.binary_search(&anchor.block_index) {
+            self.center = Some(super::Center {
+                slot,
+                anchor: Some(anchor),
+                caption_source: None,
+                pending_head: None,
+                reveal_disclosure: true,
+                within: None,
+            });
+        }
+    }
+
     pub(crate) fn quick_destinations(&mut self, document: &Document, version: u64) -> &[Destination] {
         let navigation = &mut self.navigation;
         if navigation.quick_for != Some(version) {
@@ -136,7 +187,7 @@ impl RichView {
             if history.len() == JUMP_HISTORY_LIMIT {
                 history.pop_front();
             }
-            history.push_back((version, anchor, head));
+            history.push_back((version, anchor, head, self.scroll.offset));
         }
         self.scroll_to_source(range.start);
         self.target_end = Some(range.end);
@@ -144,15 +195,19 @@ impl RichView {
 
     pub(crate) fn quick_return(&mut self, version: u64) {
         if self.quick_return_available(version)
-            && let Some((_, anchor, head)) = self.navigation.quick_history.pop_back()
+            && let Some((_, anchor, head, offset)) = self.navigation.quick_history.pop_back()
         {
             self.scroll_to_source(anchor);
             self.target_end = Some(head);
+            self.navigation.placement = Placement::ReadingOffset(offset);
         }
     }
 }
 
 impl Navigation {
+    pub(super) fn document() -> Self {
+        Self { panel: Some(Panel::Outline), ..Self::default() }
+    }
     pub(super) fn toggle_range_bookmark(&mut self, document: &Document, range: Range<usize>) {
         if let Some(index) = self.bookmarks.entries.iter().position(|entry| {
             entry.explicit_range && entry.resolve(document.source()).as_ref() == Some(&range)
@@ -172,15 +227,21 @@ impl Navigation {
     fn update_outline(&mut self, document: &Document, version: u64) {
         if self.outline_for != Some(version) {
             self.outline = outlines(document);
+            self.surface.sync_headings(document, &self.outline);
             self.outline_for = Some(version);
         }
     }
 
-    pub(super) fn visible(&self) -> bool {
-        self.panel.is_some()
+    pub(super) fn pinned(&self) -> bool {
+        self.panel.is_some() && !self.surface.peek
     }
 
     pub(super) fn open_find(&mut self) {
+        if self.panel != Some(Panel::Find) {
+            self.before_find = self.panel.filter(|_| !self.surface.peek);
+            self.selected_match = None;
+        }
+        self.surface.peek = false;
         self.panel = Some(Panel::Find);
         self.focus_query = true;
     }
@@ -193,20 +254,25 @@ impl Navigation {
     ) {
         match action {
             NavigationAction::Outline => {
-                self.panel = (self.panel != Some(Panel::Outline)).then_some(Panel::Outline);
+                self.panel = if self.panel.is_some() && !self.surface.peek {
+                    None
+                } else {
+                    Some(self.surface.tab())
+                };
+                self.surface.peek = false;
             }
             NavigationAction::Find => self.open_find(),
             NavigationAction::Bookmark => {
+                self.surface.select_bookmarks();
                 self.panel = Some(Panel::Bookmarks);
                 self.marker_revision = None;
                 self.quick_for = None;
-                if let Some(range) = selection
-                    && let Err(error) = self.bookmarks.add(document, range)
-                {
-                    self.error = Some(error.to_string());
+                if let Some(range) = selection {
+                    self.error = self.bookmarks.add(document, range).err().map(|error| error.to_string());
                 }
             }
             NavigationAction::OpenBookmark(index) => {
+                self.surface.select_bookmarks();
                 self.panel = Some(Panel::Bookmarks);
                 self.selected_bookmark = Some(index);
                 self.focus_bookmark = true;
@@ -259,6 +325,7 @@ impl Navigation {
                     .or_default()
                     .push(BookmarkMarker {
                         index,
+                        color: panel::bookmark_color(bookmark.color),
                         endpoint,
                         range: bookmark.explicit_range.then_some(range),
                     });
@@ -268,225 +335,9 @@ impl Navigation {
         &self.markers
     }
 
-    pub(super) fn show(
-        &mut self,
-        ui: &mut Ui<'_>,
-        document: &Document,
-        version: u64,
-        height: f32,
-        palette: Palette,
-    ) -> Option<Range<usize>> {
-        let panel = self.panel?;
-        let width = (ui.window_size().0 * 0.25).clamp(157.0, 268.0);
-        let mut jump = None;
-        ui.column()
-            .w(width)
-            .h(height)
-            .bg(palette.sidebar)
-            .border(1, palette.border)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(38)
-                    .px(8)
-                    .items_center()
-                    .gap(3)
-                    .children(|ui| {
-                        for (item, label) in [
-                            (Panel::Outline, "大纲"),
-                            (Panel::Bookmarks, "书签"),
-                            (Panel::Find, "查找"),
-                        ] {
-                            let button = ui.button(label).small();
-                            if (if panel == item {
-                                button.outline()
-                            } else {
-                                button.ghost()
-                            })
-                            .clicked()
-                            {
-                                self.panel = Some(item);
-                                self.focus_query = item == Panel::Find;
-                            }
-                        }
-                        ui.spacer();
-                        if ui
-                            .button("关闭导航")
-                            .icon(IconName::Close)
-                            .icon_only()
-                            .tooltip("关闭导航")
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            self.panel = None;
-                        }
-                    });
-                if let Some(error) = &self.error {
-                    ui.text(error).w_fill().text_sm().text_color(palette.muted);
-                }
-                let search_height = if panel == Panel::Find {
-                    ui.row()
-                        .w_fill()
-                        .px(8)
-                        .gap(3)
-                        .items_center()
-                        .children(|ui| {
-                            let input = ui
-                                .text_input(&mut self.query)
-                                .small()
-                                .w_fill()
-                                .placeholder("查找正文")
-                                .response();
-                            if std::mem::take(&mut self.focus_query) {
-                                ui.focus(&input);
-                            }
-                            let previous = ui
-                                .button("上一个")
-                                .icon(IconName::ChevronUp)
-                                .icon_only()
-                                .tooltip("上一个")
-                                .small()
-                                .ghost()
-                                .clicked();
-                            let next = ui
-                                .button("下一个")
-                                .icon(IconName::ChevronDown)
-                                .icon_only()
-                                .tooltip("下一个")
-                                .small()
-                                .ghost()
-                                .clicked()
-                                || input.submitted();
-                            if self.matches_for.as_ref().is_none_or(|(revision, query)| {
-                                *revision != version || query != &self.query
-                            }) {
-                                self.matches = matches(document, self.query.trim());
-                                self.matches_for = Some((version, self.query.clone()));
-                                self.selected_match = self.matches.len().saturating_sub(1);
-                            }
-                            let count = self.matches.len();
-                            if count > 0 && (previous || next) {
-                                let step = if previous { count - 1 } else { 1 };
-                                self.selected_match = (self.selected_match + step) % count;
-                                jump = Some(self.matches[self.selected_match].range.clone());
-                            }
-                        });
-                    36.0
-                } else {
-                    0.0
-                };
-                ui.scroll()
-                    .w_fill()
-                    .h((height - 40.0 - search_height).max(1.0))
-                    .children(|ui| {
-                        ui.column().w_fill().p(8).gap(3).children(|ui| match panel {
-                            Panel::Outline => {
-                                self.update_outline(document, version);
-                                if self.outline.is_empty() {
-                                    ui.text("当前正文没有标题")
-                                        .text_sm()
-                                        .text_color(palette.muted);
-                                }
-                                for (index, entry) in self.outline.iter().enumerate() {
-                                    ui.key(index, |ui| {
-                                        ui.row().w_fill().pl((entry.depth * 10) as f32).children(
-                                            |ui| {
-                                                if ui
-                                                    .button(&entry.label)
-                                                    .ghost()
-                                                    .small()
-                                                    .w_fill()
-                                                    .clicked()
-                                                {
-                                                    jump = Some(entry.range.clone());
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            }
-                            Panel::Bookmarks => {
-                                if self.bookmarks.entries.is_empty() {
-                                    ui.text("当前正文没有书签")
-                                        .text_sm()
-                                        .text_color(palette.muted);
-                                }
-                                let mut remove = None;
-                                for (index, bookmark) in self.bookmarks.entries.iter().enumerate() {
-                                    let target = bookmark.resolve(document.source());
-                                    ui.key(index, |ui| {
-                                        ui.row().w_fill().gap(3).children(|ui| {
-                                            let button = ui
-                                                .button(&bookmark.label)
-                                                .small()
-                                                .w_fill()
-                                                .disabled(target.is_none());
-                                            let selected = self.selected_bookmark == Some(index);
-                                            let response = if selected {
-                                                button.outline()
-                                            } else {
-                                                button.ghost()
-                                            }
-                                            .response();
-                                            if selected && std::mem::take(&mut self.focus_bookmark)
-                                            {
-                                                ui.focus(&response);
-                                            }
-                                            if response.clicked() {
-                                                jump = target;
-                                            }
-                                            if ui
-                                                .button("移除书签")
-                                                .icon(IconName::Close)
-                                                .icon_only()
-                                                .tooltip("移除书签")
-                                                .ghost()
-                                                .small()
-                                                .clicked()
-                                            {
-                                                remove = Some(index);
-                                            }
-                                        });
-                                    });
-                                }
-                                if let Some(index) = remove {
-                                    self.bookmarks.entries.remove(index);
-                                    self.marker_revision = None;
-                                    self.quick_for = None;
-                                    self.selected_bookmark = None;
-                                    self.error =
-                                        self.bookmarks.save().err().map(|error| error.to_string());
-                                    ui.request_repaint();
-                                }
-                            }
-                            Panel::Find => {
-                                if self.matches.is_empty() && !self.query.trim().is_empty() {
-                                    ui.text("正文没有匹配项")
-                                        .text_sm()
-                                        .text_color(palette.muted);
-                                }
-                                for (index, entry) in self.matches.iter().enumerate() {
-                                    ui.key(index, |ui| {
-                                        if ui
-                                            .button(&entry.label)
-                                            .small()
-                                            .ghost()
-                                            .w_fill()
-                                            .clicked()
-                                        {
-                                            self.selected_match = index;
-                                            jump = Some(entry.range.clone());
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    });
-            });
-        jump
-    }
 }
+
+mod panel;
 
 impl Bookmarks {
     fn attach(&mut self, path: Option<&Path>) -> io::Result<()> {
@@ -518,10 +369,12 @@ impl Bookmarks {
 
     fn add(&mut self, document: &Document, range: Range<usize>) -> io::Result<()> {
         let explicit_range = !range.is_empty();
+        let mut block_text = None;
         let range = if range.is_empty() {
             let Some(block) = document.block_at(range.start) else {
-                return Ok(());
+                return Err(io::Error::other("先在正文中选择一个位置。"));
             };
+            block_text = block.node.as_ref().map(text_of).filter(|text| !text.trim().is_empty());
             block.range
         } else {
             range
@@ -531,12 +384,12 @@ impl Bookmarks {
             .get(range.clone())
             .filter(|source| !source.trim().is_empty())
         else {
-            return Ok(());
+            return Err(io::Error::other("先在正文中选择一个位置。"));
         };
         let bookmark = Bookmark {
             offset: range.start,
             source: source.to_owned(),
-            label: source
+            label: block_text.as_deref().unwrap_or(source)
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -544,11 +397,12 @@ impl Bookmarks {
                 .take(44)
                 .collect(),
             explicit_range,
+            color: 0,
         };
         if self
             .entries
             .iter()
-            .any(|entry| entry.resolve(document.source()) == Some(range.clone()))
+            .any(|entry| entry.explicit_range == explicit_range && entry.resolve(document.source()) == Some(range.clone()))
         {
             return Ok(());
         }
@@ -648,12 +502,13 @@ fn headings(
                 byte_in_value: 0,
             })
             .unwrap_or(fallback);
-        let label: String = text_of(node).chars().take(40).collect();
+        let label = text_of(node);
         if !label.is_empty() {
             entries.push(Entry {
                 label,
                 range: position..position,
                 depth,
+                heading: Some((block, path.clone())),
             });
         }
     }
@@ -664,14 +519,22 @@ fn headings(
     }
 }
 
-fn matches(document: &Document, query: &str) -> Vec<Entry> {
+struct FindHit {
+    label: String,
+    selection: (SemanticAnchor, SemanticAnchor),
+}
+
+fn matches(document: &Document, query: &str) -> Vec<FindHit> {
     let mut entries = Vec::new();
     if query.is_empty() {
         return entries;
     }
+    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build() else {
+        return entries;
+    };
     for (index, block) in document.block_slice().iter().enumerate() {
         let Some(node) = &block.node else { continue };
-        search_node(document, query, index, node, &mut Vec::new(), &mut entries);
+        search_node(&pattern, index, node, &mut Vec::new(), false, &mut entries);
         if entries.len() >= 250 {
             break;
         }
@@ -680,38 +543,73 @@ fn matches(document: &Document, query: &str) -> Vec<Entry> {
 }
 
 fn search_node(
-    document: &Document,
-    query: &str,
+    pattern: &regex::Regex,
     block: usize,
     node: &Value,
     path: &mut Vec<usize>,
-    entries: &mut Vec<Entry>,
+    concealed: bool,
+    entries: &mut Vec<FindHit>,
 ) {
     if kind(node) == "annotationStore" || entries.len() >= 250 {
         return;
     }
-    if let Some(text) = node["text"].as_str() {
-        for (offset, _) in text.match_indices(query).take(250 - entries.len()) {
-            let anchor = |byte| SemanticAnchor {
-                block_index: block,
-                path: path.clone(),
-                byte_in_value: byte,
-            };
-            if let Some((start, end)) = document
-                .source_byte_at(&anchor(offset))
-                .zip(document.source_byte_at(&anchor(offset + query.len())))
-            {
-                let label: String = text.trim().chars().take(44).collect();
-                entries.push(Entry {
-                    label,
-                    range: start..end,
-                    depth: 0,
-                });
-            }
+    let concealed = concealed || node["attrs"]["concealed"].as_bool() == Some(true);
+    let nodes = children(node);
+    let mut i = 0;
+    while i < nodes.len() && entries.len() < 250 {
+        if kind(&nodes[i]) != "text" {
+            path.push(i);
+            search_node(pattern, block, &nodes[i], path, concealed, entries);
+            path.pop();
+            i += 1;
+            continue;
         }
-    }
-    for (index, child) in children(node).iter().enumerate() {
-        path.push(index);
-        search_node(document, query, block, child, path, entries);
+        // A phrase can cross adjacent marks but never a cell or paragraph boundary.
+        let mut text = std::borrow::Cow::Borrowed("");
+        let mut spans = Vec::new();
+        let mut masked = false;
+        let mut visible_prefix = None;
+        while i < nodes.len() && kind(&nodes[i]) == "text" {
+            let child = &nodes[i];
+            let piece = child["text"].as_str().unwrap_or_default();
+            if !piece.is_empty() {
+                spans.push((text.len(), i));
+                if !masked && (concealed || child["marks"].as_array().is_some_and(|marks|
+                    marks.iter().any(|mark| kind(mark) == "conceal"))) {
+                    visible_prefix = Some(text.trim().chars().take(28).collect::<String>());
+                    masked = true;
+                }
+                if text.is_empty() {
+                    text = std::borrow::Cow::Borrowed(piece);
+                } else {
+                    text.to_mut().push_str(piece);
+                }
+            }
+            i += 1;
+        }
+        let anchor = |offset: usize, end: bool| {
+            let pos = spans.partition_point(|&(start, _)| start < offset || !end && start == offset);
+            let (base, child) = spans[pos - 1];
+            let mut path = path.clone();
+            path.push(child);
+            SemanticAnchor { block_index: block, path, byte_in_value: offset - base }
+        };
+        for hit in pattern.find_iter(&text).take(250 - entries.len()) {
+            let start = hit.start();
+            let label = if let Some(prefix) = &visible_prefix {
+                if prefix.is_empty() {
+                    format!("第 {} 块  ·  •••", block + 1)
+                } else {
+                    format!("{prefix}  •••")
+                }
+            } else {
+                let prefix = text[..start].char_indices().rev().nth(11).map_or(0, |(n, _)| n);
+                text[prefix..].trim_start().chars().take(44).collect()
+            };
+            entries.push(FindHit {
+                label,
+                selection: (anchor(start, false), anchor(hit.end(), true)),
+            });
+        }
     }
 }

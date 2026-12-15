@@ -7,6 +7,7 @@ use noteboard_document::{
 use serde_json::Value;
 
 use crate::rich::glyphs::Glyph;
+use crate::rich::toolbar::{FILLS, INKS, remember_text_style, screen_fill, screen_ink, style_swatches, text_style_preference};
 
 const BUTTON: f32 = 32.0;
 const BUTTON_GAP: f32 = 2.0;
@@ -22,26 +23,9 @@ const MARKS: [(TextMark, Glyph, &str); 5] = [
 ];
 const TEXT_GROUP: f32 = 5.0 * BUTTON + 47.0 + 46.0 + DIVIDER + 7.0 * BUTTON_GAP;
 const STYLE_GROUP: f32 = 2.0 * MENU + BUTTON_GAP;
-const FILLS: [(&str, Option<u32>); 16] = [
-    ("透明", None),
-    ("浅灰", Some(0xf1f5f9)),
-    ("浅红", Some(0xfecaca)),
-    ("浅橙", Some(0xfed7aa)),
-    ("浅黄", Some(0xfef08a)),
-    ("浅绿", Some(0xbbf7d0)),
-    ("浅蓝", Some(0xbfdbfe)),
-    ("浅紫", Some(0xe9d5ff)),
-    ("灰色", Some(0xcbd5e1)),
-    ("深灰", Some(0x94a3b8)),
-    ("红色", Some(0xf87171)),
-    ("橙色", Some(0xfb923c)),
-    ("黄色", Some(0xfacc15)),
-    ("绿色", Some(0x4ade80)),
-    ("蓝色", Some(0x93c5fd)),
-    ("紫色", Some(0xc4b5fd)),
-];
 
 pub(super) struct Target<'a> {
+    pub version: u64,
     pub area: TableArea,
     pub kind: Selection,
     pub dimensions: (usize, usize),
@@ -76,7 +60,16 @@ pub(super) fn show(
     let explicit = target.kind != Selection::Caret;
     let can_row_header = target.area.rows == (0..1) && target.layout.row_boundaries[1];
     let can_column_header = target.area.columns == (0..1) && target.layout.column_boundaries[1];
-    let (merge, split) = target.span_controls();
+    let (merge, split) = ui.local(
+        (
+            "span-controls",
+            target.version,
+            target.area.rows.clone(),
+            target.area.columns.clone(),
+            explicit,
+        ),
+        || target.span_controls(),
+    );
     let distribute_columns =
         matches!(target.kind, Selection::Row | Selection::Table) && target.area.columns.len() > 1;
     let distribute_rows =
@@ -107,7 +100,7 @@ pub(super) fn show(
     let height = content_height + 10.0;
     let left =
         (anchor.x + anchor.w * 0.5 - width * 0.5).clamp(frame.x + 8.0, frame.right() - width - 8.0);
-    let outer = grid.y - super::RAIL - height - 12.0;
+    let outer = grid.y - height - 28.0;
     let above = anchor.y - height - 6.0;
     let below = anchor.bottom() + 6.0;
     let top = if anchor.y - grid.y < height * 2.0 && outer >= frame.y + 6.0 {
@@ -163,7 +156,11 @@ pub(super) fn show(
                                         .widths
                                         .iter()
                                         .copied()
-                                        .map(persisted_width)
+                                        .map(|width| {
+                                            persisted_width(
+                                                width + if target.three_line { 0.0 } else { 1.0 },
+                                            )
+                                        })
                                         .collect();
                                     let selected = &mut widths[target.area.columns.clone()];
                                     let width =
@@ -329,21 +326,31 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             format,
         })
     };
-    for (mark, icon, label) in MARKS {
-        let active = target.cells().any(|cell| has_mark(cell, mark.name()))
-            && target
-                .cells()
-                .all(|cell| all_text_marked(cell, mark.name()));
+    let marks = ui.local(
+        (
+            "selected-cell-marks",
+            target.version,
+            target.area.rows.clone(),
+            target.area.columns.clone(),
+        ),
+        || {
+            MARKS.map(|(mark, _, _)| {
+                target.cells().any(|cell| has_mark(cell, mark.name()))
+                    && target
+                        .cells()
+                        .all(|cell| all_text_marked(cell, mark.name()))
+            })
+        },
+    );
+    for ((mark, icon, label), active) in MARKS.into_iter().zip(marks) {
         if tool(ui, palette, icon, label, active, false).clicked() {
             result.operation = apply(RichFormat::Mark(mark));
         }
     }
-    let (mut color, mut highlight) = ui.local("table-text-style", || (None, Some(0xfef08a)));
-    let fill = highlight.map(Color::hex);
-    let ink = color
-        .map(Color::hex)
-        .or_else(|| fill.map(|color| super::super::containers::readable_ink(color, palette.paper)))
-        .unwrap_or(palette.ink);
+    let previous = text_style_preference();
+    let (mut color, mut highlight) = previous;
+    let fill = highlight.map(|rgb| screen_fill(Color::hex(rgb), palette));
+    let ink = screen_ink(color.map(Color::hex).unwrap_or(palette.ink), fill.unwrap_or(palette.paper));
     ui.row().w(47).items_center().children(|ui| {
         if button(
             ui,
@@ -367,16 +374,22 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
         }
         let arrow = chevron(ui, palette, "选择文字颜色与高亮", 22.0);
         result.popup |= ui
-            .popover(&arrow)
-            .w(228)
+            .dropdown_menu(&arrow)
+            .hover_open(true)
+            .align(Align::Center)
+            .metrics(242.0, 0.0, 8.0, 28.0)
             .children(|ui| {
                 ui.column().p(8).gap(8).children(|ui| {
-                    if let Some(value) = text_swatches(ui, palette, "文字颜色", &INKS, true) {
+                    if let Some(value) =
+                        style_swatches(ui, palette, "文字颜色", "默认文字颜色", &INKS, true, color)
+                    {
                         color = value;
                         result.operation = apply(RichFormat::TextColor(value));
                         ui.close_popover();
                     }
-                    if let Some(value) = text_swatches(ui, palette, "高亮", &FILLS, false) {
+                    if let Some(value) =
+                        style_swatches(ui, palette, "高亮", "透明", &FILLS, false, highlight)
+                    {
                         highlight = value;
                         result.operation = apply(RichFormat::Highlight(value));
                         ui.close_popover();
@@ -397,11 +410,7 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             })
             .is_some();
     });
-    ui.local_mut(
-        "table-text-style",
-        || (None, Some(0xfef08a)),
-        |pair| *pair = (color, highlight),
-    );
+    remember_text_style(ui, previous, (color, highlight));
     ui.row().w(46).items_center().children(|ui| {
         let reset = Glyph::RemoveFormatting.bitmap(palette.muted);
         if button(
@@ -447,64 +456,6 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             .is_some();
     });
     divider(ui, palette);
-}
-
-const INKS: [(&str, Option<u32>); 8] = [
-    ("默认文字颜色", None),
-    ("灰色", Some(0x64748b)),
-    ("红色", Some(0xdc2626)),
-    ("橙色", Some(0xc2410c)),
-    ("金色", Some(0xa16207)),
-    ("绿色", Some(0x15803d)),
-    ("蓝色", Some(0x2563eb)),
-    ("紫色", Some(0x7c3aed)),
-];
-
-fn text_swatches(
-    ui: &mut Ui<'_>,
-    palette: Palette,
-    title: &str,
-    options: &[(&str, Option<u32>)],
-    text_color: bool,
-) -> Option<Option<u32>> {
-    ui.text(title).text_sm().text_color(palette.muted);
-    let mut chosen = None;
-    for row in options.chunks(8) {
-        ui.row().gap(3).children(|ui| {
-            for &(name, color) in row {
-                let swatch = color.map(Color::hex);
-                if button(
-                    ui,
-                    palette,
-                    name,
-                    22.0,
-                    22.0,
-                    false,
-                    false,
-                    false,
-                    |p, _| {
-                        if text_color {
-                            p.text(
-                                Font::ui(14.0),
-                                (6.0, 3.0),
-                                "A",
-                                swatch.unwrap_or(palette.ink),
-                            );
-                        } else if let Some(swatch) = swatch {
-                            p.rounded(Rect::new(2.0, 2.0, 18.0, 18.0), 4.0, swatch);
-                        } else {
-                            p.line((4.0, 18.0), (18.0, 4.0), 1.0, palette.muted);
-                        }
-                    },
-                )
-                .clicked()
-                {
-                    chosen = Some(color);
-                }
-            }
-        });
-    }
-    chosen
 }
 
 fn has_mark(node: &Value, mark: &str) -> bool {
@@ -593,36 +544,52 @@ fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Res
     );
     let mut scope = ui.local("table-fill-scope", || 0);
     result.popup |= ui
-        .popover(&trigger)
-        .w(212)
+        .dropdown_menu(&trigger)
+        .hover_open(true)
+        .align(Align::Center)
+        .metrics(224.0, 0.0, 12.0, 28.0)
         .children(|ui| {
-            ui.column().p(8).gap(8).children(|ui| {
-                ui.text("表格底色").text_color(palette.ink);
-                ui.row().gap(3).children(|ui| {
-                    for (i, label) in ["选中格", "整行", "整列"].into_iter().enumerate() {
-                        if ui
-                            .button(label)
-                            .small()
-                            .w(58)
-                            .ghost()
-                            .colors(
-                                if scope == i {
-                                    palette.active
-                                } else {
-                                    palette.paper
-                                },
-                                palette.hover,
-                                palette.active,
-                                palette.ink,
-                                palette.ink,
-                            )
-                            .clicked()
+            let mut theme = ui.theme();
+            theme.control_height_sm = 30.;
+            theme.font_size_sm = 13.;
+            theme.border_strong = palette.border;
+            theme.radius_sm = 6.;
+            ui.with_theme(theme, |ui| ui.column().w_fill().p(12).gap(8).children(|ui| {
+                ui.text("表格底色")
+                    .text_size(13)
+                    .font_semibold()
+                    .text_color(palette.ink);
+                ui.row()
+                    .p(3)
+                    .gap(3)
+                    .bg(palette.paper)
+                    .rounded(8)
+                    .children(|ui| {
+                        for (i, label) in ["选中格", "整行", "整列"].into_iter().enumerate()
                         {
-                            scope = i;
-                            ui.request_repaint();
+                            if ui
+                                .button(label)
+                                .small()
+                                .w(62)
+                                .ghost()
+                                .colors(
+                                    if scope == i { palette.bar } else { palette.paper },
+                                    palette.hover,
+                                    palette.active,
+                                    if scope == i {
+                                        palette.accent
+                                    } else {
+                                        palette.ink
+                                    },
+                                    palette.ink,
+                                )
+                                .clicked()
+                            {
+                                scope = i;
+                                ui.request_repaint();
+                            }
                         }
-                    }
-                });
+                    });
                 let mut choose = |ui: &mut Ui<'_>, color| {
                     let mut area = target.area.clone();
                     let full = full_area(target.dimensions);
@@ -635,33 +602,27 @@ fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Res
                     result.operation = Some(TableEdit::SetFill { area, color });
                     ui.close_popover();
                 };
-                ui.column().gap(6).children(|ui| {
-                    for row in FILLS.chunks(4) {
-                        ui.row().gap(6).children(|ui| {
-                            for &(label, value) in row {
-                                let swatch = value.map(Color::hex).unwrap_or(palette.paper);
-                                if ui
-                                    .button(label)
-                                    .icon_only()
-                                    .small()
-                                    .w(38)
-                                    .tooltip(label)
-                                    .colors(swatch, swatch, swatch, palette.ink, palette.ink)
-                                    .clicked()
-                                {
-                                    choose(ui, value);
-                                }
-                            }
-                        });
-                    }
+                let current = target.cells().next().and_then(|cell| {
+                    u32::from_str_radix(super::attr(cell, "background").strip_prefix('#')?, 16).ok()
                 });
-                if ui.button("重置底色").small().outline().w_fill().clicked() {
+                if let Some(value) = style_swatches(ui, palette, "", "透明", &FILLS, false, current)
+                {
+                    choose(ui, value);
+                }
+                if ui
+                    .button("重置")
+                    .aria_label("重置底色")
+                    .small()
+                    .outline()
+                    .w_fill()
+                    .clicked()
+                {
                     choose(ui, None);
                 }
                 ui.text("填色保留表头原有样式")
-                    .text_sm()
-                    .text_color(palette.muted);
-            });
+                    .text_size(11)
+                    .text_color(palette.faint);
+            }));
         })
         .is_some();
     ui.local_mut("table-fill-scope", || 0, |value| *value = scope);

@@ -213,6 +213,10 @@ pub enum TableColumnResizeMode { #[default] Grow, Adjacent }
 #[serde(rename_all = "camelCase")]
 pub struct EditorSettings {
     #[serde(default)]
+    pub last_text_color: Option<u32>,
+    #[serde(default = "default_highlight_color")]
+    pub last_highlight_color: Option<u32>,
+    #[serde(default)]
     pub pure_markdown: bool,
     #[serde(default)]
     pub navigation_panel_mode: NavigationPanelMode,
@@ -251,6 +255,8 @@ pub struct EditorSettings {
 impl Default for EditorSettings {
     fn default() -> Self {
         Self {
+            last_text_color: None,
+            last_highlight_color: default_highlight_color(),
             pure_markdown: false,
             navigation_panel_mode: NavigationPanelMode::Floating,
             table_column_resize_mode: TableColumnResizeMode::Grow,
@@ -373,6 +379,30 @@ fn default_ui_scale() -> u32 { 100 }
 /// 读取设置（容错：缺字段填默认，损坏文件不 panic）
 pub fn load() -> Settings {
     SETTINGS.lock().unwrap().get_or_insert_with(read_from_disk).clone()
+}
+
+const fn default_highlight_color() -> Option<u32> { Some(0xfef08a) }
+
+pub type TextStylePair = (Option<u32>, Option<u32>);
+pub const DEFAULT_TEXT_STYLE: TextStylePair = (None, default_highlight_color());
+
+/// The current editing preference, shared by all document views in this process.
+pub fn text_style_preference() -> TextStylePair {
+    let mut settings = SETTINGS.lock().unwrap();
+    let editor = &settings.get_or_insert_with(read_from_disk).editor;
+    (editor.last_text_color, editor.last_highlight_color)
+}
+
+fn text_style_patch(previous: TextStylePair, selected: TextStylePair) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    if previous.0 != selected.0 { fields.insert("lastTextColor".into(), serde_json::json!(selected.0)); }
+    if previous.1 != selected.1 { fields.insert("lastHighlightColor".into(), serde_json::json!(selected.1)); }
+    serde_json::json!({ "editor": fields })
+}
+
+pub fn remember_text_style(previous: TextStylePair, selected: TextStylePair) -> Result<(), String> {
+    if previous != selected { patch(text_style_patch(previous, selected))?; }
+    Ok(())
 }
 
 fn read_from_disk() -> Settings {
@@ -564,6 +594,22 @@ pub fn save(settings: &mut Settings) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_style_legacy_defaults_reset_and_separate_color_edits_round_trip() {
+        let settings = parse_settings(r#"{"editor":{"softWrap":false}}"#).unwrap();
+        let pair = |s: &Settings| (s.editor.last_text_color, s.editor.last_highlight_color);
+        assert_eq!(pair(&settings), DEFAULT_TEXT_STYLE);
+        let ink = (Some(0x2563eb), DEFAULT_TEXT_STYLE.1);
+        let edited = patched(&settings, &text_style_patch(DEFAULT_TEXT_STYLE, ink)).unwrap();
+        // A second window independently changed only its highlight choice.
+        let edited = patched(&edited, &text_style_patch(DEFAULT_TEXT_STYLE, (None, None))).unwrap();
+        let restored = parse_settings(&serde_json::to_string(&edited).unwrap()).unwrap();
+        assert_eq!(pair(&restored), (ink.0, None));
+        assert!(!restored.editor.soft_wrap);
+        let reset = patched(&restored, &text_style_patch(pair(&restored), (None,None))).unwrap();
+        assert_eq!(pair(&parse_settings(&serde_json::to_string(&reset).unwrap()).unwrap()), (None,None));
+    }
 
     #[test]
     fn font_provenance_migration_preserves_unknown_history_and_marks_absent_slots() {

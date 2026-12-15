@@ -1,0 +1,302 @@
+use super::{Editor, Input, Palette, RichAction};
+use cpui::{CursorIcon, Font, Key, Rect, Shortcut, Sizing, Ui};
+use noteboard_document::{Block, Document, SemanticAnchor};
+
+impl Editor {
+    pub(in crate::rich) fn pointer_on_boundary(&self) -> bool {
+        self.boundary_button.is_some()
+    }
+
+    pub(super) fn select_boundary(&mut self, boundary: (SemanticAnchor, bool)) {
+        self.select_table_structure();
+        self.boundary = Some(boundary);
+        self.focus = true;
+        self.selection_changed = true;
+    }
+
+    pub(in crate::rich) fn restore_boundary(&mut self, boundary: (SemanticAnchor, bool)) {
+        self.pending_boundary = Some(boundary);
+    }
+
+    pub(in crate::rich) fn paint_boundary_selection(
+        &self,
+        ui: &mut Ui<'_>,
+        at: &SemanticAnchor,
+        rect: Rect,
+        palette: Palette,
+    ) {
+        if self.boundary_node.as_ref() == Some(at) && rect.h > 0.0 {
+            ui.decorative_overlay_with(
+                cpui::Place::At(rect.x, rect.y),
+                cpui::Style::column()
+                    .w(rect.w)
+                    .h(rect.h)
+                    .border(2., palette.accent)
+                    .rounded(4),
+                |_| {},
+            );
+        }
+    }
+
+    pub(in crate::rich) fn boundary_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        index: usize,
+        after: bool,
+        height: f32,
+        has_next: bool,
+        palette: Palette,
+    ) {
+        self.scoped_boundary_row(
+            ui,
+            SemanticAnchor::block(index),
+            after,
+            height,
+            has_next,
+            palette,
+        );
+    }
+
+    pub(in crate::rich) fn scoped_boundary_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        at: SemanticAnchor,
+        after: bool,
+        height: f32,
+        has_next: bool,
+        palette: Palette,
+    ) {
+        let index = at.block_index;
+        let boundary = (at, after);
+        self.boundaries.push(boundary.clone());
+        ui.key(
+            ("block-boundary", index, boundary.0.path.clone(), after),
+            |ui| {
+                let response = ui
+                    .canvas(Sizing::FILL, height)
+                    .ime()
+                    .shared_history()
+                    .aria_label(if boundary.0.path.is_empty() {
+                        "块间书写位置"
+                    } else {
+                        "容器内块间书写位置"
+                    })
+                    .paint(|p| {
+                        if p.response().focused()
+                            && self.boundary.as_ref() == Some(&boundary)
+                            && self.boundary_node.is_none()
+                        {
+                            let y = if has_next {
+                                (height - 2.0).max(0.0)
+                            } else {
+                                1.0
+                            };
+                            p.line((0., y), (20., y), 1.0, palette.ink);
+                            p.ime_caret(Rect::new(0., y, 1., height));
+                            if let Some(ime) = p.ime() {
+                                p.text(Font::ui(14.), (0., 0.), ime.preedit(), palette.ink);
+                            }
+                        }
+                    });
+                if response.hovered() {
+                    ui.set_cursor(CursorIcon::Text);
+                }
+                let rect = response.rect();
+                let button = Rect::new(
+                    (rect.x - 38.0).max(4.0),
+                    rect.y + (rect.h - 30.0) / 2.0,
+                    30.0,
+                    30.0,
+                );
+                let bridge = Rect::new(
+                    button.x - 3.0,
+                    button.y - 3.0,
+                    rect.x - button.x + 6.0,
+                    button.h + 6.0,
+                );
+                if self.dragging.is_none()
+                    && (response.hovered()
+                        || self.hovered_boundary.as_ref() == Some(&boundary)
+                            && ui
+                                .input()
+                                .pointer
+                                .is_some_and(|(x, y)| bridge.contains(x, y)))
+                {
+                    self.hovered_boundary = Some(boundary.clone());
+                    self.boundary_button = Some(button);
+                }
+                if response.clicked() {
+                    self.select_boundary(boundary.clone());
+                }
+                if self.boundary.as_ref() == Some(&boundary) {
+                    if self.focus {
+                        ui.focus(&response);
+                        self.focus = false;
+                        ui.request_repaint();
+                    }
+                    if let Some(ime) = ui.ime_on(&response) {
+                        self.keyboard_block = Some(index);
+                        let input = ui.input();
+                        self.input = Some(Input {
+                            text: ime.text().to_owned(),
+                            composing: !ime.preedit().is_empty(),
+                            shortcuts: input.shortcuts.clone(),
+                            keys: input.keys.clone(),
+                            shift: input.shift,
+                            paste: input.shortcuts.contains(&Shortcut::command('v')),
+                            ..Input::default()
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn adjacent_gap(
+        &self,
+        node: &SemanticAnchor,
+        after: bool,
+    ) -> Option<(SemanticAnchor, bool)> {
+        let neighbor = node.sibling(if after { 1 } else { -1 });
+        self.boundaries
+            .iter()
+            .find(|(at, end)| {
+                if after == *end {
+                    at == node
+                } else {
+                    neighbor.as_ref() == Some(at)
+                }
+            })
+            .cloned()
+    }
+
+    pub(in crate::rich) fn selected_boundary_path(&self) -> Option<&SemanticAnchor> {
+        self.boundary.as_ref().map(|(at, _)| at)
+    }
+
+    pub(in crate::rich) fn selected_boundary_node(&self) -> Option<&SemanticAnchor> {
+        self.boundary_node.as_ref()
+    }
+
+    pub(super) fn boundary_from_text(
+        &self,
+        doc: &Document,
+        head: &SemanticAnchor,
+        after: bool,
+    ) -> Option<(SemanticAnchor, bool)> {
+        let mut node = head.clone();
+        node.byte_in_value = 0;
+        loop {
+            if let Some(gap) = self.adjacent_gap(&node, after)
+                && let Some((start, end)) = doc.rich_subtree_text_range(&node)
+                && head == if after { &end } else { &start }
+            {
+                return Some(gap);
+            }
+            node.path.pop()?;
+        }
+    }
+
+    pub(super) fn boundary_input(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        input: Input,
+        at: SemanticAnchor,
+        after: bool,
+        document_path: Option<&std::path::Path>,
+    ) -> Option<RichAction> {
+        if let Some(node) = self.boundary_node.clone() {
+            if input.composing {
+                return None;
+            }
+            if input
+                .keys
+                .iter()
+                .any(|key| matches!(key, Key::Backspace | Key::Delete))
+            {
+                return Some(RichAction::DeleteBoundaryNode(node));
+            }
+            let direction = input.keys.iter().find_map(|key| match key {
+                Key::Left | Key::Up => Some(false),
+                Key::Right | Key::Down | Key::Enter => Some(true),
+                _ => None,
+            });
+            if let Some(forward) = direction {
+                if let Some(gap) = self.adjacent_gap(&node, forward) {
+                    if input.keys.contains(&Key::Enter) {
+                        return Some(RichAction::WriteAtBoundary {
+                            at: gap.0,
+                            after: gap.1,
+                            text: String::new(),
+                            slash: false,
+                        });
+                    }
+                    self.select_boundary(gap);
+                } else if let Some((first, last)) = node
+                    .sibling(if forward { 1 } else { -1 })
+                    .and_then(|neighbor| document.rich_subtree_text_range(&neighbor))
+                {
+                    self.set_caret(if forward { first } else { last });
+                }
+                ui.request_repaint();
+            }
+            return None;
+        }
+        if input.paste {
+            if input.composing {
+                return None;
+            }
+            return super::clipboard::paste_boundary(
+                &mut self.pending_paste,
+                ui,
+                document,
+                at,
+                after,
+                input.text,
+                document_path,
+            );
+        }
+        if !input.text.is_empty() || (!input.composing && input.keys.contains(&Key::Enter)) {
+            let slash = !input.paste && input.text == "/";
+            return Some(RichAction::WriteAtBoundary {
+                at,
+                after,
+                text: if slash { String::new() } else { input.text },
+                slash,
+            });
+        }
+        if !input.composing {
+            let backwards = input.keys.iter().find_map(|key| match key {
+                Key::Left | Key::Up | Key::Backspace => Some(true),
+                Key::Right | Key::Down | Key::Delete => Some(false),
+                _ => None,
+            });
+            if let Some(backwards) = backwards {
+                let target = match (after, backwards) {
+                    (true, true) | (false, false) => Some(at),
+                    (true, false) => at.sibling(1),
+                    (false, true) => at.sibling(-1),
+                };
+                if let Some(target) = target.filter(|target| {
+                    document
+                        .rich_subtree_node(target)
+                        .is_some_and(Block::is_structural_node)
+                }) {
+                    if !input
+                        .keys
+                        .iter()
+                        .any(|key| matches!(key, Key::Backspace | Key::Delete))
+                        && let Some((first, last)) = document.rich_subtree_text_range(&target)
+                    {
+                        self.set_caret(if backwards { last } else { first });
+                    } else {
+                        self.boundary_node = Some(target);
+                    }
+                    ui.request_repaint();
+                }
+            }
+        }
+        None
+    }
+}

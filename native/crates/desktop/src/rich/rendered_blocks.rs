@@ -22,6 +22,11 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn inserted_math(at: &noteboard_document::SemanticAnchor, start: usize) -> Self {
+        Self { block: at.block_index, path: at.path.clone(), text: String::new(), inline: None,
+            was_focused: false, pending: Some((start, false)), height: 0.0, resize: None }
+    }
+
     // Markdown may normalize default attributes on a successful rewrite. Resolve the same
     // positioned formula and verify the committed source rather than the serialized tree.
     pub(super) fn acknowledge(&mut self, blocks: &[noteboard_document::Block]) -> bool {
@@ -115,7 +120,7 @@ impl Draw<'_, '_> {
         let alignment = node.map_or("", |node| attr(node, "textAlign"));
         let background = node.and_then(|node| parse_color(attr(node, "background")));
         let editing = self.is_editing_source();
-        let block = ui.column().w_fill().px(10).py(8).gap(6).rounded(4);
+        let block = ui.column().w_fill().px(10).pt(if editing { 0 } else { 8 }).pb(8).rounded(4);
         let block = if let Some(background) = background {
             block.bg(background)
         } else {
@@ -130,7 +135,11 @@ impl Draw<'_, '_> {
                 .as_ref()
                 .filter(|_| editing)
                 .map_or(formula, |draft| draft.text.as_str());
-            let preview = ui.column().w_fill();
+            // The display-math raster includes two logical pixels of transparent padding.
+            let display_margin = if self.content.presentation.math && !source.trim().is_empty() {
+                (self.content.presentation.size - 2.0).max(0.0)
+            } else { 0.0 };
+            let preview = ui.column().w_fill().py(display_margin);
             let preview = match alignment {
                 "left" => preview.items_start(),
                 "right" => preview.items_end(),
@@ -432,12 +441,12 @@ impl Draw<'_, '_> {
                 let editor = if diagram {
                     editor
                 } else {
-                    editor.auto_height(draft.height.min(viewport * 0.75), maximum)
+                    editor.shared_history().auto_height(draft.height.min(viewport * 0.75), maximum)
                 };
                 editor.response()
             });
         let resize = !diagram && formula_resize(ui, draft, &editor, palette, viewport);
-        let escape = editor.focused() && !composing && ui.input().keys.contains(&InputKey::Escape);
+        let escape = super::cancelled_input(ui, &editor);
         let apply = editor.focused() && editor.submitted();
         let formula_blurred =
             !diagram && draft.was_focused && !editor.focused() && !composing && !resize;
@@ -771,6 +780,11 @@ mod tests {
         );
         assert!(has_control(&cx, "载入预设模板"));
         enter(&mut cx, &mut surface, &mut app, "尚未提交");
+        cx.input.keys.push(InputKey::Undo);
+        cx.input.shortcuts.push(Shortcut::command('z'));
+        cx.frame(&mut surface, &mut app);
+        assert_eq!(app.note().view.source_draft.as_ref().unwrap().text, "items: [");
+        assert_eq!(app.note().document.source(), source);
         cx.input.keys.push(InputKey::Escape);
         cx.frame(&mut surface, &mut app);
         cx.frame(&mut surface, &mut app);
@@ -860,7 +874,7 @@ mod tests {
         assert!(!has_control(&cx, "块公式源码"));
         cx.input.text = "续写".into();
         cx.frame(&mut surface, &mut app);
-        assert!(app.note().document.source().ends_with("续写后续正文。"));
+        assert!(app.note().document.source().ends_with("续写后续正文。"), "actual = {}, editor selection = {:?}", app.note().document.source(), app.note().view.editor.selection());
         let loaded = app.tab.ready_mut().unwrap();
         assert!(loaded.source.undo());
         assert!(loaded.source.undo());
@@ -872,6 +886,35 @@ mod tests {
             ),
             latex
         );
+    }
+
+    #[test]
+    fn block_formula_undo_and_redo_share_the_live_document_history() {
+        let mut app = Pane::new("$$\nx\n$$");
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !has_control(&cx, "x") {
+            assert!(Instant::now() < deadline);
+            cx.frame(&mut surface, &mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut cx, &mut surface, &mut app, "x");
+        for text in ["+1", "+2"] {
+            cx.input.text = text.into();
+            cx.frame(&mut surface, &mut app);
+        }
+        for (key, shortcut, expected) in [
+            (InputKey::Undo, Shortcut::command('z'), "x+1"),
+            (InputKey::Redo, Shortcut::command('z').shift(), "x+1+2"),
+        ] {
+            cx.input.keys.push(key);
+            cx.input.shortcuts.push(shortcut);
+            cx.frame(&mut surface, &mut app);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().view.source_draft.as_ref().unwrap().text, expected);
+            assert_eq!(attr(app.note().document.block_slice()[0].node.as_ref().unwrap(), "latex"), expected);
+        }
     }
 
     #[test]

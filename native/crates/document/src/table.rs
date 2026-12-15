@@ -5,19 +5,35 @@ use crate::{
 use serde_json::{Value, json};
 use std::ops::Range;
 
+#[path = "table_clipboard.rs"]
+mod clipboard;
 #[path = "table_markdown.rs"]
 pub(crate) mod markdown_compat;
+pub use clipboard::TableScope;
 
 /// Zero-based coordinates in the visual grid, in which a spanning cell occupies
 /// every coordinate it covers. Insertion takes a boundary between rows or columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableEdit {
+    Paste {
+        area: TableArea,
+        scope: TableScope,
+        nodes: Vec<Value>,
+    },
     InsertRow(usize),
     DeleteRow(usize),
     DeleteRows(Range<usize>),
     InsertColumn(usize),
     DeleteColumn(usize),
     DeleteColumns(Range<usize>),
+    MoveRows {
+        rows: Range<usize>,
+        boundary: usize,
+    },
+    MoveColumns {
+        columns: Range<usize>,
+        boundary: usize,
+    },
     ResizeColumns(Vec<u16>),
     ResizeRows {
         rows: Range<usize>,
@@ -112,6 +128,23 @@ impl Document {
             return crate::rich_edit::project_change(self, range, &[root])?.commit(self);
         }
         let mut grid = Grid::read(table)?;
+        if let TableEdit::Paste { area, scope, nodes } = operation {
+            let (nodes, bodies) = crate::rich_edit::rich_copy::prepare(self, &nodes);
+            let [part] = nodes.as_ref() else {
+                return Err(table_error());
+            };
+            if ty(part) != "table" {
+                return Err(table_error());
+            }
+            grid.paste(area, scope, Grid::read(part)?)?;
+            grid.write(table)?;
+            return crate::rich_edit::project_changes_with_annotations(
+                self,
+                &[(range, &[root])],
+                &bodies,
+            )?
+            .commit(self);
+        }
         if !grid.edit(operation)? {
             return Ok(());
         }
@@ -336,6 +369,10 @@ impl Grid {
             TableEdit::DeleteColumn(column) if column < width && width > 1 => {
                 self.delete_columns(column..column + 1);
             }
+            TableEdit::MoveRows { rows, boundary } => return self.move_axis(rows, boundary, false),
+            TableEdit::MoveColumns { columns, boundary } => {
+                return self.move_axis(columns, boundary, true);
+            }
             TableEdit::DeleteColumns(columns)
                 if valid_range(&columns, width) && columns.len() < width =>
             {
@@ -343,7 +380,7 @@ impl Grid {
             }
             TableEdit::ResizeColumns(widths)
                 if widths.len() == width
-                    && widths.iter().all(|width| (20..=1800).contains(width)) =>
+                    && widths.iter().all(|width| (20..=10000).contains(width)) =>
             {
                 for (column, width) in self.columns.iter_mut().zip(widths) {
                     column.width = width.into();
@@ -449,6 +486,60 @@ impl Grid {
 
     fn valid_area(&self, area: &TableArea) -> bool {
         valid_range(&area.rows, self.rows.len()) && valid_range(&area.columns, self.columns.len())
+    }
+
+    fn move_axis(
+        &mut self,
+        range: Range<usize>,
+        boundary: usize,
+        column: bool,
+    ) -> Result<bool, EditError> {
+        let length = if column {
+            self.columns.len()
+        } else {
+            self.rows.len()
+        };
+        if !valid_range(&range, length) || boundary > length {
+            return Err(table_error());
+        }
+        if (range.start..=range.end).contains(&boundary) {
+            return Ok(false);
+        }
+        for cell in &self.cells {
+            let span = if column { &cell.columns } else { &cell.rows };
+            if [range.start, range.end, boundary]
+                .iter()
+                .any(|&i| span.start < i && i < span.end)
+            {
+                return Err(EditError("移动范围必须包含完整的合并单元格。".into()));
+            }
+        }
+        let start = range.start.min(boundary);
+        let end = range.end.max(boundary);
+        let shift = if boundary < range.start {
+            range.start - boundary
+        } else {
+            range.len()
+        };
+        if column {
+            self.columns[start..end].rotate_left(shift);
+        } else {
+            self.rows[start..end].rotate_left(shift);
+            self.headers[start..end].rotate_left(shift);
+        }
+        for cell in &mut self.cells {
+            let span = if column {
+                &mut cell.columns
+            } else {
+                &mut cell.rows
+            };
+            if (start..end).contains(&span.start) {
+                let new_start =
+                    start + (span.start - start + (end - start) - shift) % (end - start);
+                *span = new_start..new_start + span.len();
+            }
+        }
+        Ok(true)
     }
 
     fn delete_rows(&mut self, rows: Range<usize>) {

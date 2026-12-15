@@ -53,8 +53,15 @@ impl Desktop {
             let ready = self.tab(id).is_some_and(|tab| tab.ready().is_some());
             let rich_presentation = crate::rich::Presentation::new(self.preferences.values());
             let saving = self.files.busy || self.saving.contains(&id);
-            let height = (height - self.external_banner(ui, id)).max(1.0);
+            let banner_height = self.external_banner(ui, id);
+            let height = (height - banner_height).max(1.0);
+            let collapsed = ui.local("format-bar-collapsed", || false);
             let tool_height = match self.tab(id).filter(|_| ready).map(|tab| tab.view) {
+                Some(view) if collapsed && (view == View::Note
+                    || view == View::Source && kind == Some(FileKind::Markdown)) => {
+                    format_bar_handle(ui, banner_height);
+                    0.
+                }
                 Some(View::Note) => {
                     self.editor_toolbar(ui, id, width, palette, saving);
                     TOOLS
@@ -623,6 +630,23 @@ impl Desktop {
     }
 }
 
+fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32) {
+    let (Some(area), Some((x, y))) = (ui.container_rect(), ui.pointer()) else { return };
+    let hot_zone = Rect::new(area.x, area.y + banner_height, area.w, TOOLS);
+    if !hot_zone.contains(x, y) { return; }
+    let place = cpui::Place::At(area.x + (area.w - 94.) * 0.5, hot_zone.y + 6.);
+    if ui.overlay(place).children(|ui| {
+        ui.button("展开操作栏")
+            .aria_label("展开顶部操作栏")
+            .icon(IconName::ChevronDown)
+            .outline()
+            .metrics(24., 10., 12., 11., 13.)
+            .clicked()
+    }) {
+        ui.local_mut("format-bar-collapsed", || false, |value| *value = false);
+    }
+}
+
 fn format_bar<R>(
     ui: &mut Ui<'_>,
     width: f32,
@@ -630,11 +654,11 @@ fn format_bar<R>(
     disabled: bool,
     content: impl FnOnce(&mut Ui<'_>) -> R,
 ) -> R {
-    ui.column()
+    let (result, collapse) = ui
+        .column()
         .size(width, TOOLS)
         .overflow_hidden()
         .bg(palette.bar)
-        .disabled(disabled)
         .children(|ui| {
             let action = ui
                 .row()
@@ -643,11 +667,32 @@ fn format_bar<R>(
                 .pl(10)
                 .pr(8)
                 .gap(2)
-                .children(content);
+                .children(|ui| {
+                    let action = ui.row()
+                        .size((width - 49.).max(1.), TOOLS - 1.)
+                        .items_center()
+                        .gap(2)
+                        .overflow_hidden()
+                        .disabled(disabled)
+                        .children(content);
+                    let collapse = ui.button("收起操作栏")
+                        .ghost()
+                        .w(29)
+                        .metrics(28., 0., 5., 12., 15.)
+                        .icon(IconName::ChevronUp)
+                        .icon_only()
+                        .tooltip("收起操作栏")
+                        .clicked();
+                    (action, collapse)
+                });
             ui.canvas(width, 1.0)
                 .paint(|p| p.rect(Rect::new(0.0, 0.0, width, 1.0), palette.border));
             action
-        })
+        });
+    if collapse {
+        ui.local_mut("format-bar-collapsed", || false, |value| *value = true);
+    }
+    result
 }
 
 fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {

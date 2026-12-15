@@ -301,6 +301,13 @@ fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<
         })
         .flatten();
     if let Some(command) = chosen {
+        let previous = crate::rich::toolbar::text_style_preference();
+        let selected = match &command {
+            Command::Ink(color) => (*color, previous.1),
+            Command::Paint(color) => (previous.0, *color),
+            _ => previous,
+        };
+        crate::rich::toolbar::remember_text_style(ui, previous, selected);
         ui.close_popover();
         *action = Some(Action::Edit(command));
     }

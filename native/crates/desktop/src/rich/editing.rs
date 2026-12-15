@@ -16,6 +16,11 @@ pub(crate) enum RichAction {
     Edit(Range<usize>),
     MoveSelection(Range<usize>),
     InsertBelow(SemanticAnchor),
+    RemoveBoundaryParagraph(SemanticAnchor),
+    DeleteBoundaryNode(SemanticAnchor),
+    WriteAtBoundary { at: SemanticAnchor, after: bool, text: String, slash: bool },
+    PasteAtBoundary { at: SemanticAnchor, after: bool, nodes: Vec<Value>, fallback: String },
+    InsertCommandBlock { from: SemanticAnchor, to: SemanticAnchor, node: Value },
     BlockEdit {
         range: Range<usize>,
         operation: BlockEdit,

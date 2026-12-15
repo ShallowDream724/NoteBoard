@@ -14,6 +14,9 @@ use super::{
 
 type Selection = (SemanticAnchor, SemanticAnchor);
 
+#[path = "selection_boundary.rs"]
+mod boundary;
+
 #[path = "selection_clipboard.rs"]
 pub(super) mod clipboard;
 pub(crate) use clipboard::PreparedPaste;
@@ -26,6 +29,7 @@ pub(super) use formula_source::FormulaEditor;
 pub(super) struct Editor {
     pub(super) bindings: crate::preferences::Bindings,
     selection: Option<(SemanticAnchor, SemanticAnchor)>,
+    pub(super) find_hit: Option<Selection>,
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
@@ -39,8 +43,14 @@ pub(super) struct Editor {
     pending_marks: Option<Vec<Value>>,
     dismiss_selection_toolbar: bool,
     annotation_body: bool,
-    pending_paste: Option<clipboard::PendingPaste>,
+    pub(super) pending_paste: Option<clipboard::PendingPaste>,
     completed_formula: Option<SemanticAnchor>,
+    boundary: Option<(SemanticAnchor, bool)>,
+    boundary_node: Option<SemanticAnchor>,
+    pending_boundary: Option<(SemanticAnchor, bool)>,
+    boundaries: Vec<(SemanticAnchor, bool)>,
+    hovered_boundary: Option<(SemanticAnchor, bool)>,
+    boundary_button: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +72,7 @@ pub(super) enum InlineClick {
 
 impl TextStyle<'_> {
     fn line_height(self) -> f32 {
-        (self.base.size * self.line_spacing).ceil()
+        self.base.size * self.line_spacing
     }
 }
 
@@ -134,6 +144,11 @@ struct Formula {
 }
 
 impl Editor {
+
+    pub(super) fn open_slash(&mut self, at: &SemanticAnchor) {
+        self.slash = Some(Slash::new((at.clone(), at.clone()), !self.annotation_body));
+    }
+
     pub(super) fn selecting_text(&self) -> bool {
         self.dragging.is_some()
     }
@@ -220,6 +235,8 @@ impl Editor {
         source_anchor: usize,
     ) {
         if changed {
+            self.boundary = None;
+            self.boundary_node = None;
             if let Some((_, selection)) =
                 self.restore.take().filter(|(target, _)| *target == version)
             {
@@ -233,14 +250,19 @@ impl Editor {
                     anchor_at(document, source_anchor).zip(anchor_at(document, source_head));
                 self.focus = self.selection.is_some();
             }
+            if let Some(boundary) = self.pending_boundary.take() { self.select_boundary(boundary); }
             self.dragging = None;
         }
         self.regions.clear();
+        self.boundaries.clear();
+        self.boundary_button = None;
         self.input = None;
         self.keyboard_block = None;
     }
 
     pub(super) fn set_caret(&mut self, caret: SemanticAnchor) {
+        self.boundary = None;
+        self.boundary_node = None;
         self.selection = Some((caret.clone(), caret));
         self.focus = true;
         self.selection_changed = true;
@@ -269,6 +291,8 @@ impl Editor {
     }
 
     pub(super) fn select_table_structure(&mut self) {
+        self.boundary = None;
+        self.boundary_node = None;
         self.selection = None;
         self.restore = None;
         self.dragging = None;
@@ -316,7 +340,7 @@ impl Editor {
         self.focus = true;
     }
 
-    fn marks<'a>(&'a self, document: &'a Document, head: &SemanticAnchor) -> &'a [Value] {
+    pub(super) fn marks<'a>(&'a self, document: &'a Document, head: &SemanticAnchor) -> &'a [Value] {
         if let Some(marks) = &self.pending_marks {
             return marks;
         }
@@ -327,7 +351,7 @@ impl Editor {
 
     pub(super) fn focus_block(&self) -> Option<usize> {
         if self.focus {
-            self.selection.as_ref().map(|(_, head)| head.block_index)
+            self.boundary.as_ref().map(|(at, _)| at.block_index).or_else(|| self.selection.as_ref().map(|(_, head)| head.block_index))
         } else {
             None
         }
@@ -463,6 +487,7 @@ impl Editor {
         let canvas = ui
             .canvas(Sizing::FILL, height)
             .ime()
+            .shared_history()
             .keys(&[Key::Escape])
             .aria_role(cpui::accesskit::Role::MultilineTextInput)
             .aria_label(if source.is_some() {
@@ -510,7 +535,7 @@ impl Editor {
                     }
                 }
                 let selected = edit.selection(source, &region);
-                region.paint(p, nodes, style, palette, &formulas, Some(&selected));
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false);
                 self.regions.push(region);
                 return;
             }
@@ -548,11 +573,16 @@ impl Editor {
             }
             if p.response().focused()
                 && self.selection.is_none()
+                && self.boundary.is_none()
                 && let Some(caret) = region.edge(&region.layout.lines[0], false)
             {
                 self.set_caret(caret);
             }
-            region.paint(p, nodes, style, palette, &formulas, self.selection.as_ref());
+            if pressed && p.response().hovered() {
+                self.find_hit = None;
+            }
+            let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
+            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some());
             self.regions.push(region);
         });
         if let Some(layout) = next_layout {
@@ -712,6 +742,11 @@ impl Editor {
         viewport: Rect,
     ) -> Option<RichAction> {
         if let Some(formula) = self.completed_formula.take() {
+            if !formula.path.is_empty() && let Some(gap) = self.adjacent_gap(&formula, true) {
+                self.select_boundary(gap);
+                ui.request_repaint();
+                return None;
+            }
             let next = self.regions.iter().find_map(|region| {
                 ((region.block, &region.path) > (formula.block_index, &formula.path))
                     .then(|| region.edge(region.layout.lines.first()?, false))
@@ -735,6 +770,18 @@ impl Editor {
                 return Some(RichAction::InsertBelow(formula));
             }
             return None;
+        }
+        if let Some(button) = self.boundary_button.filter(|button| viewport.contains(button.x + 15.0, button.y + 15.0))
+            && let Some((at, after)) = &self.hovered_boundary {
+            let clicked = ui.overlay(cpui::Place::At(button.x, button.y)).w(30.).h(30.).children(|ui| {
+                ui.button("在块之间插入段落").icon(cpui::IconName::Plus).icon_only().outline()
+                    .tooltip("插入段落").w(30.).metrics(30., 0., 6., 12., 18.).clicked()
+            });
+            if clicked {
+                return Some(RichAction::WriteAtBoundary { at: at.clone(), after: *after, text: String::new(), slash: false });
+            }
+        } else {
+            self.hovered_boundary = None;
         }
         if self.dragging.is_some() {
             let (cancel, down, released, pressed, pointer) = {
@@ -811,6 +858,14 @@ impl Editor {
             }
         }
         if std::mem::take(&mut self.selection_changed) {
+            if let Some((at, after)) = &self.boundary {
+                let block = document.block_slice().get(at.block_index)?;
+                let edge = if at.path.is_empty() { if *after { block.range.end } else { block.range.start } }
+                    else { document.rich_subtree_text_range(at)
+                        .and_then(|(first, last)| document.source_byte_at(if *after { &last } else { &first }))
+                        .or_else(|| document.source_byte_at(at)).unwrap_or(block.range.start) };
+                return Some(RichAction::MoveSelection(edge..edge));
+            }
             let (anchor, head) = self.selection.as_ref()?;
             let from = document.source_byte_at(anchor)?;
             let to = document.source_byte_at(head)?;
@@ -826,6 +881,9 @@ impl Editor {
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
         let input = self.input.take()?;
+        if let Some((at, after)) = self.boundary.clone() {
+            return self.boundary_input(ui, document, input, at, after, document_path);
+        }
         let (anchor, head) = self.selection.clone()?;
         let (from, to) = ordered(&anchor, &head);
         if let Some(slash) = &mut self.slash {
@@ -847,10 +905,7 @@ impl Editor {
             };
         }
         if input.text == "/" && !input.paste && from == to && slash_boundary(document, from) {
-            self.slash = Some(Slash::new(
-                (from.clone(), to.clone()),
-                !self.annotation_body,
-            ));
+            self.open_slash(from);
             ui.request_repaint();
             return None;
         }
@@ -923,6 +978,14 @@ impl Editor {
             return Some(RichAction::InsertBelow(head));
         }
         for key in input.keys {
+            if !input.shift && from == to && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
+                let after = matches!(key, Key::Right | Key::Down);
+                if let Some(boundary) = self.boundary_from_text(document, &head, after) {
+                    self.select_boundary(boundary);
+                    ui.request_repaint();
+                    return None;
+                }
+            }
             if !input.shift && let Some(action) = self.callout_completion.key(key) {
                 ui.request_repaint();
                 return match action {
@@ -949,7 +1012,10 @@ impl Editor {
                     if from != to {
                         return Some(replace(from, to, ""));
                     }
-                    if let Some(next) = self.step(&head, key == Key::Delete) {
+                    if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
+                        return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
+                    }
+                    if let Some(next) = self.step(&head, key == Key::Delete, true) {
                         if head.block_index.abs_diff(next.block_index) > 1 {
                             continue;
                         }
@@ -972,14 +1038,14 @@ impl Editor {
                     if from != to && !input.shift {
                         Some(from.clone())
                     } else {
-                        self.step(&head, false)
+                        self.step(&head, false, false)
                     }
                 }
                 Key::Right => {
                     if from != to && !input.shift {
                         Some(to.clone())
                     } else {
-                        self.step(&head, true)
+                        self.step(&head, true, false)
                     }
                 }
                 Key::Up => self.move_line(&head, -1),
@@ -1022,7 +1088,7 @@ impl Editor {
             .find_map(|(i, region)| region.locate(anchor).map(|(line, stop)| (i, line, stop)))
     }
 
-    fn step(&self, anchor: &SemanticAnchor, forward: bool) -> Option<SemanticAnchor> {
+    fn step(&self, anchor: &SemanticAnchor, forward: bool, deleting: bool) -> Option<SemanticAnchor> {
         let (i, row, slot) = self.locate(anchor)?;
         let region = &self.regions[i];
         let line = &region.layout.lines[row];
@@ -1053,7 +1119,7 @@ impl Editor {
             .regions
             .get(i.checked_add_signed(if forward { 1 } else { -1 })?)?;
         // Deletion at a cell or list boundary must not consume another container.
-        if region.band != target.band || !same_text_scope(region, target) {
+        if region.band != target.band || deleting && !same_text_scope(region, target) {
             return None;
         }
         let line = if forward {
@@ -1075,10 +1141,23 @@ impl Editor {
         {
             return Some(region.nearest(line, x));
         }
-        let target = self.regions.get(i.checked_add_signed(direction)?)?;
-        if region.band != target.band {
-            return None;
-        }
+        let target = self.regions.iter().filter(|other| {
+            other.band == region.band && if direction < 0 {
+                other.rect.y + other.rect.h <= region.rect.y + 0.5
+            } else {
+                other.rect.y >= region.rect.y + region.rect.h - 0.5
+            }
+        }).min_by(|a, b| {
+            let distance = |other: &Region| {
+                let dy = if direction < 0 { region.rect.y - other.rect.y - other.rect.h }
+                    else { other.rect.y - region.rect.y - region.rect.h };
+                let dx = (other.rect.x - x).max(x - other.rect.x - other.rect.w).max(0.0);
+                (dy.max(0.0), dx)
+            };
+            let (ay, ax) = distance(a);
+            let (by, bx) = distance(b);
+            ay.total_cmp(&by).then_with(|| ax.total_cmp(&bx))
+        })?;
         let line = if direction < 0 {
             target.layout.lines.last()?
         } else {
@@ -1267,17 +1346,26 @@ impl Region {
         palette: Palette,
         formulas: &[Formula],
         selection: Option<&(SemanticAnchor, SemanticAnchor)>,
+        pointer: Option<(f32, f32)>,
+        finding: bool,
     ) {
         // The legacy Windows WebView blends its text highlight over the content surface.
-        let selection_background = Color::hex(0x0041c5).alpha(0.8);
-        let selection_foreground = Color::hex(0xffffff);
+        let selection_background = if finding {
+            palette.search_active
+        } else {
+            Color::hex(0x0041c5).alpha(0.8)
+        };
+        let selection_foreground = Color::hex(if finding && !palette.amber { 0 } else { 0xffffff });
         let height = self.layout.line_height;
         let selected = selection
             .filter(|(anchor, head)| anchor != head)
             .map(|(a, b)| ordered(a, b));
         let caret = selection
-            .filter(|_| p.response().focused())
+            .filter(|_| !finding && p.response().focused())
             .and_then(|(_, head)| self.locate(head));
+        let hovered = pointer.filter(|&(x, y)| self.rect.contains(x, y))
+            .and_then(|(x, y)| self.child_at(x, y));
+        let focused = caret.and_then(|(row, slot)| self.layout.lines[row].stops[slot].child);
         for (row, line) in self.layout.lines.iter().enumerate() {
             let y = row as f32 * height;
             let selected_stops = selected.and_then(|(from, to)| {
@@ -1328,9 +1416,11 @@ impl Region {
                     .unwrap_or((end, end));
                 if kind(node) == "mathInline" {
                     if formula(formulas, fragment.child).is_none() {
+                        let font = Font::mono(run.size);
+                        let top = y + (height - p.font_line_height(font)) * 0.5;
                         p.text(
-                            Font::mono(run.size),
-                            (line.origin + line.stops[start].x, y),
+                            font,
+                            (line.origin + line.stops[start].x, top),
                             attr(node, "latex"),
                             if selected_start < selected_end {
                                 selection_foreground
@@ -1342,6 +1432,8 @@ impl Region {
                     continue;
                 }
                 let text = &node["text"].as_str().unwrap_or_default()[fragment.start..fragment.end];
+                let font = font(run);
+                let top = y + (height - p.font_line_height(font)) * 0.5;
                 for (first, last, color) in [
                     (start, selected_start, run.color),
                     (selected_start, selected_end, selection_foreground),
@@ -1355,14 +1447,28 @@ impl Region {
                     let x = line.origin + first.x;
                     let end_x = line.origin + last.x;
                     let bytes = first.byte - fragment.start..last.byte - fragment.start;
-                    p.text(font(run), (x, y), &text[bytes], color);
+                    p.text(font, (x, top), &text[bytes], color);
                     if run.underline {
-                        let baseline = y + run.size + 1.0;
+                        let baseline = top + run.size + 1.0;
                         p.line((x, baseline), (end_x, baseline), 1.0, color);
                     }
                     if run.strike {
-                        let strike_y = y + run.size * 0.60;
+                        let strike_y = top + run.size * 0.60;
                         p.line((x, strike_y), (end_x, strike_y), 1.0, color);
+                    }
+                }
+                if run.concealed && Some(fragment.child) != hovered && Some(fragment.child) != focused {
+                    let mut mask = |a: usize, b: usize| {
+                        if a < b {
+                            let left = line.stops[a].x;
+                            p.blur(Rect::new(line.origin + left, y, line.stops[b].x - left, height), 4.);
+                        }
+                    };
+                    if finding && selected_start < selected_end {
+                        mask(start, selected_start);
+                        mask(selected_end, end);
+                    } else {
+                        mask(start, end);
                     }
                 }
             }
@@ -1374,12 +1480,14 @@ impl Region {
                         |child| font(style.base.with_marks(&nodes[child], palette)),
                     );
                     let preedit = ime.preedit();
+                    let font_height = p.font_line_height(f);
+                    let top = y + (height - font_height) * 0.5;
                     let w = p.measure(f, preedit);
                     p.rect(Rect::new(x, y, w, height), palette.paper);
-                    p.text(f, (x, y), preedit, palette.ink);
+                    p.text(f, (x, top), preedit, palette.ink);
                     p.line(
-                        (x, y + height - 2.0),
-                        (x + w, y + height - 2.0),
+                        (x, top + font_height - 1.0),
+                        (x + w, top + font_height - 1.0),
                         1.0,
                         palette.accent,
                     );
@@ -1655,9 +1763,9 @@ impl Line {
 pub(super) fn supported(nodes: &[Value]) -> bool {
     nodes.iter().all(|node| {
         matches!(kind(node), "text" | "hardBreak" | "mathInline")
-            && !node["marks"]
+            && (kind(node) != "mathInline" || !node["marks"]
                 .as_array()
-                .is_some_and(|marks| marks.iter().any(|mark| kind(mark) == "conceal"))
+                .is_some_and(|marks| marks.iter().any(|mark| kind(mark) == "conceal")))
     })
 }
 
@@ -1916,6 +2024,124 @@ mod tests {
     }
 
     #[test]
+    fn nested_table_returns_to_the_formula_gap_inside_its_quote() {
+        let table = Document::open(Format::Markdown, "| A |\n|---|\n| B |");
+        let quote = json!({"type":"blockquote","content":[
+            {"type":"mathBlock","attrs":{"latex":"x"}},table.block_slice()[0].node.as_ref().unwrap()
+        ]});
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &noteboard_document::authored_block(&quote)),
+            action: None,
+        };
+        let table_at = SemanticAnchor { block_index: 0, path: vec![1], byte_in_value: 0 };
+        let first = pane.document.rich_subtree_text_range(&table_at).unwrap().0;
+        pane.view.restore_selection(0, (first.clone(), first));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(710., 540., 1.).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !cx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("x")) {
+            assert!(std::time::Instant::now() < deadline, "formula bitmap did not settle");
+            cx.frame(&mut target, &mut pane);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..5 { cx.frame(&mut target, &mut pane); }
+        cx.input.keys.push(Key::Left);
+        cx.frame(&mut target, &mut pane);
+        let formula = SemanticAnchor { block_index: 0, path: vec![0], byte_in_value: 0 };
+        assert_eq!(pane.view.editor.boundary, Some((formula.clone(), true)));
+        cx.frame(&mut target, &mut pane);
+        cx.input.keys.push(Key::Delete);
+        cx.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.boundary_node, Some(table_at));
+        cx.input.keys.push(Key::Left);
+        cx.frame(&mut target, &mut pane);
+        cx.frame(&mut target, &mut pane);
+        cx.input.keys.push(Key::Right);
+        cx.frame(&mut target, &mut pane);
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.view.editor.boundary.is_none());
+        let mut gaps: Vec<_> = cx.accessibility().nodes.iter()
+            .filter(|(_, node)| node.label() == Some("容器内块间书写位置"))
+            .filter_map(|(_, node)| node.bounds()).collect();
+        gaps.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        assert_eq!(gaps.len(), 3);
+        let middle = gaps[1];
+        // The column handle occupies the strip immediately above the grid.
+        cx.input.pointer = Some(((middle.x0 + middle.width() * 0.3) as f32, middle.y0 as f32 + 3.0));
+        cx.frame(&mut target, &mut pane);
+        cx.input.pressed = true;
+        cx.input.down = true;
+        cx.frame(&mut target, &mut pane);
+        cx.input.down = false;
+        cx.input.released = true;
+        cx.frame(&mut target, &mut pane);
+        cx.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.boundary, Some((formula.clone(), true)), "gap={middle:?} pointer={:?} hover={:?}",cx.input.pointer,pane.view.editor.hovered_boundary);
+        cx.input.text = "段内".into();
+        cx.frame(&mut target, &mut pane);
+        assert!(matches!(pane.action, Some(RichAction::WriteAtBoundary { at, after:true, text, .. }) if at == formula && text == "段内"));
+    }
+
+    #[test]
+    fn click_before_a_leading_table_accepts_text_and_its_first_cell_can_reach_the_gap() {
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, "| 左 | 右 |\n|---|---|\n| 一 | 二 |"),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(620., 420., 1.).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut pane); }
+        let bounds = context.accessibility().nodes.iter()
+            .filter(|(_, node)| node.label() == Some("块间书写位置"))
+            .filter_map(|(_, node)| node.bounds()).min_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap();
+        context.input.pointer = Some((((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32));
+        context.frame(&mut target, &mut pane);
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut pane);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(&mut target, &mut pane);
+        context.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.boundary, Some((SemanticAnchor::block(0), false)));
+        context.input.keys.push(Key::Down);
+        context.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.selection().unwrap().1, pane.document.rich_block_text_range(0).unwrap().0);
+        context.frame(&mut target, &mut pane);
+        context.input.keys.push(Key::Up);
+        context.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.boundary, Some((SemanticAnchor::block(0), false)));
+        context.frame(&mut target, &mut pane);
+        context.input.text = "中文".into();
+        context.frame(&mut target, &mut pane);
+        assert!(matches!(pane.action, Some(RichAction::WriteAtBoundary {at,after:false,text,..}) if at == SemanticAnchor::block(0) && text == "中文"));
+    }
+
+    #[test]
+    fn right_from_the_last_table_cell_keeps_the_trailing_boundary_focused() {
+        let document = Document::open(Format::Markdown, "| H |\n|---|\n| 末格 |");
+        let mut last = document.rich_block_text_range(0).unwrap().1;
+        last.byte_in_value = 0;
+        let mut pane = Pane { view: RichView::new(), document, action: None };
+        pane.view.restore_selection(0, (last.clone(), last));
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(620., 420., 1.).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut pane); }
+        for key in [Key::End, Key::Right] {
+            context.input.keys.push(key);
+            context.frame(&mut target, &mut pane);
+        }
+        for _ in 0..2 { context.frame(&mut target, &mut pane); }
+        assert_eq!(pane.view.editor.boundary, Some((SemanticAnchor::block(0), true)));
+        context.input.text = "表后".into();
+        context.frame(&mut target, &mut pane);
+        assert!(matches!(pane.action, Some(RichAction::WriteAtBoundary { at, after: true, text, .. })
+            if at == SemanticAnchor::block(0) && text == "表后"));
+    }
+
+    #[test]
     fn live_typography_and_selection_placement_use_the_same_geometry() {
         let source = "前一段文字\n\n布局设置示例";
         let mut pane = Pane {
@@ -1933,7 +2159,8 @@ mod tests {
         };
         pane.view.restore_selection(0, (start.clone(), end));
         let mut context = Context::new(ThemeName::ChenGuang.theme());
-        let mut target = Offscreen::new(680.0, 440.0, 2.0).unwrap();
+        // Percentage content widths apply above the compact pane breakpoint.
+        let mut target = Offscreen::new(1200.0, 440.0, 2.0).unwrap();
         for _ in 0..4 {
             context.frame(&mut target, &mut pane);
         }
@@ -2010,10 +2237,10 @@ mod tests {
             .accessibility()
             .nodes
             .iter()
-            .filter(|(_, node)| node.label() == Some("选择列"))
+            .filter(|(_, node)| node.label() == Some("拖动调整行高"))
             .filter_map(|(_, node)| node.bounds())
-            .map(|rect| rect.width() as f32)
-            .sum::<f32>();
+            .map(|rect| rect.width() as f32 - 1.0)
+            .next().expect("table width includes one outer border");
         context.input.pointer = Some((x, y));
         context.input.pressed = true;
         context.input.down = true;

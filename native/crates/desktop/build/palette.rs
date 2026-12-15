@@ -19,6 +19,7 @@ const TOKENS: &[(&str, &str)] = &[
     ("syntax_title", "hljs-title"),
     ("inline_code_bg", "code-inline-bg"),
     ("inline_code_ink", "code-inline-text"),
+    ("search_active", "cm-search-active-bg"),
     ("ink", "editor-text"),
     ("muted", "editor-text-secondary"),
     ("faint", "editor-text-muted"),

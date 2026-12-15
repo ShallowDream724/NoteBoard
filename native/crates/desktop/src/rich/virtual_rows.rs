@@ -140,7 +140,8 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn retained_row(&self) -> Option<usize> {
-        let path = self.row_target.or(self.reveal_path).or_else(|| {
+        let path = self.row_target.or(self.reveal_path).or_else(|| self.editor.selected_boundary_path()
+            .filter(|at| at.block_index == self.index).map(|at| at.path.as_slice())).or_else(|| {
             let (_, head) = self.editor.selection()?;
             (self.editor.focus_block() == Some(self.index)
                 || self.editor.keyboard_block() == Some(self.index))
