@@ -66,6 +66,9 @@ impl Context {
             self.hot_edge,
         );
         self.under_pointer() != hot
+            || self.hover_watches.iter().any(|&(rect, inside)| {
+                self.input.pointer.is_some_and(|(x, y)| rect.contains(x, y)) != inside
+            })
     }
 
     /// The widget under the pointer, the decoration in it the pointer is on, the vertical and

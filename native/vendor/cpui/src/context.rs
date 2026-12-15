@@ -458,6 +458,8 @@ pub struct Context {
     pub(crate) cursor: CursorIcon,
     pub(crate) drag_cursor: Option<CursorIcon>,
     pub(crate) hover_region: Option<Rect>,
+    /// Window regions observed without taking part in pointer hit testing.
+    pub(crate) hover_watches: Vec<(Rect, bool)>,
     /// Widget clicked with the secondary button.
     pub(crate) secondary: Option<Id>,
     /// Widget the middle button was pressed on.
@@ -854,6 +856,7 @@ impl Context {
             cursor: CursorIcon::Default,
             drag_cursor: None,
             hover_region: None,
+            hover_watches: Vec::new(),
             secondary: None,
             middle_active: None,
             middle_clicked: None,
@@ -1282,6 +1285,7 @@ impl Context {
         self.cursor = CursorIcon::Default;
         self.drag_cursor = None;
         self.hover_region = None;
+        self.hover_watches.clear();
         (self.clicked, self.released) = (None, None);
         self.dismissed.clear();
         self.press_started = None;

@@ -74,6 +74,7 @@ pub(crate) struct Desktop {
     pub files: files::Files,
     pub drops: file_drop::Drops,
     pub sidebar_hidden: bool,
+    pub format_bar_collapsed: bool,
     pub sidebar_width: f32,
     pub status: Option<(String, bool)>,
     // A failed rich edit is only relevant to the document revision that rejected it.
@@ -379,6 +380,7 @@ impl Desktop {
             files: files::Files::default(),
             drops: file_drop::Drops::default(),
             sidebar_hidden: session.sidebar_hidden,
+            format_bar_collapsed: false,
             sidebar_width: session
                 .sidebar_width
                 .unwrap_or(260.0)

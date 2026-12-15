@@ -29,7 +29,8 @@ impl Desktop {
                 .bg(palette.paper)
                 .overflow_hidden(),
         )
-        .children(|ui| {
+        // Register the editor bounds for the floating toolbar handle, behind its children.
+        .children_with_response(|ui| {
             let Some(id) = self.active else {
                 self.welcome(ui, width, height, palette);
                 return None;
@@ -55,11 +56,13 @@ impl Desktop {
             let saving = self.files.busy || self.saving.contains(&id);
             let banner_height = self.external_banner(ui, id);
             let height = (height - banner_height).max(1.0);
-            let collapsed = ui.local("format-bar-collapsed", || false);
             let tool_height = match self.tab(id).filter(|_| ready).map(|tab| tab.view) {
-                Some(view) if collapsed && (view == View::Note
+                Some(view) if self.format_bar_collapsed && (view == View::Note
                     || view == View::Source && kind == Some(FileKind::Markdown)) => {
-                    format_bar_handle(ui, banner_height, palette);
+                    if format_bar_handle(ui, banner_height, palette) {
+                        self.format_bar_collapsed = false;
+                        ui.request_repaint();
+                    }
                     0.
                 }
                 Some(View::Note) => {
@@ -389,6 +392,7 @@ impl Desktop {
             }
             embedded
         })
+        .0
     }
 
     pub(super) fn follow_rich_link(
@@ -459,7 +463,7 @@ impl Desktop {
         };
         let Some(note) = &loaded.note else { return };
         let history = [self.can_replay_history(false), self.can_replay_history(true)];
-        let action = format_bar(ui, width, palette, saving, |ui| {
+        let (action, collapse) = format_bar(ui, width, palette, saving, |ui| {
             ui.key(("rich-format", id), |ui| {
                 note.view.formatting_toolbar(
                     ui,
@@ -470,6 +474,7 @@ impl Desktop {
                 )
             })
         });
+        self.format_bar_collapsed = collapse;
         if let Some(crate::rich::RichAction::History { redo }) = action {
             self.history(redo, ui);
         } else if let Some(action) = action
@@ -491,7 +496,7 @@ impl Desktop {
         saving: bool,
     ) {
         let history = [self.can_replay_history(false), self.can_replay_history(true)];
-        let (action, inserted_image) = format_bar(ui, width, palette, saving, |ui| {
+        let ((action, inserted_image), collapse) = format_bar(ui, width, palette, saving, |ui| {
             ui.key(("markdown-source-format", id), |ui| {
                 let action = markdown_toolbar::show(ui, palette, history);
                 let Some(tab) = self.tab_mut(id).filter(|_| !saving) else {
@@ -512,6 +517,7 @@ impl Desktop {
                 (action, inserted_image)
             })
         });
+        self.format_bar_collapsed = collapse;
         match action {
             Some(SourceTool::History(redo)) => self.history(redo, ui),
             Some(SourceTool::Edit(command)) => {
@@ -630,23 +636,27 @@ impl Desktop {
     }
 }
 
-fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32, palette: Palette) {
-    let Some(area) = ui.container_rect() else { return };
-    let zone = Rect::new(area.x, area.y + banner_height, area.w, 36.);
+fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32, palette: Palette) -> bool {
+    let Some(area) = ui.container_rect() else {
+        // A sidebar or split change can give this pane a new layout identity.
+        ui.request_repaint();
+        return false;
+    };
+    let zone = Rect::new(area.x, area.y + banner_height, area.w, TOOLS).intersect(area);
     let center = area.x + area.w * 0.5;
     let button = Rect::new(center - 47., zone.y + 6., 94., 24.);
-    let near = ui.pointer().is_some_and(|(x, y)| zone.contains(x, y));
+    let near = ui.watch_hover(zone);
     let over = ui.pointer().is_some_and(|(x, y)| button.contains(x, y));
     let motion = cpui::Motion::new(0.15).cubic_bezier(0.25, 0.1, 0.25, 1.);
     let visible = ui.animate_with("format-reveal", f32::from(near), motion);
-    if visible <= 0. { return; }
+    if visible <= 0. { return false; }
     let hover = ui.animate_with("format-hover", f32::from(over), motion);
     let width = button.w + hover * 4.;
     let place = cpui::Place::At(center - width * 0.5, button.y - 10. * (1. - visible));
     let fill = palette.paper.mix(palette.bar, hover);
     let frame = Style::row().rounded(13.).border(1, palette.border.mix(palette.accent, hover))
         .bg(fill).opacity(visible * (0.85 + 0.15 * hover));
-    if ui.overlay(place).children(|ui| ui.container(frame).shadow_sm().children(|ui| {
+    ui.overlay(place).children(|ui| ui.container(frame).shadow_sm().children(|ui| {
         ui.button("展开操作栏")
             .aria_label("展开顶部操作栏")
             .tooltip("展开顶部操作栏")
@@ -656,10 +666,7 @@ fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32, palette: Palette) {
             .metrics(24., 9., 12., 11., 13.)
             .w(width)
             .clicked()
-    })) {
-        ui.local_mut("format-bar-collapsed", || false, |value| *value = false);
-        ui.request_repaint();
-    }
+    }))
 }
 
 fn format_bar<R>(
@@ -668,7 +675,7 @@ fn format_bar<R>(
     palette: Palette,
     disabled: bool,
     content: impl FnOnce(&mut Ui<'_>) -> R,
-) -> R {
+) -> (R, bool) {
     let (result, collapse) = ui
         .column()
         .size(width, TOOLS)
@@ -705,9 +712,9 @@ fn format_bar<R>(
             action
         });
     if collapse {
-        ui.local_mut("format-bar-collapsed", || false, |value| *value = true);
+        ui.request_repaint();
     }
-    result
+    (result, collapse)
 }
 
 fn mode_button(ui: &mut Ui<'_>, text: &str, active: bool) -> bool {

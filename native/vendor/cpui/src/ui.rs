@@ -872,6 +872,15 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Checks the pointer against a window rectangle and redraws on entry or exit.
+    /// Register each frame. These regions neither take input nor replace a canvas's
+    /// own hover region.
+    pub fn watch_hover(&mut self, region: Rect) -> bool {
+        let inside = self.pointer().is_some_and(|(x, y)| region.contains(x, y));
+        self.ctx.hover_watches.push((region, inside));
+        inside
+    }
+
     /// Returns a handle for requesting redraws from other threads with [`Waker::wake`].
     ///
     /// # Examples

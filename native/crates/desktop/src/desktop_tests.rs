@@ -154,6 +154,70 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
 }
 
 #[test]
+fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let bounds = |h: &Harness, label: &str| {
+        h.context.accessibility().nodes.iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+    };
+    let native = "#!noteboard 1\n@block {\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Body\"}]}\n";
+    for (name, text) in [("note.nb", native), ("note.md", "First line\nSecond line\n")] {
+        let path = dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        let mut h = Harness {
+            app: Desktop::new(vec![path], false),
+            context: Context::new(ThemeName::ChenGuang.theme()),
+            target: Offscreen::new(1100., 720., 1.).unwrap(),
+        };
+        h.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+        let mut theme = *h.context.theme();
+        theme.motion = 0.;
+        h.context.set_theme(theme);
+        h.frame();
+        let sidebar = if h.app.sidebar_hidden { "展开左侧栏" } else { "收起左侧栏" };
+        let top = bounds(&h, sidebar).unwrap().y1 as f32;
+        h.click_label("收起操作栏");
+        h.click_label(sidebar);
+        assert!(bounds(&h, "收起操作栏").is_none());
+        h.context.input.pointer = Some((640., top + 15.));
+        h.frame();
+        h.click_label("展开顶部操作栏");
+        assert!(bounds(&h, "收起操作栏").is_some());
+        if name == "note.md" {
+            h.click_label("Markdown (可视化)");
+            let expanded = bounds(&h, "源码编辑器").unwrap();
+            h.click_label("收起操作栏");
+            let editor = bounds(&h, "源码编辑器").unwrap();
+            assert_eq!(expanded.y0 - editor.y0, 36.);
+            let x = editor.x0 as f32 + 150.;
+            let y = editor.y0 as f32;
+            h.context.input.pointer = Some((x, y + 37.));
+            h.frame();
+            assert!(bounds(&h, "展开顶部操作栏").is_none());
+            h.context.input.pointer = Some((x, y + 35.));
+            assert!(h.context.hover_changed(), "entering within the same canvas");
+            h.frame();
+            let handle = bounds(&h, "展开顶部操作栏").unwrap();
+            assert!(((handle.x0 + handle.x1 - editor.x0 - editor.x1) / 2.).abs() <= 2.);
+            h.context.input.pointer = Some((x, y + 18.));
+            assert!(!h.context.hover_changed(), "no redraw within the hot zone");
+            h.click(x, y + 18.);
+            assert!(h.app.active_tab().unwrap().ready().unwrap().source.caret() > 0);
+            h.context.input.pointer = Some((x, y + 37.));
+            assert!(h.context.hover_changed(), "leaving within the same canvas");
+            h.frame();
+            assert!(bounds(&h, "展开顶部操作栏").is_none());
+            h.context.input.pointer = Some((x, y + 18.));
+            h.frame();
+            h.click_label("展开顶部操作栏");
+            assert_eq!(bounds(&h, "源码编辑器").unwrap().y0, expanded.y0);
+        }
+        assert!(!h.app.active_tab().unwrap().dirty());
+    }
+}
+
+#[test]
 fn titlebar_home_keeps_open_tabs_and_document_close_targets_the_clicked_tab() {
     let (_temp, _, mut harness) = close_fixture(2);
     harness.click_label("回到主界面");
