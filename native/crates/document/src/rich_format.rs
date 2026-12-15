@@ -37,6 +37,7 @@ pub enum RichFormat {
     Mark(TextMark),
     BulletList,
     TaskList,
+    LiftListItem,
     Alignment(TextAlignment),
     Indent(i8),
     TextColor(Option<u32>),
@@ -241,6 +242,9 @@ impl Document {
         format: RichFormat,
         skip_code: bool,
     ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
+        if format == RichFormat::LiftListItem {
+            return self.lift_rich_list_item(anchor, head);
+        }
         if matches!(format, RichFormat::BulletList | RichFormat::TaskList) {
             return self.rich_list(anchor, head, format == RichFormat::TaskList);
         }
@@ -438,65 +442,24 @@ impl Document {
         let right = Point::read(self, end)?;
         let blocks = self.block_slice();
         if start.block_index == end.block_index
+            && let Some((_, parent)) = left.path.split_last()
+            && let Some(node) = blocks[start.block_index]
+                .node
+                .as_ref()
+                .and_then(|root| node_at(root, parent))
+            && matches!(ty(node), "listItem" | "taskItem")
+        {
+            let (a, b) = self.toggle_rich_list_rows(start, end, list_kind)?;
+            return Ok(if anchor == start { (a, b) } else { (b, a) });
+        }
+        if start.block_index == end.block_index
             && left.path == right.path
             && let Some((&index, parent_path)) = left.path.split_last()
         {
             let block = &blocks[start.block_index];
             let mut root = block.node.clone().ok_or_else(selection_error)?;
             let mut new_path = left.path.clone();
-            if ty(&root) == list_kind && left.path.len() == 2 && index == 0 {
-                let item = left.path[0];
-                let items = children(&root);
-                let mut replacement = Vec::new();
-                if item > 0 {
-                    let mut prefix = root.clone();
-                    set_children(&mut prefix, items[..item].to_vec());
-                    replacement.push(prefix);
-                }
-                let target = replacement.len();
-                replacement.extend_from_slice(children(&items[item]));
-                if item + 1 < items.len() {
-                    let mut suffix = root.clone();
-                    set_children(&mut suffix, items[item + 1..].to_vec());
-                    replacement.push(suffix);
-                }
-                let edit = project_changes(
-                    self,
-                    &[(block.range.start..block.edit_range().end, &replacement)],
-                )?;
-                return self.commit_list_selection(
-                    edit,
-                    target,
-                    &[],
-                    left.offset,
-                    &[],
-                    right.offset,
-                    anchor == start,
-                );
-            }
-            if matches!(ty(&root), "orderedList" | "bulletList" | "taskList")
-                && left.path.len() == 2
             {
-                root["type"] = list_kind.into();
-                if let Some(attrs) = root.get_mut("attrs").and_then(Value::as_object_mut) {
-                    for owned in ["start", "numberStyle", "numbering"] {
-                        attrs.remove(owned);
-                    }
-                }
-                if let Some(items) = root.get_mut("content").and_then(Value::as_array_mut) {
-                    for item in items {
-                        item["type"] = if task { "taskItem" } else { "listItem" }.into();
-                        if task && item["attrs"]["checked"].is_null() {
-                            item["attrs"]["checked"] = false.into();
-                        } else if !task
-                            && let Some(attrs) =
-                                item.get_mut("attrs").and_then(Value::as_object_mut)
-                        {
-                            attrs.remove("checked");
-                        }
-                    }
-                }
-            } else {
                 let parent = node_at_mut(&mut root, parent_path).ok_or_else(selection_error)?;
                 if !matches!(
                     ty(parent),
@@ -729,7 +692,9 @@ fn update(
             | RichFormat::TextStyle { .. }
             | RichFormat::Link(_)
             | RichFormat::ClearText => false,
-            RichFormat::BulletList | RichFormat::TaskList => unreachable!(),
+            RichFormat::BulletList | RichFormat::TaskList | RichFormat::LiftListItem => {
+                unreachable!()
+            }
         };
     }
     let mut changed = false;
@@ -828,6 +793,99 @@ pub(super) fn anchor_at(
 mod tests {
     use super::*;
     use crate::Format;
+
+    #[test]
+    fn task_toggle_only_changes_selected_rows_and_preserves_selection_direction() {
+        let source = "- 前\n- 甲\n- 乙\n- 后";
+        let mut doc = Document::open(Format::Markdown, source);
+        let start = doc.semantic_anchor_at(source.find('甲').unwrap()).unwrap();
+        let end = doc.semantic_anchor_at(source.find('后').unwrap()).unwrap();
+        let (end, start) = doc
+            .format_rich_selection(&end, &start, RichFormat::TaskList)
+            .unwrap();
+        assert_eq!((start.block_index, end.block_index), (1, 2));
+        assert_eq!(doc.block_slice().len(), 3);
+        assert!(doc.source().starts_with("- 前") && doc.source().ends_with("- 后"));
+        assert!(doc.source().contains("- [ ] 甲\n- [ ] 乙"));
+        assert!(doc.undo());
+        assert_eq!(doc.source(), source);
+    }
+
+    #[test]
+    fn nested_toggle_keeps_the_parent_and_sibling_items() {
+        let source = "3. 父\n   - 上\n   - 中\n   - 下";
+        let mut doc = Document::open(Format::Markdown, source);
+        let at = doc.semantic_anchor_at(source.find('中').unwrap()).unwrap();
+        let (_, task) = doc
+            .format_rich_selection(&at, &at, RichFormat::TaskList)
+            .unwrap();
+        assert!(doc.numbering_context(&task).is_none());
+        let numbered = doc
+            .edit_numbering(&task, &task, crate::NumberingEdit::Toggle)
+            .unwrap();
+        let root = doc.block_slice()[0].node.as_ref().unwrap();
+        assert_eq!(root["attrs"]["start"], 3);
+        let parent = &children(root)[0];
+        assert_eq!(
+            children(parent).iter().map(ty).collect::<Vec<_>>(),
+            ["paragraph", "bulletList", "orderedList", "bulletList"]
+        );
+        assert_eq!(doc.rich_subtree_node(&numbered).unwrap()["text"], "中");
+        assert_eq!(doc.numbering_context(&numbered).unwrap().start, 1);
+    }
+
+    #[test]
+    fn adjacent_paragraph_bullet_and_checked_task_continue_numbering() {
+        for row in ["中", "- 中", "- [x] 中"] {
+            let source = format!("7. 上\n\n{row}\n\n下");
+            let mut doc = Document::open(Format::Markdown, &source);
+            let at = doc.semantic_anchor_at(source.find('中').unwrap()).unwrap();
+            let caret = doc
+                .edit_numbering(&at, &at, crate::NumberingEdit::Toggle)
+                .unwrap();
+            assert_eq!(doc.numbering_context(&caret).unwrap().start, 8);
+            assert_eq!(doc.rich_subtree_node(&caret).unwrap()["text"], "中");
+            assert!(doc.source().starts_with("7. 上") && doc.source().ends_with("下"));
+            assert!(doc.undo());
+            assert_eq!(doc.source(), source);
+        }
+    }
+
+    #[test]
+    fn draft_bullet_to_task_preserves_the_caret_and_undo() {
+        let mut document = Document::empty(Format::NoteBoard);
+        let blank = SemanticAnchor::block(0);
+        let (_, bullet) = document
+            .format_rich_selection(&blank, &blank, RichFormat::BulletList)
+            .unwrap();
+        let caret = document
+            .replace_rich_selection(&bullet, &bullet, "1")
+            .unwrap();
+        let before = document.source().to_owned();
+        let (a, b) = document
+            .format_rich_selection(&caret, &caret, RichFormat::TaskList)
+            .unwrap();
+        assert_eq!((&a, &b), (&caret, &caret));
+        assert_eq!(document.source(), "- [ ] 1");
+        let numbered = document
+            .edit_numbering(&a, &b, crate::NumberingEdit::Toggle)
+            .unwrap();
+        assert_eq!(numbered, caret);
+        assert_eq!(document.source(), "1. 1");
+        let (_, bullet) = document
+            .format_rich_selection(&numbered, &numbered, RichFormat::BulletList)
+            .unwrap();
+        assert_eq!(document.source(), before);
+        document
+            .replace_rich_selection(&bullet, &bullet, "2")
+            .unwrap();
+        assert_eq!(document.source(), "- 12");
+        for expected in ["- 1", "1. 1", "- [ ] 1", "- 1"] {
+            assert!(document.undo());
+            assert_eq!(document.source(), expected);
+        }
+        assert_eq!(document.source(), before);
+    }
 
     #[test]
     fn bullet_conversion_keeps_text_and_insert_below_keeps_peer_source() {

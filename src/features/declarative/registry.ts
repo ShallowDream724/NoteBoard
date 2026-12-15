@@ -3,7 +3,7 @@ import commands from './commands.json';
 /** The language catalog is shared by parsing, authoring assistance and AI instructions. */
 export interface CommandSpec { name: string; aliases?: readonly string[]; fields: readonly string[]; groups?: number; description: string; example: string; internal?: boolean }
 export const inlineCommands: readonly CommandSpec[] = commands.inline;
-export const blockCommands: readonly CommandSpec[] = commands.block;
+export const blockCommands: readonly CommandSpec[] = commands.block.filter(spec => !spec.desktopOnly);
 export const authoringRegistry = { inline: inlineCommands, block: blockCommands };
 export const definitions = [...inlineCommands.map(spec => ({ ...spec, canonical: spec.name, kind: 'inline' as const, parameters: spec.fields, template: spec.example })), ...blockCommands.map(spec => ({ ...spec, canonical: spec.name, kind: 'block' as const, parameters: spec.fields, template: spec.example }))];
 export function commandSpec(name: string, block = false) { return (block ? blockCommands : inlineCommands).find(item => item.name === name.toLowerCase() || item.aliases?.includes(name.toLowerCase())); }

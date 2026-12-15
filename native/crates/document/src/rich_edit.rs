@@ -617,7 +617,7 @@ fn project_edits(
         "\n"
     };
     let expected: Vec<_> = changes.iter().flat_map(|(_, nodes)| nodes.iter()).collect();
-    let mut projections: Vec<_> = expected.iter().map(|n| markdown::project(n)).collect();
+    let mut projections: Vec<_> = expected.iter().map(|n| document.project_block(n)).collect();
     let annotations: Vec<_> = document
         .block_slice()
         .iter()
@@ -660,7 +660,7 @@ fn project_edits(
                 retained.extend_from_slice(annotation_bodies);
             }
             (!retained.is_empty())
-                .then(|| markdown::project(&markdown::node("annotationStore", retained)))
+                .then(|| document.project_block(&markdown::node("annotationStore", retained)))
         })
         .collect();
     for _ in 0..3 {
@@ -695,7 +695,12 @@ fn project_edits(
                 if index > 0 {
                     candidate.push_str(eol);
                     candidate.push_str(eol);
-                    if ty(&nodes[index - 1]) == "orderedList" && ty(node) == "orderedList" {
+                    // Markdown combines adjacent lists that share a marker, even across a blank line.
+                    if matches!(
+                        (ty(&nodes[index - 1]), ty(node)),
+                        ("orderedList", "orderedList")
+                            | ("bulletList" | "taskList", "bulletList" | "taskList")
+                    ) {
                         candidate.push_str(markdown::LIST_BOUNDARY);
                         candidate.push_str(eol);
                         candidate.push_str(eol);

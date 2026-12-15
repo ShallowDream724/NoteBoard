@@ -6,7 +6,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) fn valid_id(s: &str) -> bool {
+pub fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
@@ -29,6 +29,10 @@ fn literal(n: &Value) -> Value {
     json!({"type":"text","text":attr(n,"raw"),"marks":[{"type":"authoringLiteral"}]})
 }
 pub(crate) fn references<'a>(n: &'a Value, ids: &mut std::collections::BTreeSet<&'a str>) {
+    let id = attr(n, "annotationId");
+    if valid_id(id) {
+        ids.insert(id);
+    }
     for mark in n["marks"].as_array().into_iter().flatten() {
         if ty(mark) == "annotationReference" && valid_id(attr(mark, "id")) {
             ids.insert(attr(mark, "id"));

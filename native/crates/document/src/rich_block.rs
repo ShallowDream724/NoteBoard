@@ -134,7 +134,7 @@ impl Document {
         let text = self
             .rich_subtree_text_range(&address)
             .and_then(|(a, b)| self.rich_selection_text(&a, &b).ok())
-            .unwrap_or_else(|| markdown::project(node));
+            .unwrap_or_else(|| self.project_block(node));
         Ok((text, self.with_rich_annotation_bodies(vec![fragment])))
     }
 

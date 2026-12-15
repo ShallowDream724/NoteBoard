@@ -98,6 +98,39 @@ fn command_blocks_and_boundary_typing_preserve_the_insertion_position() {
 }
 
 #[test]
+fn typing_beside_inline_math_preserves_delimiters_and_a_prose_caret() {
+    for (source, formula, byte, expected) in [
+        (r"前文 \(x^2\) 后文。", 1, 0, r"前文 新\(x^2\) 后文。"),
+        (r"前文 \(x^2\) 后文。", 1, 3, r"前文 \(x^2\)新 后文。"),
+        (r"\(x\)", 0, 0, r"新\(x\)"),
+        (r"\(x\)", 0, 1, r"\(x\)新"),
+        (r"\(x\)\(y\)", 1, 0, r"\(x\)新\(y\)"),
+        (r"**粗体**\(x\)$y$", 1, 0, r"**粗体**新\(x\)$y$"),
+    ] {
+        let mut doc = Document::empty(Format::NoteBoard);
+        doc.sync_source(source).unwrap();
+        let at = anchor(0, &[formula], byte);
+        let caret = doc.replace_rich_selection(&at, &at, "新").unwrap();
+        assert_eq!(doc.source(), expected);
+        let prose = doc.rich_subtree_node(&caret).unwrap();
+        assert_eq!(prose["type"], "text");
+        assert!(prose.get("marks").is_none());
+        assert_eq!(
+            doc.source_byte_at(&caret),
+            Some(expected.find('新').unwrap() + "新".len())
+        );
+        doc.replace_rich_selection(&caret, &caret, "字").unwrap();
+        assert_eq!(doc.source(), expected.replace('新', "新字"));
+        let reopened = Document::open(Format::NoteBoard, &doc.try_serialize().unwrap());
+        assert_eq!(reopened.source(), doc.source());
+        assert!(doc.undo());
+        assert_eq!(doc.source(), expected);
+        assert!(doc.undo());
+        assert_eq!(doc.source(), source);
+    }
+}
+
+#[test]
 fn cross_block_edit_keeps_marks_and_undoes_as_one_patch() {
     let original = "**开头**右\r\n\r\n- 中间\r\n\r\n左 [末尾](https://example.test)\r\n\r\n后文";
     let mut document = Document::open(Format::Markdown, original);

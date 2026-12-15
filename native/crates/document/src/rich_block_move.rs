@@ -753,7 +753,7 @@ fn end_of(list: &Value) -> u64 {
 
 fn set_mode(list: &mut Value, mode: &str) {
     if mode.is_empty() {
-        if let Some(attrs) = list["attrs"].as_object_mut() {
+        if let Some(attrs) = list.get_mut("attrs").and_then(Value::as_object_mut) {
             attrs.remove("numbering");
         }
     } else {
@@ -768,7 +768,7 @@ fn set_start(list: &mut Value, start: u64) {
 }
 
 fn clear_annotation(node: &mut Value) {
-    if let Some(attrs) = node["attrs"].as_object_mut() {
+    if let Some(attrs) = node.get_mut("attrs").and_then(Value::as_object_mut) {
         attrs.remove("annotationId");
     }
 }

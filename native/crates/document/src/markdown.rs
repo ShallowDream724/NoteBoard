@@ -4,6 +4,9 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use serde_json::{Value, json};
 use std::ops::Range;
 
+#[path = "media_source.rs"]
+pub(crate) mod media_source;
+
 pub(crate) const LIST_BOUNDARY: &str = "<!-- noteboard-list-boundary -->";
 
 pub(super) fn text(s: &str) -> Value {
@@ -35,7 +38,7 @@ fn trim_line_end(source: &str, range: Range<usize>) -> Range<usize> {
 }
 
 pub(crate) fn parse(source: &str) -> Vec<Block> {
-    let mut blocks = parse_at(source, 0);
+    let mut blocks = parse_at(source, 0, "");
     crate::annotations::resolve(source, &mut blocks);
     for b in &mut blocks {
         crate::positions::collect(source, b);
@@ -43,7 +46,7 @@ pub(crate) fn parse(source: &str) -> Vec<Block> {
     blocks
 }
 
-fn parse_at(source: &str, depth: usize) -> Vec<Block> {
+fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
     let mut result = vec![];
     let mut cursor = 0;
     let mut normal_start = 0;
@@ -181,8 +184,8 @@ fn parse_at(source: &str, depth: usize) -> Vec<Block> {
             contents
                 .filter(|_| depth < 32)
                 .and_then(|s| {
-                    super::directives::parse(label, || {
-                        parse_at(s, depth + 1)
+                    super::directives::parse(label, parent, |name| {
+                        parse_at(s, depth + 1, name)
                             .into_iter()
                             .map(|b| {
                                 b.node.map(|mut n| {
@@ -425,7 +428,7 @@ fn table_cell_blocks(source: &str, depth: usize) -> Vec<Value> {
     if depth > 32 {
         return vec![];
     }
-    parse_at(source, depth)
+    parse_at(source, depth, "")
         .into_iter()
         .filter_map(|block| block.node)
         .map(|mut value| {
@@ -591,7 +594,46 @@ fn command_payload(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn project(n: &Value) -> String {
+    try_projection(n, false, false)
+}
+
+pub(crate) fn project_native(n: &Value) -> String {
+    try_projection(n, true, false)
+}
+
+fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
+    let child_source = |child: &Value| try_projection(child, nb, false);
+    let layout = (nb && matches!(ty(n), "paragraph" | "heading" | "mathBlock"))
+        .then(|| block_layout(n))
+        .flatten();
     let candidate = match ty(n) {
+        _ if nb && crate::annotations::valid_id(attr(n, "annotationId")) => {
+            // Project the owner independently, then verify the complete attachment below.
+            let mut owner = n.clone();
+            let attrs = owner["attrs"].as_object_mut().unwrap();
+            attrs.remove("annotationId");
+            if attrs.is_empty() {
+                owner.as_object_mut().unwrap().remove("attrs");
+            }
+            let source = project_native(&owner);
+            if source.starts_with("::: native version=1\n") {
+                return reserve(n);
+            }
+            format!(
+                "{source}\n\n::: explain ref={}\n:::",
+                attr(n, "annotationId")
+            )
+        }
+        _ if nb && n["attrs"]["concealed"] == true => {
+            let mut block = n.clone();
+            block["attrs"].as_object_mut().unwrap().remove("concealed");
+            format!("::: blur\n{}\n:::", project_native(&block))
+        }
+        _ if layout.is_some() => {
+            let (label, block) = layout.unwrap();
+            format!("::: {label}\n{}\n:::", project_native(&block))
+        }
+        "paragraph" if nb && children(n).is_empty() => "::: blank\n:::".to_owned(),
         "paragraph" | "heading" => {
             let mut s = String::new();
             if ty(n) == "heading" {
@@ -604,24 +646,73 @@ pub(crate) fn project(n: &Value) -> String {
                     continue;
                 }
                 if ty(child) == "mathInline" {
-                    s.push('$');
+                    let (open, close) = match attr(child, "delimiter") {
+                        "\\(" => ("\\(", "\\)"),
+                        _ => ("$", "$"),
+                    };
+                    s.push_str(open);
                     s.push_str(attr(child, "latex"));
-                    s.push('$');
+                    s.push_str(close);
                     continue;
                 }
                 if ty(child) != "text" {
                     return reserve(n);
                 }
                 let value = child["text"].as_str().unwrap_or("");
+                if nb
+                    && child["marks"]
+                        .as_array()
+                        .is_some_and(|m| m.len() == 1 && ty(&m[0]) == "code")
+                {
+                    let fence =
+                        "`".repeat(value.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
+                    let pad = if value.starts_with('`')
+                        || value.ends_with('`')
+                        || (value.starts_with(' ')
+                            && value.ends_with(' ')
+                            && !value.trim().is_empty())
+                    {
+                        " "
+                    } else {
+                        ""
+                    };
+                    s.push_str(&format!("{fence}{pad}{value}{pad}{fence}"));
+                    continue;
+                }
                 let mut part = String::new();
+                // An ordinary plus is text. Escape only a literal list marker at
+                // the beginning of a line, never C++, Ctrl+S or a+b.
+                if nb
+                    && value
+                        .strip_prefix('+')
+                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+                    && s.as_bytes()
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| c != b'\n')
+                        .take(4)
+                        .enumerate()
+                        .all(|(index, &byte)| index < 3 && byte == b' ')
+                    && child["marks"].as_array().is_none_or(Vec::is_empty)
+                {
+                    part.push('\\');
+                }
+                let special = if nb && !precise_marks {
+                    "\\*_\x60[]$<>|~"
+                } else {
+                    "\\*_\x60[]()$<>!|~#>-"
+                };
                 for ch in value.chars() {
-                    if ch.is_ascii_punctuation() && "\\*_\x60[]()$<>!|~#>-".contains(ch) {
+                    if ch.is_ascii_punctuation() && special.contains(ch) {
                         part.push('\\');
                     }
                     part.push(ch);
                 }
                 for mark in child["marks"].as_array().into_iter().flatten().rev() {
                     if let Some((cmd, arg)) = match ty(mark) {
+                        "bold" if precise_marks => Some(("b", String::new())),
+                        "italic" if precise_marks => Some(("i", String::new())),
+                        "strike" if precise_marks => Some(("s", String::new())),
                         "underline" => Some(("u", String::new())),
                         "conceal" => Some(("blur", String::new())),
                         "highlight" => Some(("bg", format!("[{}]", attr(mark, "color")))),
@@ -664,7 +755,7 @@ pub(crate) fn project(n: &Value) -> String {
                 }
                 let inner = children(body)
                     .iter()
-                    .map(project)
+                    .map(child_source)
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 defs.push(format!("::: annotation {}\n{inner}\n:::", attr(body, "id")));
@@ -674,7 +765,7 @@ pub(crate) fn project(n: &Value) -> String {
         "disclosure" | "githubAlert" => {
             let content = children(n)
                 .iter()
-                .map(project)
+                .map(child_source)
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let mut header = if ty(n) == "disclosure" {
@@ -709,6 +800,7 @@ pub(crate) fn project(n: &Value) -> String {
             }
             format!("::: {header}\n{content}\n:::")
         }
+        "image" | "imageCollection" if nb => media_source::project(n).unwrap_or_else(|| reserve(n)),
         "image" => {
             let alt = attr(n, "alt").replace('\\', "\\\\").replace(']', "\\]");
             let destination = attr(n, "src")
@@ -725,7 +817,7 @@ pub(crate) fn project(n: &Value) -> String {
         "blockquote" => {
             let content = children(n)
                 .iter()
-                .map(project)
+                .map(child_source)
                 .collect::<Vec<_>>()
                 .join("\n\n");
             content
@@ -739,7 +831,7 @@ pub(crate) fn project(n: &Value) -> String {
             for (i, item) in children(n).iter().enumerate() {
                 let source = children(item)
                     .iter()
-                    .map(project)
+                    .map(child_source)
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let marker = match ty(n) {
@@ -765,8 +857,10 @@ pub(crate) fn project(n: &Value) -> String {
             }
             rows.join("\n")
         }
+        "table" if nb => crate::table::source::project(n).unwrap_or_else(|| reserve(n)),
         "table" => table_markdown::project(n).unwrap_or_else(|| reserve(n)),
         "documentPresentation" => table_markdown::project_style(n).unwrap_or_else(|| reserve(n)),
+        "mathBlock" if attr(n, "delimiter") == "\\[" => format!("\\[\n{}\n\\]", attr(n, "latex")),
         "mathBlock" => format!("$$\n{}\n$$", attr(n, "latex")),
         "codeBlock" | "mermaidBlock" | "plantumlBlock" | "infographicBlock" => {
             let lang = if ty(n) == "codeBlock" {
@@ -805,9 +899,42 @@ pub(crate) fn project(n: &Value) -> String {
             .is_some_and(|other| super::native::equivalent(n, other))
     {
         candidate
+    } else if nb && !precise_marks && matches!(ty(n), "paragraph" | "heading") {
+        // CommonMark cannot close **标点：** before another CJK character.
+        // Only use explicit commands when the shorter form changes the model.
+        try_projection(n, nb, true)
     } else {
         reserve(n)
     }
+}
+
+fn block_layout(n: &Value) -> Option<(String, Value)> {
+    let attrs = n.get("attrs")?.as_object()?;
+    let bg = if ty(n) == "mathBlock" {
+        "background"
+    } else {
+        "blockBackground"
+    };
+    let layout = attrs.get("textAlign").and_then(Value::as_str);
+    let indent = attrs.get("indent").and_then(Value::as_u64).unwrap_or(0);
+    let (label, fields): (_, &[&str]) = if let Some(color) = attrs.get(bg).and_then(Value::as_str) {
+        (format!("bg {}", crate::directives::color(color)?), &[bg])
+    } else if layout.is_some() || indent > 0 {
+        let align = crate::directives::alignment(layout.unwrap_or("left"))?;
+        let label = if indent > 0 {
+            format!("{align} indent={indent}")
+        } else {
+            align.into()
+        };
+        (label, &["indent", "textAlign"])
+    } else {
+        return None;
+    };
+    let mut inner = n.clone();
+    for &field in fields {
+        inner["attrs"].as_object_mut()?.remove(field);
+    }
+    Some((label, inner))
 }
 
 pub(crate) fn reserve(n: &Value) -> String {

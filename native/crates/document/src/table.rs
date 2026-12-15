@@ -9,6 +9,8 @@ use std::ops::Range;
 mod clipboard;
 #[path = "table_markdown.rs"]
 pub(crate) mod markdown_compat;
+#[path = "table_source.rs"]
+pub(crate) mod source;
 pub use clipboard::TableScope;
 
 /// Zero-based coordinates in the visual grid, in which a spanning cell occupies

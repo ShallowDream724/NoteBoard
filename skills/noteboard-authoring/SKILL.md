@@ -25,7 +25,7 @@ description: Generate or edit NoteBoard documents using Markdown and NoteBoard d
 | `\note{锚点}{短说明}` | 附在文字上的短说明 |
 | `\note[ref=term]{锚点}` | 引用命名说明 |
 
-普通粗体用 `**内容**`，如 `**添加与整理：**空行`。需要精确控制粗体边界时用 `\b{内容}`，两种写法对应同一个样式。下划线用 `\u{内容}`。普通文字中的 `+` 直接写，例如 `左侧的 +`、`C++`、`a++`、`++说明++`。在段落行首，`+ ` 表示列表项；要写成普通文字时用 `\+ `。
+普通粗体用 `**内容**`。粗体以标点结尾又紧接汉字时，写成 `\b{添加与整理：}空行` 可明确结束位置。下划线用 `\u{内容}`。普通加号直接写，如 `C++`、`Ctrl+S` 和 `a+b`。行首的 `+ ` 会开启列表，需要保留字面加号时写 `\+ `。
 
 颜色接受 HEX `#RGB`、`#RRGGBB`、`#RGBA`、`#RRGGBBAA`（透明度在最后），以及 `rgb(37, 99, 235)`、`rgba(37, 99, 235, 0.5)`。RGB 使用三个 0–255 整数，透明度 0–1。可用常见色名 black、white、gray、grey、red、green、blue、yellow、orange、purple、teal；生成时优先 HEX 或 RGB。
 
@@ -47,7 +47,7 @@ description: Generate or edit NoteBoard documents using Markdown and NoteBoard d
 | `annotation` | `id=term`，命名说明定义 |
 | `explain` | 可选 `ref=term`，给紧邻前一个完整块附说明 |
 
-短写与命名写法等价：`::: pic 2*3 center 50%`、`::: fold "推导过程" open`、`::: annotation term`、`::: bg #eff6ff`。生成时尺寸统一用 `行*列`，对齐统一用 `left/center/right`。不要重复设置同一字段或输出冲突参数。width 大于 0 且不超过 100%；table 的 widths 是正数像素列表，数量等于列数。
+常用短写有 `::: pic 2*3 center 50%`、`::: fold "推导过程" open`、`::: annotation term`、`::: bg #eff6ff`。尺寸按行数乘列数写。对齐值 `l`、`m`、`r` 分别等价于 `left`、`center`、`right`。同一字段只写一次。图片宽度大于 0 且不超过 100%。表格的 widths 按列给出正数像素宽度。
 
 图片、宫格、轮播的 align 移动整个对象；table 的 align 移动整张表，单元格文字对齐仍由 Markdown 表格分隔行控制。不要生成任意 CSS 字段、表达式、变量或循环。
 
@@ -70,6 +70,14 @@ description: Generate or edit NoteBoard documents using Markdown and NoteBoard d
 测量结果。
 :::
 ```
+
+## 桌面版 NB 的表格与段落
+
+普通表格用 Markdown 管道表，已有表体时可省略尺寸，增删行时也无需改表头参数。只要空表时写 `::: table 2*3` 再另起一行写 `:::`。列宽中用 `auto` 表示自动宽度。表注放在表体后，空一行再写。
+
+需要合并、底色或一格多段时，在 `::: table` 内逐行写 `::: row`，在行内逐格写 `::: cell`。每层独立闭合。格内可以直接写段落和列表。默认首行为表头，整表取消表头用 `header=false`。行高用 `height=48`，单元格可用 `colspan=2`、`rowspan=2`、`bg=#eff6ff`、`align=right`、`valign=bottom` 和 `header=true`。跨行或跨列占用的位置不再重复写格。
+
+用 `::: blur` 包住一整块可模糊该块。对齐块可带段落缩进，如 `::: right indent=1`。仅在需要明确保留一个空段落时才使用空的 `::: blank` 块。
 
 ## 图片布局
 
@@ -103,7 +111,7 @@ description: Generate or edit NoteBoard documents using Markdown and NoteBoard d
 
 ## 说明与引用
 
-短说明用 `\note{词}{解释}`；需要段落、列表或多处共用时，用 annotation。名称为 1–128 个 ASCII 字母、数字、下划线或连字符，整篇唯一，区分大小写，允许先引用再定义。定义不作为正文卡片显示。
+短说明用 `\note{词}{解释}`。只给一张图或一张表加说明时，在它后面写 `::: explain` 块，直接写解释。多处共用时用 `::: annotation term` 定义，可放在文首、引用旁或文末。名称为 1–128 个 ASCII 字母、数字、下划线或连字符，整篇唯一，区分大小写。定义在阅读时隐藏。
 
 note 锚点只能含文字、公式和显示效果；不要把链接、图片或另一个 note 放入锚点，也不要把 note 放入链接。说明正文可有普通链接，但不能再创建说明或 annotation。需要链接和说明时并列放置两个入口。
 
@@ -137,6 +145,6 @@ explain 绑定同一父容器内紧邻的前一个完整块，空白行不影响
 
 ## 输出检查
 
-检查每个命令的内容组数量、配对括号和块围栏；检查引用都有唯一目标。将普通加号、花括号、代码、URL 和 LaTeX 保持原意。无法用已列语法表达的原生功能应明确保留或说明限制，不要捏造命令。合并单元格、复杂表头、单元格或行样式、行高和跨页表格控制尚无本指南简写。编辑已有源码时，完整保留应用生成的 `::: native version=1` 原生保留块及 `\native[version=1]{…}` 行内保留片段；后者内容是 base64url 编码的 JSON。不要自行编造或改写这些内部载荷。
+检查内容组、配对括号、块围栏及共享说明的唯一目标。保留普通加号、花括号、代码、URL 和 LaTeX 的原意。对超出本指南的原生属性，原样保留文中已有的 `::: native version=1` 块和 `\native[version=1]{…}` 片段，避免自行生成内部载荷。
 
 本指南的扩展是 NoteBoard 语法；通用 Markdown 阅读器不保证呈现布局、颜色和说明。保存源码与导出通用 Markdown 分开处理，导出时可能降级扩展效果。

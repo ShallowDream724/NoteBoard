@@ -99,13 +99,40 @@ pub(super) fn equivalent(a: &Value, b: &Value) -> bool {
 
 fn canonical(n: &Value) -> Value {
     let mut v = n.clone();
-    if let Some(marks) = v["marks"].as_array_mut() {
+    crate::table::source::normalize(&mut v);
+    if matches!(ty(n), "image" | "imageCollection") {
+        markdown::media_source::normalize(&mut v);
+    }
+    if let Some(marks) = v.get_mut("marks").and_then(Value::as_array_mut) {
         marks.sort_by(|a, b| ty(a).cmp(ty(b)));
         if marks.is_empty() {
             v.as_object_mut().unwrap().remove("marks");
         }
     }
-    if let Some(attrs) = v["attrs"].as_object_mut() {
+    if let Some(attrs) = v.get_mut("attrs").and_then(Value::as_object_mut) {
+        // Old v1 writers stored a plain caption without a second rich-text copy.
+        // Only collapse an exact unstyled duplicate, never a formatted caption.
+        if matches!(ty(n), "image" | "imageSlot" | "imageCollection" | "table")
+            && let Some(content) = attrs.get_mut("captionContent")
+        {
+            if let Some(runs) = content.as_array_mut() {
+                let wrapper = markdown::node("paragraph", std::mem::take(runs));
+                *content = canonical(&wrapper)
+                    .get_mut("content")
+                    .map(Value::take)
+                    .unwrap_or_default();
+            }
+            if attrs["captionContent"].is_null()
+                || attrs
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .is_some_and(|caption| {
+                        attrs["captionContent"] == json!([{"type":"text","text":caption}])
+                    })
+            {
+                attrs.remove("captionContent");
+            }
+        }
         attrs.retain(|k, val| {
             !((val.is_null()
                 && matches!(
@@ -121,6 +148,8 @@ fn canonical(n: &Value) -> Value {
                 ))
                 || (k == "concealed" && val == false)
                 || (k == "indent" && val == 0)
+                || (ty(n) == "mathBlock" && k == "textColor" && val.is_null())
+                || (matches!(ty(n), "paragraph" | "heading") && k == "textAlign" && val == "left")
                 || (matches!(ty(n), "tableCell" | "tableHeader")
                     && ((matches!(&**k, "rowspan" | "colspan") && val == 1)
                         || (matches!(&**k, "colwidth" | "verticalAlign") && val.is_null())))
@@ -165,6 +194,7 @@ fn canonical(n: &Value) -> Value {
 struct Origin {
     disk: Range<usize>,
     source: Range<usize>,
+    has_annotation: bool,
 }
 
 #[derive(Debug)]
@@ -301,26 +331,43 @@ impl NativeFile {
         }
         let mut source = String::new();
         let mut origins = vec![];
-        let mut nodes: Vec<Value> = vec![];
-        for group in groups {
-            let n = decode_group(&disk[group.clone()]);
+        let mut nodes: Vec<_> = groups
+            .iter()
+            .map(|g| decode_group(&disk[g.clone()]))
+            .collect();
+        // A readable reference only round-trips when a real definition exists.
+        // Read all stores first: legacy files can put them after their owners.
+        let definitions: std::collections::HashSet<_> = nodes
+            .iter()
+            .filter(|n| ty(n) == "annotationStore")
+            .flat_map(children)
+            .map(|body| attr(body, "id"))
+            .collect();
+        for (group, n) in groups.into_iter().zip(&nodes) {
             if !origins.is_empty() {
                 source.push_str("\n\n");
             }
             let start = source.len();
-            source.push_str(&markdown::project(&n));
+            let mut ids = std::collections::BTreeSet::new();
+            crate::annotations::references(n, &mut ids);
+            if ids.iter().all(|id| definitions.contains(id)) {
+                source.push_str(&markdown::project_native(n));
+            } else {
+                source.push_str(&markdown::reserve(n));
+            }
             origins.push(Origin {
                 disk: group,
                 source: start..source.len(),
+                has_annotation: !ids.is_empty() || ty(n) == "annotationStore",
             });
-            nodes.push(n);
         }
         if !valid_header && nodes.is_empty() {
             let n = markdown::error(disk, "缺少 NB v1 文档头，原文已保留。");
-            source = markdown::project(&n);
+            source = markdown::project_native(&n);
             origins.push(Origin {
                 disk: 0..disk.len(),
                 source: 0..source.len(),
+                has_annotation: false,
             });
             nodes.push(n);
         }
@@ -342,7 +389,7 @@ impl NativeFile {
             {
                 source = stored.into();
                 for (origin, b) in origins.iter_mut().zip(parsed) {
-                    origin.source = b.range;
+                    origin.source = b.edit_range();
                 }
                 if tail {
                     origins.last_mut().unwrap().source = source.len()..source.len();
@@ -379,14 +426,18 @@ impl NativeFile {
         // Refresh an existing authoring snapshot or preserve a writer's spelling
         // whenever a canonical frame projection would change authored source.
         let matches_projection = blocks.iter().enumerate().all(|(i, b)| {
-            let previous = if i == 0 { 0 } else { blocks[i - 1].range.end };
+            let previous = if i == 0 {
+                0
+            } else {
+                blocks[i - 1].edit_range().end
+            };
             source[previous..b.range.start] == *if i == 0 { "" } else { "\n\n" }
                 && b.node
                     .as_ref()
-                    .is_some_and(|n| markdown::project(n) == source[b.range.clone()])
+                    .is_some_and(|n| markdown::project_native(n) == source[b.edit_range()])
         }) && blocks
             .last()
-            .map_or(source.is_empty(), |b| b.range.end == source.len());
+            .map_or(source.is_empty(), |b| b.edit_range().end == source.len());
         if !matches_projection
             || self
                 .metadata
@@ -448,7 +499,7 @@ impl NativeFile {
         let anchored: Vec<Option<usize>> = blocks
             .iter()
             .map(|b| {
-                let start = if b.range.end <= new.start {
+                let start = if b.edit_range().end <= new.start {
                     Some(b.range.start)
                 } else if b.range.start >= new.end {
                     Some(old.end + (b.range.start - new.end))
@@ -456,7 +507,7 @@ impl NativeFile {
                     None
                 }?;
                 let &i = indices.get(&start)?;
-                if self.original[self.origins[i].source.clone()] == source[b.range.clone()] {
+                if self.original[self.origins[i].source.clone()] == source[b.edit_range()] {
                     claimed[i] = true;
                     Some(i)
                 } else {
@@ -465,7 +516,7 @@ impl NativeFile {
             })
             .collect();
         for (index, (block, anchor)) in blocks.iter().zip(anchored).enumerate() {
-            let s = &source[block.range.clone()];
+            let s = &source[block.edit_range()];
             let reuse = anchor.or_else(|| {
                 let q = candidates.get_mut(s)?;
                 while let Some(i) = q.pop_front() {
@@ -479,7 +530,8 @@ impl NativeFile {
             end_line(&mut output, self.eol);
             let reuse = reuse.filter(|&i| {
                 !block.node.as_ref().is_some_and(|n| {
-                    has_annotation(n)
+                    // Removing an explanation leaves the owner's text unchanged.
+                    (self.origins[i].has_annotation || has_annotation(n))
                         && !equivalent(n, &decode_group(&self.disk[self.origins[i].disk.clone()]))
                 })
             });

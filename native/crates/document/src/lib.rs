@@ -13,6 +13,7 @@ mod positions;
 mod references;
 mod rich_edit;
 mod table;
+pub use annotations::valid_id as valid_annotation_id;
 pub use containers::{
     CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
     valid_icon as valid_callout_icon,
@@ -121,6 +122,14 @@ pub struct Document {
 }
 
 impl Document {
+    fn project_block(&self, node: &Value) -> String {
+        if self.native.is_some() {
+            markdown::project_native(node)
+        } else {
+            markdown::project(node)
+        }
+    }
+
     pub fn empty(format: Format) -> Self {
         Self::open(
             format,

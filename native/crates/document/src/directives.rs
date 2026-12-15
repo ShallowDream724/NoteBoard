@@ -4,21 +4,68 @@ use crate::{children, markdown::node, ty};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> Option<Value> {
+pub(super) fn parse(
+    label: &str,
+    parent: &str,
+    body: impl FnOnce(&str) -> Option<Vec<Value>>,
+) -> Option<Value> {
     let (name, args) = label.split_once(char::is_whitespace).unwrap_or((label, ""));
+    let name = alignment(name).unwrap_or(name);
     let keys: &[&str] = match name {
+        "left" | "center" | "right" => &["indent"],
+        "bg" => &["bg"],
+        "blur" | "blank" => &[],
         "fold" => &["title", "open"],
         "annotation" => &["id"],
         "explain" => &["ref"],
         "note" | "tip" | "important" | "warning" | "caution" => &["title", "icon", "bg", "border"],
-        "table" => &["size", "align", "widths"],
-        "pic" => &["grid", "align", "width"],
+        "table" => &["size", "align", "widths", "header"],
+        "row" if parent == "table" => &["height"],
+        "cell" if parent == "row" => &["header", "colspan", "rowspan", "bg", "align", "valign"],
+        "pic" => &["grid", "align", "width", "caption-style"],
         "slide" => &["align", "width", "print-cols"],
         _ => return None,
     };
     let params = parameters(args, name, keys)?;
-    let mut c = body()?;
+    let mut c = body(name)?;
     match name {
+        "blank" if c.is_empty() => Some(node("paragraph", vec![])),
+        "left" | "center" | "right" | "bg" | "blur" if c.len() == 1 => {
+            let mut child = c.pop()?;
+            let kind = ty(&child).to_owned();
+            if !matches!(kind.as_str(), "paragraph" | "heading" | "mathBlock") && name != "blur" {
+                return None;
+            }
+            if matches!(
+                kind.as_str(),
+                "authoringRaw" | "annotationStore" | "nativeError"
+            ) || kind.starts_with('_')
+            {
+                return None;
+            }
+            match name {
+                "bg" => {
+                    let key = if kind == "mathBlock" {
+                        "background"
+                    } else {
+                        "blockBackground"
+                    };
+                    child["attrs"][key] = color(params.get("bg")?)?.into();
+                }
+                "blur" => child["attrs"]["concealed"] = true.into(),
+                _ => {
+                    if let Some(level) = params.get("indent") {
+                        let indent: u8 = level.parse().ok()?;
+                        if indent > 8 || kind == "mathBlock" {
+                            return None;
+                        }
+                        child["attrs"]["indent"] = indent.into();
+                    }
+                    child["attrs"]["textAlign"] = name.into();
+                }
+            }
+            Some(child)
+        }
         "annotation" | "explain" => {
             let key = if name == "annotation" { "id" } else { "ref" };
             let id = params.get(key);
@@ -81,6 +128,8 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
             n["attrs"] = attrs;
             Some(n)
         }
+        "cell" => crate::table::source::cell(&params, c),
+        "row" => crate::table::source::row(&params, c),
         "table" => {
             let size = params
                 .get("size")
@@ -103,27 +152,12 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
                     .collect();
                 c.push(node("table", rows));
             }
-            let mut table = captioned(c, "table")?;
-            let rows = table["content"].as_array_mut()?;
-            let width = children(rows.first()?).len();
-            if size != (0, 0) && (rows.len(), width) != size {
-                return None;
+            let row_count = c.iter().take_while(|n| ty(n) == "tableRow").count();
+            if row_count > 0 {
+                let rows = c.drain(..row_count).collect();
+                c.insert(0, node("table", rows));
             }
-            if let Some(widths) = params.get("widths") {
-                let widths: Vec<f64> = serde_json::from_str(widths).ok()?;
-                if widths.len() != width || widths.iter().any(|n| !n.is_finite() || *n <= 0.0) {
-                    return None;
-                }
-                for row in rows {
-                    for (cell, size) in row["content"].as_array_mut()?.iter_mut().zip(&widths) {
-                        cell["attrs"]["colwidth"] = json!([size]);
-                    }
-                }
-            }
-            if let Some(v) = params.get("align") {
-                table["attrs"]["tableAlign"] = alignment(v)?.into();
-            }
-            Some(table)
+            crate::table::source::table(&params, size, captioned(c, "table")?, row_count > 0)
         }
         "pic" | "slide" => {
             let align = alignment(params.get("align").map_or("center", String::as_str))?;
@@ -136,6 +170,12 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
                 let mut image = captioned(c, "image")?;
                 image["attrs"]["align"] = align.into();
                 image["attrs"]["width"] = width.into();
+                if let Some(style) = params.get("caption-style") {
+                    if style != "figure" {
+                        return None;
+                    }
+                    image["attrs"]["captionStyle"] = style.clone().into();
+                }
                 return Some(image);
             }
             let (capacity, columns) = if name == "pic" {
@@ -153,9 +193,10 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
                 }
                 (None, cols)
             };
-            if c.len() > 1 {
+            if c.len() > 2 || params.contains_key("caption-style") {
                 return None;
             }
+            let caption = (c.len() == 2).then(|| c.pop().unwrap());
             let mut slots = vec![];
             if let Some(list) = c.first() {
                 if !matches!(ty(list), "orderedList" | "bulletList") {
@@ -170,9 +211,11 @@ pub(super) fn parse(label: &str, body: impl FnOnce() -> Option<Vec<Value>>) -> O
                 return None;
             }
             slots.resize_with(count, || node("imageSlot", vec![]));
-            Some(
-                json!({"type":"imageCollection","attrs":{"layout":if name=="pic" {"grid"}else{"carousel"},"columns":columns,"align":align,"width":width},"content":slots}),
-            )
+            let collection = json!({"type":"imageCollection","attrs":{"layout":if name=="pic" {"grid"}else{"carousel"},"columns":columns,"align":align,"width":width},"content":slots});
+            match caption {
+                Some(caption) => captioned(vec![collection, caption], "imageCollection"),
+                None => Some(collection),
+            }
         }
         _ => None,
     }
@@ -184,8 +227,8 @@ fn dimensions(s: &str) -> Option<(usize, usize)> {
     (r > 0 && c > 0 && r.checked_mul(c)? <= 10000).then_some((r, c))
 }
 
-fn alignment(s: &str) -> Option<&'static str> {
-    match s {
+pub(crate) fn alignment(s: &str) -> Option<&'static str> {
+    match s.to_ascii_lowercase().as_str() {
         "left" | "l" => Some("left"),
         "center" | "m" | "middle" | "centre" => Some("center"),
         "right" | "r" => Some("right"),
@@ -265,6 +308,8 @@ fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, S
                 pair
             } else if name == "annotation" {
                 ("id", token.as_str())
+            } else if name == "bg" {
+                ("bg", token.as_str())
             } else if token.starts_with('"') {
                 ("title", token.as_str())
             } else if alignment(&token).is_some() {
@@ -308,8 +353,8 @@ fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, S
                         quoted = true;
                         escape = false;
                     }
-                    '[' => brackets += 1,
-                    ']' => brackets = brackets.checked_sub(1)?,
+                    '[' | '(' => brackets += 1,
+                    ']' | ')' => brackets = brackets.checked_sub(1)?,
                     _ => {}
                 }
             }

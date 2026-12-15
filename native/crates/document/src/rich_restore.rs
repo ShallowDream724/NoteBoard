@@ -7,11 +7,93 @@ use super::{
     selection_error, text_block,
 };
 use crate::{
-    Document, EditError, SemanticAnchor, children, containers::restore_body_parts, node_at,
-    numbering::retained_list_segment, set_children, ty,
+    Document, EditError, SemanticAnchor, children,
+    containers::restore_body_parts,
+    node_at,
+    numbering::{adapt_list_item, retained_list_segment},
+    set_children, ty,
 };
 
 impl Document {
+    /// Only the first text block owns the marker, including when it is empty.
+    pub fn at_rich_list_item_start(&self, at: &SemanticAnchor) -> bool {
+        self.list_item_start(at).is_some()
+    }
+
+    fn list_item_start(&self, at: &SemanticAnchor) -> Option<Vec<usize>> {
+        if at.byte_in_value != 0 {
+            return None;
+        }
+        let mut point = Point::read(self, at).ok()?;
+        if point.offset != 0 || point.path.pop()? != 0 {
+            return None;
+        }
+        let root = self.block_slice().get(at.block_index)?.node.as_ref()?;
+        let item = node_at(root, &point.path)?;
+        matches!(ty(item), "listItem" | "taskItem").then_some(point.path)
+    }
+
+    pub(super) fn lift_rich_list_item(
+        &mut self,
+        anchor: &SemanticAnchor,
+        head: &SemanticAnchor,
+    ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
+        if anchor != head {
+            return Err(selection_error());
+        }
+        let path = self.list_item_start(head).ok_or_else(selection_error)?;
+        let block = &self.block_slice()[head.block_index];
+        let original = block.node.as_ref().ok_or_else(selection_error)?;
+        let (item, list_path) = path.split_last().ok_or_else(selection_error)?;
+        let outer_list = list_path.split_last().and_then(|(nested, parent_path)| {
+            let (parent, outer) = parent_path.split_last()?;
+            let list = node_at(original, outer)?;
+            matches!(ty(list), "orderedList" | "bulletList" | "taskList")
+                .then_some((outer, parent, nested, list))
+        });
+        let Some((outer, parent, nested, outer_list)) = outer_list else {
+            let kind = ty(node_at(original, list_path).ok_or_else(selection_error)?).to_owned();
+            return self.toggle_rich_list_rows(anchor, head, &kind);
+        };
+
+        // Preserve reading order: earlier siblings stay under the parent, later
+        // siblings become a sublist of the lifted row, ahead of any trailing blocks.
+        let mut list = outer_list.clone();
+        let rows = list["content"].as_array_mut().ok_or_else(selection_error)?;
+        let body = rows[*parent]["content"]
+            .as_array_mut()
+            .ok_or_else(selection_error)?;
+        let trailing = body.split_off(nested + 1);
+        let mut inner = body.pop().ok_or_else(selection_error)?;
+        let siblings = inner["content"]
+            .as_array_mut()
+            .ok_or_else(selection_error)?;
+        let after = siblings.split_off(item + 1);
+        let mut lifted = siblings.pop().ok_or_else(selection_error)?;
+        let content = lifted["content"]
+            .as_array_mut()
+            .ok_or_else(selection_error)?;
+        let mut paragraph = 0;
+        if *item == 0 && after.is_empty() {
+            let count = content.len();
+            let restored = restore_body_parts(&inner, std::mem::take(content), true);
+            paragraph = restored.len() - count;
+            *content = restored;
+        } else if !after.is_empty() {
+            content.push(retained_list_segment(&inner, *item, after));
+        }
+        content.extend(trailing);
+        if *item > 0 {
+            body.push(inner);
+        }
+        adapt_list_item(&mut lifted, ty(outer_list));
+        rows.insert(parent + 1, lifted);
+        let mut target = vec![parent + 1, paragraph];
+        target.extend_from_slice(&head.path[path.len() + 1..]);
+        let caret = self.replace_rich_list(head, outer, list, target)?;
+        Ok((caret.clone(), caret))
+    }
+
     pub(super) fn restore_rich_paragraphs(
         &mut self,
         anchor: &SemanticAnchor,
@@ -344,6 +426,123 @@ mod tests {
         document
             .semantic_anchor_at(document.source().find(text).unwrap() + byte)
             .unwrap()
+    }
+
+    #[test]
+    fn backspace_lifts_only_the_current_row_and_preserves_text_marks_and_history() {
+        for source in [
+            "- [ ] 前\n- [x] **中**\n- [ ] 后",
+            "- 前\n- **中**\n- 后",
+            "5. 前\n6. **中**\n7. 后",
+        ] {
+            let mut doc = Document::open(Format::Markdown, source);
+            let start = at(&doc, "中", 0);
+            assert!(doc.at_rich_list_item_start(&start));
+            assert!(!doc.at_rich_list_item_start(&at(&doc, "中", "中".len())));
+            let (a, b) = doc
+                .format_rich_selection(&start, &start, RichFormat::LiftListItem)
+                .unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a, at(&doc, "中", 0));
+            assert_eq!(a.path, [0]);
+            let blocks = doc.block_slice();
+            assert_eq!(blocks.len(), 3, "{}", doc.source());
+            assert_eq!(
+                blocks[1].node.as_ref().unwrap()["content"][0]["marks"][0]["type"],
+                "bold"
+            );
+            for index in [0, 2] {
+                assert_eq!(children(blocks[index].node.as_ref().unwrap()).len(), 1);
+            }
+            if source.starts_with("5.") {
+                assert_eq!(blocks[2].node.as_ref().unwrap()["attrs"]["start"], 6);
+            }
+            let edited = doc.source().to_owned();
+            assert!(doc.undo());
+            assert_eq!(doc.source(), source);
+            assert!(!doc.undo());
+            assert!(doc.redo());
+            assert_eq!(doc.source(), edited);
+        }
+    }
+
+    #[test]
+    fn backspace_on_an_empty_row_keeps_an_editable_paragraph() {
+        for format in [RichFormat::TaskList, RichFormat::BulletList] {
+            let mut doc = Document::empty(Format::Markdown);
+            let blank = SemanticAnchor::block(0);
+            let (start, _) = doc.format_rich_selection(&blank, &blank, format).unwrap();
+            assert!(doc.at_rich_list_item_start(&start));
+            let (a, b) = doc
+                .format_rich_selection(&start, &start, RichFormat::LiftListItem)
+                .unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a, blank);
+            assert!(!doc.at_rich_list_item_start(&a));
+            doc.replace_rich_selection(&a, &b, "正文").unwrap();
+            assert_eq!(doc.source(), "正文");
+        }
+    }
+
+    #[test]
+    fn backspace_renumbers_a_continued_list_beyond_the_current_block() {
+        let continuation = crate::authored_block(&serde_json::json!({
+            "type": "orderedList", "attrs": {"start": 7, "numbering": "continue"},
+            "content": [{"type": "listItem", "content": [{"type": "paragraph",
+                "content": [{"type": "text", "text": "继续"}]}]}]
+        }));
+        for (rows, next) in [("5. 甲\n6. 乙", 6), ("5. 甲\n   - 乙\n6. 丙", 8)] {
+            let source = format!("{rows}\n\n间隔\n\n{continuation}");
+            let mut doc = Document::open(Format::Markdown, &source);
+            let start = at(&doc, "乙", 0);
+            let (caret, _) = doc
+                .format_rich_selection(&start, &start, RichFormat::LiftListItem)
+                .unwrap();
+            assert_eq!(caret, at(&doc, "乙", 0));
+            let last = doc.block_slice().last().unwrap().node.as_ref().unwrap();
+            assert_eq!(last["attrs"]["start"], next);
+            assert!(doc.undo());
+            assert_eq!(doc.source(), source);
+        }
+    }
+
+    #[test]
+    fn backspace_keeps_the_outer_task_type_and_checked_state_when_outdenting() {
+        for (source, checked) in [("- [ ] 父\n  - [x] 子", true), ("- [ ] 父\n  - 子", false)] {
+            let mut doc = Document::open(Format::Markdown, source);
+            let start = at(&doc, "子", 0);
+            let (caret, _) = doc
+                .format_rich_selection(&start, &start, RichFormat::LiftListItem)
+                .unwrap();
+            assert_eq!(caret.path, [1, 0, 0]);
+            let rows = children(doc.block_slice()[0].node.as_ref().unwrap());
+            assert_eq!(children(&rows[0]).len(), 1);
+            assert_eq!(ty(&rows[1]), "taskItem");
+            assert_eq!(rows[1]["attrs"]["checked"], checked);
+        }
+    }
+
+    #[test]
+    fn backspace_outdents_a_nested_item_one_level_in_reading_order() {
+        let source = "- 父\n  - 甲\n  - 乙\n  - 丙\n- 尾";
+        let mut doc = Document::open(Format::Markdown, source);
+        let start = at(&doc, "乙", 0);
+        let (a, b) = doc
+            .format_rich_selection(&start, &start, RichFormat::LiftListItem)
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.path, [1, 0, 0]);
+        assert_eq!(a, at(&doc, "乙", 0));
+        assert_eq!(at(&doc, "甲", 0).path, [0, 1, 0, 0, 0]);
+        assert_eq!(at(&doc, "丙", 0).path, [1, 1, 0, 0, 0]);
+        assert_eq!(at(&doc, "尾", 0).path, [2, 0, 0]);
+        let (paragraph, _) = doc
+            .format_rich_selection(&a, &b, RichFormat::LiftListItem)
+            .unwrap();
+        assert_eq!(paragraph.path, [0]);
+        assert!(doc.undo());
+        assert!(doc.undo());
+        assert_eq!(doc.source(), source);
     }
 
     #[test]

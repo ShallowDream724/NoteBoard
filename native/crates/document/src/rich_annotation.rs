@@ -143,7 +143,17 @@ impl Document {
                 .source()
                 .get(range.clone())
                 .ok_or_else(selection_error)?;
-            if old.trim_start().starts_with("\\note{") {
+            if self.native.is_some()
+                && let Some((source, blocks)) =
+                    update_authored_body(self, range.clone(), index, &replacement)
+            {
+                self.set_source(&source)?;
+                let _ = self.view.set(blocks);
+                return Ok(());
+            }
+            if old.trim_start().starts_with("\\note{")
+                || (self.native.is_some() && crate::inline::local_note_body(old).is_some())
+            {
                 let block = self
                     .block_slice()
                     .iter()
@@ -167,7 +177,7 @@ impl Document {
                 .commit(self);
             }
             let definition =
-                markdown::project(&markdown::node("annotationStore", vec![replacement]));
+                self.project_block(&markdown::node("annotationStore", vec![replacement]));
             let text = if old.trim_start().starts_with("::: explain")
                 && !old.lines().next().unwrap_or_default().contains("ref=")
             {
@@ -192,7 +202,7 @@ impl Document {
                 .collect();
             (
                 block.range.clone(),
-                markdown::project(&markdown::node("annotationStore", content)),
+                self.project_block(&markdown::node("annotationStore", content)),
             )
         } else {
             return Err(selection_error());
@@ -287,6 +297,63 @@ impl Document {
         }
         edit.commit(self)
     }
+}
+
+// Keep a hand-written header, anchor and definition position when only the
+// explanation changes. A multiline inline note may need a named definition.
+fn update_authored_body(
+    document: &Document,
+    range: std::ops::Range<usize>,
+    index: usize,
+    replacement: &Value,
+) -> Option<(String, Vec<crate::Block>)> {
+    let old = document.source().get(range.clone())?;
+    let content = children(replacement);
+    let eol = if document.source().contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let (span, text) = if let Some(span) = crate::inline::local_note_body(old) {
+        let [paragraph] = content else { return None };
+        if ty(paragraph) != "paragraph" {
+            return None;
+        }
+        (span, document.project_block(paragraph))
+    } else {
+        let first = old.find('\n')? + 1;
+        let last = old.rfind('\n')? + 1;
+        let body = content
+            .iter()
+            .map(|node| document.project_block(node))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (first..last, format!("{body}\n"))
+    };
+    let mut source = document.source().to_owned();
+    source.replace_range(
+        range.start + span.start..range.start + span.end,
+        &text.replace('\n', eol),
+    );
+    let parsed = markdown::parse(&source);
+    let original = document.block_slice();
+    if parsed.len() != original.len() {
+        return None;
+    }
+    for (before, after) in original.iter().zip(&parsed) {
+        if let Some(node) = &before.node
+            && ty(node) == "annotationStore"
+        {
+            let mut store = node.clone();
+            *store.get_mut("content")?.get_mut(index)? = replacement.clone();
+            if !crate::native::equivalent(&store, after.node.as_ref()?) {
+                return None;
+            }
+        } else if before.node != after.node {
+            return None;
+        }
+    }
+    Some((source, parsed))
 }
 
 fn annotation_store(document: &Document) -> Option<(&crate::Block, &Value)> {

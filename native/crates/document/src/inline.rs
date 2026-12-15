@@ -161,6 +161,14 @@ fn command(s: &str, start: usize) -> Option<Command> {
     })
 }
 
+pub(super) fn local_note_body(source: &str) -> Option<Range<usize>> {
+    let cmd = command(source, 0)?;
+    if cmd.name != "note" || cmd.range.end != source.len() {
+        return None;
+    }
+    cmd.groups.get(1).cloned()
+}
+
 pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Command>) {
     if !source.contains('\\') {
         return (Cow::Borrowed(source), vec![]);
