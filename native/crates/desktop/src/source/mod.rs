@@ -577,7 +577,8 @@ impl SourceEditor {
         }.or_else(|| authoring::shortcut(&self.bindings, raw, self.code_shortcuts));
         let mut clipboard = None;
         let mut repaint = false;
-        let mut text_cursor = false;
+        let mut cursor = None;
+        let mut text_region = Rect::default();
         let mut hovered_diagnostic = None;
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
         let font_revision = ui.font_revision();
@@ -622,11 +623,6 @@ impl SourceEditor {
                         response.double_clicked(),
                     );
                 }
-                text_cursor = response.hovered()
-                    && pointer.is_some_and(|(x, _)| {
-                        x >= area.gutter && (x < area.track_x || area.bar(&self.view).is_none())
-                    })
-                    && !matches!(self.view.drag, Some(Drag::Scrollbar { .. }));
                 let ime = p.ime();
                 if let Some(ime) = ime {
                     #[cfg(windows)]
@@ -679,7 +675,8 @@ impl SourceEditor {
                     area.rows = self.display.len();
                 }
                 self.view.top = self.view.top.clamp(0.0, area.max_top());
-                if std::mem::take(&mut self.view.reveal) {
+                let reveal = std::mem::take(&mut self.view.reveal);
+                if reveal {
                     self.reveal_caret(p, &mut area);
                 }
                 let visible = self.ensure_visible(p, &mut area);
@@ -694,8 +691,39 @@ impl SourceEditor {
                     &area,
                     visible,
                     ime.filter(|_| !self.read_only),
+                    reveal,
                     pointer.filter(|_| response.hovered()),
                 );
+                if response.hovered() && self.suggestion_rect.is_none() && self.diagnostics().is_empty()
+                    && pointer.is_some_and(|(x, _)| x >= area.gutter && x < area.track_x)
+                {
+                    let rect = response.rect();
+                    text_region = Rect::new(rect.x + area.gutter, rect.y, area.track_x - area.gutter, rect.h);
+                }
+                cursor = match self.view.drag {
+                    Some(Drag::Text) => Some(CursorIcon::Text),
+                    Some(Drag::Lines { .. } | Drag::Scrollbar { .. }) => None,
+                    None => pointer.filter(|_| response.hovered()).and_then(|(x, y)| {
+                        if self.suggestion_rect.is_some_and(|rect| rect.contains(x, y)) {
+                            hovered_diagnostic = None;
+                            return Some(CursorIcon::Pointer);
+                        }
+                        if x >= area.gutter {
+                            return (x < area.track_x || area.bar(&self.view).is_none())
+                                .then_some(CursorIcon::Text);
+                        }
+                        if !input.shift && area.fold_gutter(x, self.presentation.embedded) {
+                            let row = area.row_at(f64::from(y) + self.view.top);
+                            let Visual { line, part } = self.display.at(row);
+                            if part == 0 && (self.display.folded(line) || structure::foldable(
+                                &self.syntax, line, self.lines.get(&self.buffer, line, p).text(),
+                            )) {
+                                return Some(CursorIcon::Pointer);
+                            }
+                        }
+                        None
+                    }),
+                };
                 self.lines
                     .keep(first.saturating_sub(16)..last.saturating_add(17));
             });
@@ -712,8 +740,11 @@ impl SourceEditor {
         {
             self.image_paste.error = Some(format!("无法读取剪贴板图片：{error}"));
         }
-        if text_cursor {
-            ui.set_cursor(CursorIcon::Text);
+        ui.hover_region(&response, text_region);
+        if self.view.drag.is_some() {
+            ui.set_drag_cursor(cursor.unwrap_or_default());
+        } else if let Some(cursor) = cursor {
+            ui.set_cursor(cursor);
         }
         if let Some(issue) = hovered_diagnostic.and_then(|index| self.diagnostics().get(index)) {
             ui.tooltip(&response, &issue.message);
@@ -1242,12 +1273,7 @@ impl SourceEditor {
             } else {
                 let Visual { line, part } =
                     self.display.at(area.row_at(f64::from(y) + self.view.top));
-                let fold_gutter = if self.presentation.embedded {
-                    (area.gutter - FOLD_WIDTH..area.gutter).contains(&x)
-                } else {
-                    x < FOLD_WIDTH
-                };
-                if fold_gutter
+                if area.fold_gutter(x, self.presentation.embedded)
                     && part == 0
                     && !input.shift
                     && self.toggle_fold(line, false, false)
@@ -1364,6 +1390,7 @@ impl SourceEditor {
         area: &Area,
         visible: Range<usize>,
         ime: Option<Ime<'_>>,
+        moved: bool,
         pointer: Option<(f32, f32)>,
     ) -> Option<usize> {
         p.rect(Rect::new(0.0, 0.0, area.width, area.height), palette.paper);
@@ -1473,12 +1500,7 @@ impl SourceEditor {
                     }
                 }
             }
-            let mut caret_rect = Rect::new(
-                origin + line.x(caret.saturating_sub(start)),
-                y + 2.0,
-                1.5,
-                area.row_height - 4.0,
-            );
+            let mut caret_x = None;
             if let Some(ime) = composition.filter(|_| composing) {
                 let head = selection.start.saturating_sub(start);
                 let suffix = selection.end.min(visual_end).saturating_sub(start);
@@ -1522,11 +1544,11 @@ impl SourceEditor {
                         guide,
                     },
                 );
-                let index = ime
-                    .preedit_cursor()
-                    .map_or(composed.len(), |range| range.start);
-                caret_rect.x = x + p.measure(font, &composed[..index]);
+                caret_x = Some(x + p.measure(font, crate::caret::preedit_prefix(ime)));
             } else {
+                if active && composition.is_none() {
+                    caret_x = Some(origin + line.x(caret - start));
+                }
                 line.paint(
                     p,
                     palette,
@@ -1547,31 +1569,29 @@ impl SourceEditor {
                     p.text(font, (x, glyph_y), "↵", palette.muted.alpha(0.6));
                 }
             }
-            let show_caret = composition.map_or(active, |_| composing);
-            if p.response().focused() {
-                for cursor in extra_selections.iter().filter(|cursor| cursor.head >= start && cursor.head <= end) {
+            if ime.is_some() {
+                for cursor in extra_selections.iter().filter(|cursor| cursor.anchor == cursor.head
+                    && cursor.head >= start && cursor.head <= end) {
                     let byte = cursor.head - start;
                     if line.part_at(byte) == part {
                         let x = origin + line.x(byte);
-                        if x >= area.text_left && x < area.text_right {
-                            p.rect(Rect::new(x, y + 2.0, 1.5, area.row_height - 4.0), palette.accent);
+                        if x >= area.text_left && x <= area.text_right && p.caret_shown(moved) {
+                            let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
+                            p.rect(rect, palette.accent);
                         }
                     }
                 }
             }
-            if p.response().focused() && show_caret {
-                let max_x = (area.text_right - 1.5).max(area.text_left);
-                p.ime_caret(Rect::new(
-                    caret_rect.x.clamp(area.text_left, max_x),
-                    caret_rect.y,
-                    caret_rect.w,
-                    caret_rect.h,
-                ));
-                if caret_rect.x >= area.text_left && caret_rect.x <= max_x {
-                    p.rect(caret_rect, palette.accent);
+            if ime.is_some() && let Some(x) = caret_x {
+                let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
+                p.ime_caret(rect);
+                if (composition.is_some() || selection.is_empty() && x >= area.text_left && x <= area.text_right)
+                    && p.caret_shown(moved)
+                {
+                    p.rect(rect, palette.accent);
                 }
                 if composition.is_none() {
-                    caret_for_suggestions = Some(caret_rect);
+                    caret_for_suggestions = Some(rect);
                 }
             }
         }
@@ -1739,6 +1759,14 @@ impl Area {
 
     fn text_width(&self) -> f32 {
         (self.text_right - self.text_left).max(1.0)
+    }
+
+    fn fold_gutter(&self, x: f32, embedded: bool) -> bool {
+        if embedded {
+            (self.gutter - FOLD_WIDTH..self.gutter).contains(&x)
+        } else {
+            x < FOLD_WIDTH
+        }
     }
 
     fn extent(&self) -> f64 {
@@ -2012,6 +2040,48 @@ mod tests {
     }
 
     #[test]
+    fn source_caret_tracks_focus_selection_and_ime_at_fractional_scale() {
+        let mut ctx = Context::new(Theme::light());
+        let scale = 1.25;
+        let mut target = Offscreen::new(540.0, 300.0, scale).unwrap();
+        let mut pane = Pane { editor: SourceEditor::new("abc"), focus: true };
+        pane.editor.select_range(3..3);
+        let sample = |target: &Offscreen, rect: cpui::Rect| {
+            let image = target.snapshot();
+            let x = ((rect.x + 0.5 * rect.w) * scale) as usize;
+            let y = ((rect.y + 0.5 * rect.h) * scale) as usize;
+            image.pixels[y * image.width as usize + x]
+        };
+        ctx.frame(&mut target, &mut pane);
+        let focused = ctx.frame(&mut target, &mut pane);
+        let rect = focused.ime_area.unwrap();
+        assert!(focused.wake.is_some());
+        for edge in [rect.x, rect.y, rect.w, rect.h] {
+            assert!((edge * scale - (edge * scale).round()).abs() < 0.001);
+        }
+        let ink = sample(&target, rect);
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut pane);
+        assert_ne!(sample(&target, rect), ink);
+        ctx.set_window_focused(true);
+        ctx.frame(&mut target, &mut pane);
+        assert_eq!(sample(&target, rect), ink);
+
+        pane.editor.select_range(0..3);
+        let selected = ctx.frame(&mut target, &mut pane);
+        assert_eq!(selected.ime_area, Some(rect));
+        assert_ne!(sample(&target, rect), ink);
+        ctx.input.preedit = "中文".into();
+        ctx.input.preedit_cursor = Some((0, "中".len()));
+        let converting = ctx.frame(&mut target, &mut pane).ime_area.unwrap();
+        assert_eq!(sample(&target, converting), ink);
+        ctx.input.preedit_cursor = Some((0, 0));
+        let start = ctx.frame(&mut target, &mut pane).ime_area.unwrap();
+        assert!(start.x < converting.x);
+        assert_eq!(pane.editor.text(), "abc");
+    }
+
+    #[test]
     fn focused_canvas_composes_and_commits_text_once() {
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(540.0, 300.0, 1.0).unwrap();
@@ -2117,7 +2187,10 @@ mod tests {
         ctx.input.keys.push(Key::Tab);
         ctx.frame(&mut target, &mut pane);
         assert_eq!(pane.editor.text(), "::: pic align=");
-        assert!(pane.editor.suggestion_rect.is_some());
+        let menu = pane.editor.suggestion_rect.unwrap();
+        ctx.input.pointer = Some((menu.x + 15., menu.y + 10.));
+        assert_eq!(ctx.frame(&mut target, &mut pane).cursor, cpui::CursorIcon::Pointer);
+        ctx.input.pointer = None;
         ctx.input.text.push('r');
         ctx.frame(&mut target, &mut pane);
         ctx.input.keys.push(Key::Tab);

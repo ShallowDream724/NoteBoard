@@ -373,7 +373,9 @@ impl Navigation {
                     })
             });
         ui.grab(&handle);
-        if handle.hovered() || handle.pressed() {
+        if handle.pressed() {
+            ui.set_drag_cursor(cpui::CursorIcon::ResizeHorizontal);
+        } else if handle.hovered() {
             ui.set_cursor(cpui::CursorIcon::ResizeHorizontal);
         }
         let next = if handle.pressed() {

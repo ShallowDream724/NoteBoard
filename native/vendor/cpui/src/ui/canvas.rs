@@ -612,6 +612,11 @@ impl Canvas<'_, '_> {
         };
         let start = ui.ctx.cmds.len() as u32;
         let ctx = &mut *ui.ctx;
+        let ime = self.ime && response.focused;
+        let caret_phase = (ime && ctx.window_focused).then(|| {
+            ctx.blink_caret(id);
+            ctx.caret_shown()
+        });
         let (cmds, strings, paths, replay_path, theme) = (
             &mut ctx.cmds,
             &mut ctx.strings,
@@ -619,7 +624,6 @@ impl Canvas<'_, '_> {
             &mut ctx.replay_path,
             &ctx.theme,
         );
-        let ime = self.ime && response.focused;
         let mut painter = Painter {
             cmds,
             images: &mut ctx.canvas_images,
@@ -633,9 +637,23 @@ impl Canvas<'_, '_> {
             opaque: false,
             ime: ime.then_some(&ctx.input),
             caret: None,
+            caret_phase,
+            blink: None,
         };
         draw(&mut painter);
         let (opaque, caret) = (painter.opaque, painter.caret);
+        if self.ime {
+            if let Some(restart) = painter.blink {
+                if restart {
+                    ctx.restart_caret(id);
+                }
+                if let Some(at) = ctx.caret_next() {
+                    ctx.wake_at(at);
+                }
+            } else {
+                ctx.end_caret(id);
+            }
+        }
         let cmds = start..ui.ctx.cmds.len() as u32;
         let theme = ui.ctx.theme;
         let style = Style::default()

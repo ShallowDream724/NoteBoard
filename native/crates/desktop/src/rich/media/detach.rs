@@ -103,7 +103,11 @@ impl Draw<'_, '_> {
             }
             ui.request_repaint();
         } else {
-            ui.set_cursor(CursorIcon::Grabbing);
+            ui.set_drag_cursor(if drop.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::NotAllowed
+            });
             let line = drop.map(|after| {
                 let y = if after { group.bottom() } else { group.y };
                 Rect::new(group.x, y - 1., group.w, 2.)

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{Rect, Ui};
+use cpui::{CursorIcon, Rect, Ui};
 use serde_json::{Value, json};
 
 use crate::{session::View, tab::TabId};
@@ -128,6 +128,24 @@ struct Gesture {
     source: PathBuf,
     start: Point,
     moved: bool,
+}
+
+impl Gesture {
+    fn move_target(
+        &self,
+        layout: &Layout,
+        at: Point,
+        current_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let Destination::Folder { root, directory } = layout.destination(at) else {
+            return None;
+        };
+        (root == self.root
+            && current_root == Some(root.as_path())
+            && self.source.parent() != Some(directory.as_path())
+            && !directory.starts_with(&self.source))
+        .then_some(directory)
+    }
 }
 
 impl Drops {
@@ -262,9 +280,15 @@ impl Desktop {
     }
 
     fn route_internal_move(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
-        if layout.blocked || ui.key_pressed(cpui::Key::Escape) || self.files.busy {
+        if layout.blocked
+            || ui.input().cancel
+            || ui.key_pressed(cpui::Key::Escape)
+            || self.files.busy
+        {
             self.drops.gesture = None;
-            self.drops.internal_hover = None;
+            if self.drops.internal_hover.take().is_some() {
+                ui.request_repaint();
+            }
             return;
         }
         let Some(drag) = &mut self.drops.gesture else {
@@ -274,25 +298,13 @@ impl Desktop {
         if let Some(at) = pointer {
             drag.moved |= distant(drag.start, at);
         }
-        let hover = pointer
-            .filter(|_| drag.moved && ui.input().down)
-            .and_then(|at| match layout.destination(at) {
-                Destination::Folder { root, directory } if root == drag.root => Some(directory),
-                _ => None,
-            });
-        if self.drops.internal_hover != hover {
-            self.drops.internal_hover = hover;
-            ui.request_repaint();
-        }
-        if ui.input().released || !ui.input().down {
+        let destination = pointer
+            .filter(|_| drag.moved)
+            .and_then(|at| drag.move_target(layout, at, self.tree.root.as_deref()));
+        let hover = if ui.input().released || !ui.input().down {
             let drag = self.drops.gesture.take().unwrap();
-            if drag.moved
-                && ui.input().released
-                && let Some(at) = pointer
-                && let Destination::Folder { root, directory } = layout.destination(at)
-                && root == drag.root
-                && self.tree.root.as_ref() == Some(&root)
-                && drag.source.parent() != Some(directory.as_path())
+            if ui.input().released
+                && let Some(directory) = destination
             {
                 if let Err(error) = self.move_files(vec![drag.source], &directory, None, ui) {
                     self.report(error, true);
@@ -300,6 +312,20 @@ impl Desktop {
                     self.drops.pending_folder = Some(directory);
                 }
             }
+            None
+        } else {
+            if drag.moved {
+                ui.set_drag_cursor(if destination.is_some() {
+                    CursorIcon::Move
+                } else {
+                    CursorIcon::NotAllowed
+                });
+            }
+            destination
+        };
+        if self.drops.internal_hover != hover {
+            self.drops.internal_hover = hover;
+            ui.request_repaint();
         }
     }
 

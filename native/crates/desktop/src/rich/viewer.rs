@@ -1,6 +1,6 @@
 use super::assets::Rendition;
 use crate::{Palette, file_preview::Viewport};
-use cpui::{CursorIcon, FileDialog, IconName, Key, Response, Style, Ui};
+use cpui::{FileDialog, IconName, Key, Response, Style, Ui};
 use image::{ImageEncoder, codecs::png::PngEncoder};
 use std::{
     io::Write,
@@ -147,11 +147,8 @@ impl Viewer {
             self.viewport.reset();
             changed = true;
         }
-        if self.drag.is_some() {
-            ui.set_cursor(CursorIcon::Grabbing);
-        } else if canvas.hovered() {
-            ui.set_cursor(CursorIcon::Grab);
-        }
+        self.viewport
+            .pan_cursor(ui, canvas.hovered(), self.drag.is_some());
         changed
     }
 }

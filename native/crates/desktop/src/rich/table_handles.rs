@@ -31,7 +31,7 @@ struct Rail {
 }
 
 impl Rail {
-    fn paint(&self, ui: &mut Ui<'_>, palette: Palette) -> bool {
+    fn paint(&self, ui: &mut Ui<'_>, palette: Palette, movable: bool) -> bool {
         let r = self.target;
         let label = if self.axis == Selection::Row {
             "选择整行"
@@ -57,7 +57,11 @@ impl Rail {
                             p.rounded(self.mark, 3.0, ink);
                         });
                     if response.hovered() {
-                        ui.set_cursor(CursorIcon::Pointer);
+                        ui.set_cursor(if movable {
+                            CursorIcon::Grab
+                        } else {
+                            CursorIcon::Pointer
+                        });
                         ui.tooltip(&response, label);
                     }
                     ui.key_pressed_on(&response, Key::Space)
@@ -161,6 +165,7 @@ pub(super) fn show(
     let mut result = Outcome::default();
     let input = ui.input();
     let (pressed, released, down, shift) = (input.pressed, input.released, input.down, input.shift);
+    let mouse_down = down && !released && !input.touch;
     if input.cancel
         || input.keys.contains(&Key::Escape)
         || state
@@ -254,7 +259,9 @@ pub(super) fn show(
         let mut start = None;
         if near || lingering {
             for rail in rails {
-                let activated = rail.paint(ui, palette);
+                let bounds = ranges(rail.axis);
+                let span = complete_axis(bounds, rail.index);
+                let activated = rail.paint(ui, palette, span.len() + 1 < bounds.len());
                 if lingering {
                     continue;
                 }
@@ -264,11 +271,7 @@ pub(super) fn show(
                 } else if activated {
                     state.select(
                         rail.axis,
-                        area(
-                            rail.axis,
-                            complete_axis(ranges(rail.axis), rail.index),
-                            layout,
-                        ),
+                        area(rail.axis, span, layout),
                         shift,
                     );
                 }
@@ -316,8 +319,10 @@ pub(super) fn show(
     };
     if drag.margin {
         state.select(axis, area(axis, complete_axis(bounds, index), layout), true);
+        if mouse_down {
+            ui.set_drag_cursor(CursorIcon::Crosshair);
+        }
     } else if drag.moving {
-        ui.set_cursor(CursorIcon::Grabbing);
         let raw = index + usize::from(coordinate > (low + high) * 0.5);
         let boundary = if bounds[raw] {
             raw
@@ -326,7 +331,15 @@ pub(super) fn show(
         } else {
             complete_axis(bounds, raw).start
         };
-        if !(source.start..=source.end).contains(&boundary) {
+        let valid = !(source.start..=source.end).contains(&boundary);
+        if mouse_down {
+            ui.set_drag_cursor(if valid {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::NotAllowed
+            });
+        }
+        if valid {
             let edge = if axis == Selection::Row {
                 geometry.rows.iter().find_map(|(r, b)| {
                     if *r == boundary {
@@ -383,6 +396,12 @@ pub(super) fn show(
         }
     } else if released {
         state.select(axis, area(axis, source, layout), shift);
+    } else if mouse_down {
+        ui.set_drag_cursor(if source.len() + 1 < bounds.len() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Pointer
+        });
     }
     result.scrolling = drag.moving && axis == Selection::Row;
     result.horizontal = drag.moving && axis == Selection::Column;

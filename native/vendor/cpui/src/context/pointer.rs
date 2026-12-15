@@ -375,6 +375,27 @@ impl Context {
         self.hot.filter(|_| !self.input.touch)
     }
 
+    pub(super) fn pointer_cursor(&self) -> crate::CursorIcon {
+        use crate::CursorIcon;
+        if let Some(cursor) = self.drag_cursor {
+            return cursor;
+        }
+        if self.drag.as_ref().is_some_and(|drag| !drag.dropped) {
+            return CursorIcon::Grabbing;
+        }
+        if self.cursor != CursorIcon::Default {
+            return self.cursor;
+        }
+        // Only the topmost hit can supply a fallback. Decorations forward to their owner.
+        if let Some(id) = self.hovered()
+            && self.active.is_none_or(|active| active == id)
+            && self.access.iter().rev().find(|a| a.is_of(id)).is_some_and(|a| a.clickable())
+        {
+            return CursorIcon::Pointer;
+        }
+        CursorIcon::Default
+    }
+
     /// The decoration the mouse pointer is on in the hovered widget.
     pub(crate) fn hovered_decoration(&self) -> Option<Id> {
         self.hot_decoration.filter(|_| !self.input.touch)

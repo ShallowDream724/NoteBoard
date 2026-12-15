@@ -256,9 +256,6 @@ impl Draw<'_, '_> {
                     });
                 }
             });
-        if track.dragging() {
-            ui.set_cursor(CursorIcon::Grabbing);
-        }
         let current = track.target;
         let mut next = current;
         for index in [
@@ -357,6 +354,9 @@ impl Draw<'_, '_> {
         {
             ui.focus(&response);
             ui.local_mut("carousel-refocus", || false, |focus| *focus = false);
+        }
+        if track.dragging() {
+            ui.set_drag_cursor(CursorIcon::Grabbing);
         }
         ui.local_mut("carousel-track", CarouselTrack::default, |value| {
             *value = track
@@ -569,7 +569,7 @@ impl Draw<'_, '_> {
                     .rounded(8)
                     .paint(|_| {});
                 if !moving && ready.is_some() && target.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
+                    ui.set_cursor(CursorIcon::ZoomIn);
                 }
                 if let Some(message) = match &result {
                     Err(message) => Some(**message),
@@ -838,7 +838,9 @@ impl Draw<'_, '_> {
         available: f32,
     ) {
         ui.grab(response);
-        if active.is_some() || response.hovered() {
+        if active.is_some() {
+            ui.set_drag_cursor(CursorIcon::ResizeHorizontal);
+        } else if response.hovered() {
             ui.set_cursor(CursorIcon::ResizeHorizontal);
             ui.tooltip(response, "拖拽拉伸调节图片尺寸");
         }

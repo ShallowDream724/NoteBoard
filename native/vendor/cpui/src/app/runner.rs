@@ -466,7 +466,7 @@ impl<A: App> Runner<A> {
             view.ctx.pending_fonts = None;
         }
         let was_shown = view.shown;
-        let Some(mut output) = view.frame(&mut self.app, &self.shared, parent_shown, app_frame) else {
+        let Some(mut output) = view.frame(event_loop, &mut self.app, &self.shared, parent_shown, app_frame) else {
             return;
         };
         let shown = !was_shown && view.shown;

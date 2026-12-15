@@ -91,10 +91,20 @@ impl Editor {
                             } else {
                                 1.0
                             };
-                            p.line((0., y), (20., y), 1.0, palette.ink);
-                            p.ime_caret(Rect::new(0., y, 1., height));
-                            if let Some(ime) = p.ime() {
-                                p.text(Font::ui(14.), (0., 0.), ime.preedit(), palette.ink);
+                            if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
+                                let font = Font::ui(14.);
+                                p.text(font, (0., 0.), ime.preedit(), palette.ink);
+                                let x = p.measure(font, crate::caret::preedit_prefix(ime));
+                                let rect = crate::caret::rect(p, font, x, 0., height, 0.0..p.size().0);
+                                if p.caret_shown(false) {
+                                    p.rect(rect, palette.accent);
+                                }
+                                p.ime_caret(rect);
+                            } else {
+                                if p.caret_shown(self.selection_changed) {
+                                    p.line((0., y), (20., y), 1.0, palette.ink);
+                                }
+                                p.ime_caret(Rect::new(0., y, 1., 1.));
                             }
                         }
                     });

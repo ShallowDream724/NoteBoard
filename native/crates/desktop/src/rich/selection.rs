@@ -563,7 +563,7 @@ impl Editor {
                 }
                 let selected = edit.selection(source, &region);
                 let colors = edit.highlights(&draft.text, palette);
-                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, Some(InlineOverlay::Math(source, colors)));
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, self.focus, Some(InlineOverlay::Math(source, colors)));
                 self.regions.push(region);
                 return;
             }
@@ -610,7 +610,7 @@ impl Editor {
                 self.find_hit = None;
             }
             let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
-            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash));
+            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash));
             self.regions.push(region);
         });
         if let Some(layout) = next_layout {
@@ -624,6 +624,9 @@ impl Editor {
             ui.request_repaint();
         }
         if let Some((source, (draft, viewport))) = source.as_ref().zip(draft) {
+            if response.hovered() {
+                ui.set_cursor(CursorIcon::Text);
+            }
             let composing = !ui.input().preedit.is_empty();
             if !draft.was_focused {
                 ui.focus(&response);
@@ -705,12 +708,20 @@ impl Editor {
             ui.request_repaint();
         }
         if response.hovered() {
-            let child = self
+            let hit = self
                 .regions
                 .last()
                 .filter(|region| region.rect == response.rect())
                 .zip(pointer)
-                .and_then(|(region, (x, y))| region.child_at(x, y));
+                .and_then(|(region, (x, y))| region.span_at(x, y));
+            // Links, math, annotation marks and ordinary text share a single canvas.
+            // Refresh at span boundaries, not on every pixel of a mouse move.
+            if nodes.len() > 1 || nodes.first().is_some_and(|node| {
+                kind(node) == "mathInline" || node["marks"].is_array()
+            }) {
+                ui.hover_region(&response, hit.map_or_else(Rect::default, |(_, rect)| rect));
+            }
+            let child = hit.map(|(index, _)| index);
             if let Some(child) =
                 child.filter(|&child| kind(&nodes[child]) == "mathInline" && !command)
             {
@@ -828,6 +839,9 @@ impl Editor {
             self.hovered_boundary = None;
         }
         if self.dragging.is_some() {
+            if ui.input().down && !ui.input().cancel && ui.input().pointer != self.dragging {
+                ui.set_drag_cursor(CursorIcon::Text);
+            }
             let (cancel, down, released, pressed, pointer) = {
                 let input = ui.input();
                 (
@@ -1352,13 +1366,21 @@ impl Region {
     }
 
     fn child_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.span_at(x, y).map(|(index, _)| index)
+    }
+
+    fn span_at(&self, x: f32, y: f32) -> Option<(usize, Rect)> {
         let row = ((y - self.rect.y) / self.layout.line_height).max(0.0) as usize;
         let line = self.layout.lines.get(row)?;
         let x = x - self.rect.x - line.origin;
         line.fragments.iter().find_map(|fragment| {
             let start = line.stops[*fragment.stops.start()].x;
             let end = line.stops[*fragment.stops.end()].x;
-            (start..end).contains(&x).then_some(fragment.child)
+            (start..end).contains(&x).then(|| {
+                let height = self.layout.line_height;
+                (fragment.child, Rect::new(self.rect.x + line.origin + start,
+                    self.rect.y + row as f32 * height, end - start, height))
+            })
         })
     }
 
@@ -1412,6 +1434,7 @@ impl Region {
         selection: Option<&(SemanticAnchor, SemanticAnchor)>,
         pointer: Option<(f32, f32)>,
         finding: bool,
+        moved: bool,
         overlay: Option<InlineOverlay<'_>>,
     ) {
         // The legacy Windows WebView blends its text highlight over the content surface.
@@ -1425,9 +1448,18 @@ impl Region {
         let selected = selection
             .filter(|(anchor, head)| anchor != head)
             .map(|(a, b)| ordered(a, b));
+        let composition = p.ime().filter(|ime| !ime.preedit().is_empty());
         let caret = selection
             .filter(|_| !finding && p.response().focused())
-            .and_then(|(_, head)| self.locate(head));
+            .and_then(|(_, head)| {
+                let at = self.locate(head)?;
+                // Only the focused paragraph receives IME events. Within that
+                // paragraph a replacement starts at the earlier selection edge.
+                Some(match (composition, selected) {
+                    (Some(_), Some((start, _))) => self.locate(start).unwrap_or(at),
+                    _ => at,
+                })
+            });
         let hovered = pointer.filter(|&(x, y)| self.rect.contains(x, y))
             .and_then(|(x, y)| self.child_at(x, y));
         let focused = caret.and_then(|(row, slot)| self.layout.lines[row].stops[slot].child);
@@ -1571,11 +1603,11 @@ impl Region {
                     p.text(f, (start, top), &text, palette.ink);
                     x = start + w;
                 }
-                if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
-                    let f = line.stops[slot].child.map_or_else(
-                        || font(style.base),
-                        |child| font(style.base.with_marks(&nodes[child], palette)),
-                    );
+                let f = line.stops[slot].child.map_or_else(
+                    || font(style.base),
+                    |child| font(style.base.with_marks(&nodes[child], palette)),
+                );
+                if let Some(ime) = composition {
                     let preedit = ime.preedit();
                     let font_height = p.font_line_height(f);
                     let top = y + (height - font_height) * 0.5;
@@ -1588,16 +1620,13 @@ impl Region {
                         1.0,
                         palette.accent,
                     );
-                    let cursor = ime
-                        .preedit_cursor()
-                        .map(|range| range.end)
-                        .unwrap_or(preedit.len());
-                    x += p.measure(f, preedit.get(..cursor).unwrap_or(preedit));
+                    x += p.measure(f, crate::caret::preedit_prefix(ime));
                 }
-                if selected.is_none() {
-                    p.rect(Rect::new(x, y + 1.0, 1.25, height - 2.0), palette.accent);
+                let rect = crate::caret::rect(p, f, x, y, height, 0.0..self.rect.w);
+                if (selected.is_none() || composition.is_some()) && p.caret_shown(moved) {
+                    p.rect(rect, palette.accent);
                 }
-                p.ime_caret(Rect::new(x, y, 1.0, height));
+                p.ime_caret(rect);
             }
         }
     }
@@ -2557,6 +2586,8 @@ mod tests {
         context.input.pressed = true;
         context.input.down = true;
         context.frame(&mut target, &mut pane);
+        context.input.pointer = Some((start.0, 410.));
+        assert_eq!(context.frame(&mut target, &mut pane).cursor, cpui::CursorIcon::Text);
         context.input.pointer = Some(end);
         context.frame(&mut target, &mut pane);
         context.input.down = false;

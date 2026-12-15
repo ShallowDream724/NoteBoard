@@ -129,7 +129,13 @@ impl Controls {
                 });
                 if down || released {
                     self.menu = false;
-                    ui.set_cursor(if valid.is_some() { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
+                    if down {
+                        ui.set_drag_cursor(if valid.is_some() {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::NotAllowed
+                        });
+                    }
                     range_feedback(
                         ui,
                         block_regions(&self.mounted, &self.nested, &drag.blocks),
@@ -314,9 +320,6 @@ impl Controls {
                 let response = view::handle(
                     ui, rect, node, empty, blocks.len() > 1, editor.selecting_text(), palette,
                 );
-                if response.hovered() && !empty && !editor.selecting_text() {
-                    ui.set_cursor(CursorIcon::Grab);
-                }
                 if !empty
                     && !editor.selecting_text()
                     && pressed
@@ -340,6 +343,11 @@ impl Controls {
                         origin,
                         moving: false,
                     });
+                }
+                if down && self.drag.is_some() {
+                    ui.set_drag_cursor(CursorIcon::Grabbing);
+                } else if response.hovered() && !empty && !editor.selecting_text() {
+                    ui.set_cursor(CursorIcon::Grab);
                 }
                 let menu_width = (if empty { 260.0_f32 } else { 228.0 })
                     .min((ui.window_size().0 - 24.0).max(1.0));

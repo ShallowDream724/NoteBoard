@@ -390,6 +390,11 @@ impl Windows {
 }
 
 impl App for Windows {
+    #[cfg(windows)]
+    fn cursor_image(&self, icon: cpui::CursorIcon, side: u16) -> Option<(Vec<u8>, u16, u16)> {
+        crate::cursors::image(icon, side)
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let id = ui.window();
         if let Some(opening) = self.opening.remove(&id) {

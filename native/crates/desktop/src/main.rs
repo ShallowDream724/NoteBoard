@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod caret;
+#[cfg(windows)]
+mod cursors;
 mod diagram_editor;
 mod diagram_templates;
 mod file_actions;

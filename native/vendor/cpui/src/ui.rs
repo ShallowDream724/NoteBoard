@@ -856,6 +856,22 @@ impl<'a> Ui<'a> {
         self.ctx.cursor = cursor;
     }
 
+    /// Give an active drag precedence over widgets it passes. The owner renews
+    /// this each frame; releasing the pointer immediately restores normal hover.
+    pub fn set_drag_cursor(&mut self, cursor: CursorIcon) {
+        if self.ctx.input.down && !self.ctx.input.cancel {
+            self.ctx.drag_cursor = Some(cursor);
+        }
+    }
+
+    /// A subregion of a hovered canvas with uniform hover behavior, in window
+    /// coordinates. Moving out of it redraws even if the widget stays the same.
+    pub fn hover_region(&mut self, response: &Response, region: crate::Rect) {
+        if response.hovered() {
+            self.ctx.hover_region = Some(region);
+        }
+    }
+
     /// Returns a handle for requesting redraws from other threads with [`Waker::wake`].
     ///
     /// # Examples

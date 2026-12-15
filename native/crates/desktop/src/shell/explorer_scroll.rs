@@ -108,6 +108,9 @@ impl ExplorerScroll {
                                 }
                             })
                         });
+                    if bar.pressed() {
+                        ui.set_drag_cursor(cpui::CursorIcon::Default);
+                    }
                     if (bar.pressed() || bar.clicked())
                         && let Some((_, y)) = ui.input().pointer
                     {

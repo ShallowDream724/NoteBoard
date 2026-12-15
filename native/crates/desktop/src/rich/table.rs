@@ -62,6 +62,7 @@ impl Draw<'_, '_> {
         let mut row_drag: Option<RowDrag> = ui.local(row_drag_key, || None);
         let input = ui.input();
         let pointer = input.pointer;
+        let touch = input.touch;
         let on_toolbar = state.popup || pointer.is_some_and(|(x, y)| state.toolbar.contains(x, y));
         let (pressed, down, released, shift) =
             (input.pressed, input.down, input.released, input.shift);
@@ -153,6 +154,8 @@ impl Draw<'_, '_> {
             .as_ref()
             .map_or([0..rows.len(), 0..0], |window| window.ranges.clone());
         let mut horizontal_scroll = None;
+        let mut over_row_resize = false;
+        let mut over_column_resize = false;
         let (_, response) = ui.column().w_fill().children_with_response(|ui| {
             let mut draw = |ui: &mut Ui<'_>| {
                 let table = super::aligned(ui.column().w(width), alignment);
@@ -328,13 +331,16 @@ impl Draw<'_, '_> {
                                     ui.key(("resize-row", row), |ui| {
                                         let active =
                                             row_drag.as_ref().is_some_and(|drag| drag.row == row);
-                                        if row_handle(
+                                        let hovered = row_handle(
                                             ui,
                                             0.0,
                                             width,
                                             rect.bottom() - state.grid.y,
                                             active,
-                                        ) && pressed
+                                        );
+                                        over_row_resize |= hovered;
+                                        if hovered
+                                            && pressed
                                             && !on_toolbar
                                             && row_drag.is_none()
                                             && resize.is_none()
@@ -358,7 +364,9 @@ impl Draw<'_, '_> {
                                     let active =
                                         resize.as_ref().is_some_and(|drag| drag.column == column);
                                     let height = state.grid.h.max(33.0);
-                                    if column_handle(ui, edge, height, active, palette)
+                                    let hovered = column_handle(ui, edge, height, active, palette);
+                                    over_column_resize |= hovered;
+                                    if hovered
                                         && pressed
                                         && !on_toolbar
                                         && resize.is_none()
@@ -584,6 +592,26 @@ impl Draw<'_, '_> {
         if released {
             state.cell_drag = false;
             state.press_cell = None;
+        }
+        if editable && !touch {
+            if down && row_drag.is_some() {
+                ui.set_drag_cursor(CursorIcon::ResizeRow);
+            } else if down && resize.is_some() {
+                ui.set_drag_cursor(CursorIcon::ResizeColumn);
+            } else if down && state.cell_drag {
+                ui.set_drag_cursor(CursorIcon::Crosshair);
+            } else if !on_toolbar && !handles.owns_pointer {
+                if over_row_resize {
+                    ui.set_cursor(CursorIcon::ResizeRow);
+                } else if over_column_resize {
+                    ui.set_cursor(CursorIcon::ResizeColumn);
+                } else if point
+                    .zip(hovered_cell)
+                    .is_some_and(|((x, y), cell)| cell.in_padding(x, y))
+                {
+                    ui.set_cursor(CursorIcon::Crosshair);
+                }
+            }
         }
         if down
             && (state.cell_drag || handles.horizontal)
@@ -999,8 +1027,7 @@ impl RowDrag {
 }
 
 fn row_handle(ui: &mut Ui<'_>, left: f32, width: f32, boundary: f32, active: bool) -> bool {
-    let response = ui
-        .column()
+    ui.column()
         .w(0)
         .h(0)
         .self_start()
@@ -1012,11 +1039,8 @@ fn row_handle(ui: &mut Ui<'_>, left: f32, width: f32, boundary: f32, active: boo
                     p.rect(Rect::new(0.0, 1.0, width, 4.0), Color::hex(0x22a06b));
                 }
             })
-        });
-    if active || response.hovered() {
-        ui.set_cursor(CursorIcon::ResizeVertical);
-    }
-    response.hovered()
+        })
+        .hovered()
 }
 
 impl ColumnDrag {
@@ -1040,8 +1064,7 @@ impl ColumnDrag {
 }
 
 fn column_handle(ui: &mut Ui<'_>, edge: f32, height: f32, active: bool, palette: Palette) -> bool {
-    let response = ui
-        .column()
+    ui.column()
         .w(0)
         .h(0)
         .self_start()
@@ -1055,11 +1078,8 @@ fn column_handle(ui: &mut Ui<'_>, edge: f32, height: f32, active: bool, palette:
                         p.rect(Rect::new(3.0, 0.0, 3.0, height), palette.accent);
                     }
                 })
-        });
-    if active || response.hovered() {
-        ui.set_cursor(CursorIcon::ResizeHorizontal);
-    }
-    response.hovered()
+        })
+        .hovered()
 }
 
 fn intersects(a: &TableArea, b: &TableArea) -> bool {

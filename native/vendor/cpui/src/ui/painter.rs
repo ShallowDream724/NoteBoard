@@ -45,6 +45,10 @@ pub struct Painter<'p> {
     /// The input, while the canvas takes text and has focus.
     pub(super) ime: Option<&'p Input>,
     pub(super) caret: Option<Rect>,
+    /// Current blink phase, or None when the canvas or its window lacks focus.
+    pub(super) caret_phase: Option<bool>,
+    /// None stops the clock, Some(true) restarts it, Some(false) keeps it running.
+    pub(super) blink: Option<bool>,
 }
 
 impl<'p> Painter<'p> {
@@ -66,6 +70,11 @@ impl<'p> Painter<'p> {
     /// ```
     pub fn size(&self) -> (f32, f32) {
         self.size
+    }
+
+    /// Physical pixels per logical pixel, as in [`Ui::scale_factor`](crate::Ui::scale_factor).
+    pub fn scale_factor(&self) -> f32 {
+        self.renderer.scale()
     }
 
     /// Returns the canvas's response this frame.
@@ -428,6 +437,22 @@ impl<'p> Painter<'p> {
     /// ```
     pub fn ime(&self) -> Option<Ime<'p>> {
         self.ime.map(|input| Ime { input })
+    }
+
+    /// Whether to draw the insertion caret on an [IME canvas](super::Canvas::ime).
+    /// Call only when there is a visible insertion point. Pass `moved` when the
+    /// editor changed its position or contents. A press or composition keeps the
+    /// caret steady. Continue to set [`ime_caret`](Self::ime_caret) in both phases.
+    pub fn caret_shown(&mut self, moved: bool) -> bool {
+        let (Some(phase), Some(ime)) = (self.caret_phase, self.ime()) else {
+            return false;
+        };
+        if self.response.pressed() || !ime.preedit().is_empty() {
+            return true;
+        }
+        let restart = moved || !ime.text().is_empty() || !ime.input.keys.is_empty();
+        self.blink = Some(self.blink.unwrap_or(false) || restart);
+        phase || self.blink == Some(true)
     }
 
     /// Tells the input method where the caret is, in canvas coordinates, for a canvas that

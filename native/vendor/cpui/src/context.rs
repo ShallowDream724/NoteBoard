@@ -456,6 +456,8 @@ pub struct Context {
     /// The drag in progress.
     pub(crate) drag: Option<crate::ui::drag::ActiveDrag>,
     pub(crate) cursor: CursorIcon,
+    pub(crate) drag_cursor: Option<CursorIcon>,
+    pub(crate) hover_region: Option<Rect>,
     /// Widget clicked with the secondary button.
     pub(crate) secondary: Option<Id>,
     /// Widget the middle button was pressed on.
@@ -850,6 +852,8 @@ impl Context {
             drag: None,
             menus: IdMap::default(),
             cursor: CursorIcon::Default,
+            drag_cursor: None,
+            hover_region: None,
             secondary: None,
             middle_active: None,
             middle_clicked: None,
@@ -1202,11 +1206,7 @@ impl Context {
             ime_area,
             damaged,
             wake: self.wake,
-            // Over whatever it passes, a drag shows the closed hand.
-            cursor: match self.drag.as_ref().is_some_and(|d| !d.dropped) {
-                true => CursorIcon::Grabbing,
-                false => self.cursor,
-            },
+            cursor: self.pointer_cursor(),
             clipboard: self.clipboard.take(),
             clipboard_image: self.clipboard_image.take(),
             title: self.title.take_change().flatten(),
@@ -1280,6 +1280,8 @@ impl Context {
     fn reset_pass(&mut self) {
         self.wake = None;
         self.cursor = CursorIcon::Default;
+        self.drag_cursor = None;
+        self.hover_region = None;
         (self.clicked, self.released) = (None, None);
         self.dismissed.clear();
         self.press_started = None;

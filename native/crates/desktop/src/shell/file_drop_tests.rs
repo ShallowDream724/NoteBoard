@@ -1,4 +1,5 @@
 use super::*;
+use cpui::CursorIcon;
 
 fn pointer_target(harness: &Harness, label: &str) -> (f32, f32) {
     let bounds = harness
@@ -84,11 +85,18 @@ fn pointer_drag_inside_explorer_moves_the_entry_and_keeps_undo() {
     harness.context.input.pointer = Some(from);
     harness.context.input.pressed = true;
     harness.context.input.down = true;
-    harness.frame();
+    assert_eq!(harness.frame().cursor, CursorIcon::Pointer);
+    harness.context.input.pointer = Some((from.0 + 4.0, from.1));
+    assert_eq!(harness.frame().cursor, CursorIcon::Pointer);
+    harness.context.input.pointer = Some((from.0 + 5.0, from.1));
+    assert_eq!(harness.frame().cursor, CursorIcon::NotAllowed);
+    assert!(harness.app.drops.folder_hover().is_none());
+    harness.context.input.pointer = Some(pointer_target(&harness, "回到主界面"));
+    assert_eq!(harness.frame().cursor, CursorIcon::NotAllowed);
     harness.context.input.pointer = Some(to);
     let start = std::time::Instant::now();
     harness.context.input.time = Some(start);
-    harness.frame();
+    assert_eq!(harness.frame().cursor, CursorIcon::Move);
     harness.context.input.time = Some(start + Duration::from_millis(500));
     harness.frame();
     assert!(!harness.app.tree.is_expanded(&folder));
@@ -103,10 +111,10 @@ fn pointer_drag_inside_explorer_moves_the_entry_and_keeps_undo() {
     harness.frame();
     let inner = pointer_target(&harness, "内层文件夹");
     harness.context.input.pointer = Some(inner);
-    harness.frame();
+    assert_eq!(harness.frame().cursor, CursorIcon::Move);
     harness.context.input.down = false;
     harness.context.input.released = true;
-    harness.frame();
+    assert_eq!(harness.frame().cursor, CursorIcon::Pointer);
     harness.wait_until(|app| !app.files.busy && dest.exists());
     assert!(
         harness
@@ -121,6 +129,43 @@ fn pointer_drag_inside_explorer_moves_the_entry_and_keeps_undo() {
     harness.shortcut('z');
     harness.wait_until(|app| !app.files.busy && source.exists());
     assert!(!dest.exists());
+}
+
+#[test]
+fn explorer_drag_rejects_own_subtree_and_clears_feedback_on_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("A");
+    let child = folder.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(tmp.path().join("B")).unwrap();
+    let mut harness = open_fixture(vec![tmp.path().to_owned()]);
+    harness.wait_until(|app| app.tree.rows.len() == 2);
+    harness.frame();
+    let from = pointer_target(&harness, "A");
+    harness.click(from.0, from.1);
+    harness.wait_until(|app| app.tree.rows.len() == 3);
+    harness.frame();
+    harness.context.input.pointer = Some(from);
+    harness.context.input.pressed = true;
+    harness.context.input.down = true;
+    harness.frame();
+    harness.context.input.pointer = Some(pointer_target(&harness, "B"));
+    assert_eq!(harness.frame().cursor, CursorIcon::Move);
+    for label in ["A", "child"] {
+        harness.context.input.pointer = Some(pointer_target(&harness, label));
+        assert_eq!(harness.frame().cursor, CursorIcon::NotAllowed);
+        assert!(harness.app.drops.folder_hover().is_none());
+    }
+    harness.context.input.pointer = Some(pointer_target(&harness, "B"));
+    assert_eq!(harness.frame().cursor, CursorIcon::Move);
+    harness.context.input.keys.push(Key::Escape);
+    assert_eq!(harness.frame().cursor, CursorIcon::Pointer);
+    assert!(harness.app.drops.folder_hover().is_none());
+    harness.context.input.down = false;
+    harness.context.input.released = true;
+    assert_eq!(harness.frame().cursor, CursorIcon::Pointer);
+    assert!(!harness.app.files.busy);
+    assert!(child.is_dir());
 }
 
 #[test]

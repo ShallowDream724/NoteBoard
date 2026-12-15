@@ -328,11 +328,15 @@ impl<'u, 'a> Resizable<'u, 'a> {
         if !disabled {
             ui.ctx.grabbers.push(handle);
             if response.hovered || response.pressed {
-                ui.ctx.cursor = if vertical {
+                let cursor = if vertical {
                     CursorIcon::ResizeVertical
                 } else {
                     CursorIcon::ResizeHorizontal
                 };
+                if response.pressed {
+                    ui.set_drag_cursor(cursor);
+                }
+                ui.set_cursor(cursor);
             }
         }
         // Write only user moves; fitting a smaller window affects display, not the caller's value.

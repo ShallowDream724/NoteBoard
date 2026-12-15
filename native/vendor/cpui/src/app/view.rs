@@ -169,6 +169,8 @@ pub(super) struct View {
     /// Cursor the interface last asked for, sent to the window unless an [`Self::edge`] shows
     /// its own.
     pub(super) cursor: CursorIcon,
+    #[cfg(windows)]
+    cursors: Vec<(CursorIcon, winit::window::Cursor)>,
     /// Whether the window keeps alpha: asked for in the options and shown by the system.
     pub(super) transparent: bool,
     /// Whether the pointer goes through the window, as last sent to it.
@@ -290,6 +292,8 @@ impl View {
             ctx,
             surface: None,
             cursor: CursorIcon::Default,
+            #[cfg(windows)]
+            cursors: Vec::new(),
             transparent: false,
             click_through: false,
             edge: None,
@@ -553,6 +557,7 @@ impl View {
     /// any, has (`parent_shown`). `None` without a window.
     pub(super) fn frame<A: App>(
         &mut self,
+        _event_loop: &ActiveEventLoop,
         app: &mut A,
         shared: &Shared,
         parent_shown: bool,
@@ -628,11 +633,26 @@ impl View {
                 shared.mark("window shown");
             }
         }
-        if output.cursor != self.cursor {
-            if self.edge.is_none() {
-                window.set_cursor(winit_cursor(output.cursor));
+        #[cfg(windows)]
+        let needs_cursor = self.cursors.is_empty();
+        #[cfg(not(windows))]
+        let needs_cursor = false;
+        if output.cursor != self.cursor || needs_cursor {
+            #[cfg(windows)]
+            if !self.cursors.iter().any(|(kind, _)| *kind == output.cursor) {
+                let side = (32. * window.scale_factor()).round().clamp(16., 256.) as u16;
+                let cursor = app.cursor_image(output.cursor, side)
+                    .and_then(|(pixels, x, y)| {
+                        winit::window::CustomCursor::from_rgba(pixels, side, side, x, y).ok()
+                    })
+                    .map(|source| _event_loop.create_custom_cursor(source).into())
+                    .unwrap_or_else(|| winit_cursor(output.cursor).into());
+                self.cursors.push((output.cursor, cursor));
             }
             self.cursor = output.cursor;
+            if self.edge.is_none() {
+                self.restore_cursor(&window);
+            }
             if trace {
                 eprintln!("cpui: cursor {:?}", output.cursor);
             }
@@ -896,6 +916,15 @@ impl View {
         self.ctx.set_window_maximized(maximized);
     }
 
+    fn restore_cursor(&self, window: &WinitWindow) {
+        #[cfg(windows)]
+        if let Some((_, cursor)) = self.cursors.iter().find(|(kind, _)| *kind == self.cursor) {
+            window.set_cursor(cursor.clone());
+            return;
+        }
+        window.set_cursor(winit_cursor(self.cursor));
+    }
+
     /// Whether a press on an edge resizes the window: one without decorations that the user may
     /// resize, not while it fills the screen or a press that began elsewhere is held.
     fn resizes_by_edges(&self) -> bool {
@@ -928,7 +957,7 @@ impl View {
             self.edge = edge;
             match edge {
                 Some(edge) => window.set_cursor(winit::window::CursorIcon::from(edge)),
-                None => window.set_cursor(winit_cursor(self.cursor)),
+                None => self.restore_cursor(&window),
             }
         }
         if edge.is_some() && self.ctx.input.pointer.take().is_some() && self.ctx.hover_changed() {
@@ -1158,6 +1187,8 @@ impl View {
             WindowEvent::Resized(_) => self.resized(),
             WindowEvent::ScaleFactorChanged { .. } => {
                 // The screens changed, or the window went to another.
+                #[cfg(windows)]
+                self.cursors.clear();
                 self.ctx.monitors.take();
                 self.rescaled = true;
                 self.resized();
@@ -1183,7 +1214,8 @@ impl View {
                 // A mouse moved after a touch hovers again.
                 let was_touch = std::mem::take(&mut self.ctx.input.touch);
                 // Pointer motion redraws only on hover change or drag.
-                if was_touch || self.ctx.hover_changed() || self.ctx.input.down {
+                let crossed = self.ctx.hover_region.is_some_and(|r| !r.contains(p.x, p.y));
+                if was_touch || crossed || self.ctx.hover_changed() || self.ctx.input.down {
                     self.redraw();
                 }
             }

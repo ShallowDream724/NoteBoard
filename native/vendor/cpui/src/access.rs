@@ -68,6 +68,10 @@ pub(crate) struct Access {
 }
 
 impl Access {
+    pub(crate) fn clickable(&self) -> bool {
+        !self.disabled && actions(self.role).contains(&Action::Click)
+    }
+
     /// Whether this node is where widget `id` is described.
     pub(crate) fn is_of(&self, id: Id) -> bool {
         self.id == id || self.owner == Some(id)

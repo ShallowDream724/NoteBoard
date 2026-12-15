@@ -56,6 +56,14 @@ pub trait App: 'static {
     /// Declares the interface of this frame.
     fn ui(&mut self, ui: &mut Ui<'_>);
 
+    /// Optional Windows cursor artwork for shapes the system does not provide.
+    /// Return a square of straight RGBA pixels with the hot spot in physical pixels.
+    /// Results, including the system fallback, are cached until the display scale changes.
+    #[cfg(windows)]
+    fn cursor_image(&self, _icon: crate::CursorIcon, _side: u16) -> Option<(Vec<u8>, u16, u16)> {
+        None
+    }
+
     /// Paints an area declared with [`Ui::custom_area`].
     ///
     /// It runs only while some of the area is redrawn, which a change elsewhere in the window need

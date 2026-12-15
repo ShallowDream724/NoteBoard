@@ -115,6 +115,17 @@ impl Viewport {
         )
     }
 
+    pub(crate) fn pan_cursor(self, ui: &mut Ui<'_>, hovered: bool, dragging: bool) {
+        let rect = self.rect();
+        if rect.w > self.area.0 || rect.h > self.area.1 {
+            if dragging {
+                ui.set_drag_cursor(CursorIcon::Grabbing);
+            } else if hovered {
+                ui.set_cursor(CursorIcon::Grab);
+            }
+        }
+    }
+
     pub(crate) fn zoom_at(&mut self, factor: f32, (x, y): (f32, f32)) {
         let old = self.rect();
         let point = ((x - old.x) / old.w, (y - old.y) / old.h);
@@ -513,13 +524,8 @@ impl ImageView {
             self.viewport.reset();
             changed = true;
         }
-        let rect = self.viewport.rect();
-        let overflow = rect.w > self.viewport.area.0 || rect.h > self.viewport.area.1;
-        if self.drag.is_some() && overflow {
-            ui.set_cursor(CursorIcon::Grabbing);
-        } else if view.hovered() && overflow {
-            ui.set_cursor(CursorIcon::Grab);
-        }
+        self.viewport
+            .pan_cursor(ui, view.hovered(), self.drag.is_some());
         changed
     }
 }
@@ -707,13 +713,18 @@ mod tests {
         }
         assert_eq!(viewer.image.viewport.area, (420., 300.));
         let fit = viewer.image.viewport.scale();
+        let canvas_point = (200., 200.);
+        ctx.input.pointer = Some(canvas_point);
+        assert_eq!(ctx.frame(&mut screen, &mut viewer).cursor, CursorIcon::Default);
         let edit = control(&ctx, "编辑图片");
         let decrease = control(&ctx, "缩小");
         assert!(edit.1 < 64. && decrease.1 < 64. && decrease.0 > 24.);
         let actual = control(&ctx, "重置为 100%");
         click(&mut ctx, &mut screen, &mut viewer, actual);
         assert_eq!(viewer.image.viewport.scale(), 1.);
-        click(&mut ctx, &mut screen, &mut viewer, (200., 200.));
+        ctx.input.pointer = Some(canvas_point);
+        assert_eq!(ctx.frame(&mut screen, &mut viewer).cursor, CursorIcon::Grab);
+        click(&mut ctx, &mut screen, &mut viewer, canvas_point);
         ctx.input.shortcuts.push(Shortcut::command('0'));
         ctx.frame(&mut screen, &mut viewer);
         assert_eq!(viewer.image.viewport.scale(), fit);

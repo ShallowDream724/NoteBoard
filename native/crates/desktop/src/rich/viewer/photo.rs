@@ -158,9 +158,17 @@ impl Photo {
             changed = true;
         }
         if self.drag.is_some() {
-            ui.set_cursor(CursorIcon::Grabbing);
-        } else if canvas.hovered() && hit {
-            ui.set_cursor(CursorIcon::Grab);
+            ui.set_drag_cursor(CursorIcon::Grabbing);
+        } else if canvas.hovered() {
+            let photo = Rect::new(bounds.x + image.x, bounds.y + image.y, image.w, image.h);
+            if hit {
+                ui.set_cursor(CursorIcon::Grab);
+                ui.hover_region(canvas, photo);
+            } else {
+                // Clicking the backdrop closes the lightbox.
+                ui.set_cursor(CursorIcon::ZoomOut);
+                ui.hover_region(canvas, Rect::default());
+            }
         }
         if changed {
             ui.request_repaint();
