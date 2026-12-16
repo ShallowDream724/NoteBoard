@@ -4,6 +4,7 @@ import { parseMarkdownDocument } from '../editor-md/documentExtensions';
 import { renderMath } from '../editor-md/mathRendering';
 import type { MathRendering } from '../editor-md/mathRendering';
 import { codeTokensToHTML } from '../editor-md/codeTokens';
+import { getCodeLanguage, normalizeLanguage } from '../../core/codeLanguages';
 import type { ExportDocument, ExportItem } from './model';
 import { documentTableStyle } from '../editor-md/documentPresentation';
 import { matrixSource, matrixPart, type MatrixSource } from '../../core/math/structure';
@@ -14,6 +15,19 @@ import { sizeDiagramSvg } from '../diagram-preview/svgSizing';
 import { DIAGRAM_LABELS, type DiagramRenderer, type DiagramRequest } from './diagramRendering';
 import { collectionPresentation } from '../editor-md/rich-content/collectionPresentation';
 import { enhanceStandaloneReadView } from './standaloneReadView';
+
+/** The schema requires an opening paragraph even for a heading item. Drop
+ * only its unstyled, empty placeholder from the disposable print/reader DOM.
+ * Keep the level on the item for the marker and the pagination pass. */
+function prepareListHeadings(container: HTMLElement) {
+  for (const first of container.querySelectorAll('li > p:first-child:empty, li[data-type="taskItem"] > div > p:first-child:empty')) {
+    const heading = first.nextElementSibling;
+    if (first.attributes.length || !heading || !/^H[1-6]$/.test(heading.tagName) || !heading.childNodes.length) continue;
+    const item = first.closest('li')!;
+    item.dataset.exportListHeading = heading.localName;
+    first.remove();
+  }
+}
 
 export async function renderDocument(markdown: string, title: string, baseDirectory: string, signal?: AbortSignal, snapshot?: Node | null,
   math = renderMath, assetUrls: (paths: string[], references?: string[]) => string[] | Promise<string[]> = paths => paths,
@@ -38,6 +52,7 @@ export async function renderDocument(markdown: string, title: string, baseDirect
   }, base.marks);
   container.append(serializer.serializeFragment(doc.content));
   container.querySelectorAll('[data-document-presentation]').forEach(element => element.remove());
+  prepareListHeadings(container);
   const items: ExportItem[] = [];
   let mathIndex = 0;
   // A short-lived export cache avoids repeated KaTeX work without retaining an atlas forever.
@@ -115,11 +130,20 @@ export async function renderDocument(markdown: string, title: string, baseDirect
   for (const code of container.querySelectorAll<HTMLElement>('pre > code')) {
     signal?.throwIfAborted();
     const source = code.textContent ?? '';
-    const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9) ?? '';
+    const sourceLanguage = [...code.classList].find(name => name.startsWith('language-'))?.slice(9) ?? '';
+    const language = normalizeLanguage(sourceLanguage);
     // Conversion already owns a disposable worker. Use the pure engine here;
     // importing the editor scheduler would add a second worker and UI lifetime.
     codeEngine ??= await import('../editor-md/codeHighlightEngine');
     code.innerHTML = codeTokensToHTML(source, await codeEngine.tokenizeCode(source, language).catch(() => []));
+    // Keep the label outside the literal text. The standalone reader adds its
+    // controls to this same block after removing authored interactive markup.
+    const pre = code.parentElement!;
+    const block = document.createElement('div'); block.className = 'export-code-block';
+    block.dataset.codeLanguage = language;
+    const label = document.createElement('span'); label.className = 'export-code-language';
+    label.textContent = getCodeLanguage(language)?.label ?? sourceLanguage;
+    pre.replaceWith(block); block.append(label, pre);
   }
   const diagramElements = Array.from(container.querySelectorAll<HTMLElement>('[data-mermaid], [data-plantuml], [data-infographic]'));
   if (diagramElements.length) {

@@ -33,5 +33,13 @@
 [data-noteboard-export] .export-annotation-content p { margin:.35em 0 .7em; }
 [data-noteboard-export] .export-annotation-content :is(.export-table-scroll,.export-math.display) { max-width:100%; overflow-x:auto; }
 [data-noteboard-export] .export-annotation-panel :focus-visible,[data-noteboard-export] [data-export-annotation]:focus-visible { outline:2px solid #3b82f6; outline-offset:2px; }
-@media print { [data-noteboard-export] .export-code-toolbar,[data-noteboard-export] .export-annotation-panel,[data-noteboard-export] .export-annotation-indicator,[data-noteboard-export] .export-annotation-block-marker { display:none!important; } [data-noteboard-export] .export-code-block > pre[hidden] { display:block; } [data-noteboard-export] .export-code-block > pre > code { white-space:pre-wrap; overflow-wrap:anywhere; } [data-noteboard-export] .nb-annotation-anchor::after { display:none; } }
-@media print { [data-noteboard-export] [data-annotation-store][hidden] { display:block!important; } }
+@media print {
+  [data-noteboard-export] :is(.export-code-toolbar button,.export-code-actions,.export-annotation-panel,.export-annotation-indicator,.export-annotation-block-marker) { display:none!important; }
+  [data-noteboard-export] .export-code-toolbar { display:block; min-height:0; padding:0; border:0; font:inherit; break-after:avoid; }
+  [data-noteboard-export] .export-code-language { white-space:normal; overflow:visible; color:var(--code-language-text); }
+  [data-noteboard-export] .export-code-block > pre { display:block; overflow:visible; }
+  [data-noteboard-export] .export-code-block > pre[hidden] { display:block; }
+  [data-noteboard-export] .export-code-block > pre > code { white-space:pre-wrap; overflow-wrap:anywhere; }
+  [data-noteboard-export] .nb-annotation-anchor::after { display:none; }
+  [data-noteboard-export] [data-annotation-store][hidden] { display:block!important; }
+}

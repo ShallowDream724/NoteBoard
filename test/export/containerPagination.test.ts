@@ -9,9 +9,21 @@ it('keeps short containers and media, allows large prose and continued formulas 
   const root = fixture('<div class="github-alert"></div><details class="export-disclosure"></details><pre></pre><figure data-nb-image></figure><div class="export-math display wrap"></div><div class="export-math display" data-math-continued></div><table></table>');
   [80, 600, 1500, 900, 900, 900, 80].forEach((value, index) => height(root.children[index], value));
   updateContainerPagination(root, 1000);
-  expect(Array.from(root.children, element => element.getAttribute('data-export-pagination'))).toEqual(['keep', 'split', 'split', 'keep', 'keep', 'split', null]);
+  expect(Array.from(root.children, element => element.getAttribute('data-export-pagination'))).toEqual(['keep', 'split', 'split', 'keep', 'keep', 'split', 'keep']);
   updateContainerPagination(root, 1400);
   expect(root.querySelector('details')?.dataset.exportPagination).toBe('keep');
+});
+
+it('keeps a language label with its code and lets long tables use the remaining page', () => {
+  const root = fixture('<div class="export-code-block"><span>Python</span><pre></pre></div><table></table>');
+  const block = root.querySelector<HTMLElement>('.export-code-block')!;
+  height(block, 515); height(root.querySelector('table')!, 800);
+  updateContainerPagination(root, 1000);
+  expect(block.dataset.exportPagination).toBe('split');
+  expect(root.querySelector('pre')?.hasAttribute('data-export-pagination')).toBe(false);
+  expect(root.querySelector('table')?.dataset.exportPagination).toBe('split');
+  updateContainerPagination(root, 1400);
+  expect(block.dataset.exportPagination).toBe('keep');
 });
 
 it('rechecks only the changed item, descendants and its containing boxes', () => {

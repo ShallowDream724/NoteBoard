@@ -201,6 +201,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         export_reply,
     } = request;
     let image_canvas = matches!(input, Input::Image(_));
+    let print_preview = matches!(input, Input::Print(_));
     let standby = matches!(input, Input::Image(image::Launch::Standby(_)));
     // This process mounts just its assigned editor. PDF rendering may create an
     // additional invisible webview with its existing isolated job ID.
@@ -248,6 +249,8 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             };
             let window = if image_canvas {
                 builder.initialization_script("window.__NB_IMAGE_CANVAS__ = true;")
+            } else if print_preview {
+                builder.initialization_script("window.__NB_PRINT_PREVIEW__ = true;")
             } else {
                 builder
             }
@@ -281,6 +284,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             pandoc_export,
             settings::commands::load_settings,
             settings::commands::patch_settings,
+            crate::sysfont::commands::list_system_fonts,
             export::create_pdf,
             export::update_pdf,
             export::pdf_payload,

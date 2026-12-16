@@ -1,3 +1,5 @@
+@import '../../styles/chenGuangContent.css';
+@import '../../styles/codeHighlight.css';
 @import '../editor-md/tablePresentation.css';
 @import '../../core/math/alignment.css';
 @import './richDocument.css';
@@ -6,52 +8,155 @@
 @import '../editor-md/numbering/styles.css';
 :root { color-scheme: light; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: white; color: #18202b; }
-body { font-family: var(--export-body-font, 'Segoe UI', 'Microsoft YaHei', sans-serif); font-size: var(--export-font); line-height: var(--export-line); }
+html, body { margin: 0; padding: 0; background: white; }
+body {
+  --export-prose-font: var(--export-font-family, var(--export-body-font, 'Segoe UI', 'Microsoft YaHei', sans-serif));
+  font-family: var(--export-prose-font);
+  font-size: var(--export-font);
+  line-height: var(--export-line);
+}
+article[data-export-mode] {
+  color: var(--editor-text);
+  line-break: strict;
+  --export-rule: #cbd5e1;
+  --export-caption: #526174;
+}
 /* An unresolved outlier must not trigger Chromium's whole-page shrink-to-fit.
  * Layout diagnostics identify it; clipping is confined to the preview boundary. */
 #document { width: var(--export-width); margin: 0; overflow-x: clip; }
-p { margin: var(--export-paragraph-before, .45em) 0 var(--export-paragraph-spacing, .65em); orphans: 2; widows: 2; }
+p { margin: var(--export-paragraph-before, .45em) 0 var(--export-paragraph-spacing, .65em); }
+p,li,pre,figcaption,caption { orphans: 2; widows: 2; }
 p,h1,h2,h3,h4,h5,h6,li,blockquote,code { overflow-wrap: anywhere; }
-li[data-type=taskItem] > div { min-width: 0; }
-h1,h2,h3,h4,h5,h6 { break-after: avoid; line-height: 1.25; margin: 1em 0 .5em; font-weight: 650; }
-h1 { font-size: 1.8em; } h2 { font-size: 1.45em; } h3 { font-size: 1.2em; }
-ul,ol { padding-left: 1.8em; margin: .5em 0; } li > p { margin: .2em 0; }
+/* Reserve the strongest rule for a chapter. Section breaks come from the
+ * space above a heading, so a run of short sections stays light on paper. */
+h1,h2,h3,h4,h5,h6 {
+  color: var(--editor-heading);
+  font-weight: 650;
+  line-height: 1.28;
+  margin: 1.12em 0 .46em;
+  text-wrap: balance;
+  break-inside: avoid;
+  break-after: avoid;
+}
+h1,[data-export-list-heading=h1] { --heading-size: 1.75em; }
+h2,[data-export-list-heading=h2] { --heading-size: 1.55em; }
+h3,[data-export-list-heading=h3] { --heading-size: 1.38em; }
+h4,[data-export-list-heading=h4] { --heading-size: 1.25em; }
+h5,[data-export-list-heading=h5] { --heading-size: 1.13em; }
+h6,[data-export-list-heading=h6] { --heading-size: 1em; }
+:is(h1,h2,h3,h4,h5,h6) { font-size: var(--heading-size); }
+h1 { padding-bottom: .3em; border-bottom: 1px solid var(--export-rule); margin-bottom: .62em; }
+article[data-export-mode] > :first-child { margin-block-start: 0; }
+article[data-export-mode] > :last-child { margin-block-end: 0; }
+:is(h1,h2,h3,h4,h5,h6):empty { display: none; }
+:is(h1,h2,h3,h4,h5,h6) + :is(h1,h2,h3,h4,h5,h6) { margin-block-start: .65em; }
+
+ul,ol { padding-inline-start: 1.7em; margin: .6em 0 .8em; }
+ul { list-style-type: disc; }
+ul ul { list-style-type: circle; }
+ul ul ul { list-style-type: square; }
 ol { list-style-type: decimal; } ol ol { list-style-type: upper-alpha; } ol ol ol { list-style-type: lower-roman; }
+li { margin-block: 0 .3em; min-width: 0; }
+li > :is(ul,ol) { margin-block: .28em 0; }
+li > p, li[data-type=taskItem] > div > p { margin: 0 0 .25em; }
+li > :last-child { margin-bottom: 0; }
+li::marker, ol[data-numbering-layout] > li::before { color: var(--editor-link); font-weight: 600; font-variant-numeric: tabular-nums; }
+:is([data-block-background],[data-block-text-color]) li::marker,
+li:is([data-block-background],[data-block-text-color])::marker,
+:is([data-block-background],[data-block-text-color]) li::before,
+li:is([data-block-background],[data-block-text-color])::before { color: inherit; }
+li :is(h1,h2,h3,h4,h5,h6) { margin: 0 0 .3em; border: 0; padding: 0; }
+li[data-export-list-heading]::marker,
+ol[data-numbering-layout] > li[data-export-list-heading]::before,
+li[data-type=taskItem][data-export-list-heading] > label {
+  font-size: var(--heading-size);
+  line-height: 1.28;
+  font-weight: 650;
+}
+ol[data-numbering-layout='columns'] > li[data-export-list-heading] > :first-child,
+ol[data-numbering-layout='columns'] > li[data-export-list-heading]::before { align-self: first baseline; }
+li > p:has(+ :is(ul,ol)) { break-after: avoid; }
 ul[data-type=taskList] { list-style: none; padding-left: .2em; }
 li[data-type=taskItem] { display: flex; gap: .5em; align-items: flex-start; margin:.35em 0; }
 li[data-type=taskItem] > label { display:flex; align-items:center; flex:0 0 1em; height:1lh; }
+li[data-type=taskItem] > div { min-width: 0; }
 li[data-type=taskItem] > div > :first-child { margin-top:0; }
 li[data-type=taskItem] > div > :last-child { margin-bottom:0; }
-.export-task-check { display:block; flex:none; width:1em; height:1em; }
-li[data-type=taskItem][data-checked=true] > div > p { text-decoration:line-through; }
-a { color: #245bc1; text-decoration: none; overflow-wrap: anywhere; }
+.export-task-check { display:block; flex:none; width:1em; height:1em; color:var(--editor-text-secondary); }
+li[data-type=taskItem][data-checked=true] > label .export-task-check { color:var(--editor-link); }
+li[data-type=taskItem][data-checked=true] > div > :is(p,h1,h2,h3,h4,h5,h6) { text-decoration:line-through; color:var(--editor-text-secondary); }
+a { color: var(--editor-link); text-decoration: underline; text-underline-offset: .16em; text-decoration-thickness: .055em; overflow-wrap: anywhere; }
 img,svg { max-width: 100%; } img { height: auto; }
 .export-diagram { margin: .8em 0; min-width: 0; break-inside: avoid; color: #18202b; --editor-text:#18202b; --editor-text-muted:#526174; --editor-surface:#fff; --editor-bg:#f8fafc; --editor-border:#d8dee7; }
 .export-diagram > svg { display: block; width: auto; height: auto; margin: 0 auto; max-width: 100%; }
 .export-diagram[data-diagram-kind="infographic"] { break-inside: auto; }
 .export-diagram-error { color: #a12c2c; font-size: .9em; white-space: pre-wrap; }
-blockquote { margin: .7em 0; padding: .2em 1em; border-left: 3px solid #c5cedb; color: #526174; }
-hr { border: 0; border-top: 1px solid #d8dee7; margin: 1em 0; }
+blockquote { margin: .9em 0; padding: .62em 1em; border-inline-start: .2em solid var(--editor-accent); background: var(--editor-quote-bg); }
+blockquote > :first-child { margin-top: 0; }
+blockquote > :last-child { margin-bottom: 0; }
+hr { border: 0; border-top: 1px solid var(--export-rule); margin: 1.4em 0; break-after: avoid; }
+/* The author's callout ink belongs to the heading and glyph. A custom
+ * background supplies independent, readable body ink even in nested alerts. */
+article[data-export-mode] .github-alert {
+  --callout-body-text: initial;
+  --callout-text: initial;
+  --callout-border: initial;
+  --callout-background: initial;
+  color: var(--callout-body-text, var(--editor-text));
+  border-radius: .4em;
+}
+.github-alert[data-callout-background-color] .alert-body a { color: inherit; }
 code,pre { font-family: var(--export-mono-font, Consolas, 'Microsoft YaHei', monospace); }
-code { background: #f2f4f7; border-radius: 3px; padding: .08em .25em; }
-pre { background: #f5f7fa; border: 1px solid #e3e7ed; border-radius: 5px; padding: .7em .9em; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; font-size: .9em; }
-pre code { background: transparent; padding: 0; }
+code { background: var(--code-inline-bg); color: var(--code-inline-text); font-size: .93em; border-radius: .2em; padding: .08em .28em; }
+[data-text-color] code { color: inherit; }
+.export-code-block, pre {
+  margin: .92em 0;
+  min-width: 0;
+  border: 1px solid var(--editor-border);
+  border-radius: .35em;
+  background: var(--code-block-bg);
+  color: var(--code-block-text);
+}
+.export-code-language {
+  display: block;
+  padding: .43em 1.15em;
+  color: var(--code-language-text);
+  border-bottom: 1px solid var(--editor-border);
+  font: 600 .82em/1.35 var(--export-prose-font);
+  letter-spacing: .025em;
+  overflow-wrap: anywhere;
+  break-inside: avoid;
+  break-after: avoid;
+}
+pre { padding: .75em 1em; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; font-size: .93em; tab-size: 4; }
+.export-code-block > pre { margin: 0; border: 0; background: transparent; break-before: avoid; }
+pre code { background: transparent; color: inherit; font-size: inherit; padding: 0; }
 /* Separate borders belong to each completed row, so Chromium retains the last
  * row's bottom rule at a page break instead of dropping a collapsed border. */
-table { border-collapse: separate; border-spacing: 0; margin: .8em 0; max-width: none; border: 0; }
-table > caption, figure[data-nb-image] > figcaption { padding: .5em .25em 0; color:#526174; font-size:.86em; line-height:1.5; text-align:center; white-space:pre-wrap; overflow-wrap:anywhere; break-before:avoid; }
-table > caption { caption-side:bottom; }
+table { border-collapse: separate; border-spacing: 0; margin: 1em 0; max-width: none; border: 0; font-variant-numeric: tabular-nums; }
+table > caption, figure[data-nb-image] > figcaption, .export-image-slot > p {
+  color: var(--export-caption);
+  font-size: .88em;
+  line-height: 1.5;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  break-before: avoid;
+}
+table > caption { padding: .52em .25em 0; caption-side: bottom; }
 figure[data-nb-image] { max-width:100%; break-inside:avoid; }
-th,td { border: 0 solid #cbd3de; border-width: 0 1px 1px 0; padding: .35em .6em; text-align: left; vertical-align: top; }
+th,td { border: 0 solid #dce3ec; border-width: 0 1px 1px 0; padding: .45em .8em; text-align: left; vertical-align: top; }
 /* Mark logical edges instead of :first-child: a cell above may own the left
  * edge through rowspan. Header-owned top rules repeat with every print header. */
 :is(th,td)[data-export-edge~="left"] { border-left-width: 1px; }
 :is(th,td)[data-export-edge~="top"] { border-top-width: 1px; }
-th { background: #f1f4f8; font-weight: 600; }
+th { color: var(--editor-heading); background: #edf3fa; font-weight: 650; }
+[data-table-style="standard"] thead th { border-bottom-color: #b0c2d9; }
+[data-table-style="standard"] tbody > tr:nth-child(even) > td:not([data-cell-background]) { background: var(--editor-code-bg); }
 td p,th p { margin: 0; }
 td p + p,th p + p { margin-top: .35em; }
-thead { display: table-header-group; } tfoot { display: table-footer-group; }
+thead { display: table-header-group; break-after: avoid; } tfoot { display: table-footer-group; }
 tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 .table-wrap { width: var(--export-table-width, 100%); table-layout: fixed; } .table-wrap th,.table-wrap td { overflow-wrap: anywhere; }
 .export-table-measure :is(th,td,p,a) { white-space: nowrap; overflow-wrap: normal; }
@@ -80,20 +185,13 @@ tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 .export-location-host { position: relative; }
 .export-math-location { position: absolute; inset: 0; display: block; color: transparent; font-size: 1px; line-height: 1px; }
 .export-table-location { display: block; height: 1px; line-height: 1px; font-size: 1px; color: transparent; overflow: hidden; }
-.hljs-keyword,.hljs-selector-tag,.hljs-literal { color: #8950a9; }
-.hljs-string,.hljs-regexp,.hljs-addition { color: #218349; }
-.hljs-number,.hljs-symbol,.hljs-bullet { color: #b55d25; }
-.hljs-title,.hljs-section,.hljs-built_in { color: #2467b0; }
-.hljs-comment,.hljs-quote { color: #6c7a8d; font-style: italic; }
-.hljs-attr,.hljs-variable,.hljs-template-variable { color: #995322; }
-
 /* Browser printing can keep a small container without a layout session too;
  * over-page content still fragments. PDF layout refines this by actual height
  * so a long, page-sized prose box does not leave most of a page empty. */
-:is(.github-alert,.export-disclosure,blockquote,pre) { break-inside: avoid; }
+:is(.github-alert,.export-disclosure,blockquote,.export-code-block,pre:not(.export-code-block > pre)) { break-inside: avoid; }
 #document [data-export-pagination="keep"] { break-inside: avoid; }
 #document [data-export-pagination="split"] { break-inside: auto; }
 @media print {
   .export-disclosure { overflow: visible; }
-  :is(.github-alert,.export-disclosure,blockquote,pre) { box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  :is(.github-alert,.export-disclosure,blockquote,.export-code-block,pre) { box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 }

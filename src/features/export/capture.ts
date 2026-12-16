@@ -1,13 +1,11 @@
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { isRichDocument } from '../../core/docKind';
 import { getEditorCapabilities } from '../../core/editor/editorRegistry';
 import { useDocumentStore } from '../../stores/documentStore';
 import { useWindowStore } from '../../stores/windowStore';
-import { useFontPackStore } from '../../stores/fontPackStore';
-import { prepareDocument } from './documentConversion';
 import { readMarkdownSnapshot } from '../editor-md/readDocumentSnapshot';
-import type { ExportInputFormat } from './model';
+import type { ExportSnapshot } from './model';
 
-export async function captureDocument(key: string, signal?: AbortSignal) {
+export async function captureDocument(key: string, signal?: AbortSignal): Promise<ExportSnapshot> {
   // Give the dialog a paint before materializing the immutable document snapshot.
   await new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
   signal?.throwIfAborted();
@@ -20,15 +18,6 @@ export async function captureDocument(key: string, signal?: AbortSignal) {
   if (content == null && capability && snapshot?.content == null) throw new Error('当前文档暂时无法导出');
   const captured = content ?? snapshot?.content ?? document.content;
   if (captured == null) throw new Error('当前文档没有可导出的文本');
-  const inputFormat: ExportInputFormat = tab.kind === 'noteboard' ? 'noteboard' : 'markdown';
-  const result = await prepareDocument(captured, tab.displayName, document.dirPath ?? '', signal, inputFormat);
-  return { ...result, source: captured, inputFormat };
+  return { title: tab.displayName, baseDirectory: document.dirPath ?? '', source: captured,
+    inputFormat: tab.kind === 'noteboard' ? 'noteboard' : 'markdown' };
 }
-export function exportFontCss() {
-  const css = getComputedStyle(document.documentElement);
-  const faces = useFontPackStore.getState().status?.faces ?? [];
-  const quoted = (value: string) => JSON.stringify(value);
-  return `:root{--export-body-font:${css.getPropertyValue('--content-font-family') || "'Segoe UI','Microsoft YaHei',sans-serif"};--export-mono-font:${css.getPropertyValue('--mono-font-family') || 'Consolas,monospace'};}`
-    + faces.map(face => `@font-face{font-family:${quoted(face.family)};font-style:${face.style};font-weight:${face.weight};src:url(${quoted(convertFileSrc(face.path))})}`).join('\n');
-}
-import { isRichDocument } from '../../core/docKind';

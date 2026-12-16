@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { ExportSettings } from '../../src/core/ipc/types';
 import { DEFAULT_PDF } from '../../src/features/export/model';
-import { restorePdfOptions } from '../../src/features/export/pdfPreferences';
+import { pdfFontStack, restorePdfOptions } from '../../src/features/export/pdfPreferences';
 import { usePdfOptions } from '../../src/features/export/usePdfOptions';
 import { DraftNumberField } from '../../src/features/export/DraftNumberField';
 
@@ -21,7 +21,7 @@ beforeEach(() => {
 it('restores every reusable page choice with fresh document-specific state', () => {
   const preferences = {
     paper: 'Letter', landscape: true, marginMm: 22, horizontalMarginMm: 18,
-    fontPt: 16, lineHeight: 1.8, paragraphSpacingEm: 1.2, pageNumbers: false,
+    fontFamily: '宋体', fontPt: 16, lineHeight: 1.8, paragraphSpacingEm: 1.2, pageNumbers: false,
     pageNumberPosition: 'top-right', pageNumberStyle: 'total',
   };
   const result = restorePdfOptions({ ...preferences, items: { privateTable: 'wrap' }, acceptedReceipt: 'previous-receipt' });
@@ -32,10 +32,16 @@ it('restores every reusable page choice with fresh document-specific state', () 
 
 it('falls back for invalid values without discarding valid preferences', () => {
   expect(restorePdfOptions({ paper: 'A3', landscape: 'yes', marginMm: -1, horizontalMarginMm: 41,
-    fontPt: Infinity, lineHeight: NaN, paragraphSpacingEm: null, pageNumbers: 1,
+    fontFamily: 'bad\nname', fontPt: Infinity, lineHeight: NaN, paragraphSpacingEm: null, pageNumbers: 1,
     pageNumberPosition: 'middle', pageNumberStyle: 'total',
   })).toEqual({ ...DEFAULT_PDF, pageNumberStyle: 'total' });
   expect(restorePdfOptions([])).toEqual(DEFAULT_PDF);
+});
+
+it('keeps family names as one CSS string, with a reset back to the document font', () => {
+  expect(pdfFontStack('A", serif, "B')).toBe('"A\\", serif, \\"B", var(--export-body-font, sans-serif)');
+  expect(pdfFontStack('')).toBe('');
+  expect(pdfFontStack('x'.repeat(129))).toBe('');
 });
 
 it('saves committed edits only, keeps an open session stable, and restores the latest defaults on reopening', async () => {
@@ -87,5 +93,19 @@ it('reports a failed preference save while leaving the current preview editable'
   await act(async () => state.updatePage('paper', 'Letter'));
   expect(state.options.paper).toBe('Letter');
   expect(onError).toHaveBeenCalledWith(new Error('disk full'));
+  await act(async () => root.unmount());
+});
+
+it('resets page defaults atomically without erasing session overrides or the Pandoc path', async () => {
+  saved.export = { pandocPath: 'custom.exe', pdf: { fontFamily: '宋体', fontPt: 14 } };
+  const root = createRoot(document.createElement('div'));
+  let state!: ReturnType<typeof usePdfOptions>;
+  function Harness() { state = usePdfOptions(vi.fn()); return null; }
+  await act(async () => root.render(<Harness/>));
+  await act(async () => { state.updateItem('table-1', 'columns'); state.resetPage(); });
+  expect(state.options).toEqual({ ...DEFAULT_PDF, items: { 'table-1': 'columns' } });
+  expect(saved.write).toHaveBeenCalledTimes(1);
+  expect(saved.export?.pdf).not.toHaveProperty('items');
+  expect(saved.export).toMatchObject({ pandocPath: 'custom.exe', pdf: { fontFamily: '', fontPt: 10.5 } });
   await act(async () => root.unmount());
 });

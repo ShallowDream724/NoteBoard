@@ -1,7 +1,9 @@
 /** Page-local presentation only; never changes the source document or retains
  * another tree. Text containers may split once keeping them would waste more
  * than half a page. Media stays with its caption whenever it fits one page. */
-const TEXT_CONTAINERS = '.github-alert,.export-disclosure,blockquote,pre';
+// A numbered item uses subgrid. Chromium can break between two of its rows
+// despite the heading's break-after, so also keep the short item as a unit.
+const TEXT_CONTAINERS = '.github-alert,.export-disclosure,blockquote,.export-code-block,pre:not(.export-code-block > pre),table,li[data-export-list-heading]';
 const MEDIA_CONTAINERS = '.export-image-slot,figure[data-nb-image],.export-math.display,.export-diagram';
 const CONTAINERS = `${TEXT_CONTAINERS},${MEDIA_CONTAINERS}`;
 

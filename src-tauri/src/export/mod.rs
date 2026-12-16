@@ -17,6 +17,7 @@ pub struct PdfPayload { pub html: String, pub options: PdfOptions, pub title: St
 pub struct PdfOptions {
     pub paper: String, pub landscape: bool, pub margin_mm: f64,
     pub horizontal_margin_mm: f64,
+    pub font_family: String,
     pub font_pt: f64, pub line_height: f64,
     pub paragraph_spacing_em: f64,
     pub page_numbers: bool,
@@ -28,6 +29,7 @@ pub struct PdfOptions {
 struct RawPdfOptions {
     paper: String, landscape: bool, margin_mm: f64,
     #[serde(default)] horizontal_margin_mm: Option<f64>,
+    #[serde(default)] font_family: String,
     font_pt: f64, line_height: f64,
     #[serde(default = "default_paragraph_spacing")] paragraph_spacing_em: f64,
     page_numbers: bool,
@@ -39,6 +41,7 @@ impl From<RawPdfOptions> for PdfOptions {
     fn from(raw: RawPdfOptions) -> Self {
         Self { paper: raw.paper, landscape: raw.landscape, margin_mm: raw.margin_mm,
             horizontal_margin_mm: raw.horizontal_margin_mm.unwrap_or(raw.margin_mm),
+            font_family: raw.font_family,
             font_pt: raw.font_pt, line_height: raw.line_height,
             paragraph_spacing_em: raw.paragraph_spacing_em, page_numbers: raw.page_numbers,
             page_number_position: raw.page_number_position, page_number_style: raw.page_number_style,
@@ -120,6 +123,7 @@ fn validate(o: &PdfOptions) -> Result<(), String> {
     if ![o.margin_mm, o.horizontal_margin_mm, o.font_pt, o.line_height, o.paragraph_spacing_em].iter().all(|v| v.is_finite())
         || !(0.0..=40.0).contains(&o.margin_mm) || !(0.0..=40.0).contains(&o.horizontal_margin_mm)
         || !(8.0..=24.0).contains(&o.font_pt)
+        || o.font_family.encode_utf16().count() > 128 || o.font_family.contains(char::is_control)
         || !(1.0..=2.5).contains(&o.line_height) || !(0.0..=2.0).contains(&o.paragraph_spacing_em)
         || !["A4", "Letter"].contains(&o.paper.as_str())
         || !["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].contains(&o.page_number_position.as_str())
@@ -136,7 +140,7 @@ async fn wait(rx: mpsc::Receiver<Result<PdfReceipt, String>>) -> Result<PdfRecei
 fn same_body_layout(a: &PdfOptions, b: &PdfOptions) -> bool {
     a.paper == b.paper && a.landscape == b.landscape && a.margin_mm == b.margin_mm
         && a.horizontal_margin_mm == b.horizontal_margin_mm
-        && a.font_pt == b.font_pt && a.line_height == b.line_height
+        && a.font_family == b.font_family && a.font_pt == b.font_pt && a.line_height == b.line_height
         && a.paragraph_spacing_em == b.paragraph_spacing_em && a.items == b.items
         && a.vertical_margins_mm() == b.vertical_margins_mm()
 }
@@ -298,6 +302,9 @@ mod tests {
         let mut horizontal = base.clone(); horizontal.horizontal_margin_mm = 20.0;
         let mut vertical = base.clone(); vertical.margin_mm = 20.0;
         let mut paragraph = base.clone(); paragraph.paragraph_spacing_em = 1.0;
+        assert_eq!(base.font_family, "");
+        let mut font = base.clone(); font.font_family = "宋体".into();
+        assert!(!same_body_layout(&base, &font));
         assert!(!same_body_layout(&base, &horizontal));
         assert!(!same_body_layout(&base, &vertical));
         assert!(!same_body_layout(&base, &paragraph));

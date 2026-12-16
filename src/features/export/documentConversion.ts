@@ -1,11 +1,12 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
-import type { ExportDocument, ExportInputFormat } from './model';
+import type { ExportDocument, ExportInputFormat, ExportSnapshot } from './model';
+import type { RichExportSummary } from './richProjection';
 import type { JSONContent } from '@tiptap/core';
 import type { DiagramRequest } from './diagramRendering';
 import { validateDocumentImageAsset } from '../../core/documentImageSource';
 
 /** One conversion per disposable worker; closing the dialog immediately releases its heap. */
-function convert<T>(markdown: string | JSONContent, title: string, directory: string, format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard', signal?: AbortSignal, inputFormat?: ExportInputFormat, imageSources?: Array<[string, string]>): Promise<T> {
+function convert<T>(markdown: string | JSONContent, title: string, directory: string, format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard' | 'summary', signal?: AbortSignal, inputFormat?: ExportInputFormat, imageSources?: Array<[string, string]>): Promise<T> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./documentWorker.ts', import.meta.url), { type: 'module' });
@@ -51,6 +52,9 @@ export async function prepareDocument(content: string | JSONContent, title: stri
 }
 export function preparePandoc(markdown: string | JSONContent, signal?: AbortSignal, inputFormat?: ExportInputFormat, directory = '') {
   return convert<string>(markdown, '', directory, 'pandoc', signal, inputFormat);
+}
+export function prepareSummary(snapshot: ExportSnapshot, signal: AbortSignal) {
+  return convert<RichExportSummary>(snapshot.source, '', '', 'summary', signal, snapshot.inputFormat);
 }
 export function prepareTextExport(content: string | JSONContent, format: 'md' | 'noteboard', directory: string, signal?: AbortSignal, inputFormat?: ExportInputFormat, imageSources?: Array<[string, string]>) {
   return convert<string>(content, '', directory, format, signal, inputFormat, imageSources);

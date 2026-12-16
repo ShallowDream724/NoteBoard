@@ -14,7 +14,7 @@ const text = (value: string, bold = false): JSONContent => ({ type: 'text', text
 const referenceId = (value: JSONContent) => value.marks?.find(mark => mark.type === 'annotationReference')?.attrs?.id as string | undefined;
 
 /** Index entities once, then project each node once. No per-anchor document scans. */
-export function projectRichContent(source: JSONContent, mode: ExportProjection) {
+export function indexRichContent(source: JSONContent) {
   const bodies = new Map<string, JSONContent>();
   const references = new Set<string>();
   const summary: RichExportSummary = { grids: 0, carousels: 0, disclosures: 0, concealed: 0, annotations: 0 };
@@ -41,8 +41,13 @@ export function projectRichContent(source: JSONContent, mode: ExportProjection) 
   index(source, '正文');
   for (const id of references) if (!bodies.has(id)) throw new Error(`补充说明 ${id} 缺少正文，无法完整导出。`);
   const ids = [...references];
-  const numbers = new Map(ids.map((id, index) => [id, index + 1]));
   summary.annotations = ids.length;
+  return { summary, bodies, ids };
+}
+
+export function projectRichContent(source: JSONContent, mode: ExportProjection) {
+  const { summary, bodies, ids } = indexRichContent(source);
+  const numbers = new Map(ids.map((id, index) => [id, index + 1]));
   const reference = (id: string): JSONContent => ({ type: 'text', text: `[${numbers.get(id)}]`,
     ...(mode !== 'portable' ? { marks: [{ type: 'link', attrs: { href: `#export-note-${numbers.get(id)}` } }] } : {}) });
   const project = (value: JSONContent): JSONContent[] => {
@@ -112,17 +117,4 @@ export function projectRichContent(source: JSONContent, mode: ExportProjection) 
     } else document.content?.push({ type: 'annotationStore', content: notes });
   }
   return { document, summary, annotationNumbers: numbers };
-}
-
-export function richExportDiagnostics(summary: RichExportSummary | undefined, target: string): string[] {
-  if (!summary || target === 'noteboard') return [];
-  const result: string[] = [];
-  const portable = ['md', 'docx', 'latex'].includes(target);
-  if (portable && summary.grids) result.push(`${summary.grids} 组图片拼图已保留为完整网格，包含全部图片、图注与空槽。`);
-  if (target !== 'html5' && summary.carousels) result.push(`${summary.carousels} 组图片轮播已展开为完整网格。`);
-  if (target !== 'html5' && summary.disclosures) result.push(`${summary.disclosures} 个折叠块已展开，标题与正文完整保留。`);
-  if (target !== 'html5' && summary.concealed) result.push(`${summary.concealed} 处模糊效果已移除，内容完整保留。`);
-  if (summary.annotations && target !== 'html5') result.push(`${summary.annotations} 处补充说明已${['docx', 'latex'].includes(target) ? '转换为脚注' : '编号并附于文末'}。`);
-  if (summary.recovered) result.push(`${summary.recovered} 处无法解析的内容已按原文保留为代码块。`);
-  return result;
 }

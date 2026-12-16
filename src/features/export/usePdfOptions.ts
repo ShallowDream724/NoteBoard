@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { PdfPagePreferences } from '../../core/ipc/types';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { restorePdfOptions } from './pdfPreferences';
-import type { ItemMode } from './model';
+import { DEFAULT_PAGE, type ItemMode } from './model';
 
 /** Snapshot on opening; remote defaults apply to the next session, not its current PDF. */
 export function usePdfOptions(onSaveError: (error: unknown) => void) {
@@ -20,5 +20,11 @@ export function usePdfOptions(onSaveError: (error: unknown) => void) {
     current.current = { ...current.current, items: { ...current.current.items, [id]: mode } };
     setOptions(current.current);
   };
-  return { options, updatePage, updateItem };
+  const resetPage = () => {
+    // The reset applies to the page, not any per-item overrides or Pandoc path.
+    current.current = { ...DEFAULT_PAGE, items: current.current.items };
+    setOptions(current.current);
+    void useSettingsStore.getState().setExport({ pdf: DEFAULT_PAGE }).catch(onSaveError);
+  };
+  return { options, updatePage, updateItem, resetPage };
 }

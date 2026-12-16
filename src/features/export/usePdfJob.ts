@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { exportFontCss } from './capture';
+import { exportFontCss } from './exportFontCss';
 import type { ExportDocument, PdfOptions, PdfReceipt } from './model';
 import { advancePdfProgress, type PdfProgress, type PdfProgressEvent } from './progress';
 

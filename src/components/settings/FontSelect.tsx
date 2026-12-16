@@ -10,9 +10,10 @@ export type { FontFilterCategory } from './fontCatalog';
 interface FontSelectProps {
   value: string; onChange: (font: string) => void; label?: string;
   isMonospaceOnly?: boolean; filterType?: FontFilterCategory; placeholder?: string;
+  defaultLabel?: string;
 }
 
-export function FontSelect({ value, onChange, label, isMonospaceOnly = false, filterType, placeholder = '选择或输入字体' }: FontSelectProps) {
+export function FontSelect({ value, onChange, label, isMonospaceOnly = false, filterType, placeholder = '选择或输入字体', defaultLabel }: FontSelectProps) {
   const [open, setOpen] = useState(false);
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Anchor asChild>
@@ -23,19 +24,19 @@ export function FontSelect({ value, onChange, label, isMonospaceOnly = false, fi
             <ChevronDown size={14} />
           </button>
         </Popover.Trigger>
-        {value && <Tooltip content="恢复系统默认"><button type="button" className="nb-font-reset" aria-label={`${label ?? '字体'}：恢复系统默认`} onClick={() => onChange('')}><X size={13} /></button></Tooltip>}
+        {value && <Tooltip content={defaultLabel ?? '恢复系统默认'}><button type="button" className="nb-font-reset" aria-label={`${label ?? '字体'}：${defaultLabel ?? '恢复系统默认'}`} onClick={() => onChange('')}><X size={13} /></button></Tooltip>}
       </div>
     </Popover.Anchor>
     <Popover.Portal>
-      <FontMenu value={value} label={label} initialCategory={filterType ?? (isMonospaceOnly ? 'mono' : 'all')}
+      <FontMenu value={value} label={label} defaultLabel={defaultLabel} initialCategory={filterType ?? (isMonospaceOnly ? 'mono' : 'all')}
         choose={font => { onChange(font); setOpen(false); }} />
     </Popover.Portal>
   </Popover.Root>;
 }
 
 /** Mounted only while the portal is open; async loading can never refocus a closed picker. */
-function FontMenu({ value, label, initialCategory, choose }: {
-  value: string; label?: string; initialCategory: FontFilterCategory; choose: (font: string) => void;
+function FontMenu({ value, label, defaultLabel, initialCategory, choose }: {
+  value: string; label?: string; defaultLabel?: string; initialCategory: FontFilterCategory; choose: (font: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<FontFilterCategory>(initialCategory);
@@ -84,7 +85,7 @@ function FontMenu({ value, label, initialCategory, choose }: {
                 className="nb-font-option" data-active={active === item.index || undefined}
                 style={{ position: 'absolute', top: 0, left: 0, transform: `translateY(${item.start}px)` }}
                 onClick={() => choose(font?.family ?? '')}>
-                <span className="nb-font-name" style={{ fontFamily: font ? `"${font.family}", sans-serif` : undefined }}>{font?.family ?? '系统默认（跟随系统）'}</span>
+                <span className="nb-font-name" style={{ fontFamily: font ? `"${font.family}", sans-serif` : undefined }}>{font?.family ?? defaultLabel ?? '系统默认（跟随系统）'}</span>
                 {font && catalog.applicationFonts.has(font.family.toLowerCase()) && <small>应用字体</small>}
                 {font?.isMonospace && <small>等宽</small>}{selected && <Check size={14} />}
               </button>;

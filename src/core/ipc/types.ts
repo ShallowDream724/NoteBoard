@@ -325,6 +325,7 @@ export interface PdfPagePreferences {
   landscape: boolean;
   marginMm: number;
   horizontalMarginMm: number;
+  fontFamily: string;
   fontPt: number;
   lineHeight: number;
   paragraphSpacingEm: number;

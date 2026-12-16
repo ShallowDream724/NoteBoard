@@ -3,7 +3,8 @@
 
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import type { PrintSource } from './features/specialty/PrintPreview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadCanvasImage, notifyImagePainted } from './features/specialty/imageStartup';
 import './styles/globals.css';
@@ -37,6 +38,15 @@ async function start() {
     const launch = loadCanvasImage();
     const { NativeImageCanvas } = await import('./features/specialty/ImageCanvasWindow');
     root.render(<NativeImageCanvas launch={launch} />);
+  } else if (specialty && (window as Window & { __NB_PRINT_PREVIEW__?: boolean }).__NB_PRINT_PREVIEW__) {
+    // Avoid loading editor state and waiting for a React effect before requesting the snapshot.
+    const [payload, { default: PrintPreview }] = await Promise.all([
+      invoke<{ mode: 'print'; snapshot: PrintSource }>('native_specialty_payload'),
+      import('./features/specialty/PrintPreview'),
+      import('./stores/settingsStore').then(({ useSettingsStore }) => useSettingsStore.getState().init({ syncDocumentPolicies: false })),
+    ]);
+    if (payload.mode !== 'print') throw new Error('无法取得导出文档');
+    root.render(<PrintPreview snapshot={payload.snapshot} />);
   } else if (specialty) {
     const { default: SpecialtyWindow } = await import('./features/specialty/SpecialtyWindow');
     root.render(<SpecialtyWindow />);

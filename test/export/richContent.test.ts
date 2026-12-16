@@ -4,7 +4,8 @@ import { documentParser } from '../../src/features/editor-md/documentExtensions'
 import { portableMarkdown } from '../../src/features/export/portableMarkdown';
 import { pandocSource } from '../../src/features/export/pandocDocument';
 import { renderDocument } from '../../src/features/export/renderDocument';
-import { projectRichContent, richExportDiagnostics } from '../../src/features/export/richProjection';
+import { projectRichContent } from '../../src/features/export/richProjection';
+import { richExportDiagnostics } from '../../src/features/export/richDiagnostics';
 import { localFileUrl, standaloneHtml } from '../../src/features/export/standaloneHtml';
 
 const paragraph = (text: string): JSONContent => ({ type: 'paragraph', content: text ? [{ type: 'text', text }] : [] });

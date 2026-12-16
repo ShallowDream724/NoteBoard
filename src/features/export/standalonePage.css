@@ -13,7 +13,7 @@ body { max-width:1000px; margin:0 auto; padding:24px 24px 48px; background:trans
 .export-reader #document > :first-child { margin-top:0; }
 .export-reader h1 { font-size:2em; line-height:1.25; letter-spacing:-.015em; }
 .export-reader h2 { padding-bottom:.3em; border-bottom:1px solid #e8ebf0; }
-.export-reader p { margin:.6em 0 1em; }
+.export-reader :where(article > p) { margin:.6em 0 1em; }
 /* The reader paragraph rule otherwise overrides documentContent.css's td/th reset. */
 .export-reader :is(th,td) p { margin:0; }
 .export-reader :is(th,td) p + p { margin-top:6px; }

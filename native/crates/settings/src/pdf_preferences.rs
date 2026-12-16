@@ -10,6 +10,7 @@ pub struct PdfPagePreferences {
     pub landscape: bool,
     pub margin_mm: f64,
     pub horizontal_margin_mm: f64,
+    pub font_family: String,
     pub font_pt: f64,
     pub line_height: f64,
     pub paragraph_spacing_em: f64,
@@ -22,7 +23,7 @@ impl Default for PdfPagePreferences {
     fn default() -> Self {
         Self {
             paper: "A4".into(), landscape: false, margin_mm: 12.0,
-            horizontal_margin_mm: 12.0, font_pt: 10.5, line_height: 1.4,
+            horizontal_margin_mm: 12.0, font_family: String::new(), font_pt: 10.5, line_height: 1.4,
             paragraph_spacing_em: 0.65, page_numbers: true,
             page_number_position: "bottom-center".into(), page_number_style: "number".into(),
         }
@@ -33,6 +34,7 @@ fn valid_field(field: &str, value: &Value) -> bool {
     match field {
         "paper" => value.as_str().is_some_and(|v| ["A4", "Letter"].contains(&v)),
         "landscape" | "pageNumbers" => value.is_boolean(),
+        "fontFamily" => value.as_str().is_some_and(|v| v.encode_utf16().count() <= 128 && !v.contains(char::is_control)),
         "pageNumberPosition" => value.as_str().is_some_and(|v| ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].contains(&v)),
         "pageNumberStyle" => value.as_str().is_some_and(|v| ["number", "total", "dashes"].contains(&v)),
         _ => {

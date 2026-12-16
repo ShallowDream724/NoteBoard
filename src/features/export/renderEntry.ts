@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { paperSize, type PdfPayload, type PdfOptions } from './model';
 import './document.css';
 import { waitForExportFonts } from './fontsReady';
+import { pdfFontStack } from './pdfPreferences';
 
 async function render() {
   const id = location.hash.slice(1);
@@ -13,6 +14,7 @@ async function render() {
     const style = document.createElement('style'); style.textContent = payload.fontCss; document.head.append(style);
     document.title = payload.title;
     const applyTypography = (options: PdfOptions) => {
+      document.documentElement.style.setProperty('--export-font-family', pdfFontStack(options.fontFamily));
       document.documentElement.style.setProperty('--export-font', `${options.fontPt}pt`);
       document.documentElement.style.setProperty('--export-line', String(options.lineHeight));
       document.documentElement.style.setProperty('--export-paragraph-spacing', `${options.paragraphSpacingEm}em`);
@@ -23,9 +25,14 @@ async function render() {
     applyTypography(options);
     const root = document.getElementById('document')!; root.innerHTML = payload.html;
     const layout = createLayoutSession(root);
+    let family = options.fontFamily;
     const update = async (options: PdfOptions, revision: number) => {
       try {
         applyTypography(options);
+        if (family !== options.fontFamily) {
+          await waitForExportFonts(root);
+          family = options.fontFamily;
+        }
         await invoke('pdf_layout_started', { id, revision });
         const report = await layout.update(options);
         await invoke('pdf_ready', { id, revision, ...report, error: null });

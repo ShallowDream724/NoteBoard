@@ -2,7 +2,10 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 
 // Keep the native shell and the embedded editors on the same design tokens.
 // Resolve the three semantic color tables when building, never while painting.
-const SOURCE: &str = "../../../src/styles/globals.css";
+const SOURCES: &[&str] = &[
+    "../../../src/styles/chenGuangContent.css",
+    "../../../src/styles/globals.css",
+];
 const TOKENS: &[(&str, &str)] = &[
     ("paper", "editor-bg"),
     ("bar", "editor-surface"),
@@ -43,8 +46,11 @@ const TOKENS: &[(&str, &str)] = &[
 ];
 
 pub fn build() {
-    println!("cargo:rerun-if-changed={SOURCE}");
-    let css = fs::read_to_string(SOURCE).expect("read NoteBoard theme tokens");
+    let mut css = String::new();
+    for source in SOURCES {
+        println!("cargo:rerun-if-changed={source}");
+        css.push_str(&fs::read_to_string(source).expect("read NoteBoard theme tokens"));
+    }
     let mut code = String::from("match self {\n");
     for (theme, variant, titlebar, bg) in [
         ("chen-guang", "ChenGuang", 0xdce9fd, 0xf8fafc),

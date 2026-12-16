@@ -5,7 +5,7 @@ import type { DiagramRenderer, DiagramResult } from './diagramRendering';
 
 installWorkerDocumentDom();
 
-type Request = { type: 'convert'; markdown: string | JSONContent; title: string; directory: string; format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard'; inputFormat?: ExportInputFormat; imageSources?: Array<[string, string]> }
+type Request = { type: 'convert'; markdown: string | JSONContent; title: string; directory: string; format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard' | 'summary'; inputFormat?: ExportInputFormat; imageSources?: Array<[string, string]> }
   | { type: 'asset-urls'; urls: string[] } | { type: 'diagram-results'; results: DiagramResult[] };
 let started = false;
 let receiveAssetUrls: ((urls: string[]) => void) | undefined;
@@ -18,9 +18,14 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
   try {
     const content = typeof data.markdown === 'string' && data.inputFormat === 'noteboard'
       ? (await import('../../core/nativeDocument')).decodeNativeDocument(data.markdown) : data.markdown;
-    if (data.format === 'md' || data.format === 'noteboard') {
+    if (data.format === 'md' || data.format === 'noteboard' || data.format === 'summary') {
       const json = typeof content !== 'string' ? content
         : (await import('../editor-md/documentExtensions')).parseMarkdownDocument(content).toJSON();
+      if (data.format === 'summary') {
+        const { indexRichContent } = await import('./richProjection');
+        self.postMessage({ type: 'result', result: indexRichContent(json).summary });
+        return;
+      }
       const { rebaseDocumentReferences } = await import('../../core/documentReferences');
       rebaseDocumentReferences(json, data.directory);
       if (data.imageSources?.length) {

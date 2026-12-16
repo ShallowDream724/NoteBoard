@@ -1,0 +1,45 @@
+/* The desktop palette compiler reads the theme selector below. Exported
+ * articles use the same inks on white, independent of the host appearance. */
+:root[data-noteboard-export],
+article[data-export-mode],
+:root[data-theme="chen-guang"] {
+  --editor-bg: #ffffff;
+  --editor-surface: #ffffff;
+  --editor-text: #1e293b;
+  --editor-text-secondary: #64748b;
+  --editor-text-muted: #94a3b8;
+  --editor-border: #e5e7eb;
+  --editor-heading: #0f172a;
+  --editor-accent: #3b82f6;
+  --editor-link: #2563eb;
+  --editor-quote-bg: rgba(59,130,246,0.08);
+  --editor-code-bg: #f8fafc;
+
+  --code-inline-bg: #eff6ff;
+  --code-inline-text: #1d4ed8;
+  --code-block-bg: #f8fafc;
+  --code-block-container-bg: transparent;
+  --code-block-text: #1e293b;
+  --code-language-text: #465060;
+
+  /* 语法高亮：Winc 晴昼色相 */
+  --hljs-comment: #6b717d;
+  --hljs-keyword: #a43e3a;
+  --hljs-string: #1d691a;
+  --hljs-number: #58309d;
+  --hljs-title: #0a59ca;
+  --hljs-function: #0a59ca;
+  --hljs-params: #24292e;
+  --hljs-variable: #574504;
+  --hljs-class: #156686;
+  --hljs-meta: #574504;
+  --hljs-addition: #16805f;
+  --hljs-deletion: #a43e3a;
+  --hljs-regexp: #1d691a;
+  --hljs-selector-class: #0a59ca;
+  --hljs-selector-id: #0a59ca;
+  --hljs-link: #0a59ca;
+  --hljs-attr: #7e2166;
+  --hljs-punctuation: #626c7b;
+  --hljs-css-value: #156686;
+}

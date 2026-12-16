@@ -1,9 +1,11 @@
 // Read the shipped stylesheet: a duplicated palette can pass contrast checks
 // while the actual UI has already changed.
-import stylesheet from '../../src/styles/globals.css?raw';
+import content from '../../src/styles/chenGuangContent.css?raw';
+import globals from '../../src/styles/globals.css?raw';
 import { THEME_IDS } from '@/core/theme/tokens';
 import type { ThemeId } from '@/core/ipc/types';
 
+const stylesheet = content + globals;
 export const THEME_TOKENS = Object.fromEntries(THEME_IDS.map(theme => {
   const tokens: Record<string, string> = {};
   for (const block of stylesheet.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {

@@ -7,7 +7,7 @@ import type { PdfProgressEvent } from '../../src/features/export/progress';
 const mock = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mock.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: mock.listen }));
-vi.mock('../../src/features/export/capture', () => ({ exportFontCss: () => '' }));
+vi.mock('../../src/features/export/exportFontCss', () => ({ exportFontCss: () => '' }));
 import { usePdfJob } from '../../src/features/export/usePdfJob';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });

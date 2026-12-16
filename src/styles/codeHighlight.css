@@ -1,0 +1,38 @@
+/* CodeMirror CSS, document code and static exports use the same token roles.
+ * :where keeps the article selector at the editor's specificity. */
+:is(.ProseMirror, .cm-editor, :where(article[data-export-mode], [data-noteboard-export])) {
+  & .hljs-comment { color: var(--hljs-comment); font-style: italic; }
+  & :is(.hljs-keyword, .hljs-selector-tag) { color: var(--hljs-keyword); }
+  & .hljs-string { color: var(--hljs-string); }
+  & .hljs-number { color: var(--hljs-number); }
+  & .hljs-meta { color: var(--hljs-meta); }
+  & .hljs-variable { color: var(--hljs-variable); }
+  & :is(.hljs-selector-class, .hljs-selector-pseudo) { color: var(--hljs-selector-class); }
+  & .hljs-selector-id { color: var(--hljs-selector-id); }
+  & .hljs-css-property { color: var(--hljs-attr); }
+  & .hljs-css-value { color: var(--hljs-css-value); }
+  & .hljs-punctuation { color: var(--hljs-punctuation); }
+}
+
+/* Lowlight flattens the roles of a tag's names, attributes and values. */
+:is(.ProseMirror, :where(article[data-export-mode], [data-noteboard-export])) {
+  & .hljs-quote { color: var(--hljs-comment); font-style: italic; }
+  & .hljs-template-variable { color: var(--hljs-string); }
+  & .hljs-literal { color: var(--hljs-number); }
+  & .hljs-subst { color: var(--hljs-meta); }
+  & .hljs-tag { color: var(--hljs-punctuation); }
+  & .hljs-tag.hljs-name { color: var(--hljs-keyword); }
+  & :is(.hljs-attr, .hljs-attribute, .hljs-selector-attr) { color: var(--hljs-attr); }
+  & .hljs-tag.hljs-string, & .hljs-selector-attr.hljs-string { color: var(--hljs-string); }
+  & .hljs-addition { color: var(--hljs-addition); }
+  & .hljs-deletion { color: var(--hljs-deletion); }
+  & :is(.hljs-type, .hljs-built_in, .hljs-symbol, .hljs-bullet) { color: var(--hljs-class); }
+  & :is(.hljs-title, .hljs-section, .hljs-name) { color: var(--hljs-title); }
+  & .hljs-function, & .hljs-title.function_ { color: var(--hljs-function); }
+  & .hljs-params { color: var(--hljs-params); }
+  & .hljs-class.hljs-title, & .hljs-title.class_ { color: var(--hljs-class); }
+  & .hljs-regexp { color: var(--hljs-regexp); }
+  & .hljs-link { color: var(--hljs-link); }
+  & .hljs-emphasis { font-style: italic; }
+  & .hljs-strong { font-weight: bold; }
+}

@@ -74,6 +74,19 @@ it('keeps NB-looking Markdown prose as Markdown when its input format is explici
   expect(postMessage.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'result', result: expect.stringContaining('#!noteboard 1') });
 });
 
+it('summarizes non-PDF exports without rendering diagrams or requesting image assets', async () => {
+  const postMessage = vi.fn();
+  const scope = { postMessage, onmessage: undefined as undefined | ((event: { data: unknown }) => Promise<void>) };
+  vi.stubGlobal('self', scope);
+  for (const name of ['window', 'document', 'DOMParser']) vi.stubGlobal(name, undefined);
+  await startWorker();
+  await scope.onmessage!({ data: { type: 'convert', format: 'summary', markdown: { type: 'doc', content: [
+    { type: 'disclosure', content: [{ type: 'mermaidBlock' }, { type: 'image', attrs: { src: 'a.png' } }] },
+    { type: 'imageCollection', attrs: { layout: 'carousel' } },
+  ] } } });
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'result', result: expect.objectContaining({ disclosures: 1, carousels: 1 }) });
+});
+
 it('waits for one real-browser diagram batch before serializing its final print HTML', async () => {
   const postMessage = vi.fn();
   const scope = { postMessage, onmessage: undefined as undefined | ((event: { data: unknown }) => Promise<void>) };
@@ -89,4 +102,28 @@ it('waits for one real-browser diagram batch before serializing its final print 
   expect(output.type).toBe('result'); expect(output.result.html).toContain('Final graphic');
   expect(output.result.html).not.toContain('A--&gt;B');
   expect(output.result.html).not.toContain('exportSourceOnly');
+});
+
+it('prints heading lists and language labels in the worker without changing the source text', async () => {
+  const postMessage = vi.fn();
+  const scope = { postMessage, onmessage: undefined as undefined | ((event: { data: unknown }) => Promise<void>) };
+  vi.stubGlobal('self', scope);
+  for (const name of ['window', 'document', 'DOMParser']) vi.stubGlobal(name, undefined);
+  await startWorker();
+  const heading = { type: 'heading', attrs: { level: 3 }, content: [{ type: 'text', text: 'Title' }] };
+  const markdown = { type: 'doc', content: [
+    { type: 'orderedList', content: [
+      { type: 'listItem', content: [{ type: 'paragraph' }, heading] },
+      { type: 'listItem', content: [{ type: 'paragraph', attrs: { blockBackground: '#eff6ff' } }, heading] },
+    ] },
+    { type: 'codeBlock', attrs: { language: 'js' }, content: [{ type: 'text', text: 'const a = 123' }] },
+  ] };
+  await scope.onmessage!({ data: { type: 'convert', markdown, title: 'Title', directory: '', format: 'html' } });
+  const message = postMessage.mock.calls.at(-1)?.[0];
+  expect(message?.type, JSON.stringify(message)).toBe('result');
+  const root = document.createElement('div'); root.innerHTML = message.result.html;
+  expect(root.querySelector('li[data-export-list-heading=h3] > h3:first-child')?.textContent).toBe('Title');
+  expect(root.querySelector('li > p[data-block-background] + h3')?.textContent).toBe('Title');
+  expect(root.querySelector('.export-code-language')?.textContent).toBe('JavaScript');
+  expect(root.querySelector('pre')?.textContent).toBe('const a = 123');
 });

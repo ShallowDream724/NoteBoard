@@ -45,7 +45,8 @@ describe('export current unsaved content without saving the source', () => {
     const expected = editor.state.doc.toJSON(), state = editor.state;
     const result = await captureDocument('draft');
     expect(result.source).toEqual(expected);
-    expect(fixture.prepare).toHaveBeenCalledWith(expected, '草稿.nb', 'C:/notes', undefined, 'noteboard');
+    expect(result).toMatchObject({ title: '草稿.nb', baseDirectory: 'C:/notes', inputFormat: 'noteboard' });
+    expect(fixture.prepare).not.toHaveBeenCalled();
     expect(flush).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled(); expect(editor.state).toBe(state);
     expect(fixture.document).toEqual({ content: 'last saved text', dirPath: 'C:/notes', dirty: true });

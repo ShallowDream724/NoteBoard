@@ -1,5 +1,3 @@
-import { getCodeLanguage, normalizeLanguage } from '../../core/codeLanguages';
-
 function button(label: string, action: string, text = label) {
   const element = document.createElement('button');
   element.type = 'button'; element.setAttribute('aria-label', label);
@@ -9,22 +7,17 @@ function button(label: string, action: string, text = label) {
 
 /** Static read-view markup only. The exported page never mounts an editor. */
 export function enhanceStandaloneReadView(root: HTMLElement) {
-  for (const pre of root.querySelectorAll<HTMLElement>('pre')) {
-    const code = pre.querySelector<HTMLElement>(':scope > code');
-    if (!code) continue;
-    const language = normalizeLanguage([...code.classList].find(name => name.startsWith('language-'))?.slice(9) ?? '');
-    const block = document.createElement('div'); block.className = 'export-code-block';
+  for (const block of root.querySelectorAll<HTMLElement>('.export-code-block')) {
+    const pre = block.querySelector<HTMLElement>(':scope > pre')!;
+    const label = block.querySelector<HTMLElement>(':scope > .export-code-language')!;
     const toolbar = document.createElement('div'); toolbar.className = 'export-code-toolbar';
-    const label = document.createElement('span'); label.className = 'export-code-language';
-    label.textContent = getCodeLanguage(language)?.label ?? language;
     const toggle = button('折叠代码块', 'data-code-collapse', '⌄'); toggle.setAttribute('aria-expanded', 'true');
     const actions = document.createElement('span'); actions.className = 'export-code-actions';
     const wrap = button('自动换行', 'data-code-wrap', '换行'); wrap.setAttribute('aria-pressed', 'false');
     const copy = button('复制代码内容', 'data-code-copy', '复制');
     const status = document.createElement('span'); status.className = 'export-sr-only'; status.setAttribute('role', 'status');
     actions.append(wrap, copy, status); toolbar.append(toggle, label, actions);
-    pre.replaceWith(block); block.append(toolbar, pre);
-    block.dataset.codeLanguage = language;
+    block.prepend(toolbar);
     if (pre.dataset.annotationId) {
       block.dataset.annotationId = pre.dataset.annotationId; block.dataset.annotationBlock = '';
       pre.removeAttribute('data-annotation-id');

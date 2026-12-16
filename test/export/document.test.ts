@@ -6,6 +6,17 @@ import { buildDocumentExtensions } from '../../src/features/editor-md/documentEx
 import { nativeTestEditor } from '../editor-md/nativeTestEditor';
 import { parseNativeNode, serializeNativeNode } from '../../src/features/editor-md/editorDocumentCodec';
 
+it('keeps the printed language label separate from literal code, including aliases and unknown grammars', async () => {
+  const source = '  print("<tag>")\n  # note';
+  const markdown = ['py', 'MyDSL', ''].map(lang => '```' + lang + '\n' + source + '\n```').join('\n\n');
+  const result = await renderDocument(markdown, '', '');
+  const root = document.createElement('div'); root.innerHTML = result.html;
+  const blocks = Array.from(root.querySelectorAll('.export-code-block'));
+  expect(blocks.map(block => block.querySelector('.export-code-language')?.textContent)).toEqual(['Python', 'MyDSL', '纯文本']);
+  expect(blocks.map(block => block.querySelector('pre')?.textContent)).toEqual([source, source, source]);
+  expect(root.querySelector('button, .export-code-toolbar, tag')).toBeNull();
+});
+
 it('导出使用相同公式语法、提示块和可重复表头，排除编辑控件', async () => {
   const markdown = '# Report\n\n> [!IMPORTANT]\n> 正文 $ x^2 $\n\n\\[\\begin{pmatrix}1&2\\\\[2pt]3&4\\end{pmatrix}\\]\n\n| A | B |\n| - | - |\n| 1 | 2 |';
   const result = await renderDocument(markdown + '\n\n- [x] 已完成\n- [ ] 待完成', 'Report', '');

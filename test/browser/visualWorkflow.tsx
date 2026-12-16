@@ -61,7 +61,7 @@ const qa = {
   exportPdfPayload: async () => {
     const { renderDocument } = await import('../../src/features/export/renderDocument');
     const { DEFAULT_PDF } = await import('../../src/features/export/model');
-    const { exportFontCss } = await import('../../src/features/export/capture');
+    const { exportFontCss } = await import('../../src/features/export/exportFontCss');
     const result = await renderDocument('', '可视化工作流验收', '', undefined, getMdTipTapEditor(key)!.state.doc);
     return { title: result.title, html: result.html, options: DEFAULT_PDF, fontCss: exportFontCss() };
   },

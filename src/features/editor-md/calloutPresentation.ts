@@ -65,6 +65,7 @@ export function calloutStyle(attrs: Record<string, unknown>): CSSProperties {
   return {
     '--callout-accent': `var(--alert-${value.kind}-border, ${ALERT_META[value.kind].color})`,
     ...(text ? { '--callout-text': text } : {}),
+    ...(autoText ? { '--callout-body-text': autoText } : {}),
     ...(value.borderColor ? { '--callout-border': value.borderColor } : {}),
     ...(value.backgroundColor ? { '--callout-background': value.backgroundColor } : {}),
   } as CSSProperties;

@@ -113,7 +113,7 @@ export function createLayoutSession(root: HTMLElement) {
   };
   return { async update(options: PdfOptions): Promise<LayoutReport> {
     const numberBandChanged = previous && previous.marginMm < 8 && previous.pageNumbers !== options.pageNumbers;
-    const global = !previous || numberBandChanged || ['paper', 'landscape', 'marginMm', 'horizontalMarginMm', 'fontPt', 'lineHeight', 'paragraphSpacingEm'].some(key => options[key as keyof PdfOptions] !== previous![key as keyof PdfOptions]);
+    const global = !previous || numberBandChanged || ['paper', 'landscape', 'marginMm', 'horizontalMarginMm', 'fontFamily', 'fontPt', 'lineHeight', 'paragraphSpacingEm'].some(key => options[key as keyof PdfOptions] !== previous![key as keyof PdfOptions]);
     const changed = new Set<string>();
     if (global) { itemIndex.forEach((_elements, id) => changed.add(id)); adjustable.clear(); issues.clear(); }
     else for (const id of new Set([...Object.keys(previous!.items), ...Object.keys(options.items)])) if (previous!.items[id] !== options.items[id]) changed.add(id);
