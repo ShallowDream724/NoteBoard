@@ -1,0 +1,700 @@
+{
+  "measured_utc": "2026-12-16T10:17:06.247913+00:00",
+  "hardware": {
+    "os_version": "10.0.26100",
+    "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "ram_gib": 31.7,
+    "logical_cpus": 16,
+    "physical_cores": 8,
+    "webview2_version": "159.0.4402.55",
+    "display_adapters": [
+      "GameViewer Virtual Display Adapter",
+      "Intel(R) UHD Graphics",
+      "NVIDIA GeForce RTX 3060 Laptop GPU"
+    ]
+  },
+  "viewport_dip": [
+    1100,
+    720
+  ],
+  "memory_points_s": [
+    6,
+    6.25,
+    6.5,
+    6.75,
+    7
+  ],
+  "builds": {
+    "stable": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "ebbdb0f17baecffc2f70b8498bba30d34f2e3a8e125ea8570b16cc9278fb6fe2",
+      "payload_sha256": {
+        "noteboard.exe": "3a5d2c06709d5806c429b6f3b7ffa058b1c30344db96102a523fd2ae6a4035ca"
+      }
+    },
+    "candidate": {
+      "installer": "NoteBoard_1.0.5_x64-setup.exe",
+      "installer_sha256": "9db7d45fe2e2a995a1fe016c6247c0461e61624e624675e7982e1344e5f974b1",
+      "payload_sha256": {
+        "noteboard-web.exe": "44e3a05cffac8b2353538bf6698534dbf1a78ee4e8c3be88d3d72762d6c8d398",
+        "noteboard.exe": "2384d3e550b9d1ad2ebae9b08ab5a0a3d03b8b0dbf28eb0231396e568d9c4c22",
+        "pdfium.dll": "c77f05e64e9f096bf2f1259cb0223510463c895232e4aa4eca210a4f5c972341"
+      }
+    }
+  },
+  "workloads": {
+    "note1.txt": {
+      "bytes": 5216,
+      "sha256": "f2cb71594b9197ca1213d7b17d6a2ca1e7bb2b2acac68ef3954146a59960c14c"
+    },
+    "note2.txt": {
+      "bytes": 5216,
+      "sha256": "28544296ccdba6bbc95c1aaa5e07d74595c301afca06805ca4dc9135237c7210"
+    },
+    "note3.txt": {
+      "bytes": 5216,
+      "sha256": "ed80f41c5456d8eb736a4eaccfa127651130783bec096efa12b2b39179c87c6b"
+    },
+    "note4.txt": {
+      "bytes": 5216,
+      "sha256": "58c804d1cfc1bd85ee31a609f06e60292ead1f446b9a2deb43848dcd3377e906"
+    },
+    "note5.txt": {
+      "bytes": 5216,
+      "sha256": "4e075fb473b5516d06d0d0b336ca220c952877a10ccf699bc679428eba71b3dd"
+    }
+  },
+  "ocr_language": "zh-Hans-CN",
+  "samples": [
+    {
+      "edition": "stable",
+      "trial": 1,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 296.33203125,
+          "working_set_mib": 539.88671875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 296.30078125,
+          "working_set_mib": 540.04296875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 295.7890625,
+          "working_set_mib": 539.8984375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 295.875,
+          "working_set_mib": 540.10546875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 295.75,
+          "working_set_mib": 539.984375,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 295.88,
+      "working_set_mib": 539.98,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "trial": 1,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 10.38671875,
+          "working_set_mib": 41.73046875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 10.38671875,
+          "working_set_mib": 41.73046875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 10.38671875,
+          "working_set_mib": 41.73046875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.38671875,
+          "working_set_mib": 41.73046875,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 10.38671875,
+          "working_set_mib": 41.73046875,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.39,
+      "working_set_mib": 41.73,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "trial": 1,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 358.71875,
+          "working_set_mib": 600.65625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 358.71875,
+          "working_set_mib": 600.65625,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 358.921875,
+          "working_set_mib": 600.8203125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.751,
+          "private_mib": 359.00390625,
+          "working_set_mib": 601.01953125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 358.90234375,
+          "working_set_mib": 600.92578125,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 358.9,
+      "working_set_mib": 600.82,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "trial": 1,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 10.62890625,
+          "working_set_mib": 41.73828125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 10.62890625,
+          "working_set_mib": 41.73828125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 10.62890625,
+          "working_set_mib": 41.73828125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.751,
+          "private_mib": 10.62890625,
+          "working_set_mib": 41.73828125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 10.62890625,
+          "working_set_mib": 41.73828125,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.63,
+      "working_set_mib": 41.74,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "candidate",
+      "trial": 2,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 10.45703125,
+          "working_set_mib": 41.09375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.251,
+          "private_mib": 10.45703125,
+          "working_set_mib": 41.09375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 10.45703125,
+          "working_set_mib": 41.09375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.45703125,
+          "working_set_mib": 41.09375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 10.45703125,
+          "working_set_mib": 41.09375,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.46,
+      "working_set_mib": 41.09,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "trial": 2,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 292.94921875,
+          "working_set_mib": 533.39453125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 292.953125,
+          "working_set_mib": 533.546875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 293.0078125,
+          "working_set_mib": 533.60546875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 293.09765625,
+          "working_set_mib": 533.8125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 292.984375,
+          "working_set_mib": 533.70703125,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 292.98,
+      "working_set_mib": 533.61,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "trial": 2,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 10.50390625,
+          "working_set_mib": 41.6640625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 10.50390625,
+          "working_set_mib": 41.6640625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 10.50390625,
+          "working_set_mib": 41.6640625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.50390625,
+          "working_set_mib": 41.6640625,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 10.50390625,
+          "working_set_mib": 41.6640625,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.5,
+      "working_set_mib": 41.66,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "trial": 2,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 357.296875,
+          "working_set_mib": 599.53125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.251,
+          "private_mib": 357.0703125,
+          "working_set_mib": 599.02734375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 357.0703125,
+          "working_set_mib": 599.046875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 357.21484375,
+          "working_set_mib": 599.34375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 357.15625,
+          "working_set_mib": 599.29296875,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 357.16,
+      "working_set_mib": 599.29,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "stable",
+      "trial": 3,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 294.86328125,
+          "working_set_mib": 534.28125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.251,
+          "private_mib": 294.7734375,
+          "working_set_mib": 534.4453125,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 294.77734375,
+          "working_set_mib": 534.5,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.751,
+          "private_mib": 294.92578125,
+          "working_set_mib": 534.82421875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 294.9296875,
+          "working_set_mib": 534.828125,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 294.86,
+      "working_set_mib": 534.5,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "trial": 3,
+      "scenario": "home",
+      "dpi": 192,
+      "verified_labels": [
+        "打开文件夹",
+        "打开文件"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 10.171875,
+          "working_set_mib": 40.9453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.25,
+          "private_mib": 10.171875,
+          "working_set_mib": 40.9453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 10.171875,
+          "working_set_mib": 40.9453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.171875,
+          "working_set_mib": 40.9453125,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 10.171875,
+          "working_set_mib": 40.9453125,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.17,
+      "working_set_mib": 40.95,
+      "processes": 1,
+      "webviews": 0
+    },
+    {
+      "edition": "stable",
+      "trial": 3,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.0,
+          "private_mib": 359.01171875,
+          "working_set_mib": 602.13671875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.251,
+          "private_mib": 359.01171875,
+          "working_set_mib": 601.54296875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.501,
+          "private_mib": 359.01171875,
+          "working_set_mib": 601.54296875,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 6.751,
+          "private_mib": 359.13671875,
+          "working_set_mib": 601.7109375,
+          "processes": 7,
+          "webviews": 6
+        },
+        {
+          "time_s": 7.0,
+          "private_mib": 359.16015625,
+          "working_set_mib": 601.85546875,
+          "processes": 7,
+          "webviews": 6
+        }
+      ],
+      "private_mib": 359.01,
+      "working_set_mib": 601.71,
+      "processes": 7,
+      "webviews": 6
+    },
+    {
+      "edition": "candidate",
+      "trial": 3,
+      "scenario": "tabs",
+      "dpi": 192,
+      "verified_labels": [
+        "note1.txt",
+        "note2.txt",
+        "note3.txt",
+        "note4.txt",
+        "note5.txt"
+      ],
+      "snapshots": [
+        {
+          "time_s": 6.001,
+          "private_mib": 10.65625,
+          "working_set_mib": 41.7734375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.251,
+          "private_mib": 10.65625,
+          "working_set_mib": 41.7734375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.5,
+          "private_mib": 10.65625,
+          "working_set_mib": 41.7734375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 6.75,
+          "private_mib": 10.65625,
+          "working_set_mib": 41.7734375,
+          "processes": 1,
+          "webviews": 0
+        },
+        {
+          "time_s": 7.001,
+          "private_mib": 10.65625,
+          "working_set_mib": 41.7734375,
+          "processes": 1,
+          "webviews": 0
+        }
+      ],
+      "private_mib": 10.66,
+      "working_set_mib": 41.77,
+      "processes": 1,
+      "webviews": 0
+    }
+  ]
+}
