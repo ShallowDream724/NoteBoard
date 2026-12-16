@@ -224,7 +224,7 @@ impl Desktop {
         let action_width =
             ACTION_SIZE * actions.len() as f32 + ACTION_GAP * (actions.len() - 1) as f32;
         let title_space = width - 16.0 - 8.0 - action_width;
-        let title_font = Font::new(FontKind::Custom(1), 12.0).weight(FontWeight::SEMIBOLD);
+        let title_font = Font::new(FontKind::Custom(1), 11.0).weight(FontWeight::MEDIUM);
         let title = ["资源管理器", "文件"]
             .into_iter()
             .find(|label| ui.measure_text(title_font, label) <= title_space);
@@ -239,7 +239,7 @@ impl Desktop {
             if let Some(title) = title {
                 ui.text(title)
                     .font(title_font.kind)
-                    .font_semibold()
+                    .font_medium()
                     .text_size(title_font.size)
                     .text_color(palette.tree_ink);
                 ui.spacer();
