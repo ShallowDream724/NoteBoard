@@ -91,6 +91,9 @@ impl Draw<'_, '_> {
                     node,
                     bounds: ui.container_rect().unwrap_or_default(),
                 };
+                if self.path.is_empty() {
+                    self.block_markers.on_media(collection.bounds);
+                }
                 if carousel {
                     self.carousel(ui, collection, width, depth, open);
                 } else {
@@ -523,6 +526,7 @@ impl Draw<'_, '_> {
             .unwrap_or_else(|| aspect.map_or(104., |aspect| width / aspect).min(maximum));
         let moving = slide.is_some_and(|slide| slide.moving);
         let hover = !moving && ui.local("photo-hover", || false);
+        let mut menu_open = false;
         let ((target, preview, handle), frame) =
             ui.stack().w(width).h(height).children_with_response(|ui| {
                 ui.stack()
@@ -605,8 +609,11 @@ impl Draw<'_, '_> {
                             ui.text("正在加载…").text_size(12).text_color(palette.muted);
                         });
                 }
+                if single && self.path.is_empty() {
+                    self.block_markers.on_media(target.rect());
+                }
                 let preview = if hover {
-                    self.photo_toolbar(ui, node, ready.is_some(), single, target.rect())
+                    self.photo_toolbar(ui, node, ready.is_some(), single, target.rect(), &mut menu_open)
                 } else {
                     false
                 };
@@ -616,7 +623,7 @@ impl Draw<'_, '_> {
                 (target, preview, handle)
             });
         let bounds = frame.rect();
-        let hovered = !moving
+        let hovered = menu_open || !moving
             && ui
                 .input()
                 .pointer
@@ -667,10 +674,18 @@ impl Draw<'_, '_> {
         ready: bool,
         single: bool,
         frame: Rect,
+        menu_open: &mut bool,
     ) -> bool {
         let palette = self.content.palette;
         let inset = self.block_markers.overlap(self.block_bounds, frame);
-        let show_presets = single && frame.w - inset >= 305.;
+        // The row needs 8 px on either side, 6 px of padding and 26 px per
+        // action with 4 px gaps. Keep small photos operable via their menu.
+        let available = frame.w - inset;
+        if available < 54. || frame.h < 40. {
+            return false;
+        }
+        let compact = available < if single { 144. } else { 114. };
+        let show_presets = single && available >= 366.;
         ui.row()
             .self_start()
             .justify_self_end()
@@ -684,6 +699,26 @@ impl Draw<'_, '_> {
             .bg(palette.paper)
             .shadow_sm()
             .children(|ui| {
+                if compact && !self.content.read_only {
+                    if ready && available >= 84. && icon_button(ui, "编辑图片", IconName::Edit) {
+                        self.edit_photo(ui, node);
+                    }
+                    let more = ui.button("更多图片操作")
+                        .ghost()
+                        .icon(IconName::More)
+                        .icon_only()
+                        .w(26)
+                        .metrics(22., 5., 5., 12., 14.)
+                        .tooltip("更多图片操作")
+                        .response();
+                    let mut preview = false;
+                    ui.dropdown_menu(&more).children(|ui| {
+                        *menu_open = true;
+                        preview = ready && ui.menu_item("查看大图 / 放大预览").icon(IconName::Expand).clicked();
+                        self.photo_menu(ui, node, ready, single);
+                    });
+                    return preview;
+                }
                 let preview = ready && icon_button(ui, "查看大图 / 放大预览", IconName::Expand);
                 if self.content.read_only {
                     return preview;
@@ -771,6 +806,9 @@ impl Draw<'_, '_> {
             if ui.menu_item("编辑图注").clicked() {
                 self.begin_caption();
             }
+            if let Some(action) = super::block_controls::block_bookmark(ui, self.content, self.index) {
+                *self.action = Some(action);
+            }
             ui.separator();
             if let Some(width) = width_change(ui, node, self.content.palette) {
                 self.change_media(|node| node["attrs"]["width"] = json!(width));
@@ -797,6 +835,9 @@ impl Draw<'_, '_> {
                 ui,
                 Form::collection(self.block, self.raw, self.path.clone()),
             );
+        }
+        if let Some(action) = super::block_controls::block_bookmark(ui, self.content, self.index) {
+            *self.action = Some(action);
         }
     }
 

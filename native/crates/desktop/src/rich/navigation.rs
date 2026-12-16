@@ -47,6 +47,8 @@ pub(super) struct Navigation {
     focus_bookmark: bool,
     marker_revision: Option<u64>,
     markers: BTreeMap<usize, Vec<BookmarkMarker>>,
+    jumps: Vec<Option<Range<usize>>>,
+    feedback: Option<Result<String, String>>,
     quick_for: Option<u64>,
     quick_destinations: Vec<Destination>,
     quick_history: VecDeque<(u64, usize, usize, f32)>,
@@ -93,6 +95,8 @@ struct SavedBookmarks {
 struct Bookmark {
     offset: usize,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<(usize, [u8; 32])>,
     label: String,
     #[serde(default)]
     explicit_range: bool,
@@ -101,6 +105,18 @@ struct Bookmark {
 }
 
 impl RichView {
+    pub(super) fn bookmark_selection(&self, doc: &Document) -> Option<Range<usize>> {
+        let (from, to) = self.editor.selection()?;
+        if from == to {
+            // A caret at the end of the final cell/line still belongs to this block.
+            let start = doc.block_slice().get(from.block_index)?.range.start;
+            return Some(start..start);
+        }
+        let a = doc.source_byte_at(from)?;
+        let b = doc.source_byte_at(to)?;
+        Some(a.min(b)..a.max(b))
+    }
+
     /// Searching highlights a semantic range without moving the editing
     /// selection or giving the document the search field's keystrokes.
     pub(super) fn update_find_hit(&mut self, version: u64, document: &Document) {
@@ -141,6 +157,7 @@ impl RichView {
         let navigation = &mut self.navigation;
         if navigation.quick_for != Some(version) {
             navigation.update_outline(document, version);
+            navigation.markers(document, version);
             let source = document.source();
             navigation.quick_destinations = navigation.outline.iter().map(|entry| Destination {
                 kind: DestinationKind::Heading(entry.depth + 1),
@@ -150,12 +167,12 @@ impl RichView {
                 preview: source.get(entry.range.start..)
                     .and_then(|text| text.lines().next())
                     .map_or_else(String::new, preview),
-            }).chain(navigation.bookmarks.entries.iter().filter_map(|entry| {
-                let range = entry.resolve(source)?;
+            }).chain(navigation.bookmarks.entries.iter().zip(&navigation.jumps).filter_map(|(entry, jump)| {
+                let range = jump.clone()?;
                 Some(Destination {
                     kind: DestinationKind::Bookmark,
                     label: entry.label.clone(),
-                    preview: source.get(range.clone()).map_or_else(String::new, preview),
+                    preview: String::new(),
                     range,
                     line: None,
                 })
@@ -208,22 +225,6 @@ impl Navigation {
     pub(super) fn document() -> Self {
         Self { panel: Some(Panel::Outline), ..Self::default() }
     }
-    pub(super) fn toggle_range_bookmark(&mut self, document: &Document, range: Range<usize>) {
-        if let Some(index) = self.bookmarks.entries.iter().position(|entry| {
-            entry.explicit_range && entry.resolve(document.source()).as_ref() == Some(&range)
-        }) {
-            self.bookmarks.entries.remove(index);
-            self.selected_bookmark = None;
-            self.marker_revision = None;
-            self.quick_for = None;
-            if let Err(error) = self.bookmarks.save() {
-                self.error = Some(error.to_string());
-            }
-        } else {
-            self.command(NavigationAction::Bookmark, Some(range), document);
-        }
-    }
-
     fn update_outline(&mut self, document: &Document, version: u64) {
         if self.outline_for != Some(version) {
             self.outline = outlines(document);
@@ -263,12 +264,11 @@ impl Navigation {
             }
             NavigationAction::Find => self.open_find(),
             NavigationAction::Bookmark => {
-                self.surface.select_bookmarks();
-                self.panel = Some(Panel::Bookmarks);
-                self.marker_revision = None;
-                self.quick_for = None;
                 if let Some(range) = selection {
-                    self.error = self.bookmarks.add(document, range).err().map(|error| error.to_string());
+                    self.change_bookmark(document, range, false);
+                } else {
+                    self.surface.select_bookmarks();
+                    self.panel = Some(Panel::Bookmarks);
                 }
             }
             NavigationAction::OpenBookmark(index) => {
@@ -297,13 +297,16 @@ impl Navigation {
     ) -> &BTreeMap<usize, Vec<BookmarkMarker>> {
         if self.marker_revision != Some(revision) {
             self.markers.clear();
+            self.jumps.clear();
             for (index, bookmark) in self.bookmarks.entries.iter().enumerate() {
+                self.jumps.push(None);
                 let Some(range) = bookmark.resolve(document.source()) else {
                     continue;
                 };
-                let Some(begin) = document.semantic_anchor_at(range.start) else {
+                let Some(begin) = document.anchor_at(range.start) else {
                     continue;
                 };
+                self.jumps[index] = Some(if bookmark.explicit_range { range.clone() } else { range.start..range.start });
                 let endpoint = bookmark
                     .explicit_range
                     .then(|| {
@@ -320,6 +323,14 @@ impl Navigation {
                 let block = endpoint
                     .as_ref()
                     .map_or(begin.block_index, |anchor| anchor.block_index);
+                // Code and diagram canvases have their own text layout. Keep their
+                // exact jump range, but put their badge in the block header.
+                let target = &document.block_slice()[block];
+                let endpoint = endpoint.filter(|_| {
+                    !matches!(target.kind, noteboard_document::BlockKind::Code(_))
+                        && !target.node.as_ref().is_some_and(|n| matches!(kind(n),
+                            "codeBlock" | "mermaidBlock" | "plantumlBlock" | "infographicBlock" | "mathBlock"))
+                });
                 self.markers
                     .entry(block)
                     .or_default()
@@ -338,6 +349,8 @@ impl Navigation {
 }
 
 mod panel;
+mod targets;
+pub(super) use targets::bookmark_kind;
 
 impl Bookmarks {
     fn attach(&mut self, path: Option<&Path>) -> io::Result<()> {
@@ -367,53 +380,6 @@ impl Bookmarks {
         }
     }
 
-    fn add(&mut self, document: &Document, range: Range<usize>) -> io::Result<()> {
-        let explicit_range = !range.is_empty();
-        let mut block_text = None;
-        let range = if range.is_empty() {
-            let Some(block) = document.block_at(range.start) else {
-                return Err(io::Error::other("先在正文中选择一个位置。"));
-            };
-            block_text = block.node.as_ref().map(text_of).filter(|text| !text.trim().is_empty());
-            block.range
-        } else {
-            range
-        };
-        let Some(source) = document
-            .source()
-            .get(range.clone())
-            .filter(|source| !source.trim().is_empty())
-        else {
-            return Err(io::Error::other("先在正文中选择一个位置。"));
-        };
-        let bookmark = Bookmark {
-            offset: range.start,
-            source: source.to_owned(),
-            label: block_text.as_deref().unwrap_or(source)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(44)
-                .collect(),
-            explicit_range,
-            color: 0,
-        };
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.explicit_range == explicit_range && entry.resolve(document.source()) == Some(range.clone()))
-        {
-            return Ok(());
-        }
-        if self.entries.len() == 100 {
-            return Err(io::Error::other("本篇笔记已有 100 个书签"));
-        }
-        self.entries.push(bookmark);
-        self.entries.sort_by_key(|entry| entry.offset);
-        self.save()
-    }
-
     fn save(&self) -> io::Result<()> {
         let Some(path) = &self.identity else {
             return Ok(());
@@ -433,21 +399,6 @@ impl Bookmarks {
             fs::create_dir_all(directory)?;
         }
         noteboard_workspace::write_state(&target, &data)
-    }
-}
-
-impl Bookmark {
-    fn resolve(&self, input: &str) -> Option<Range<usize>> {
-        let old = self.offset..self.offset.checked_add(self.source.len())?;
-        if input.get(old.clone()) == Some(self.source.as_str()) {
-            return Some(old);
-        }
-        let mut candidates = input.match_indices(&self.source);
-        let (index, _) = candidates.next()?;
-        candidates
-            .next()
-            .is_none()
-            .then_some(index..index + self.source.len())
     }
 }
 

@@ -165,7 +165,7 @@ impl Draw<'_, '_> {
                             .response();
                         if self.path.is_empty() {
                             let rect = copy.rect();
-                            self.code_marker_edge = Some((rect.x, rect.y + rect.h * 0.5));
+                            self.block_markers.align(rect.x, rect.y + rect.h * 0.5);
                         }
                         if copy.clicked() {
                             ui.copy_text(code);
@@ -185,6 +185,19 @@ impl Draw<'_, '_> {
                     colors.sidebar = p.code_surface;
                     let width = ui.available_width();
                     source.show(ui, colors, width, height, false);
+                    if !readonly && let Some(range) = source.context_selection() {
+                        self.editor.code_context = if let Some(fence) = &fence {
+                            let start = self.block.range.start + fence.body.start;
+                            Some(start + range.start..start + range.end)
+                        } else {
+                            // Native code is escaped in the document. Use its text span.
+                            let mut path = self.path.clone();
+                            path.push(0);
+                            self.block.source_byte_at(&path, range.start)
+                                .zip(self.block.source_byte_at(&path, range.end))
+                                .map(|(start, end)| start..end)
+                        };
+                    }
                     if (source.fence_height(max_height) - height).abs() > 0.5 {
                         ui.request_repaint();
                     }

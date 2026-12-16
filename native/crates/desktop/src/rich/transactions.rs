@@ -118,19 +118,18 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
         RichAction::Navigate(command) => {
             let selection = loaded.source.selection();
             if let Some(note) = &mut loaded.note {
+                let selection = if matches!(command, super::navigation::NavigationAction::Bookmark) {
+                    note.view.bookmark_selection(&note.document).unwrap_or(selection)
+                } else {
+                    selection
+                };
                 note.view.navigate(command, selection, &note.document);
             }
             return Ok(());
         }
         RichAction::BookmarkBlock(at) => {
-            if let Some(note) = &mut loaded.note
-                && let Some(block) = note.document.block_slice().get(at.block_index)
-            {
-                let command = super::navigation::NavigationAction::Bookmark;
-                let range = note.document.rich_subtree_text_range(&at)
-                    .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b)))
-                    .map_or_else(|| block.range.clone(), |(a, b)| a..b);
-                note.view.navigate(command, range, &note.document);
+            if let Some(note) = &mut loaded.note {
+                note.view.navigation.toggle_block_bookmark(&note.document, at.block_index);
             }
             return Ok(());
         }

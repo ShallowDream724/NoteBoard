@@ -51,6 +51,8 @@ pub(super) struct Editor {
     callout_completion: Completion,
     pending_marks: Option<Vec<Value>>,
     dismiss_selection_toolbar: bool,
+    pub(super) context_menu_open: bool,
+    pub(super) code_context: Option<std::ops::Range<usize>>,
     annotation_body: bool,
     pub(super) caption_label: Option<&'static str>,
     pub(super) pending_paste: Option<clipboard::PendingPaste>,
@@ -180,6 +182,18 @@ impl Editor {
         self.regions.iter().find(|region| region.rect.contains(x, y)).map(|region| region.hit(x, y))
     }
 
+    pub(super) fn selection_at(&self, block: usize, (x, y): (f32, f32)) -> Option<&Selection> {
+        let selection @ (a, b) = self.selection.as_ref().filter(|(a, b)| a != b)?;
+        let region = self.regions.iter().rev().find(|region| {
+            region.block == block && region.rect.contains(x, y)
+        })?;
+        let row = ((y - region.rect.y) / region.layout.line_height) as usize;
+        let line = region.layout.lines.get(row)?;
+        let (start, end, _) = region.selected_stops(line, ordered(a, b))?;
+        let offset = x - region.rect.x - line.origin;
+        (line.stops[start].x..line.stops[end].x).contains(&offset).then_some(selection)
+    }
+
     pub(super) fn transfer_blocked(&self) -> bool {
         self.pending_paste.is_some() || self.input.as_ref().is_some_and(|input| input.composing)
     }
@@ -232,7 +246,7 @@ impl Editor {
     }
 
     pub(super) fn selection_rect(&self, body: Rect) -> Option<Rect> {
-        if self.dragging.is_some() || self.slash.is_some() || self.dismiss_selection_toolbar {
+        if self.dragging.is_some() || self.slash.is_some() || self.dismiss_selection_toolbar || self.context_menu_open {
             return None;
         }
         let (start, end) = self.selection.as_ref()?;
@@ -277,6 +291,8 @@ impl Editor {
             self.dragging = None;
         }
         self.regions.clear();
+        self.context_menu_open = false;
+        self.code_context = None;
         self.boundaries.clear();
         self.boundary_button = None;
         self.input = None;
@@ -1337,6 +1353,17 @@ pub(super) fn paragraph_edge(block: usize, nodes: &[Value], end: bool) -> Semant
 }
 
 impl Region {
+    fn selected_stops(
+        &self,
+        line: &Line,
+        (from, to): (&SemanticAnchor, &SemanticAnchor),
+    ) -> Option<(usize, usize, bool)> {
+        let start = line.stops.iter().position(|stop| self.compare(*stop, from) != Ordering::Less)?;
+        let end = line.stops.iter().rposition(|stop| self.compare(*stop, to) != Ordering::Greater)?;
+        let extends = self.compare(*line.stops.last()?, to) == Ordering::Less;
+        (start <= end).then_some((start, end, extends))
+    }
+
     fn anchor(&self, stop: Stop) -> SemanticAnchor {
         let mut path = self.path.clone();
         path.extend(stop.child);
@@ -1465,18 +1492,7 @@ impl Region {
         let focused = caret.and_then(|(row, slot)| self.layout.lines[row].stops[slot].child);
         for (row, line) in self.layout.lines.iter().enumerate() {
             let y = row as f32 * height;
-            let selected_stops = selected.and_then(|(from, to)| {
-                let start = line
-                    .stops
-                    .iter()
-                    .position(|stop| self.compare(*stop, from) != Ordering::Less)?;
-                let end = line
-                    .stops
-                    .iter()
-                    .rposition(|stop| self.compare(*stop, to) != Ordering::Greater)?;
-                let extends = self.compare(*line.stops.last().unwrap(), to) == Ordering::Less;
-                (start <= end).then_some((start, end, extends))
-            });
+            let selected_stops = selected.and_then(|range| self.selected_stops(line, range));
             let fragments = line.fragments.iter().map(|fragment| {
                 let node = &nodes[fragment.child];
                 (fragment, node, style.base.with_marks(node, palette))
@@ -1644,21 +1660,31 @@ impl Layout {
     ) -> Self {
         let mut lines = Vec::new();
         let mut line = Line::default();
-        let mut gaps = gaps.iter().peekable();
-        let mut insert_gap = |line: &mut Line, child: usize, byte: usize| {
-            while let Some(gap) = gaps.peek().filter(|g| (g.child, g.byte) <= (child, byte)) {
-                // A trailing badge hangs outside the text. Only make room when
-                // another glyph can follow on this line.
-                let follows = nodes[child]["text"].as_str().is_some_and(|text| byte < text.len())
-                    || nodes.get(child + 1).is_some_and(|node| kind(node) != "hardBreak");
-                if follows && !line.stops.is_empty() && (gap.child, gap.byte) == (child, byte) {
-                    line.width += gap.width;
+        let mut gaps = gaps;
+        // Keep the endpoint and its badges on the same line. The caret stop
+        // stays at the end of the text, before the reserved visual space.
+        fn take_gap(gaps: &mut &[super::markers::Gap], child: usize, byte: usize) -> f32 {
+            let mut width = 0.;
+            while let Some((gap, rest)) = gaps.split_first() {
+                if (gap.child, gap.byte) > (child, byte) {
+                    break;
                 }
-                gaps.next();
+                if (gap.child, gap.byte) == (child, byte) {
+                    width += gap.width;
+                }
+                *gaps = rest;
             }
-        };
+            width
+        }
         for (child, node) in nodes.iter().enumerate() {
-            insert_gap(&mut line, child, 0);
+            let leading = take_gap(&mut gaps, child, 0);
+            if leading > 0. {
+                if line.width > 0. && line.width + leading > width {
+                    line.wrap(&mut lines);
+                }
+                line.stops.push(Stop { child: Some(child), byte: 0, x: line.width });
+                line.width += leading;
+            }
             if kind(node) == "hardBreak" {
                 line.stops.push(Stop {
                     child: Some(child),
@@ -1671,10 +1697,13 @@ impl Layout {
                     byte: 1,
                     x: 0.0,
                 });
+                line.width += take_gap(&mut gaps, child, 1);
                 continue;
             }
             if kind(node) == "mathInline" {
                 let latex = attr(node, "latex");
+                let end = latex.len().max(1);
+                let gap = take_gap(&mut gaps, child, end);
                 let max_height = style.line_height() - 3.0;
                 let advance = formula(formulas, child)
                     .map_or_else(
@@ -1684,11 +1713,12 @@ impl Layout {
                             w * (max_height / h.max(1.0)).min(1.0)
                         },
                     )
-                    .min(width);
-                if line.width > 0.0 && line.width + advance > width {
+                    .min((width - gap).max(1.));
+                if line.width > 0.0 && line.width + advance + gap > width {
                     line.wrap(&mut lines);
                 }
-                line.append(child, 0, latex.len().max(1), advance);
+                line.append(child, 0, end, advance);
+                line.width += gap;
                 continue;
             }
             let text = node["text"].as_str().unwrap_or_default();
@@ -1696,7 +1726,9 @@ impl Layout {
             let mut offset = 0;
             // Word boundaries keep Latin words together; oversized words still wrap at graphemes.
             for word in text.split_word_bounds() {
-                let word_width = p.measure(f, word);
+                let word_width = p.measure(f, word) + gaps.iter()
+                    .take_while(|g| g.child == child && g.byte <= offset + word.len())
+                    .map(|g| g.width).sum::<f32>();
                 if line.width > 0.0 && line.width + word_width > width && word_width <= width {
                     line.wrap(&mut lines);
                 }
@@ -1718,12 +1750,13 @@ impl Layout {
                         continue;
                     }
                     let advance = p.measure(f, grapheme).max(0.0);
-                    if line.width > 0.0 && line.width + advance > width {
+                    let end = offset + grapheme.len();
+                    let gap = take_gap(&mut gaps, child, end);
+                    if line.width > 0.0 && line.width + advance + gap > width {
                         line.wrap(&mut lines);
                     }
-                    let end = offset + grapheme.len();
                     line.append(child, offset, end, advance);
-                    insert_gap(&mut line, child, end);
+                    line.width += gap;
                     offset = end;
                 }
             }
@@ -1795,9 +1828,6 @@ impl Layout {
 
 impl Line {
     fn wrap(&mut self, lines: &mut Vec<Self>) {
-        if let Some(stop) = self.stops.last() {
-            self.width = stop.x;
-        }
         self.wrapped = true;
         lines.push(std::mem::take(self));
     }

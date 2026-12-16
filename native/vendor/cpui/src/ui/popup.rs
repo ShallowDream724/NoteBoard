@@ -1391,6 +1391,21 @@ pub struct ContextMenu<'u, 'a> {
 }
 
 impl<'a> ContextMenu<'_, 'a> {
+    /// Also open on a child of a container. A child with its own context or
+    /// text editing menu retains that menu.
+    pub fn include_children(mut self) -> Self {
+        let ctx = &mut *self.ui.ctx;
+        if self.target.hovered()
+            && let Some(child) = ctx.secondary
+            && child != self.target.id
+            && !ctx.text_menu.is_some_and(|menu| menu.target == child)
+            && ctx.context_menu_targets.insert(child)
+        {
+            self.target.secondary_clicked = true;
+        }
+        self
+    }
+
     /// Declares the items with `f` while open.
     ///
     /// Returns the result of `f`, or `None` when closed. Once closed, it fades out: `f` still

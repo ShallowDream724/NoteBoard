@@ -126,7 +126,6 @@ struct Draw<'a, 'view> {
     caption_draft: &'view mut Option<Box<captions::Draft>>,
     source_draft: &'view mut Option<rendered_blocks::Draft>,
     block_markers: markers::BlockMarkers,
-    code_marker_edge: Option<(f32, f32)>,
     action: &'view mut Option<RichAction>,
     editor: &'view mut selection::Editor,
     disclosures: &'view mut scroll::Disclosures,
@@ -217,6 +216,11 @@ impl RichView {
             return dpi;
         }
         crate::platform::device_dpi()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn viewing_editable_photo(&self) -> bool {
+        self.viewer.as_ref().and_then(|v| v.photo.as_ref()).is_some_and(|p| p.editable())
     }
 
     pub(crate) fn dialog_open(&self, ui: &Ui<'_>) -> bool {
@@ -686,7 +690,6 @@ impl RichView {
                                                 caption_draft: &mut self.caption_draft,
                                                 source_draft: &mut self.source_draft,
                                                 block_markers: markers::BlockMarkers::default(),
-                                                code_marker_edge: None,
                                                 action: &mut action,
                                                 editor: &mut self.editor,
                                                 disclosures: &mut self.scroll.disclosures,
@@ -1011,9 +1014,17 @@ impl Draw<'_, '_> {
             .map_or(&[][..], Vec::as_slice);
         self.block_markers = markers::BlockMarkers::new(&annotations, bookmarks, ui);
         self.editor.markers.set(&annotations, bookmarks);
+        let node_kind = block.node.as_ref().map_or("", kind);
+        // Text and grids need a real gutter. Framed blocks reserve the corner
+        // inside their own header, so their borders and media stay full width.
+        let gutter = match node_kind {
+            "paragraph" | "heading" | "orderedList" | "bulletList" | "taskList"
+            | "horizontalRule" | "table" => self.block_markers.width(),
+            _ => 0.,
+        };
         let (toggled, response) = ui.stack().w_fill().children_with_response(|ui| {
             self.block_bounds = ui.container_rect().unwrap_or_default();
-            ui.column().w_fill().children(|ui| {
+            ui.column().w_fill().pr(gutter).min_h(self.block_markers.height()).children(|ui| {
                 if let Some(node) = block.node.as_ref() {
                     self.node(ui, node, 0);
                 } else {
@@ -1030,6 +1041,11 @@ impl Draw<'_, '_> {
             } else {
                 None
             };
+            if gutter > 0. && matches!(node_kind, "paragraph" | "heading")
+                && let Some(line) = self.editor.last_first_line(self.index, &self.path)
+            {
+                self.block_markers.align(self.block_bounds.right(), line.y + line.h * 0.5);
+            }
             if self.content.bookmarks.is_some()
                 && self.content.active_block_control != Some(self.index)
                 && let BlockKind::Heading(level) = block.kind
@@ -1052,23 +1068,26 @@ impl Draw<'_, '_> {
                     });
             }
             let mut next_slot = 0;
-            let mut position = |editor: &selection::Editor, endpoint: Option<&SemanticAnchor>, size: f32| {
+            let mut position = |editor: &selection::Editor, endpoint: Option<&SemanticAnchor>, kind: markers::Kind| {
+                let size = kind.size();
                 let Some(anchor) = endpoint else {
                     let slot = next_slot;
                     next_slot += 1;
-                    return Some(self.block_markers.position(self.block_bounds, self.code_marker_edge, slot, size));
+                    return Some(self.block_markers.position(self.block_bounds, slot, size));
                 };
                 // A folded or virtualized text run has no visible anchor.
                 let caret = editor.caret_rect(anchor)?;
-                let spacing = if matches!(block.kind, BlockKind::Heading(_)) { 1.25 } else { self.content.presentation.line_height };
-                let top = caret.y - self.block_bounds.y + (caret.h - caret.h / spacing) * 0.5;
-                Some((caret.x - self.block_bounds.x, top - size * 0.35 - 2.))
+                let top = caret.y - self.block_bounds.y + ((caret.h - size) * 0.2).max(0.);
+                Some((caret.x - self.block_bounds.x, top))
             };
             for (slot, badge) in annotations.iter().enumerate() {
                 ui.key(("annotation-mark", slot), |ui| {
                     let kind = markers::Kind::Annotation { table: badge.endpoint.is_none() && block.node.as_ref().is_some_and(|n| kind(n) == "table") };
-                    let Some((x, y)) = position(self.editor, badge.endpoint.as_ref(), kind.size()) else { return };
-                    let x = if badge.endpoint.is_some() { x + 3. } else { x };
+                    let Some((x, y)) = position(self.editor, badge.endpoint.as_ref(), kind) else { return };
+                    let x = if badge.endpoint.is_some() {
+                        let previous = annotations[..slot].iter().filter(|a| a.endpoint == badge.endpoint).count();
+                        x + previous as f32 * markers::NOTE_GAP + (markers::NOTE_GAP - kind.size()) * 0.5
+                    } else { x };
                     let (response, clicked) = markers::show(ui, kind, x, y, self.content.palette);
                     if response.hovered() || clicked {
                         self.editor.readers.trigger(&badge.id, response, response.rect(), clicked, clicked && !response.clicked());
@@ -1077,15 +1096,17 @@ impl Draw<'_, '_> {
             }
             for (slot, badge) in bookmarks.iter().enumerate() {
                 ui.key(("bookmark-mark", badge.index), |ui| {
-                    let Some((x, y)) = position(self.editor, badge.endpoint.as_ref(), markers::Kind::Bookmark.size()) else { return };
+                    let kind = markers::Kind::Bookmark { inline: badge.endpoint.is_some() };
+                    let Some((x, y)) = position(self.editor, badge.endpoint.as_ref(), kind) else { return };
                     let x = x + if badge.endpoint.is_some() {
                         let notes = annotations.iter().filter(|a| a.endpoint == badge.endpoint).count();
                         let previous = bookmarks[..slot].iter().filter(|b| b.endpoint == badge.endpoint).count();
-                        notes as f32 * markers::NOTE_GAP + previous as f32 * markers::BOOKMARK_GAP - 2.
+                        notes as f32 * markers::NOTE_GAP + previous as f32 * markers::BOOKMARK_GAP
+                            + (markers::BOOKMARK_GAP - kind.size()) * 0.5
                     } else {
                         0.0
                     };
-                    if markers::show(ui, markers::Kind::Bookmark, x, y, Palette { accent: badge.color, ..self.content.palette }).1 {
+                    if markers::show(ui, kind, x, y, Palette { accent: badge.color, ..self.content.palette }).1 {
                         *self.action = Some(RichAction::Navigate(
                             navigation::NavigationAction::OpenBookmark(badge.index),
                         ));
@@ -1118,6 +1139,7 @@ impl Draw<'_, '_> {
                 false
             }
         });
+        self.bookmark_context_menu(ui, &response);
         let rect = response.rect();
         if bounds != rect {
             ui.local_mut("block-bounds", Rect::default, |bounds| *bounds = rect);

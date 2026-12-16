@@ -1,26 +1,32 @@
 use crate::Palette;
-use cpui::{CursorIcon, Font, IconName, Key, Rect, Response, Ui};
+use cpui::{CursorIcon, FillRule, Font, Key, Painter, Path, Rect, Response, StrokeStyle, Ui};
 use noteboard_document::SemanticAnchor;
+
+#[cfg(test)]
+#[path = "marker_tests.rs"]
+mod tests;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Annotation { table: bool },
-    Bookmark,
+    Bookmark { inline: bool },
 }
 
 pub(super) const SIZE: f32 = 16.0;
 pub(super) const NOTE_GAP: f32 = 22.0;
-pub(super) const BOOKMARK_GAP: f32 = 19.0;
+pub(super) const BOOKMARK_GAP: f32 = 18.0;
 
 // A bookmark's full hit area is wider than the visible bookmark and than
 // a note. Keep the same centers for both, including in a code header.
 const SLOT: f32 = 24.;
-const CENTER_Y: f32 = 16.;
+const INSET: f32 = 4.;
+const CENTER_Y: f32 = 18.;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct BlockMarkers {
     columns: usize,
     rows: usize,
+    edge: Option<(f32, f32)>,
 }
 
 impl BlockMarkers {
@@ -35,45 +41,60 @@ impl BlockMarkers {
         if count == 0 {
             return Self::default();
         }
-        let columns = count.min(((ui.available_width() * 0.25 / SLOT) as usize).max(1));
+        let columns = count.min(((ui.available_width() * 0.25 / SLOT) as usize).max(2));
         Self {
             columns,
             rows: count.div_ceil(columns),
+            edge: None,
         }
     }
 
     pub(super) fn width(self) -> f32 {
-        self.columns as f32 * SLOT
+        if self.columns == 0 {
+            0.
+        } else {
+            self.columns as f32 * SLOT + INSET
+        }
     }
 
     pub(super) fn height(self) -> f32 {
         self.rows as f32 * SLOT
     }
 
-    pub(super) fn position(
-        self,
-        bounds: Rect,
-        header: Option<(f32, f32)>,
-        slot: usize,
-        size: f32,
-    ) -> (f32, f32) {
-        let (right, center) = header
-            .map(|(x, y)| (x - bounds.x, y - bounds.y))
-            .unwrap_or((bounds.w, CENTER_Y));
+    pub(super) fn align(&mut self, right: f32, center: f32) {
+        self.edge = Some((right, center));
+    }
+
+    pub(super) fn on_media(&mut self, frame: Rect) {
+        self.align(frame.right(), frame.y + CENTER_Y.min(frame.h * 0.5));
+    }
+
+    fn edge(self, block: Rect) -> (f32, f32) {
+        self.edge.unwrap_or((block.right(), block.y + CENTER_Y))
+    }
+
+    pub(super) fn position(self, bounds: Rect, slot: usize, size: f32) -> (f32, f32) {
+        let (right, center) = self.edge(bounds);
         let column = slot % self.columns;
         let row = slot / self.columns;
-        let x = right - SLOT * (column as f32 + 0.5) - size * 0.5;
-        (x.max(0.), center + row as f32 * SLOT - size * 0.5)
+        let x = right - bounds.x - INSET - SLOT * (column as f32 + 0.5) - size * 0.5;
+        let y = center - bounds.y + row as f32 * SLOT - size * 0.5;
+        (x.max(0.), y.max(0.))
     }
 
     /// Aligned images and nested blocks only reserve the part of the gutter
     /// that actually crosses their top edge.
     pub(super) fn overlap(self, block: Rect, frame: Rect) -> f32 {
-        if self.columns == 0 || frame.y >= block.y + self.height() + 4. || frame.bottom() <= block.y
+        let (right, center) = self.edge(block);
+        let top = center - SLOT * 0.5;
+        if self.columns == 0
+            || frame.y >= top + self.height()
+            || frame.bottom() <= top
+            || frame.x >= right
         {
             return 0.;
         }
-        (frame.right() - block.right() + self.width()).clamp(0., self.width())
+        (frame.right() - right + self.width()).clamp(0., self.width())
     }
 }
 
@@ -129,9 +150,48 @@ impl Kind {
         match self {
             Self::Annotation { table: true } => 18.0,
             Self::Annotation { table: false } => SIZE,
-            Self::Bookmark => 20.0,
+            Self::Bookmark { inline: true } => 16.0,
+            Self::Bookmark { inline: false } => 20.0,
         }
     }
+}
+
+fn ribbon(p: &mut Painter<'_>, palette: Palette, inline: bool, active: bool, focus: bool) {
+    // Give the full-size ribbon a paper keyline so it also reads over photos.
+    // Inline ribbons sit raised in the text gap, with a smaller silhouette.
+    let (left, top, w, h) = if inline {
+        (4., 2., 8., 11.)
+    } else {
+        (4., 2., 12., 16.)
+    };
+    let (right, bottom) = (left + w, top + h);
+    let mut path = Path::new();
+    path.move_to(left, top + 2.)
+        .quad_to(left, top, left + 2., top)
+        .line_to(right - 2., top)
+        .quad_to(right, top, right, top + 2.)
+        .line_to(right, bottom - 1.)
+        .quad_to(right, bottom + 0.4, right - 1., bottom - 0.3)
+        .line_to(left + w * 0.5, bottom - h * 0.25)
+        .line_to(left + 1., bottom - 0.3)
+        .quad_to(left, bottom + 0.4, left, bottom - 1.)
+        .close();
+    if active {
+        let size = if inline { 16. } else { 20. };
+        p.rounded(
+            Rect::new(0., 0., size, size),
+            4.,
+            palette.paper.mix(palette.accent, 0.18),
+        );
+    }
+    if !inline || focus {
+        p.stroke_path(
+            &path,
+            StrokeStyle::new(2.),
+            if focus { palette.ink } else { palette.paper },
+        );
+    }
+    p.fill_path(&path, FillRule::NonZero, palette.accent);
 }
 
 pub(super) fn show(
@@ -144,7 +204,7 @@ pub(super) fn show(
     let size = kind.size();
     let label = match kind {
         Kind::Annotation { .. } => "补充说明",
-        Kind::Bookmark => "在书签面板查看",
+        Kind::Bookmark { .. } => "在书签面板查看",
     };
     ui.column()
         .w(0)
@@ -186,24 +246,11 @@ pub(super) fn show(
                             let y = (size - p.font_line_height(font)) * 0.5;
                             p.text(font, (x, y), "?", ink);
                         }
-                        Kind::Bookmark => {
-                            if active {
-                                p.rounded(
-                                    bounds,
-                                    4.,
-                                    palette.accent.alpha(if focus { 0.24 } else { 0.10 }),
-                                );
-                            }
-                            p.icon(
-                                IconName::Bookmark,
-                                Rect::new(2.0, 2.0, 16.0, 16.0),
-                                palette.accent,
-                            )
-                        }
+                        Kind::Bookmark { inline } => ribbon(p, palette, inline, active, focus),
                     }
                 });
             if response.hovered() {
-                if matches!(kind, Kind::Bookmark) {
+                if matches!(kind, Kind::Bookmark { .. }) {
                     ui.set_cursor(CursorIcon::Pointer);
                     ui.tooltip(&response, label);
                 } else {

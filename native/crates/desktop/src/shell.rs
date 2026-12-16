@@ -334,6 +334,16 @@ impl App for Desktop {
                 && self.save_dialog.is_none()
                 && !self.move_dialog_open()
                 && !self.quitting;
+            let preview = self.active_tab().filter(|tab| !tab.parked).and_then(|tab| {
+                let lightbox = tab.view == View::Note && tab.ready()
+                    .and_then(|loaded| loaded.note.as_ref())
+                    .is_some_and(|note| note.view.viewing_editable_photo());
+                (lightbox || tab.preview.as_ref().is_some_and(|p| p.can_edit_image()))
+                    .then_some((tab.id, lightbox))
+            });
+            self.specialties.prepare_image_editor(
+                ui, preview, editor_rect, self.quitting || update_wait || self.pending_close.is_some(),
+            );
             self.present_html(
                 ui,
                 embedded

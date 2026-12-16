@@ -14,9 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod standby;
+
 #[derive(Default)]
 pub(crate) struct SpecialtyViews {
     surfaces: HashMap<TabId, Child>,
+    standby: standby::Slot,
     opening_image: Option<(TabId, Bitmap)>,
     pub errors: HashMap<TabId, String>,
     pub prints: HashMap<TabId, PrintRequest>,
@@ -74,6 +77,11 @@ struct Presentation {
 }
 
 impl SpecialtyViews {
+    pub fn prepare_image_editor(&mut self, ui: &mut Ui<'_>, preview: Option<(TabId, bool)>, rect: Rect, stopping: bool) {
+        self.standby.update(ui, preview, rect,
+            stopping || self.closing_window || self.update_close.is_some());
+    }
+
     pub fn stage_image(&mut self, id: TabId, frame: Option<Bitmap>) {
         self.opening_image = frame.map(|bitmap| (id, bitmap));
     }
@@ -326,16 +334,20 @@ impl SpecialtyViews {
             let Some((path, reply, key)) = image.launch()? else {
                 return Ok(());
             };
-            SpecialtySurface::open_document_image(
-                hwnd,
-                bounds,
-                companion.as_deref(),
-                path,
-                reply,
-                key,
-                wake,
-            )?
-        } else if let Some(path) = self.images.get(&id).map(PathBuf::as_path).or(file_path) {
+            if let Some(surface) = self.standby.take(bounds, path, Some((reply, key))) {
+                surface
+            } else {
+                SpecialtySurface::open_document_image(
+                    hwnd, bounds, companion.as_deref(), path, reply, key, wake,
+                )?
+            }
+        } else if let Some(path) = self.images.get(&id) {
+            if let Some(surface) = self.standby.take(bounds, path, None) {
+                surface
+            } else {
+                SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
+            }
+        } else if let Some(path) = file_path {
             SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
         } else {
             return Err("无法定位独立编辑器的文件。".into());

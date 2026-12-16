@@ -395,6 +395,99 @@ impl Controls {
 
 type Selection = (SemanticAnchor, SemanticAnchor);
 
+#[derive(Clone)]
+enum ContextTarget {
+    Block,
+    Text(Selection),
+    Code(Range<usize>),
+}
+
+impl super::Draw<'_, '_> {
+    pub(super) fn bookmark_context_menu(&mut self, ui: &mut Ui<'_>, surface: &cpui::Response) {
+        if self.content.bookmarks.is_none()
+            || self.block.node.as_ref().is_some_and(|node| {
+                matches!(kind(node), "nativeError" | "annotationStore" | "documentPresentation")
+            })
+        {
+            return;
+        }
+        let menu = ui.context_menu(surface).include_children().children(|ui| {
+            // Keep the original hit while the pointer moves over menu items.
+            let opening = ui.input().secondary;
+            let pointer = ui.input().pointer;
+            let target = ui.local_mut("bookmark-context", || ContextTarget::Block, |target| {
+                if opening {
+                    *target = if let Some(range) = &self.editor.code_context {
+                        ContextTarget::Code(range.clone())
+                    } else if let Some(selection) = pointer.and_then(|p| self.editor.selection_at(self.index, p)) {
+                        ContextTarget::Text(selection.clone())
+                    } else {
+                        ContextTarget::Block
+                    };
+                }
+                target.clone()
+            });
+            match target {
+                ContextTarget::Text(selection) => {
+                    selection_actions(ui, self.content, &selection, false)
+                }
+                ContextTarget::Code(range) => selection_bookmark(ui, self.content, Some(range)),
+                ContextTarget::Block => block_bookmark(ui, self.content, self.index),
+            }
+        });
+        self.editor.context_menu_open |= menu.is_some();
+        if let Some(action) = menu.flatten() {
+            *self.action = Some(action);
+        }
+    }
+}
+
+pub(super) fn block_bookmark(
+    ui: &mut Ui<'_>,
+    content: Content<'_>,
+    index: usize,
+) -> Option<RichAction> {
+    let bookmarks = content.bookmarks?;
+    let block = content.document.block_slice().get(index)?;
+    let label = super::navigation::bookmark_kind(block);
+    let marked = bookmarks.get(&index).is_some_and(|markers| {
+        markers.iter().any(|marker| marker.range.is_none())
+    });
+    let label = if marked { format!("移除{label}书签") } else { format!("给{label}添加书签") };
+    ui.menu_item(&label).icon(IconName::Bookmark).clicked()
+        .then(|| RichAction::BookmarkBlock(SemanticAnchor::block(index)))
+}
+
+fn selection_bookmark(
+    ui: &mut Ui<'_>,
+    content: Content<'_>,
+    range: Option<Range<usize>>,
+) -> Option<RichAction> {
+    let bookmarks = content.bookmarks?;
+    let range = range.filter(|range| {
+        content.document.source().get(range.clone()).is_some_and(|text| !text.trim().is_empty())
+    });
+    let marked = range.as_ref().is_some_and(|range| {
+        bookmarks.values().flatten().any(|marker| marker.range.as_ref() == Some(range))
+    });
+    let label = if marked { "移除选中文字的书签" } else { "给选中文字添加书签" };
+    ui.menu_item(label)
+        .icon(IconName::Bookmark)
+        .disabled(range.is_none())
+        .clicked()
+        .then_some(range)
+        .flatten()
+        .map(RichAction::ToggleSelectionBookmark)
+}
+
+fn text_bookmark(ui: &mut Ui<'_>, content: Content<'_>, selection: &Selection) -> Option<RichAction> {
+    let range = content.document
+        .source_byte_at(&selection.0)
+        .zip(content.document.source_byte_at(&selection.1))
+        .map(|(a, b)| a.min(b)..a.max(b));
+    selection_bookmark(ui, content, range)
+}
+
 fn visual_handle_rect(
     anchors: &[(SemanticAnchor, view::Anchor)],
     address: &SemanticAnchor,
@@ -768,8 +861,12 @@ fn menu(
             }));
         }
     }
-    if ui.menu_item("添加书签").icon(IconName::Bookmark).clicked() {
-        return Some(RichAction::BookmarkBlock(anchor.clone()));
+    let bookmark = match current {
+        Some(text) => text_bookmark(ui, content, text),
+        None => block_bookmark(ui, content, index),
+    };
+    if let Some(action) = bookmark {
+        return Some(action);
     }
     if supports_annotation {
         let label = if node["attrs"]["concealed"].as_bool() == Some(true) {
@@ -901,26 +998,17 @@ fn multi_block_menu(
         }
     }
     ui.menu_separator();
-    if let Some(bookmarks) = content.bookmarks {
-        let range = document
-            .source_byte_at(&selection.0)
-            .zip(document.source_byte_at(&selection.1))
-            .map(|(a, b)| a.min(b)..a.max(b))
-            .filter(|range| {
-                document.source().get(range.clone()).is_some_and(|text| !text.trim().is_empty())
-            });
-        let marked = range.as_ref().is_some_and(|range| {
-            bookmarks.values().flatten().any(|marker| marker.range.as_ref() == Some(range))
-        });
-        let label = if marked { "移除书签" } else { "添加书签" };
-        if ui.menu_item(label)
-            .icon(IconName::Bookmark)
-            .disabled(range.is_none())
-            .clicked()
-            && let Some(range) = range
-        {
-            return Some(RichAction::ToggleSelectionBookmark(range));
-        }
+    selection_actions(ui, content, selection, true)
+}
+
+fn selection_actions(
+    ui: &mut Ui<'_>,
+    content: Content<'_>,
+    selection: &Selection,
+    allow_delete: bool,
+) -> Option<RichAction> {
+    if let Some(action) = text_bookmark(ui, content, selection) {
+        return Some(action);
     }
     for (label, icon, cut) in [
         ("剪切", IconName::Scissors, true),
@@ -928,13 +1016,16 @@ fn multi_block_menu(
     ] {
         if ui.menu_item(label).icon(icon).clicked() {
             return match selection::clipboard::copy(
-                ui, document, &selection.0, &selection.1, content.path,
+                ui, content.document, &selection.0, &selection.1, content.path,
             ) {
                 Ok(true) if cut => Some(delete_selection(selection)),
                 Ok(_) => None,
                 Err(error) => Some(RichAction::Rejected(error)),
             };
         }
+    }
+    if !allow_delete {
+        return None;
     }
     ui.menu_item("删除所选内容")
         .icon(IconName::Trash)
@@ -1192,6 +1283,80 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_context_uses_the_highlight_only_when_right_clicked_inside_it() {
+        let source = "一段文字，后面还有字";
+        for inside in [true, false] {
+            let document = Document::open(Format::Markdown, source);
+            let (start, mut end) = document.rich_block_text_range(0).unwrap();
+            end.byte_in_value = "一段文字".len();
+            let mut view = RichView::new();
+            view.restore_selection(document.revision(), (end, start));
+            let mut app = Panel { view, document, action: None };
+            let mut context = Context::new(ThemeName::ChenGuang.theme());
+            let mut target = Offscreen::new(750., 410., 1.).unwrap();
+            for _ in 0..4 {
+                context.frame(&mut target, &mut app);
+            }
+            let row = bounds(&context, "正文段落")[0];
+            let x = if inside { 8. } else { row.w * 0.8 };
+            context.input.pointer = Some((row.x + x, row.y + row.h * 0.5));
+            context.input.secondary = true;
+            for _ in 0..3 {
+                context.frame(&mut target, &mut app);
+            }
+            let label = if inside { "给选中文字添加书签" } else { "给段落添加书签" };
+            let item = bounds(&context, label)[0];
+            if inside {
+                assert_eq!(bounds(&context, "复制").len(), 1);
+                assert_eq!(bounds(&context, "剪切").len(), 1);
+            }
+            context.input.pointer = Some((item.x + item.w * 0.5, item.y + item.h * 0.5));
+            context.input.down = true;
+            context.input.pressed = true;
+            context.frame(&mut target, &mut app);
+            context.input.down = false;
+            context.input.released = true;
+            context.frame(&mut target, &mut app);
+            match app.action {
+                Some(RichAction::ToggleSelectionBookmark(range)) if inside => {
+                    assert_eq!(&source[range], "一段文字");
+                }
+                Some(RichAction::BookmarkBlock(at)) if !inside => {
+                    assert_eq!(at, SemanticAnchor::block(0));
+                }
+                _ => panic!("unexpected context action for {label}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bookmark_context_reaches_inner_canvases_and_keeps_the_photo_menu() {
+        for (source, target_label, item) in [
+            ("| First | Second |\n| --- | --- |\n| Value | Other |", "正文段落", "给表格添加书签"),
+            ("```rust\nlet x = 1;\n```", "代码内容", "给代码块添加书签"),
+            ("![测试图片](missing-fixture.png)", "测试图片", "给图片添加书签"),
+        ] {
+            let document = Document::open(Format::Markdown, source);
+            let mut app = Panel { view: RichView::new(), document, action: None };
+            let mut context = Context::new(ThemeName::ChenGuang.theme());
+            let mut target = Offscreen::new(750., 410., 1.).unwrap();
+            for _ in 0..4 {
+                context.frame(&mut target, &mut app);
+            }
+            let area = bounds(&context, target_label)[0];
+            context.input.pointer = Some((area.x + area.w * 0.5, area.y + area.h.min(100.) * 0.5));
+            context.input.secondary = true;
+            for _ in 0..3 {
+                context.frame(&mut target, &mut app);
+            }
+            assert_eq!(bounds(&context, item).len(), 1, "{source}");
+            if target_label == "测试图片" {
+                assert_eq!(bounds(&context, "编辑图片来源").len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn multi_block_menu_orders_actions_and_keeps_the_reversed_selection_for_numbering() {
         let document = Document::open(Format::Markdown, "1. 第一项\n2. 第二项\n\n第三段");
         let (start, _) = document.rich_block_text_range(0).unwrap();
@@ -1225,7 +1390,7 @@ mod tests {
         let handle = bounds(&context, "编辑列表项")[0];
         click(&mut context, &mut target, &mut app, handle);
         let mut previous_y = f32::NEG_INFINITY;
-        for label in ["取消有序列表", "清除文字样式", "还原为正文", "添加书签", "剪切", "复制", "删除所选内容"] {
+        for label in ["取消有序列表", "清除文字样式", "还原为正文", "给选中文字添加书签", "剪切", "复制", "删除所选内容"] {
             let y = bounds(&context, label).first().unwrap_or_else(|| panic!("missing {label}")).y;
             assert!(previous_y < y, "{label} is out of order");
             previous_y = y;

@@ -53,6 +53,7 @@ enum Drag {
 
 #[derive(Default)]
 struct View {
+    context_selection: Option<Range<usize>>,
     top: f64,
     left: f32,
     preferred_x: Option<f32>,
@@ -198,6 +199,10 @@ impl SourceEditor {
 
     pub(crate) fn comparison_focused(&self) -> bool {
         self.comparison_focused
+    }
+
+    pub(crate) fn context_selection(&self) -> Option<Range<usize>> {
+        self.view.context_selection.clone()
     }
 
     pub(crate) fn comparison_top_line(&self) -> usize {
@@ -1399,6 +1404,7 @@ impl SourceEditor {
         let caret_line = self.buffer.line(caret);
         let selection = self.selection();
         let extra_selections = self.buffer.extra_selections();
+        self.view.context_selection = None;
         let composition = ime.filter(|ime| !ime.preedit().is_empty());
         let composition_line = self.buffer.line(selection.start);
         let cell = self.lines.cell;
@@ -1462,6 +1468,12 @@ impl SourceEditor {
                 };
                 let x2 = origin + line.x(span.end.min(visual_end) - start) + tail;
                 fill_horizontal(p, clipped.clone(), x1..x2, y, area.row_height, palette.selected);
+                if p.response().secondary_clicked() && pointer.is_some_and(|(x, py)| {
+                    clipped.contains(&x) && (x1..x2).contains(&x)
+                        && (y..y + area.row_height).contains(&py)
+                }) {
+                    self.view.context_selection = Some(span);
+                }
             }
             let first = diagnostics.partition_point(|issue| issue.bytes.end < visual_start);
             for (offset, issue) in diagnostics[first..].iter().enumerate() {

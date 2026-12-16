@@ -7,7 +7,7 @@ mod specialty;
 mod surface;
 
 pub use specialty::{
-    ExportResult, PrintKind, PrintSnapshot, SpecialtySurface, UpdateCloseAction, UpdateCloseReply,
+    ExportResult, ImageStandby, PrintKind, PrintSnapshot, SpecialtySurface, UpdateCloseAction, UpdateCloseReply,
     companion_executable,
 };
 pub use surface::{PreviewAction, PreviewBounds, ScriptNotice, WebSurface};

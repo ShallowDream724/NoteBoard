@@ -82,6 +82,11 @@ impl Viewer {
 }
 
 impl Photo {
+    #[cfg(windows)]
+    pub(in crate::rich) fn editable(&self) -> bool {
+        self.edit.is_some()
+    }
+
     pub(in crate::rich) fn open(
         ui: &mut Ui<'_>,
         local: Option<PathBuf>,

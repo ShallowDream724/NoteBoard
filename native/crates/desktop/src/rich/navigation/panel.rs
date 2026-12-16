@@ -34,7 +34,7 @@ pub(super) struct Surface {
     follow: Option<(usize, f32)>,
     active: Option<usize>,
     focus_tab: Option<Panel>,
-    bookmark_menu: Option<(usize, bool, Rect)>,
+    pub(super) bookmark_menu: Option<(usize, bool, Rect)>,
     batch_remove: bool,
 }
 
@@ -96,6 +96,13 @@ impl RichView {
         docked: bool,
         height: f32,
     ) -> Option<RichAction> {
+        if let Some(result) = self.navigation.feedback.take() {
+            match result {
+                Ok(message) => { ui.toast(message).success(); }
+                Err(message) => { ui.toast(message).danger(); }
+            }
+        }
+        let selection = self.bookmark_selection(document).unwrap_or(fallback..fallback);
         let viewport = self.scroll.viewport;
         if viewport.w <= 0.0 {
             ui.request_repaint();
@@ -213,12 +220,6 @@ impl RichView {
             });
             return None;
         }
-        let selection = self
-            .editor
-            .selection()
-            .and_then(|(a, b)| document.source_byte_at(a).zip(document.source_byte_at(b)))
-            .map(|(a, b)| a.min(b)..a.max(b))
-            .unwrap_or(fallback..fallback);
         let slot = self
             .scroll
             .window(self.scroll.offset + 40.0, 0.0)
@@ -554,7 +555,7 @@ impl Navigation {
                     max_height,
                 ),
                 Panel::Bookmarks => {
-                    self.bookmark_list(ui, document, selection, palette, width - 20., max_height)
+                    self.bookmark_list(ui, document, version, selection, palette, width - 20., max_height)
                 }
                 Panel::Find => self.find_list(ui, document, version, palette, max_height),
             };

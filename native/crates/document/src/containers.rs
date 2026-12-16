@@ -69,6 +69,7 @@ impl ContainerKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CalloutColor {
+    /// Title and built-in icon. Stored as textColor for compatibility.
     Text,
     Border,
     Background,
@@ -338,7 +339,7 @@ impl Document {
         let mut caret_path = None;
         let mut unwrapped = None;
         match operation {
-            ContainerEdit::Convert(to) if to != expected => convert(target, expected, to),
+            ContainerEdit::Convert(to) if to != expected => convert(target, to),
             ContainerEdit::Convert(_) => return Ok(None),
             ContainerEdit::Unwrap => unwrapped = Some(restored_body(target)),
             ContainerEdit::AppendParagraph if needs_container_tail(target) => {
@@ -418,35 +419,22 @@ impl Document {
     }
 }
 
-fn convert(node: &mut Value, from: ContainerKind, to: ContainerKind) {
+fn convert(node: &mut Value, to: ContainerKind) {
     let title = node["attrs"]["title"].as_str().map(str::to_owned);
     let mut body = children(node).to_vec();
     if to == ContainerKind::Quote
         && let Some(title) = title.as_deref().filter(|title| !title.is_empty())
     {
-        body.insert(0, markdown::node("paragraph", vec![markdown::text(title)]));
+        body.insert(0, title_paragraph(node, title));
     }
     if body.is_empty() {
         body.push(markdown::node("paragraph", vec![]));
     }
     let mut replacement = markdown::node(to.name(), body);
-    for key in ["concealed", "annotationId", "blockBackground", "textAlign"] {
+    for key in ["concealed", "annotationId", "blockBackground", "blockTextColor", "textAlign"] {
         if let Some(value) = node["attrs"].get(key).filter(|value| !value.is_null()) {
             set_attr(&mut replacement, key, Some(value.clone()));
         }
-    }
-    let old_text = if from == ContainerKind::Callout {
-        "textColor"
-    } else {
-        "blockTextColor"
-    };
-    let new_text = if to == ContainerKind::Callout {
-        "textColor"
-    } else {
-        "blockTextColor"
-    };
-    if let Some(value) = node["attrs"].get(old_text).filter(|value| !value.is_null()) {
-        set_attr(&mut replacement, new_text, Some(value.clone()));
     }
     match to {
         ContainerKind::Quote => {}
@@ -480,10 +468,20 @@ pub(crate) fn restored_body(node: &Value) -> Vec<Value> {
     restore_body_parts(node, children(node).to_vec(), true)
 }
 
+fn title_paragraph(node: &Value, title: &str) -> Value {
+    let mut paragraph = markdown::node("paragraph", vec![markdown::text(title)]);
+    if ty(node) == "githubAlert"
+        && let Some(color) = node["attrs"][CalloutColor::Text.field()].as_str()
+    {
+        set_attr(&mut paragraph, "blockTextColor", Some(color.into()));
+    }
+    paragraph
+}
+
 pub(crate) fn restore_body_parts(node: &Value, mut body: Vec<Value>, carry: bool) -> Vec<Value> {
     let title = attr(node, "title");
     if carry && !title.trim().is_empty() {
-        body.insert(0, markdown::node("paragraph", vec![markdown::text(title)]));
+        body.insert(0, title_paragraph(node, title));
     }
     if body.is_empty() {
         body.push(markdown::node("paragraph", vec![]));
@@ -499,26 +497,11 @@ pub(crate) fn restore_body_parts(node: &Value, mut body: Vec<Value>, carry: bool
         set_attr(&mut body[0], "annotationId", Some(id.clone()));
     }
     for child in &mut body {
-        for (old, new) in [
-            (
-                if ty(node) == "githubAlert" {
-                    "textColor"
-                } else {
-                    "blockTextColor"
-                },
-                if ty(child) == "githubAlert" {
-                    "textColor"
-                } else {
-                    "blockTextColor"
-                },
-            ),
-            ("blockBackground", "blockBackground"),
-            ("concealed", "concealed"),
-        ] {
-            if child["attrs"][new].is_null()
-                && let Some(value) = node["attrs"].get(old).filter(|value| !value.is_null())
+        for key in ["blockTextColor", "blockBackground", "concealed"] {
+            if child["attrs"][key].is_null()
+                && let Some(value) = node["attrs"].get(key).filter(|value| !value.is_null())
             {
-                set_attr(child, new, Some(value.clone()));
+                set_attr(child, key, Some(value.clone()));
             }
         }
     }
@@ -616,6 +599,7 @@ mod tests {
         let disclosure = document.block_slice()[1].node.as_ref().unwrap();
         assert_eq!(ty(disclosure), "disclosure");
         assert_eq!(disclosure["attrs"]["title"], "现场记录");
+        assert!(disclosure["attrs"]["blockTextColor"].is_null());
         assert_eq!(children(disclosure), children(&original));
         assert!(document.undo());
         assert_eq!(document.source(), styled);
@@ -623,6 +607,22 @@ mod tests {
             assert!(document.undo());
         }
         assert_eq!(document.source(), source);
+    }
+
+    #[test]
+    fn unwrapping_callout_keeps_accent_on_the_former_title_only() {
+        let mut document = Document::open(Format::Markdown, "> [!TIP]\n> **正文**");
+        let body = document.block_slice()[0].node.as_ref().unwrap()["content"][0].clone();
+        for edit in [
+            ContainerEdit::Title(Some("提示".into())),
+            ContainerEdit::Color(CalloutColor::Text, Some("#dc2626".into())),
+            ContainerEdit::Unwrap,
+        ] {
+            document.edit_container(0, &[], ContainerKind::Callout, edit).unwrap();
+        }
+        let blocks = document.block_slice();
+        assert_eq!(blocks[0].node.as_ref().unwrap()["attrs"]["blockTextColor"], "#dc2626");
+        assert_eq!(blocks[1].node.as_ref(), Some(&body));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, mpsc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -21,7 +21,8 @@ use windows::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId,
-                IsChild, PostMessageW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
+                GA_ROOT, GetAncestor, IsChild, IsIconic, IsWindowVisible, PostMessageW, RemovePropW,
+                SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
                 SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos, ShowWindow, WM_CLOSE,
                 WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
             },
@@ -92,11 +93,70 @@ struct ChildState {
     process_id: AtomicU32,
     exited: AtomicBool,
     close_requested: AtomicBool,
+    standby_claimed: AtomicBool,
     error: Mutex<Option<String>>,
     export: Mutex<Option<ExportResult>>,
 }
 
+/// A WebView with no target or file access. Consuming it assigns it to one
+/// image for the rest of its lifetime. Dropping it closes the empty pipe.
+pub struct ImageStandby {
+    assign: mpsc::Sender<ImageAssignment>,
+    surface: SpecialtySurface,
+}
+
+// Windows of the same desktop process share one speculative startup budget.
+static STANDBY_IN_USE: AtomicBool = AtomicBool::new(false);
+struct StandbySlot;
+
+impl Drop for StandbySlot {
+    fn drop(&mut self) {
+        STANDBY_IN_USE.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Serialize)]
+struct ImageAssignment {
+    path: PathBuf,
+    document_image: Option<(PathBuf, String)>,
+}
+
+impl ImageStandby {
+    pub fn start(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
+        STANDBY_IN_USE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let slot = StandbySlot;
+        let (assign, input) = mpsc::channel();
+        let surface = SpecialtySurface::open(hwnd, bounds, companion, Launch::Image(input, slot), wake).ok()?;
+        Some(Self { assign, surface })
+    }
+
+    pub fn assign(
+        self,
+        bounds: PreviewBounds,
+        path: &Path,
+        document: Option<(&Path, &str)>,
+    ) -> Option<SpecialtySurface> {
+        if self.surface.has_exited()
+            || self.surface.shared.standby_claimed.swap(true, Ordering::AcqRel)
+            || self.surface.set_bounds(bounds).is_err()
+        {
+            return None;
+        }
+        self.assign.send(ImageAssignment {
+            path: path.to_owned(),
+            document_image: document.map(|(output, key)| (output.to_owned(), key.to_owned())),
+        }).ok()?;
+        Some(self.surface)
+    }
+}
+
 enum Launch {
+    Image(mpsc::Receiver<ImageAssignment>, StandbySlot),
     File {
         path: PathBuf,
         document_image: Option<(PathBuf, String)>,
@@ -460,6 +520,10 @@ fn run_child(
     let parent = (host.0 as isize).to_string();
     let mut reply = None;
     match &launch {
+        Launch::Image(..) => {
+            command.args(["--native-specialty-file", &parent, "--standby-image"])
+                .stdin(Stdio::piped());
+        }
         Launch::File {
             path,
             document_image,
@@ -487,7 +551,37 @@ fn run_child(
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let process_id = child.id();
     state.process_id.store(process_id, Ordering::Release);
-    if let Launch::Print {
+    if let Launch::Image(input, slot) = launch {
+        // This is the child watcher, never the UI thread. An assignment wakes
+        // it immediately even when the child has not created its HWND yet.
+        let stdin = child.stdin.take().expect("image standby has a piped stdin");
+        let root = unsafe { GetAncestor(host, GA_ROOT) };
+        loop {
+            match input.recv_timeout(Duration::from_millis(500)) {
+                Ok(image) => {
+                    if let Err(error) = serde_json::to_writer(stdin, &image) {
+                        state.error.lock().expect("child error lock").replace(error.to_string());
+                        wake();
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if child.try_wait().map_err(|error| error.to_string())?.is_some() {
+                        return Ok(());
+                    }
+                    // A minimized or hidden CPUI window stops receiving frame
+                    // deadlines. Claim only the *empty* pipe, never a real edit.
+                    if unsafe { IsIconic(root).as_bool() || !IsWindowVisible(root).as_bool() }
+                        && !state.standby_claimed.swap(true, Ordering::AcqRel)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(slot);
+    } else if let Launch::Print {
         title,
         path,
         kind,

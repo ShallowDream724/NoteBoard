@@ -17,6 +17,7 @@ impl Navigation {
         &mut self,
         ui: &mut Ui<'_>,
         document: &Document,
+        version: u64,
         selection: Range<usize>,
         palette: Palette,
         width: f32,
@@ -60,13 +61,8 @@ impl Navigation {
                 self.surface.batch_remove = false;
             }
         }
-        let mut rows: Vec<_> = self
-            .bookmarks
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (i, b.resolve(document.source())))
-            .collect();
+        self.markers(document, version);
+        let mut rows: Vec<_> = self.jumps.iter().cloned().enumerate().collect();
         rows.sort_by_key(|(_, target)| target.as_ref().map_or(usize::MAX, |t| t.start));
         let height = (height - 36.).max(30.).min(rows.len() as f32 * 30.);
         let mut scroll = ui.scroll().w_fill().h(height);
@@ -203,7 +199,7 @@ impl Navigation {
                             });
                         }
                     } else {
-                        let target = self.bookmarks.entries[i].resolve(document.source());
+                        let target = self.jumps[i].clone();
                         if ui
                             .menu_item("跳转到书签")
                             .disabled(target.is_none())
@@ -234,10 +230,7 @@ impl Navigation {
             }
         }
         if let Some(i) = remove {
-            self.bookmarks.entries.remove(i);
-            self.selected_bookmark = None;
-            self.surface.bookmark_menu = None;
-            self.mark_bookmarks_changed();
+            self.remove_bookmark(i);
             if self.bookmarks.entries.is_empty() {
                 self.surface.batch_remove = false;
             }
@@ -246,9 +239,4 @@ impl Navigation {
         action
     }
 
-    fn mark_bookmarks_changed(&mut self) {
-        self.marker_revision = None;
-        self.quick_for = None;
-        self.error = self.bookmarks.save().err().map(|e| e.to_string());
-    }
 }

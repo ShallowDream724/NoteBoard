@@ -1,12 +1,13 @@
 # 专用编辑器窗口
 
-Windows 原生工作区在打开画板、Draw.io、思维导图、多维表格、打印导出或显式点击「编辑图片」时启动同目录中的稳定版 NoteBoard。稳定版在专用模式下使用单独的 Tauri 启动路径。该进程挂载指定编辑器或导出窗口，并沿用现行编辑器、排版与导出实现。
+Windows 原生工作区按需启动同目录中的专用 Tauri 进程，挂载画板、Draw.io、思维导图、多维表格、打印导出或图片编辑器。图片编辑器支持[短时预热](../../../docs/architecture/image-editor.md#文档与文件集成)。
 
 ## 启动与关闭
 
 - `--native-specialty-file <宿主 HWND 十进制> <文档绝对路径>` 接收四种专用文件或图片的绝对路径。编辑器通过专用 IPC 取得文本或原图字节。
+- `--native-specialty-file <宿主 HWND 十进制> --standby-image` 等待标准输入中的一次图片请求。关闭空管道会退出。请求对象的 `path` 是图片绝对路径，`document_image` 为 `null` 或由结果目录和草稿标识组成的数组。路径、回写授权和文件版本仍经图片编辑器校验。
 - 编辑正文插图时，宿主追加 `--document-image <临时结果目录> <草稿标识>`。「保存到文档」将新图写入图片资源区，并通过临时目录的 `image.json` 返回路径。宿主核对文档修订、区块、图片槽位和原始地址后才更新正文。期间正文已改变时，宿主单独打开新图，保留当前正文。
-- `--native-specialty-print <宿主 HWND 十进制>` 从标准输入取得一个 JSON 对象，字段为 `title`、`path`（绝对路径或 `null`）、`kind`（`markdown` 或 `noteboard`）、`source`。打印使用发送时的文档快照，因此包含未保存的编辑。
+- `--native-specialty-print <宿主 HWND 十进制> <导出结果文件的绝对路径>` 从标准输入取得一个 JSON 对象，字段为 `title`、`path`（绝对路径或 `null`）、`kind`（`markdown` 或 `noteboard`）、`source`。入口直接加载 [PrintPreview](PrintPreview.tsx)，并行读取设置及包含未保存编辑的快照。结果路径指向宿主临时目录的 `result.json`，导出完成后由宿主显示生成的文件。详见[文档导出](../../../docs/architecture/document-export.md)。
 - Win32 验证实际创建父 PID、同目录的程序配对和所属 GUI 线程的宿主子窗。开发版由 `noteboard-cpui.exe` 启动 `noteboard.exe`，安装版由 `noteboard.exe` 启动 `noteboard-web.exe`。Tauri 通过 `parent_raw` 创建真正的子 HWND，由原生工作区管理大小和显示。
 - 专用文档保存使用现行原子写入及磁盘内容比对。导出目标由系统保存对话框授权。关闭请求会等待在途保存，并在检测到未保存修改时提供继续编辑、放弃修改或保存并关闭。继续编辑会同步取消原生工作区的退出请求。
 - 页面关闭时释放该窗口的 PDF 与 Pandoc 任务。专用进程沿用稳定版的插件与系统 WebView2，避开常规单实例和会话恢复启动路径。

@@ -38,7 +38,7 @@ pub(super) struct Request {
 enum Input {
     File(String),
     Print(PrintSource),
-    Image(image::ImageInput),
+    Image(image::Launch),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -68,7 +68,6 @@ enum Payload {
 struct Session {
     host: Host,
     input: Input,
-    first_image: Mutex<Option<image::FirstRead>>,
     baseline: Mutex<Option<DocumentPayload>>,
     export_reply: Option<PathBuf>,
 }
@@ -93,6 +92,17 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
         } else {
             None
         };
+        if path.as_deref() == Some(std::ffi::OsStr::new("--standby-image")) {
+            if args.next().is_some() {
+                return Err("专用窗口启动参数过多".into());
+            }
+            let host = Host::authenticate(parent)?;
+            return Ok(Request {
+                host,
+                input: Input::Image(image::Launch::standby(host)?),
+                export_reply: None,
+            });
+        }
         let export_reply = if file_mode {
             None
         } else {
@@ -120,16 +130,10 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
             return Err("专用窗口启动参数过多".into());
         }
         let host = Host::authenticate(parent)?;
-        let mut input = match path {
-            Some(path) => authorize_input(path)?,
+        let input = match path {
+            Some(path) => authorize_input(path, document_image)?,
             None => Input::Print(read_print_source(std::io::stdin().lock())?),
         };
-        if let Some((output, key)) = document_image {
-            let Input::Image(input) = &mut input else {
-                return Err("文档图片路径无效".into());
-            };
-            input.authorize_document_output(output, key)?;
-        }
         Ok(Request {
             host,
             input,
@@ -138,12 +142,18 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
     })())
 }
 
-fn authorize_input(path: OsString) -> Result<Input, String> {
+fn authorize_input(
+    path: OsString,
+    document_image: Option<(PathBuf, String)>,
+) -> Result<Input, String> {
     let kind = path
         .to_str()
         .map(|value| crate::dto::kind_from_path(value).0);
     if kind == Some(DocumentKind::Image) {
-        return image::ImageInput::new(path).map(Input::Image);
+        return image::Launch::file(path, document_image).map(Input::Image);
+    }
+    if document_image.is_some() {
+        return Err("文档图片路径无效".into());
     }
     authorize_document_path(path).map(Input::File)
 }
@@ -190,13 +200,8 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         input,
         export_reply,
     } = request;
-    // Only a user-initiated, authenticated image edit starts a read. Overlap
-    // disk IO and the version hash with WebView2 creation and asset loading.
-    let first_image = match &input {
-        Input::Image(image) => Some(image.prefetch()),
-        _ => None,
-    };
-    let image_canvas = first_image.is_some();
+    let image_canvas = matches!(input, Input::Image(_));
+    let standby = matches!(input, Input::Image(image::Launch::Standby(_)));
     // This process mounts just its assigned editor. PDF rendering may create an
     // additional invisible webview with its existing isolated job ID.
     context.config_mut().app.windows.clear();
@@ -211,14 +216,12 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         .manage(Session {
             host,
             input,
-            first_image: Mutex::new(first_image),
             baseline: Mutex::new(None),
             export_reply,
         })
         .manage(export::ExportJobs::default())
         .manage(export::pandoc::PandocJobs::default())
         .setup(move |app| {
-            let (width, height) = host.client_size().map_err(std::io::Error::other)?;
             let builder =
                 WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
                     .title("NoteBoard")
@@ -238,6 +241,11 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
                             .is_some_and(|origin| url.origin() == *origin)
                     })
                     .visible(false);
+            let builder = if standby {
+                builder.focused(false)
+            } else {
+                builder
+            };
             let window = if image_canvas {
                 builder.initialization_script("window.__NB_IMAGE_CANVAS__ = true;")
             } else {
@@ -245,6 +253,9 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             }
             .build()?;
             window.set_position(PhysicalPosition::new(0, 0))?;
+            // The native parent can promote a small standby host while WebView2
+            // initializes. Never overwrite its final size with the pre-build size.
+            let (width, height) = host.client_size().map_err(std::io::Error::other)?;
             window.set_size(PhysicalSize::new(width, height))?;
             window.show()?;
             Ok(())
@@ -303,9 +314,19 @@ async fn native_specialty_payload(
         Input::Print(snapshot) => Ok(Payload::Print {
             snapshot: snapshot.clone(),
         }),
-        Input::Image(input) => Ok(Payload::Image {
-            image: input.source(),
-        }),
+        Input::Image(input) => {
+            let assignment = input.resolve().await?;
+            if matches!(input, image::Launch::Standby(_)) {
+                // The parent posts cross-thread resize asynchronously. Reconcile
+                // before handing out the image so the first fit uses the real pane.
+                let (width, height) = session.host.client_size()?;
+                let size = PhysicalSize::new(width, height);
+                if window.inner_size().map_err(|e| e.to_string())? != size {
+                    window.set_size(size).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(Payload::Image { image: assignment.input.source() })
+        }
         Input::File(path) => {
             let mut baseline = session.baseline.lock().await;
             if baseline.is_none() {
@@ -589,6 +610,9 @@ fn allow_export(
     let original = match &session.input {
         Input::File(path) => Some(path.as_str()),
         Input::Print(snapshot) => snapshot.path.as_deref(),
+        Input::Image(image::Launch::Standby(ready)) if ready.borrow().is_none() => {
+            return Err("图片编辑尚未打开".into());
+        }
         Input::Image(_) => None,
     };
     if original.is_some_and(|path| same_path(path, destination)) {

@@ -91,10 +91,16 @@ impl Draw<'_, '_> {
                     .items_start()
                     .py(8)
                     .pl(16)
-                    .pr(16)
+                    .pr(self.corner_inset().max(16.))
                     .children(|ui| {
                         ui.column().w_fill().children(|ui| {
-                            self.container_body(ui, node, depth, ContainerKind::Quote, ink, false);
+                            self.container_body(
+                                ui,
+                                node,
+                                depth,
+                                ContainerKind::Quote,
+                                Palette { ink, heading: ink, ..palette },
+                            );
                         });
                         if !self.content.read_only && !self.path.is_empty() && !has_nested_handle {
                             let hovered = ui
@@ -122,11 +128,6 @@ impl Draw<'_, '_> {
         let accent = preset_color(preset, palette);
         let custom_background = parse_color(attr(node, "backgroundColor"))
             .map(|color| super::toolbar::screen_fill(color, palette));
-        let body_ink = authored_ink(
-            parse_color(attr(node, "textColor")),
-            custom_background,
-            palette,
-        );
         let background = custom_background.unwrap_or_else(|| {
             palette
                 .paper
@@ -140,7 +141,20 @@ impl Draw<'_, '_> {
             }
         });
         let title = callout_title(node, preset);
-        let color = body_ink.unwrap_or(accent);
+        // The legacy textColor field belongs to the title and built-in glyph only.
+        let mut color = parse_color(attr(node, CalloutColor::Text.field())).unwrap_or(accent);
+        let mut body = palette;
+        if let Some(ink) = parse_color(attr(node, "blockTextColor")) {
+            body.ink = ink;
+            body.heading = ink;
+        }
+        if custom_background.is_some() || palette.dark {
+            let surface = palette.paper.mix(background, background.a);
+            color = super::toolbar::screen_ink(color, surface);
+            body.ink = super::toolbar::screen_ink(body.ink, surface);
+            body.heading = super::toolbar::screen_ink(body.heading, surface);
+            body.link = super::toolbar::screen_ink(body.link, surface);
+        }
         let size = self.content.presentation.size;
         let bounds = ui.local("callout-bounds", Rect::default);
         let marker_inset = self.container_corner_inset(bounds);
@@ -186,8 +200,7 @@ impl Draw<'_, '_> {
                                         node,
                                         depth,
                                         ContainerKind::Callout,
-                                        body_ink.unwrap_or(palette.ink),
-                                        body_ink.is_some(),
+                                        body,
                                     );
                                 });
                             } else {
@@ -257,8 +270,7 @@ impl Draw<'_, '_> {
                             node,
                             depth,
                             ContainerKind::Callout,
-                            body_ink.unwrap_or(palette.ink),
-                            body_ink.is_some(),
+                            body,
                         );
                     });
                 }
@@ -301,6 +313,9 @@ impl Draw<'_, '_> {
             .p(1)
             .children_with_response(|ui| {
                 let gutter = self.container_corner_inset(ui.container_rect().unwrap_or_default());
+                if self.path.is_empty() && let Some(frame) = ui.container_rect() {
+                    self.block_markers.align(frame.right(), frame.y + 21.);
+                }
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -395,8 +410,7 @@ impl Draw<'_, '_> {
                                     node,
                                     depth,
                                     ContainerKind::Disclosure,
-                                    ink,
-                                    false,
+                                    Palette { ink, heading: ink, ..palette },
                                 );
                             }
                         });
@@ -415,16 +429,9 @@ impl Draw<'_, '_> {
         node: &Value,
         depth: usize,
         kind: ContainerKind,
-        ink: Color,
-        custom: bool,
+        body: Palette,
     ) {
-        let palette = self.content.palette;
-        self.content.palette.ink = ink;
-        self.content.palette.heading = ink;
-        if custom {
-            self.content.palette.link = ink;
-            self.content.palette.inline_code_ink = ink;
-        }
+        let palette = std::mem::replace(&mut self.content.palette, body);
         self.nested(ui, node, depth);
         self.content.palette = palette;
         if !self.content.read_only && needs_container_tail(node) {
@@ -614,10 +621,11 @@ fn callout_icon(
                 );
             });
         } else {
-            ui.text(icon).text_size(size).text_color(color);
+            ui.text(icon).text_size(size).text_color(palette.ink);
         }
         return None;
     }
+    let color = if glyph.is_some() { color } else { palette.ink };
     let clear = color.alpha(0.0);
     let label = "更换提示块图标";
     let mut button = ui
@@ -811,7 +819,7 @@ fn appearance_popover(
                     .gap(5)
                     .children(|ui| {
                         for (field, label) in [
-                            (CalloutColor::Text, "文字"),
+                            (CalloutColor::Text, "标题与图标"),
                             (CalloutColor::Border, "边框"),
                             (CalloutColor::Background, "背景"),
                         ] {
@@ -838,7 +846,7 @@ fn appearance_popover(
                     |state| *state = scope,
                 );
                 let (label, reset, colors): (_, _, &[_]) = match scope {
-                    CalloutColor::Text => ("文字颜色", "默认", &TEXT_COLORS),
+                    CalloutColor::Text => ("标题与图标颜色", "默认", &TEXT_COLORS),
                     CalloutColor::Border => ("边框颜色", "默认", &TEXT_COLORS),
                     CalloutColor::Background => ("背景颜色", "默认", &BACKGROUND_COLORS),
                 };
@@ -1080,6 +1088,64 @@ mod tests {
         }
         click(&mut context, &mut target, &mut pane, "编辑提示块标题");
         assert!(context.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("提示块标题")));
+    }
+
+    #[test]
+    fn callout_accent_paints_only_the_title_and_builtin_icon() {
+        use noteboard_document::{RichFormat, SemanticAnchor};
+
+        for (theme, title) in [(ThemeName::ChenGuang, "Note"), (ThemeName::MoYe, "")] {
+            let mut document = Document::open(
+                Format::Markdown,
+                "> [!NOTE]\n> 绿色 正文 [链接](https://example.org) `code`",
+            );
+            for edit in [
+                ContainerEdit::Title(Some(title.into())),
+                ContainerEdit::Color(CalloutColor::Text, Some("#dc2626".into())),
+            ] {
+                document
+                    .edit_container(0, &[], ContainerKind::Callout, edit)
+                    .unwrap();
+            }
+            let start = SemanticAnchor { block_index: 0, path: vec![0, 0], byte_in_value: 0 };
+            let end = SemanticAnchor { byte_in_value: "绿色".len(), ..start.clone() };
+            document
+                .format_rich_selection(&start, &end, RichFormat::TextColor(Some(0x00aa00)))
+                .unwrap();
+            let mut pane = Pane { theme, view: RichView::new(), document, action: None };
+            let mut context = Context::new(theme.theme());
+            let scale = 2.;
+            let mut target = Offscreen::new(640., 500., scale).unwrap();
+            for _ in 0..4 {
+                context.frame(&mut target, &mut pane);
+            }
+            let snapshot = target.snapshot();
+            let tree = context.accessibility();
+            let button = |label: &str| {
+                let r = tree.nodes.iter().find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds()).unwrap();
+                Rect::new(r.x0 as f32, r.y0 as f32, (r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32)
+            };
+            let contains = |rect: Rect, matches: fn(u8, u8, u8) -> bool| {
+                let px = |v: f32| (v * scale).round() as usize;
+                (px(rect.y)..px(rect.bottom())).any(|y| {
+                    let row = y * snapshot.width as usize;
+                    snapshot.pixels[row + px(rect.x)..row + px(rect.right())].iter().any(|pixel| {
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        matches(r, g, b)
+                    })
+                })
+            };
+            let red = |r: u8, g: u8, b: u8| r > g.max(b).saturating_add(64);
+            let green = |r: u8, g: u8, b: u8| g > r.max(b).saturating_add(64);
+            assert!(contains(button("更换提示块图标"), red));
+            if !title.is_empty() {
+                assert!(contains(button("编辑提示块标题"), red));
+            }
+            let body = pane.view.editor.last_first_line(0, &[0]).unwrap();
+            assert!(!contains(body, red), "title color leaked into the body");
+            assert!(contains(body, green), "explicit inline color was lost");
+        }
     }
 
     #[test]

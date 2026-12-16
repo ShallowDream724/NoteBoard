@@ -413,6 +413,20 @@ impl Draw<'_, '_> {
         }
         let frame = self.content.viewport;
         let clip = frame.intersect(response.rect());
+        // A compact grid can end well before the document margin. Anchor the
+        // gutter to its visible right edge, even when it scrolls horizontally.
+        let mut rail_viewport = frame;
+        let gutter = self.corner_inset();
+        if gutter > 0. && geometry.grid.w > 0. {
+            let right = geometry.grid.right().min(response.rect().right());
+            self.block_markers.align(right + gutter, geometry.grid.y + 18.);
+            // Keep the first row's selection rail inside the grid and leave
+            // clicks on the adjacent markers to the marker buttons.
+            let first_row = geometry.rows.first().filter(|(index, _)| *index == 0);
+            if first_row.is_some_and(|(_, row)| pointer.is_some_and(|(_, y)| y < row.bottom())) {
+                rail_viewport.w = (right - frame.x).clamp(0., frame.w);
+            }
+        }
         if geometry.grid.h > 0.0 {
             self.mount_handle_anchor(super::block_handle_view::Anchor {
                 left: geometry.grid.x.max(clip.x) - 22.0,
@@ -448,7 +462,7 @@ impl Draw<'_, '_> {
                 widths,
                 gap,
                 clip,
-                frame,
+                rail_viewport,
                 palette,
                 self.version,
                 self.editor.pointer_on_boundary(),
