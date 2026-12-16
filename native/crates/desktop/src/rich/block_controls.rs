@@ -316,7 +316,7 @@ impl Controls {
         let mut action = None;
         let menu_was_open = self.menu;
         ui.key(("block-control", anchor.block_index, &anchor.path), |ui| {
-            ui.overlay(Place::At(rect.x, rect.y)).children(|ui| {
+            ui.overlay(Place::At(rect.x, rect.y)).scroll_through().children(|ui| {
                 let response = view::handle(
                     ui, rect, node, empty, blocks.len() > 1, editor.selecting_text(), palette,
                 );
@@ -627,7 +627,7 @@ fn menu(
             section_target.clone()
         };
         let palette = content.palette;
-        use super::toolbar::{FILLS, INKS, swatches, toolbar_button, toolbar_icon, rich_dropdown};
+        use super::toolbar::{FILLS, INKS, style_swatches, toolbar_button, toolbar_icon, rich_dropdown};
         if let Some(action) = ui.row().gap(3).h(32).items_center().children(|ui| {
             for level in 1..=6 {
                 let active = node["attrs"]["level"].as_u64() == Some(level as u64);
@@ -778,22 +778,20 @@ fn menu(
             if let Some(value) = choice.flatten() {
                 return Some(Command::Format(RichFormat::Alignment(value)).action(target.clone()));
             }
-            let colors = rich_dropdown(ui, palette, Glyph::Palette, "", "块颜色", false, false);
-            let picked = ui.popover(&colors)
+            let color = |field| u32::from_str_radix(attr(node, field).trim_start_matches('#'), 16).ok();
+            let ink = color("blockTextColor");
+            let fill = color("blockBackground");
+            let colors = rich_dropdown(ui, palette, Glyph::Palette, "", "块颜色", ink.is_some() || fill.is_some(), false);
+            let picked = ui.dropdown_menu(&colors)
+                .metrics(234., 10., 8., 28.)
+                .hover_open(true)
                 .side(Side::Right)
                 .children(|ui| {
-                    ui.column().w(278.0).gap(6).children(|ui| {
-                        let ink =
-                            swatches(ui, "文字颜色", "默认", &INKS).map(|rgb| BlockEdit::Color {
-                                background: false,
-                                rgb,
-                            });
-                        let fill =
-                            swatches(ui, "块背景", "透明", &FILLS).map(|rgb| BlockEdit::Color {
-                                background: true,
-                                rgb,
-                            });
-                        ink.or(fill)
+                    ui.column().w_fill().gap(9).children(|ui| {
+                        let text = style_swatches(ui, palette, "文字颜色", "默认文字颜色", &INKS, true, ink);
+                        let background = style_swatches(ui, palette, "块背景", "透明", &FILLS, false, fill);
+                        text.map(|rgb| BlockEdit::Color { background: false, rgb })
+                            .or_else(|| background.map(|rgb| BlockEdit::Color { background: true, rgb }))
                     })
                 });
             picked.flatten().map(change)
@@ -1402,6 +1400,52 @@ mod tests {
         };
         assert_eq!(blocks, [address(0, vec![0]), address(0, vec![1])]);
         assert_eq!(selection, (end, start));
+    }
+
+    #[test]
+    fn block_colors_hover_opens_an_aligned_palette_and_keeps_the_parent() {
+        let mut settings = noteboard_settings::Settings::default();
+        settings.editor.enable_block_handle = true;
+        let mut view = RichView::new();
+        let mut presentation = Presentation::new(&settings);
+        presentation.native_controls = true;
+        view.configure(presentation);
+        let mut document = Document::empty(Format::NoteBoard);
+        document.set_source("第一段\n\n第二段").unwrap();
+        let mut app = Panel { view, document, action: None };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(820., 540., 1.).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut app); }
+        let mut now = Instant::now();
+        for label in ["正文段落", "内容块操作", "块颜色", "浅绿"] {
+            let area = *bounds(&context, label).first().unwrap_or_else(|| panic!("missing {label}"));
+            context.input.pointer = Some((area.x + area.w.min(20.) * 0.5, area.y + area.h * 0.5));
+            for _ in 0..18 {
+                now += std::time::Duration::from_millis(16);
+                context.input.time = Some(now);
+                context.frame(&mut target, &mut app);
+            }
+        }
+        let x = |label| bounds(&context, label)[0].x;
+        assert!((x("默认文字颜色") - x("透明")).abs() < 1.);
+        assert!((x("浅紫") - x("紫色")).abs() < 1.);
+        assert_eq!(bounds(&context, "删除内容块").len(), 1);
+        if let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") {
+            let shot = target.snapshot();
+            let data = shot.pixels.iter().flat_map(|p| {
+                let [a, r, g, b] = p.to_be_bytes();
+                [r, g, b, a]
+            }).collect();
+            image::RgbaImage::from_raw(shot.width, shot.height, data).unwrap()
+                .save(std::path::PathBuf::from(dir).join("block-colors.png")).unwrap();
+        }
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut app);
+        context.input.released = true;
+        context.input.down = false;
+        context.frame(&mut target, &mut app);
+        assert!(app.action.is_some());
     }
 
     #[test]

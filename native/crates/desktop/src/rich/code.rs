@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ops::Range,
     rc::Rc,
@@ -87,22 +88,21 @@ impl Draw<'_, '_> {
         let mut wrap = display.code_wrap.unwrap_or(true);
         let mut changed_view = false;
         let mut change = None;
+        let marker_width = self.corner_inset();
         ui.column()
             .w_fill()
             .p(1)
             .gap(0)
-            .rounded(6)
+            .rounded(10)
             .border(1, p.border)
             .bg(p.code_surface)
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .h(38)
-                    .px(8)
-                    .gap(3)
+                    .h(36)
+                    .px(7)
+                    .gap(2)
                     .items_center()
-                    .rounded(5)
-                    .bg(p.bar)
                     .children(|ui| {
                         let expand_label = if expanded {
                             "折叠代码块"
@@ -115,13 +115,24 @@ impl Draw<'_, '_> {
                             changed_view = true;
                         }
                         let label = known.map_or(id, |v| v.label);
+                        let current = known.map(|v| v.id);
+                        let title = language_title(ui, label, current, marker_width);
                         if readonly {
-                            ui.text(label)
-                                .font_semibold()
-                                .text_size(12)
-                                .text_color(p.code_language);
+                            if title.is_empty() {
+                                ui.icon(IconName::Code)
+                                    .size(16.)
+                                    .text_color(p.code_language)
+                                    .aria_label(label)
+                                    .tooltip(label);
+                            } else {
+                                ui.text(&*title)
+                                    .font_semibold()
+                                    .text_size(12)
+                                    .text_color(p.code_language)
+                                    .tooltip(label);
+                            }
                         } else if let Some(chosen) =
-                            language_picker(ui, p, label, known.map(|v| v.id), &mut state.picker)
+                            language_picker(ui, p, label, current, &title, &mut state.picker)
                         {
                             if language.is_empty() || known.map(|v| v.id) != Some(chosen) {
                                 change = Some(Edit::Language(chosen));
@@ -137,8 +148,8 @@ impl Draw<'_, '_> {
                         let copied = state
                             .copied
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                        if self.corner_inset() > 0.0 {
-                            ui.row().w(self.corner_inset()).children(|_| {});
+                        if marker_width > 0.0 {
+                            ui.row().w(marker_width).children(|_| {});
                         }
                         let copy = ui
                             .button(if copied { "已复制" } else { "复制" })
@@ -148,20 +159,27 @@ impl Draw<'_, '_> {
                                 IconName::Copy
                             })
                             .ghost()
-                            .metrics(26., 6., 4., 12., 13.)
+                            .icon_only()
+                            .w(28.)
+                            .metrics(26., 0., 6., 12., 15.)
                             .colors(
                                 clear,
-                                p.hover,
+                                header_hover(p),
                                 p.active,
                                 if copied {
-                                    cpui::Color::hex(0x16a34a)
+                                    cpui::Color::hex(if p.dark { 0x6ee7b7 } else { 0x15803d })
                                 } else {
                                     p.muted
                                 },
                                 p.ink,
                             )
                             .aria_label("复制代码内容")
-                            .tooltip("复制代码内容")
+                            .aria_value(if copied { "已复制" } else { "" })
+                            .tooltip(if copied {
+                                "已复制"
+                            } else {
+                                "复制代码内容"
+                            })
                             .response();
                         if self.path.is_empty() {
                             let rect = copy.rect();
@@ -174,7 +192,13 @@ impl Draw<'_, '_> {
                         }
                     });
                 if display.expanded.unwrap_or(true) {
-                    ui.row().w_fill().h(1.).bg(p.border).children(|_| {});
+                    ui.row().w_fill().px(12).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(1.)
+                            .bg(p.border.alpha(0.75))
+                            .children(|_| {});
+                    });
                     let source = &mut state.source;
                     source.configure_fence(self.content.presentation.mono_size, wrap, readonly);
                     let max_height = (ui.window_size().1 - 136.).max(160.);
@@ -183,8 +207,16 @@ impl Draw<'_, '_> {
                     let mut colors = p;
                     colors.paper = p.code_surface;
                     colors.sidebar = p.code_surface;
+                    colors.faint = p.faint.mix(p.muted, 0.55);
                     let width = ui.available_width();
-                    source.show(ui, colors, width, height, false);
+                    ui.row()
+                        .w_fill()
+                        .h(height)
+                        .rounded_b(9)
+                        .overflow_hidden()
+                        .children(|ui| {
+                            source.show(ui, colors, width, height, false);
+                        });
                     if !readonly && let Some(range) = source.context_selection() {
                         self.editor.code_context = if let Some(fence) = &fence {
                             let start = self.block.range.start + fence.body.start;
@@ -193,7 +225,8 @@ impl Draw<'_, '_> {
                             // Native code is escaped in the document. Use its text span.
                             let mut path = self.path.clone();
                             path.push(0);
-                            self.block.source_byte_at(&path, range.start)
+                            self.block
+                                .source_byte_at(&path, range.start)
                                 .zip(self.block.source_byte_at(&path, range.end))
                                 .map(|(start, end)| start..end)
                         };
@@ -243,27 +276,91 @@ mod tests {
     use cpui::{App, Context, Offscreen};
     use noteboard_document::{Document, Format};
 
-    #[test]
-    fn code_is_edited_in_the_note_and_view_toggles_do_not_write_source() {
-        struct Note(RichView, Document);
-        impl App for Note {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                if let Some(RichAction::Replace { range, replacement }) = self.0.show(
-                    ui,
-                    &self.1,
-                    self.1.revision(),
-                    0,
-                    0,
-                    ThemeName::ChenGuang.palette(),
-                    520.,
-                    None,
-                ) {
-                    self.1.replace(range, &replacement).unwrap();
-                }
+    struct Note(RichView, Document, ThemeName);
+    impl App for Note {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let height = ui.window_size().1;
+            if let Some(RichAction::Replace { range, replacement }) = self.0.show(
+                ui,
+                &self.1,
+                self.1.revision(),
+                0,
+                0,
+                self.2.palette(),
+                height,
+                None,
+            ) {
+                self.1.replace(range, &replacement).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn compact_code_headers_keep_the_language_and_actions_accessible() {
+        let raw = concat!(
+            "> 先记录观察，再比较结果。\n\n",
+            "| 日期 | 样本数 | 进度 |\n|---|---:|---|\n",
+            "| 周一 | 12 | 已完成 |\n| 周二 | 18 | 待核对 |\n| 周三 | 9 | 已完成 |\n\n",
+            "~~~\n第一组样本\n第二组样本\n~~~\n\n",
+            "~~~rust\nlet samples = [12, 18, 9];\nlet total: i32 = samples.iter().sum();\n~~~\n\n",
+            "~~~an-unusually-long-custom-language-name-that-cannot-fit-the-controls\nsample\n~~~"
+        );
+        for theme in [ThemeName::ChenGuang, ThemeName::HuPo, ThemeName::MoYe] {
+            let mut note = Note(
+                RichView::new(),
+                Document::open(Format::Markdown, raw),
+                theme,
+            );
+            let mut cx = Context::new(theme.theme());
+            let mut target = Offscreen::new(620., 720., 1.).unwrap();
+            for _ in 0..5 {
+                cx.frame(&mut target, &mut note);
+            }
+            if let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") {
+                let frame = target.snapshot();
+                let data = frame
+                    .pixels
+                    .iter()
+                    .flat_map(|pixel| {
+                        let [a, r, g, b] = pixel.to_be_bytes();
+                        [r, g, b, a]
+                    })
+                    .collect();
+                image::RgbaImage::from_raw(frame.width, frame.height, data)
+                    .unwrap()
+                    .save(std::path::PathBuf::from(dir).join(format!("blocks-{theme:?}.png")))
+                    .unwrap();
+            }
+            let tree = cx.accessibility();
+            let buttons = |label: &str| {
+                tree.nodes
+                    .iter()
+                    .filter_map(|(_, node)| (node.label() == Some(label)).then_some(node))
+                    .collect::<Vec<_>>()
+            };
+            let languages = buttons("选择代码语言");
+            assert_eq!(languages.len(), 3);
+            assert!(languages.iter().any(|n| n.value() == Some("纯文本")));
+            let wraps = buttons("自动换行");
+            let copies = buttons("复制代码内容");
+            assert_eq!((wraps.len(), copies.len()), (3, 3));
+            for ((lang, wrap), copy) in languages.iter().zip(wraps).zip(copies) {
+                let lang = lang.bounds().unwrap();
+                let wrap = wrap.bounds().unwrap();
+                let copy = copy.bounds().unwrap();
+                assert!(lang.x1 <= wrap.x0 && wrap.x1 <= copy.x0 && copy.x1 <= 620.);
+            }
+        }
+    }
+
+    #[test]
+    fn code_is_edited_in_the_note_and_view_toggles_do_not_write_source() {
         let raw = "前文\r\n\r\n~~~python\r\nprint(3)\r\n~~~\r\n\r\n::: explain\r\n\r\n代码说明。\r\n\r\n:::\r\n\r\n后文";
-        let mut note = Note(RichView::new(), Document::open(Format::Markdown, raw));
+        let mut note = Note(
+            RichView::new(),
+            Document::open(Format::Markdown, raw),
+            ThemeName::ChenGuang,
+        );
         let mut cx = Context::new(ThemeName::ChenGuang.theme());
         let mut image = Offscreen::new(840., 520., 1.).unwrap();
         for _ in 0..5 {
@@ -331,6 +428,7 @@ mod tests {
                     ThemeName::ChenGuang.palette(),
                     "Python",
                     Some("python"),
+                    "Python",
                     &mut self.0,
                 ) {
                     self.1 = Some(chosen);
@@ -434,10 +532,14 @@ enum HeaderIcon {
     Wrap(bool),
 }
 
+fn header_hover(p: Palette) -> cpui::Color {
+    p.code_surface.mix(p.ink, if p.dark { 0.12 } else { 0.07 })
+}
+
 fn header_icon(ui: &mut Ui<'_>, p: Palette, label: &str, icon: HeaderIcon) -> bool {
     let (width, size, pressed) = match icon {
         HeaderIcon::Disclosure(_) => (24., 12., None),
-        HeaderIcon::Wrap(active) => (28., 14., Some(active)),
+        HeaderIcon::Wrap(active) => (28., 16., Some(active)),
     };
     ui.key(("code-header", pressed.is_some()), |ui| {
         ui.stack().size(width, 26.).children(|ui| {
@@ -448,10 +550,10 @@ fn header_icon(ui: &mut Ui<'_>, p: Palette, label: &str, icon: HeaderIcon) -> bo
                 .tooltip(label)
                 .ghost()
                 .w(width)
-                .metrics(26., 0., 4., 12., size)
+                .metrics(26., 0., 6., 12., size)
                 .colors(
-                    if active { p.active } else { p.bar.alpha(0.) },
-                    p.hover,
+                    p.code_surface.alpha(0.),
+                    header_hover(p),
                     p.active,
                     p.muted,
                     p.ink,
@@ -467,7 +569,7 @@ fn header_icon(ui: &mut Ui<'_>, p: Palette, label: &str, icon: HeaderIcon) -> bo
             } else if response.hovered() {
                 p.ink
             } else {
-                p.faint
+                p.muted
             };
             ui.canvas(width, 26.).decorative().paint(|paint| {
                 let rect = cpui::Rect::new((width - size) * 0.5, (26. - size) * 0.5, size, size);
@@ -521,21 +623,60 @@ impl LanguagePicker {
     }
 }
 
+fn language_title<'a>(
+    ui: &mut Ui<'_>,
+    label: &'a str,
+    current: Option<&str>,
+    marker_width: f32,
+) -> Cow<'a, str> {
+    // Keep the disclosure, wrap, copy and marker targets in place even when
+    // an imported fence has a very long, non-catalogue language identifier.
+    let room = (ui.available_width() - 24. - 28. * 2. - 12. - marker_width).min(220.) - 30.;
+    if current == Some("plaintext") || room < 30. {
+        return Cow::Borrowed("");
+    }
+    let font = cpui::Font::ui(12.).weight(cpui::FontWeight::SEMIBOLD);
+    if label.len() <= 128 && ui.measure_text(font, label) <= room {
+        return Cow::Borrowed(label);
+    }
+    let mut prefix: String = label.chars().take(32).collect();
+    let budget = room - ui.measure_text(font, "…");
+    while !prefix.is_empty() && ui.measure_text(font, &prefix) > budget {
+        prefix.pop();
+    }
+    prefix.push('…');
+    Cow::Owned(prefix)
+}
+
 fn language_picker(
     ui: &mut Ui<'_>,
     p: Palette,
     label: &str,
     current: Option<&str>,
+    title: &str,
     state: &mut LanguagePicker,
 ) -> Option<&'static str> {
-    let anchor = ui
-        .button(label)
+    let compact = title.is_empty();
+    let button = if compact {
+        ui.button("").icon(IconName::Code)
+    } else {
+        ui.button(title)
+    };
+    let anchor = button
         .menu_chevron()
         .ghost()
         .font_weight(cpui::FontWeight::SEMIBOLD)
-        .metrics(26., 6., 4., 12., 12.)
-        .colors(p.bar, p.hover, p.active, p.code_language, p.ink)
+        .metrics(26., 6., 6., 12., if compact { 15. } else { 12. })
+        .colors(
+            p.code_surface.alpha(0.),
+            header_hover(p),
+            p.active,
+            p.code_language,
+            p.ink,
+        )
         .aria_label("选择代码语言")
+        .aria_value(label)
+        .tooltip(format!("选择代码语言（{label}）"))
         .response();
     if anchor.clicked() {
         state.query.clear();

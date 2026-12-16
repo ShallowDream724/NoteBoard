@@ -588,6 +588,16 @@ impl SourceEditor {
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
+        // A fence shares a scroll chain with the document. Only apply the movement
+        // routed to this canvas, including glide frames after the wheel stops.
+        if self.presentation.embedded {
+            input.scroll = 0.;
+            let delta = canvas.scroll_delta_y();
+            if delta != 0. {
+                self.view.reveal = false;
+                self.view.top += f64::from(delta);
+            }
+        }
         let canvas = if self.completion.is_some() {
             canvas.keys(&[Key::Escape])
         } else {
@@ -615,6 +625,9 @@ impl SourceEditor {
                 }
                 self.invalidate_lines();
                 let mut area = self.configure_area(p, size);
+                if self.presentation.embedded {
+                    self.view.top = self.view.top.clamp(0., area.max_top());
+                }
                 let pointer = input
                     .pointer
                     .map(|(x, y)| (x - response.rect().x, y - response.rect().y));
@@ -685,6 +698,9 @@ impl SourceEditor {
                     self.reveal_caret(p, &mut area);
                 }
                 let visible = self.ensure_visible(p, &mut area);
+                if self.presentation.embedded && area.max_top() > 0. {
+                    p.set_scroll_y(self.view.top as f32, area.extent() as f32);
+                }
                 let first = self.display.at(visible.start).line;
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
@@ -1853,6 +1869,59 @@ mod tests {
             );
             ui.button("下一个");
         }
+    }
+
+    #[test]
+    fn continuous_scroll_keeps_the_document_or_fence_until_handoff() {
+        struct Note(SourceEditor, f32);
+        impl App for Note {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (_, page) = ui.scroll().w(480.).h(300.).children_with_response(|ui| {
+                    ui.column().h(90.);
+                    self.0.show(ui, ThemeName::ChenGuang.palette(), 460., 140., false);
+                    ui.column().h(500.);
+                });
+                self.1 = ui.scroll_offset(&page);
+            }
+        }
+        let mut note = Note(SourceEditor::new(&"let x = 0;\n".repeat(80)), 0.);
+        note.0.configure_fence(14., false, false);
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(480., 300., 1.).unwrap();
+        ctx.input.pointer = Some((100., 70.));
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut note);
+        }
+        let mut now = std::time::Instant::now();
+        let mut step = |began, delta| {
+            now += std::time::Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.input.scroll_began = began;
+            ctx.input.scroll = delta;
+            ctx.frame(&mut target, &mut note);
+            (note.1, note.0.view.top)
+        };
+        // The fence passes under the stationary pointer during a document gesture.
+        assert_eq!(step(true, 48.), (48., 0.));
+        assert_eq!(step(false, 12.), (60., 0.));
+        assert_eq!(step(true, 35.), (60., 35.));
+        let (page, end) = step(false, 10_000.);
+        assert_eq!(page, 60.);
+        assert!(end > 1_000.);
+        assert_eq!(step(false, 20.), (80., end));
+        assert_eq!(step(false, -10.), (70., end));
+        assert_eq!(step(true, -20.), (70., end - 20.));
+
+        // A wheel notch is delivered across several frames, including frames without input.
+        ctx.input.scroll_notches = true;
+        ctx.input.scroll = -48.;
+        for _ in 0..12 {
+            now += std::time::Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut target, &mut note);
+        }
+        assert_eq!(note.1, 70.);
+        assert!((note.0.view.top - (end - 68.)).abs() < 0.1);
     }
 
     #[test]

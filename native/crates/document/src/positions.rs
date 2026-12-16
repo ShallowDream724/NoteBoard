@@ -72,6 +72,8 @@ pub(crate) fn untrack(n: &mut Value) {
 fn value(n: &Value) -> Option<&str> {
     match ty(n) {
         "text" => n["text"].as_str(),
+        "hardBreak" => Some("\n"),
+        "paragraph" | "heading" if children(n).is_empty() => Some(""),
         "mathInline" | "mathBlock" => Some(attr(n, "latex")),
         "mermaidBlock" | "plantumlBlock" | "infographicBlock" => Some(attr(n, "code")),
         "image" => Some(attr(n, "alt")),
@@ -138,6 +140,7 @@ fn gather(
             points,
         });
     }
+    let first_body = crate::list_item_body_start(n);
     for (i, c) in n
         .get_mut("content")
         .and_then(Value::as_array_mut)
@@ -145,6 +148,10 @@ fn gather(
         .flatten()
         .enumerate()
     {
+        if i < first_body {
+            untrack(c);
+            continue;
+        }
         path.push(i);
         gather(source, c, path, spans, annotation_ranges);
         path.pop();
@@ -264,7 +271,9 @@ impl Document {
             pair
         } else {
             let i = blocks
-                .partition_point(|b| b.range.end <= byte)
+                .partition_point(|b| {
+                    b.range.end < byte || b.range.end == byte && b.range.is_empty()
+                })
                 .min(blocks.len().checked_sub(1)?);
             (i, &blocks[i])
         };
@@ -350,9 +359,6 @@ impl JsonRanges<'_> {
         }
         loop {
             if self.eat(b'}') {
-                if !attributes && ty(n) == "annotationBody" {
-                    n[SOURCE] = json!([self.base + start, self.base + self.p]);
-                }
                 return Some(());
             }
             let key = self.string()?;
@@ -393,7 +399,10 @@ impl JsonRanges<'_> {
                 self.skip()?;
             }
             if self.eat(b'}') {
-                if !attributes && ty(n) == "annotationBody" {
+                if !attributes
+                    && (matches!(ty(n), "annotationBody" | "hardBreak")
+                        || matches!(ty(n), "heading" | "paragraph") && children(n).is_empty())
+                {
                     n[SOURCE] = json!([self.base + start, self.base + self.p]);
                 }
                 return Some(());

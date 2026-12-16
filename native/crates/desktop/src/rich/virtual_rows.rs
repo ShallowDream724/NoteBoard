@@ -193,6 +193,9 @@ impl Draw<'_, '_> {
     }
 }
 
-pub(super) fn list_item_height(item: &Value, line: f32) -> f32 {
-    (children(item).len().max(1) as f32) * line
+pub(super) fn list_item_height(item: &Value, size: f32, line_spacing: f32) -> f32 {
+    let body = &children(item)[noteboard_document::list_item_body_start(item)..];
+    let Some(first) = body.first() else { return size * line_spacing };
+    let metrics = super::inline::TextMetrics::new(first, size, line_spacing);
+    metrics.height() + metrics.rule_height() + (body.len() - 1) as f32 * size * line_spacing
 }

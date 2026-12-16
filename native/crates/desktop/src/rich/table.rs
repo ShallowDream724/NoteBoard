@@ -90,6 +90,21 @@ impl Draw<'_, '_> {
 
         let three_line = self.content.three_line_tables;
         let gap = if three_line { 0.0 } else { 1.0 };
+        let outline = palette
+            .border
+            .mix(palette.muted, if palette.dark { 0.16 } else { 0.13 });
+        let stripe = palette
+            .paper
+            .mix(palette.code, if palette.dark { 0.4 } else { 0.65 });
+        let row_fill = |origin: usize| {
+            // A cell spanning several rows keeps the tint of its first row.
+            let body_index = origin.saturating_sub(usize::from(header_rule));
+            if !three_line && rows.len() >= 4 && body_index % 2 == 1 {
+                stripe
+            } else {
+                palette.paper
+            }
+        };
         let available = ui.available_width().max(1.0);
         let font_size = self.content.presentation.size;
         let width_key = (
@@ -161,7 +176,7 @@ impl Draw<'_, '_> {
                 let table = super::aligned(ui.column().w(width), alignment);
                 table.children(|ui| {
                     let (_, grid) = ui.stack().w_fill().children_with_response(|ui| {
-                        ui.column().w_fill().children(|ui| {
+                        let draw_rows = |ui: &mut Ui<'_>| {
                             let mut written = 0;
                             for range in
                                 ranges.clone().into_iter().filter(|range| !range.is_empty())
@@ -196,6 +211,8 @@ impl Draw<'_, '_> {
                                             let top_rule = top_rule(row);
                                             let line_color = if three_line {
                                                 palette.muted
+                                            } else if row <= 1 && header_rule {
+                                                outline
                                             } else {
                                                 palette.border
                                             };
@@ -222,7 +239,7 @@ impl Draw<'_, '_> {
                                                                         ),
                                                                         min_height,
                                                                         top_rule,
-                                                                        palette.paper,
+                                                                        row_fill(row),
                                                                     );
                                                                 }
                                                                 column = placed.col + placed.span;
@@ -266,6 +283,7 @@ impl Draw<'_, '_> {
                                                                         continuation: placed.row
                                                                             != row,
                                                                         selected,
+                                                                        surface: row_fill(placed.row),
                                                                     },
                                                                 )
                                                                         },
@@ -290,7 +308,7 @@ impl Draw<'_, '_> {
                                                                     ),
                                                                     min_height,
                                                                     top_rule,
-                                                                    palette.paper,
+                                                                    row_fill(row),
                                                                 );
                                                             }
                                                         });
@@ -321,7 +339,18 @@ impl Draw<'_, '_> {
                                     })
                                     .children(|_| {});
                             });
-                        });
+                        };
+                        if three_line {
+                            ui.column().w_fill().children(draw_rows);
+                        } else {
+                            // Clip only the sheet. The resize handles straddle its edges.
+                            ui.row()
+                                .w(width)
+                                .rounded(8)
+                                .border(1, outline)
+                                .overflow_hidden()
+                                .children(|ui| ui.column().w_fill().children(draw_rows));
+                        }
                         if editable {
                             if state.grid.h > 0.0 {
                                 for &(row, rect) in &geometry.rows {
@@ -400,10 +429,15 @@ impl Draw<'_, '_> {
             } else {
                 draw(ui);
             }
-            super::aligned(
-                ui.column()
-                    .w(width.min(available))
-                    .pt(if editable { 14.0 } else { 6.0 }),
+            let caption_gap = if self.needs_caption_button(node) {
+                4.
+            } else if editable {
+                14.
+            } else {
+                6.
+            };
+            geometry.add_caption = super::aligned(
+                ui.column().w(width.min(available)).pt(caption_gap),
                 alignment,
             )
             .children(|ui| self.caption_or_add(ui, node, state.grid));
@@ -792,10 +826,14 @@ impl Draw<'_, '_> {
             .then(|| parse_color(attr(cell, "background")))
             .flatten()
             .map(|color| super::toolbar::screen_fill(color, palette));
-        let surface = fill.unwrap_or(if header && standard {
-            palette.code
-        } else {
-            palette.paper
+        let surface = fill.unwrap_or_else(|| {
+            if standard && header {
+                palette
+                    .code
+                    .mix(palette.accent, if palette.dark { 0.08 } else { 0.05 })
+            } else {
+                frame.surface
+            }
         });
         ui.column()
             .w(frame.width)
@@ -825,8 +863,8 @@ impl Draw<'_, '_> {
                         ui.column()
                             .w_fill()
                             .h_fill()
-                            .bg(Color::hex(0x3b82f6).alpha(0.15))
-                            .border(1, Color::hex(0x3b82f6).alpha(0.4))
+                            .bg(palette.selected)
+                            .border(1, palette.accent.alpha(0.45))
                             .children(|_| {});
                     }
                 });
@@ -974,6 +1012,7 @@ struct Geometry {
     rows: Vec<(usize, Rect)>,
     cells: Vec<VisibleCell>,
     grid: Rect,
+    add_caption: Rect,
 }
 
 impl Geometry {
@@ -997,6 +1036,7 @@ struct CellFrame {
     top_rule: f32,
     continuation: bool,
     selected: bool,
+    surface: Color,
 }
 
 struct VisibleCell {

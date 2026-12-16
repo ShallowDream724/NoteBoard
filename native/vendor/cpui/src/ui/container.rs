@@ -14,7 +14,7 @@ use crate::theme::Theme;
 enum Mode {
     Plain,
     Scroll,
-    Overlay(OverlayPlace),
+    Overlay(OverlayPlace, bool),
 }
 
 /// A container being declared: chain style methods, then call [`children`](Container::children).
@@ -1122,6 +1122,17 @@ impl<'u, 'a> Container<'u, 'a> {
         self
     }
 
+    /// Let wheel and pan input reach scroll areas beneath this overlay. Its own scroll
+    /// areas still take priority per axis, and its controls keep their presses and drags.
+    /// Popups opened from it are separate layers and do not inherit this setting.
+    pub fn scroll_through(mut self) -> Self {
+        let Mode::Overlay(_, through) = &mut self.mode else {
+            panic!("scroll_through requires an overlay");
+        };
+        *through = true;
+        self
+    }
+
     /// Reads the scroll area's current offset before declaring its content. This includes
     /// scrolling from the current input and can be used to mount a window of a larger document.
     /// Returns `None` before the scroll area has been laid out.
@@ -1223,8 +1234,11 @@ impl<'u, 'a> Container<'u, 'a> {
                     response,
                 )
             }
-            Mode::Overlay(place) => {
-                let (result, id, _) = ui.float_layer(place, self.style, true, f);
+            Mode::Overlay(place, through) => {
+                let (result, id, node) = ui.float_layer(place, self.style, true, f);
+                if through {
+                    ui.ctx.scroll_through.push(node);
+                }
                 (result, ui.respond(id))
             }
         };
@@ -1493,7 +1507,7 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn overlay(&mut self, place: Place) -> Container<'_, 'a> {
-        Container::new(self, Style::column(), Mode::Overlay(place.into()))
+        Container::new(self, Style::column(), Mode::Overlay(place.into(), false))
     }
 
     /// Declares a floating container that follows `anchor`. `place` still sets its geometry:
@@ -1516,7 +1530,7 @@ impl<'a> Ui<'a> {
         Container::new(
             self,
             Style::column(),
-            Mode::Overlay(place.following(anchor.id)),
+            Mode::Overlay(place.following(anchor.id), false),
         )
     }
 }

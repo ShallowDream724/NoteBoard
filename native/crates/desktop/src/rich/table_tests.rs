@@ -10,6 +10,7 @@ struct Pane {
     document: Document,
     theme: ThemeName,
     action: Option<TableEdit>,
+    caption_requested: bool,
     find: Option<String>,
 }
 
@@ -27,11 +28,7 @@ impl App for Pane {
                 }
             });
         }
-        if let Some(RichAction::Table {
-            index,
-            path,
-            operation,
-        }) = self.view.show(
+        let action = self.view.show(
             ui,
             &self.document,
             self.document.revision(),
@@ -40,12 +37,19 @@ impl App for Pane {
             self.theme.palette(),
             340.0,
             None,
-        ) {
+        );
+        if let Some(RichAction::Table {
+            index,
+            path,
+            operation,
+        }) = action {
             self.document
                 .edit_table(index, &path, operation.clone())
                 .unwrap();
             self.action = Some(operation);
             ui.request_repaint();
+        } else if matches!(action, Some(RichAction::BeginCaption(_))) {
+            self.caption_requested = true;
         }
     }
 }
@@ -122,6 +126,7 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         document: Document::open(format, &disk),
         theme,
         action: None,
+        caption_requested: false,
         find: None,
     };
     let mut context = Context::new(theme.theme());
@@ -130,6 +135,61 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         context.frame(&mut target, &mut pane);
     }
     (context, target, pane)
+}
+
+#[test]
+fn continuous_scroll_passes_table_handles_and_toolbar_but_stops_at_the_menu() {
+    let (mut context, mut target, mut pane) =
+        harness(ThemeName::ChenGuang, 770.0, Format::Markdown);
+    let source = format!("{SOURCE}{}", "\n\n正文".repeat(40));
+    pane.document.set_source(&source).unwrap();
+    for _ in 0..4 {
+        context.frame(&mut target, &mut pane);
+    }
+    let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    for label in ["选择整行", "选择整列"] {
+        let handle = rail(&mut context, &mut target, &mut pane, 1, 0, label);
+        let (x, y) = center(handle);
+        context.input.pointer = Some((x, y));
+        context.frame(&mut target, &mut pane);
+        assert!(controls(&context, label).iter().any(|r| r.contains(x, y)));
+        for delta in [4., 7., -5.] {
+            let before = pane.view.scroll.offset;
+            context.input.scroll = delta;
+            context.frame(&mut target, &mut pane);
+            assert!((pane.view.scroll.offset - before - delta).abs() < 0.5, "{label}");
+        }
+    }
+    let row = rail(&mut context, &mut target, &mut pane, 1, 0, "选择整行");
+    click(&mut context, &mut target, &mut pane, row);
+    context.input.pointer = Some(center(controls(&context, "表格样式")[0]));
+    let before = pane.view.scroll.offset;
+    context.input.scroll = 12.;
+    context.frame(&mut target, &mut pane);
+    assert!(pane.view.scroll.offset > before + 10.);
+    let style = controls(&context, "表格样式")[0];
+    click(&mut context, &mut target, &mut pane, style);
+    context.input.pointer = Some(center(controls(&context, "三线表")[0]));
+    let before = pane.view.scroll.offset;
+    context.input.scroll = 60.;
+    context.frame(&mut target, &mut pane);
+    assert_eq!(pane.view.scroll.offset, before);
+    assert!(pane.action.is_none());
+}
+
+#[test]
+fn bottom_column_handle_and_caption_button_take_separate_clicks() {
+    let (mut cx, mut target, mut pane) = harness(ThemeName::ChenGuang, 740., Format::Markdown);
+    let handle = rail(&mut cx, &mut target, &mut pane, 1, 0, "选择整列");
+    let caption = controls(&cx, "添加表注")[0];
+    assert!(handle.bottom() <= caption.y);
+    // Hit the upper part of the button, within the column-selection margin.
+    click(&mut cx, &mut target, &mut pane, Rect::new(caption.x, caption.y, 20., 10.));
+    assert!(pane.caption_requested);
+    assert!(controls(&cx, "删除选中列").is_empty());
+    let handle = rail(&mut cx, &mut target, &mut pane, 1, 0, "选择整列");
+    click(&mut cx, &mut target, &mut pane, handle);
+    assert!(!controls(&cx, "删除选中列").is_empty());
 }
 
 #[test]

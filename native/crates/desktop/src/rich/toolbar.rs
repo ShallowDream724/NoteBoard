@@ -180,6 +180,7 @@ impl RichView {
                 side,
                 align: cpui::Align::End,
             })
+            .scroll_through()
             .px(6)
             .py(4)
             .bg(palette.bar)
@@ -1284,58 +1285,8 @@ mod color_display;
 pub(crate) use color_display::{remember_text_style, text_style_preference};
 #[path = "toolbar_insert.rs"]
 mod insert_menu;
-pub(super) use color_display::style_swatches;
+pub(crate) use color_display::style_swatches;
 pub(super) use color_display::{screen_fill, screen_ink};
-
-pub(crate) fn swatches(
-    ui: &mut Ui<'_>,
-    label: &str,
-    reset: &str,
-    colors: &[(u32, &str)],
-) -> Option<Option<u32>> {
-    let mut selected = None;
-    ui.row().items_center().children(|ui| {
-        ui.text(label).text_sm();
-        ui.spacer();
-        if ui.button(reset).small().ghost().clicked() {
-            selected = Some(None);
-        }
-    });
-    for row in colors.chunks(8) {
-        ui.row().gap(6).children(|ui| {
-            for &(rgb, name) in row {
-                let response = ui
-                    .canvas(28.0, 26.0)
-                    .keys(&[Key::Enter, Key::Space])
-                    .aria_role(cpui::accesskit::Role::Button)
-                    .aria_label(name)
-                    .paint(|p| {
-                        let bounds = Rect::new(1.0, 1.0, 26.0, 24.0);
-                        let active = p.response().hovered() || p.response().focused();
-                        p.rounded(
-                            bounds,
-                            5.0,
-                            if active {
-                                p.theme().accent
-                            } else {
-                                p.theme().border
-                            },
-                        );
-                        let inset = if active { 2.0 } else { 1.0 };
-                        p.rounded(bounds.inset(inset, inset), 4.0, Color::hex(rgb));
-                    });
-                ui.tooltip(&response, name);
-                if response.clicked()
-                    || ui.key_pressed_on(&response, Key::Enter)
-                    || ui.key_pressed_on(&response, Key::Space)
-                {
-                    selected = Some(Some(rgb));
-                }
-            }
-        });
-    }
-    selected
-}
 
 #[cfg(test)]
 mod tests {

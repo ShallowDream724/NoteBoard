@@ -2,7 +2,7 @@ use super::{SourceEditor, markdown_style::Command};
 use crate::{
     Palette,
     rich::toolbar::{
-        FILLS, INKS, divider, swatches, toolbar_button, toolbar_chevron, toolbar_icon,
+        FILLS, INKS, divider, style_swatches, toolbar_button, toolbar_chevron, toolbar_icon,
     },
 };
 use cpui::{FileDialog, IconName, Ui};
@@ -285,23 +285,25 @@ fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<
     } else {
         toolbar_icon(ui, palette, IconName::Palette, label, false, false)
     };
+    let previous = crate::rich::toolbar::text_style_preference();
     let chosen = ui
-        .popover(&anchor)
+        .dropdown_menu(&anchor)
+        .metrics(234., 10., 8., 28.)
+        .hover_open(true)
         .side(if in_menu {
             cpui::Side::Right
         } else {
             cpui::Side::Bottom
         })
         .children(|ui| {
-            ui.column().w(278.0).gap(6).children(|ui| {
-                let ink = swatches(ui, "文字颜色", "默认", &INKS).map(Command::Ink);
-                let fill = swatches(ui, "高亮", "透明", &FILLS).map(Command::Paint);
+            ui.column().w_fill().gap(9).children(|ui| {
+                let ink = style_swatches(ui, palette, "文字颜色", "默认文字颜色", &INKS, true, previous.0).map(Command::Ink);
+                let fill = style_swatches(ui, palette, "高亮", "透明", &FILLS, false, previous.1).map(Command::Paint);
                 ink.or(fill)
             })
         })
         .flatten();
     if let Some(command) = chosen {
-        let previous = crate::rich::toolbar::text_style_preference();
         let selected = match &command {
             Command::Ink(color) => (*color, previous.1),
             Command::Paint(color) => (previous.0, *color),

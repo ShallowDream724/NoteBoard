@@ -200,16 +200,20 @@ impl Draft {
 }
 
 impl Draw<'_, '_> {
-    pub(super) fn caption_or_add(&mut self, ui: &mut Ui<'_>, node: &Value, owner: Rect) {
-        if self.content.read_only
-            || self.editing_caption()
-            || !attr(node, "caption").is_empty()
-            || node["attrs"]["captionContent"]
+    pub(super) fn needs_caption_button(&self, node: &Value) -> bool {
+        !self.content.read_only
+            && !self.editing_caption()
+            && attr(node, "caption").is_empty()
+            && !node["attrs"]["captionContent"]
                 .as_array()
                 .is_some_and(|runs| !runs.is_empty())
-        {
+    }
+
+    /// The table uses the actual button bounds to keep selection handles clear.
+    pub(super) fn caption_or_add(&mut self, ui: &mut Ui<'_>, node: &Value, owner: Rect) -> Rect {
+        if !self.needs_caption_button(node) {
             self.caption(ui, node);
-            return;
+            return Rect::default();
         }
         let label = if kind(node) == "table" {
             "添加表注"
@@ -222,7 +226,7 @@ impl Draw<'_, '_> {
         });
         ui.column().w_fill().items_center().children(|ui| {
             let clear = Color::hex(0).alpha(0.);
-            if ui
+            let button = ui
                 .button(label)
                 .aria_label(label)
                 .w(64)
@@ -235,11 +239,12 @@ impl Draw<'_, '_> {
                     if show { palette.faint } else { clear },
                     palette.muted,
                 )
-                .clicked()
-            {
+                .response();
+            if button.clicked() {
                 self.begin_caption();
             }
-        });
+            button.rect()
+        })
     }
 
     pub(super) fn begin_caption(&mut self) {

@@ -164,8 +164,10 @@ pub(crate) struct ScrollState {
     pub(crate) row: f32,
     /// Enclosing scroll area on the same layer and axis, if any.
     pub(crate) parent: Option<Id>,
+    /// A custom viewport can pass further wheel steps to its parent at an edge.
+    pub(crate) chain_at_edge: bool,
     /// Offset after the previous layout, to tell input moving away from the end from growth.
-    laid: f32,
+    pub(crate) laid: f32,
     /// Whether input moved away from the end, even while still within `END_SLACK`.
     detached: bool,
     /// The last pass that declared it.
@@ -609,6 +611,8 @@ pub struct Context {
     rects: IdMap<Id, (Rect, Rect)>,
     /// Previous-pass overlay anchors: by id, with or without a visibility requirement.
     overlay_anchors: Vec<(Id, bool, Option<Rect>)>,
+    /// Overlay roots whose controls take presses without shielding scroll areas below.
+    pub(crate) scroll_through: Vec<u32>,
     /// Previous frame: vertical scroll areas.
     scroll_hits: Vec<(Id, Rect, u16)>,
     /// Previous frame: horizontal scroll areas.
@@ -944,6 +948,7 @@ impl Context {
             hits: Vec::new(),
             rects: IdMap::default(),
             overlay_anchors: Vec::new(),
+            scroll_through: Vec::new(),
             scroll_hits: Vec::new(),
             scroll_hits_x: Vec::new(),
             scroll: IdMap::default(),
@@ -1442,6 +1447,7 @@ impl Context {
         self.strings.clear();
         self.widgets.clear();
         self.overlay_anchors.clear();
+        self.scroll_through.clear();
         self.decorations.clear();
         self.tooltip_labels.clear();
         self.passive.clear();
@@ -1802,6 +1808,7 @@ impl Context {
                 horizontal,
                 row: state.row,
                 parent,
+                chain_at_edge: state.chain_at_edge,
                 laid: offset,
                 detached,
                 seen: self.frames,

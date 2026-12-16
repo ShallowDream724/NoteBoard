@@ -18,6 +18,8 @@ mod rich_format;
 pub use rich_format::{RichFormat, TextAlignment, TextMark};
 #[path = "rich_restore.rs"]
 mod rich_restore;
+#[path = "rich_list.rs"]
+mod rich_list;
 #[path = "rich_image.rs"]
 mod rich_image;
 
@@ -427,7 +429,7 @@ fn copy_text(
             out.push(content);
         }
     } else {
-        for (index, child) in children(node).iter().enumerate() {
+        for (index, child) in children(node).iter().enumerate().skip(crate::list_item_body_start(node)) {
             path.push(index);
             copy_text(child, path, begin, end, out);
             path.pop();

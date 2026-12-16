@@ -49,9 +49,17 @@ pub struct Painter<'p> {
     pub(super) caret_phase: Option<bool>,
     /// None stops the clock, Some(true) restarts it, Some(false) keeps it running.
     pub(super) blink: Option<bool>,
+    pub(super) scroll_y: Option<(f32, f32)>,
 }
 
 impl<'p> Painter<'p> {
+    /// Register a vertically scrolling canvas with its drawn offset and total content height.
+    /// Draw the viewport yourself using [`crate::Canvas::scroll_delta_y`]. Further wheel
+    /// and trackpad steps at an edge go to the nearest enclosing area with room.
+    pub fn set_scroll_y(&mut self, offset: f32, extent: f32) {
+        self.scroll_y = Some((offset, extent));
+    }
+
     /// Returns the canvas size from last frame's layout, zero in the first frame.
     ///
     /// The canvas is redrawn when the size changes.

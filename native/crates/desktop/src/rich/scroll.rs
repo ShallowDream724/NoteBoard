@@ -498,7 +498,7 @@ fn estimate(block: &Block, layout: Layout) -> f32 {
             let items = super::children(node);
             items
                 .iter()
-                .map(|item| super::virtual_rows::list_item_height(item, line))
+                .map(|item| super::virtual_rows::list_item_height(item, layout.font_size, layout.line_height))
                 .sum::<f32>()
                 + items.len().saturating_sub(1) as f32 * layout.font_size * 0.25
         }),

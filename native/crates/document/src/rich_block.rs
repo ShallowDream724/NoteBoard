@@ -470,6 +470,9 @@ fn text_edge(index: usize, node: &Value, end: bool) -> Option<SemanticAnchor> {
         let content = children(node);
         for i in 0..content.len() {
             let i = if end { content.len() - 1 - i } else { i };
+            if i == 0 && crate::list_item_body_start(node) != 0 {
+                continue;
+            }
             path.push(i);
             if let Some(byte) = visit(&content[i], path, end) {
                 return Some(byte);

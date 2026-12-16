@@ -211,11 +211,11 @@ impl Context {
     }
 
     /// The area a scroll along `axis` (down, across) moves from `hit`, the innermost under the
-    /// pointer: the one its gesture started in while the gesture goes on, so that it stops at
-    /// that area's edge; else the innermost of `hit` and the areas around it that can still
-    /// scroll in `delta`'s direction, so that a new gesture at an edge moves the area around.
+    /// pointer. Keep a gesture in its starting area unless the area explicitly hands off
+    /// at an edge. Never transfer an ongoing gesture into a newly hovered descendant.
     fn gesture_target(&self, axis: usize, hit: Id, delta: f32, now: Instant) -> Id {
         let chain = || std::iter::successors(Some(hit), |id| self.scroll.get(id)?.parent);
+        let room = |id: &Id| self.scroll.get(id).is_some_and(|s| s.room(delta) > 0.0);
         if self.input.touch_scroll {
             if let Some(id) = self.inertia[axis].dragging() {
                 return id;
@@ -224,10 +224,29 @@ impl Context {
             && now.saturating_duration_since(at) < GESTURE
             && chain().any(|area| area == id)
         {
+            if self.scroll.get(&id).is_some_and(|s| s.chain_at_edge) && !room(&id) {
+                return chain()
+                    .skip_while(|&area| area != id)
+                    .find(room)
+                    .unwrap_or(id);
+            }
             return id;
         }
-        let room = |id: &Id| self.scroll.get(id).is_some_and(|s| s.room(delta) > 0.0);
         chain().find(room).unwrap_or(hit)
+    }
+
+    pub(crate) fn scroll_canvas(&mut self, id: Id, node: u32, offset: f32, extent: f32) {
+        let state = self.scroll.entry(id).or_default();
+        if state.offset != offset {
+            // The canvas clamped the input or moved its own caret or scrollbar.
+            self.inertia[0].stop(id);
+            state.offset = offset;
+        }
+        state.chain_at_edge = true;
+        let n = &mut self.tree.nodes[node as usize];
+        n.extent.1 = extent;
+        n.scroll.1 = super::scroll_px(offset, self.scale);
+        self.scrollers.push((id, node, false));
     }
 
     /// The axes (down, across) a finger drag moves `targets` along: both of an area scrolling
@@ -281,6 +300,31 @@ impl Context {
         }
     }
 
+    /// Skip only opted-in overlay layers. A menu underneath a floating control must
+    /// still shield the document, even when the two layers are siblings.
+    fn scroll_floor(&self, top: Option<(Id, u16)>) -> u16 {
+        let Some((_, layer)) = top else { return 0 };
+        let through = |layer| {
+            self.scroll_through
+                .iter()
+                .any(|&node| self.layers[node as usize] == layer)
+        };
+        if layer == 0 || !through(layer) {
+            return layer;
+        }
+        let Some((x, y)) = self.input.pointer else {
+            return 0;
+        };
+        self.hits
+            .iter()
+            .filter(|&&(_, rect, below)| {
+                below < layer && below > 0 && rect.contains(x, y) && !through(below)
+            })
+            .map(|&(_, _, below)| below)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// `top` is the topmost widget under the pointer and its layer.
     pub(super) fn route_scroll(&mut self, top: Option<(Id, u16)>, now: Instant) {
         if self.input.scroll_began {
@@ -290,10 +334,8 @@ impl Context {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        // Areas covered by a higher layer do not scroll.
-        let reachable = |hits| {
-            (self.topmost(hits)).filter(|&(_, layer)| top.is_none_or(|(_, above)| layer >= above))
-        };
+        let floor = self.scroll_floor(top);
+        let reachable = |hits| self.topmost(hits).filter(|&(_, layer)| layer >= floor);
         let hits = [&self.scroll_hits, &self.scroll_hits_x].map(|h| reachable(h).map(|(id, _)| id));
         let touch = self.input.touch_scroll;
         let input = hits[1].is_some_and(|id| self.editables.contains(&id));

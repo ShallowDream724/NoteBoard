@@ -4,6 +4,10 @@ use noteboard_document::{Document, EditError, SemanticAnchor};
 use serde_json::Value;
 use std::ops::Range;
 
+#[cfg(test)]
+#[path = "list_keyboard_tests.rs"]
+mod list_keyboard_tests;
+
 impl LoadedTab {
     pub(crate) fn pending_source_edit(&self) -> bool {
         self.note.as_ref().is_some_and(|note| {
@@ -201,6 +205,7 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, mut action: RichAction) -> Result
         finish_source(loaded)?;
     } else if loaded.block.is_some()
         && let RichAction::ReplaceSelection { from, to, .. }
+            | RichAction::BreakSelection { from, to, .. }
             | RichAction::PasteSelection { from, to, .. } = &mut action
         && from.block_index == to.block_index
     {
@@ -217,9 +222,9 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     let Some(note) = &mut loaded.note else {
         return Ok(());
     };
-    let revision = note.document.revision();
+    let mut revision = note.document.revision();
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
-    let selected = match &action {
+    let mut selected = match &action {
         RichAction::PreparedPaste(paste) => paste.selection,
         RichAction::MoveBlocks { plan, .. } => plan.before_selection().and_then(|(from, to)| {
             note.document.source_byte_at(from).zip(note.document.source_byte_at(to))
@@ -227,6 +232,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         RichAction::NestedBlockEdit { selection: Some((from, to)), .. }
         | RichAction::ToggleOrderedBlocks { selection: (from, to), .. } => note.document.source_byte_at(from).zip(note.document.source_byte_at(to)),
         RichAction::ReplaceSelection { from, to, .. }
+        | RichAction::BreakSelection { from, to, .. }
         | RichAction::InsertCommandBlock { from, to, .. }
         | RichAction::PasteSelection { from, to, .. }
         | RichAction::Numbering { from, to, .. }
@@ -238,6 +244,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .document
             .source_byte_at(from)
             .zip(note.document.source_byte_at(to)),
+        RichAction::JoinPreviousList(at) => note.document.source_byte_at(at).map(|byte| (byte, byte)),
         _ => None,
     };
     let caret = match action {
@@ -317,6 +324,25 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .document
             .insert_rich_paragraph_after(&anchor)
             .map(collapse),
+        RichAction::JoinPreviousList(at) => note.document.join_previous_list(&at).map(collapse),
+        RichAction::TypeListMarker { at, text } => {
+            // Keep the literal in source history so Ctrl+Z cancels just the input rule.
+            if let Some(byte) = note.document.source_byte_at(&at) {
+                loaded.source.select_range(byte..byte);
+            }
+            let typed = note.document.replace_rich_selection(&at, &at, &text)
+                .map_err(|error| error.to_string())?;
+            if let Some((range, replacement)) = note.document.take_latest_edit(revision) {
+                loaded.source.replace(range, &replacement);
+            }
+            revision = note.document.revision();
+            selected = note.document.source_byte_at(&typed).map(|byte| (byte, byte));
+            note.document.complete_rich_list_marker(&typed).map(collapse)
+        }
+        RichAction::BreakSelection { from, to, soft } => note
+            .document
+            .break_rich_selection(&from, &to, soft)
+            .map(collapse),
         RichAction::BlockEdit { range, operation } => note
             .document
             .edit_rich_blocks(range, operation)
@@ -394,8 +420,8 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             operation,
         } => note
             .document
-            .edit_numbering(&from, &to, operation)
-            .map(collapse),
+            .edit_numbering_selection(&from, &to, operation)
+            .map(Some),
         RichAction::ToggleOrderedBlocks { blocks, selection } => note
             .document
             .toggle_ordered_blocks(&blocks, &selection),

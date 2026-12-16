@@ -844,7 +844,7 @@ impl Editor {
         }
         if let Some(button) = self.boundary_button.filter(|button| viewport.contains(button.x + 15.0, button.y + 15.0))
             && let Some((at, after)) = &self.hovered_boundary {
-            let clicked = ui.overlay(cpui::Place::At(button.x, button.y)).w(30.).h(30.).children(|ui| {
+            let clicked = ui.overlay(cpui::Place::At(button.x, button.y)).scroll_through().w(30.).h(30.).children(|ui| {
                 ui.button("在块之间插入段落").icon(cpui::IconName::Plus).icon_only().outline()
                     .tooltip("插入段落").w(30.).metrics(30., 0., 6., 12., 18.).clicked()
             });
@@ -1033,6 +1033,12 @@ impl Editor {
         }
         if !input.text.is_empty() {
             let marks = self.marks(document, from);
+            if from == to && !input.composing && self.caption_label.is_none()
+                && self.pending_marks.is_none() && marks.is_empty()
+                && document.recognizes_list_input(from, &input.text)
+            {
+                return Some(RichAction::TypeListMarker { at: head, text: input.text });
+            }
             if from == to && (self.pending_marks.is_some() || !marks.is_empty()) {
                 let nodes = input
                     .text
@@ -1102,6 +1108,14 @@ impl Editor {
                             format: RichFormat::LiftListItem,
                         });
                     }
+                    if key == Key::Backspace && self.caption_label.is_none() {
+                        if let Some(parent) = document.empty_rich_container(&head) {
+                            return Some(RichAction::DeleteBoundaryNode(parent));
+                        }
+                        if document.can_join_previous_list(&head) {
+                            return Some(RichAction::JoinPreviousList(head));
+                        }
+                    }
                     if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
                         return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
                     }
@@ -1117,11 +1131,13 @@ impl Editor {
                 Key::Enter if self.annotation_body && !input.shift => {
                     return Some(RichAction::SubmitAnnotation);
                 }
-                Key::Enter if self.caption_label.is_none() && !input.shift && from == to => {
-                    return Some(document.completed_callout_marker(&head).map_or_else(
-                        || replace(from, to, "\n"),
-                        |kind| RichAction::CompleteCallout { anchor: head.clone(), kind },
-                    ));
+                Key::Enter if self.caption_label.is_none() => {
+                    if !input.shift && from == to && let Some(kind) = document.completed_callout_marker(&head) {
+                        return Some(RichAction::CompleteCallout { anchor: head.clone(), kind });
+                    }
+                    return Some(RichAction::BreakSelection {
+                        from: anchor, to: head, soft: input.shift,
+                    });
                 }
                 Key::Enter => return Some(replace(from, to, "\n")),
                 Key::Left => {

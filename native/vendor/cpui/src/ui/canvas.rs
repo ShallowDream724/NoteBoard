@@ -338,6 +338,17 @@ pub struct Canvas<'u, 'a> {
 }
 
 impl Canvas<'_, '_> {
+    /// Vertical motion routed to this canvas since its last layout, including wheel glide.
+    /// Apply it once when painting, then report the result with [`Painter::set_scroll_y`].
+    pub fn scroll_delta_y(&self) -> f32 {
+        let id = self.ui.peek_id(Kind::Canvas);
+        self.ui
+            .ctx
+            .scroll
+            .get(&id)
+            .map_or(0., |state| state.offset - state.laid)
+    }
+
     /// A purely visual canvas that lets the pointer reach the controls behind it.
     /// For [`Painter::size`], pass explicit dimensions to [`Ui::canvas`].
     pub fn decorative(mut self) -> Self {
@@ -639,8 +650,10 @@ impl Canvas<'_, '_> {
             caret: None,
             caret_phase,
             blink: None,
+            scroll_y: None,
         };
         draw(&mut painter);
+        let scroll_y = painter.scroll_y;
         let (opaque, caret) = (painter.opaque, painter.caret);
         if self.ime {
             if let Some(restart) = painter.blink {
@@ -666,6 +679,9 @@ impl Canvas<'_, '_> {
             style
         };
         let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size });
+        if let Some((offset, extent)) = scroll_y {
+            ui.ctx.scroll_canvas(id, node, offset, extent);
+        }
         if !self.decorative { match self.decoration {
             true => ui.decoration(id, node),
             false => ui.widget(id, node, self.passive),

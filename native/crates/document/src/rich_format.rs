@@ -338,12 +338,23 @@ impl Document {
                         .position(|block| block.range.start == at && block.kind == original.kind)
                 })
                 .ok_or_else(selection_error)?;
+            let mut path = point.path.clone();
+            if matches!(format, RichFormat::Heading(_))
+                && let Some((slot, parent)) = path.split_last_mut()
+                && *slot == 0
+                && let Some(item) = result.blocks[block]
+                    .node
+                    .as_ref()
+                    .and_then(|n| node_at(n, parent))
+            {
+                *slot = crate::list_item_body_start(item);
+            }
             let target = result.blocks[block]
                 .node
                 .as_ref()
-                .and_then(|node| node_at(node, &point.path))
+                .and_then(|node| node_at(node, &path))
                 .ok_or_else(selection_error)?;
-            anchor_at(block, &point.path, point.offset, target).ok_or_else(selection_error)
+            anchor_at(block, &path, point.offset, target).ok_or_else(selection_error)
         };
         let a = remap(start, &left)?;
         let b = remap(end, &right)?;
@@ -412,14 +423,10 @@ impl Document {
         task: bool,
     ) -> Result<(SemanticAnchor, SemanticAnchor), EditError> {
         let list_kind = if task { "taskList" } else { "bulletList" };
-        let paragraph = |mut node: Value| {
-            set_paragraph_type(&mut node, 0);
-            let mut item = markdown::node(if task { "taskItem" } else { "listItem" }, vec![node]);
-            if task {
-                item["attrs"]["checked"] = false.into();
-            }
-            item
-        };
+        if let Some(selection) = self.toggle_mixed_list_rows(anchor, head, list_kind)? {
+            return Ok(selection);
+        }
+        let paragraph = |node: Value| crate::numbering::item_with_body(list_kind, vec![node]);
         let make_list = |nodes: Vec<Value>| {
             markdown::node(list_kind, nodes.into_iter().map(paragraph).collect())
         };
@@ -472,9 +479,9 @@ impl Document {
                     .get(index)
                     .filter(|node| matches!(ty(node), "paragraph" | "heading"))
                     .ok_or_else(selection_error)?;
+                new_path.extend([0, usize::from(ty(node) == "heading")]);
                 content[index] = make_list(vec![node.clone()]);
                 set_children(parent, content);
-                new_path.extend([0, 0]);
             }
             let edited = [root];
             let edit = project_changes(
@@ -515,14 +522,16 @@ impl Document {
         };
         let count = items.len();
         let edited = [make_list(items)];
+        let first_body = crate::list_item_body_start(&children(&edited[0])[0]);
+        let last_body = crate::list_item_body_start(&children(&edited[0])[count - 1]);
         let range = blocks[start.block_index].range.start..blocks[last].edit_range().end;
         let edit = project_changes(self, &[(range, &edited)])?;
         self.commit_list_selection(
             edit,
             0,
-            &[0, 0],
+            &[0, first_body],
             left.offset,
-            &[count - 1, 0],
+            &[count - 1, last_body],
             end_offset,
             anchor == start,
         )
@@ -698,16 +707,27 @@ fn update(
         };
     }
     let mut changed = false;
+    let first = crate::list_item_body_start(node);
     for (index, child) in node
         .get_mut("content")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
         .enumerate()
+        .skip(first)
     {
         path.push(index);
         changed |= update(child, scope, path, format, remove, skip_code);
         path.pop();
+    }
+    if changed
+        && matches!(ty(node), "listItem" | "taskItem")
+        && children(node).first().is_some_and(|n| ty(n) == "heading")
+    {
+        node["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, markdown::node("paragraph", vec![]));
     }
     changed
 }

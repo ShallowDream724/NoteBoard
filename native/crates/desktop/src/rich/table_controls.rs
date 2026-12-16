@@ -118,6 +118,7 @@ pub(super) fn show(
     };
     let (_, response) = ui.key("table-tools", |ui| {
         ui.overlay(Place::At(left, top))
+            .scroll_through()
             .w(width)
             .px(5)
             .py(4)

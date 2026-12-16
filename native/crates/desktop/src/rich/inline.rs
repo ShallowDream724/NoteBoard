@@ -7,6 +7,41 @@ use cpui::{Align, Color, CursorIcon, FontKind, Ui};
 use noteboard_document::SemanticAnchor;
 use serde_json::Value;
 
+/// Text and its list marker share the first line box, including on empty rows.
+#[derive(Clone, Copy)]
+pub(super) struct TextMetrics {
+    pub size: f32,
+    pub level: Option<u64>,
+    pub line_spacing: f32,
+}
+
+impl TextMetrics {
+    pub fn new(node: &Value, size: f32, line_spacing: f32) -> Self {
+        if kind(node) == "heading" {
+            let level = node["attrs"]["level"].as_u64().unwrap_or(1);
+            Self {
+                size: super::heading_size(level) * size / 16.0,
+                level: Some(level),
+                line_spacing: 1.25,
+            }
+        } else {
+            Self { size, level: None, line_spacing }
+        }
+    }
+
+    pub fn height(self) -> f32 {
+        self.size * self.line_spacing
+    }
+
+    pub fn rule_height(self) -> f32 {
+        if self.level.is_some_and(|level| level <= 2) {
+            self.size * 0.3 + 1.0
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Style<'a> {
     pub size: f32,
@@ -100,14 +135,18 @@ impl Draw<'_, '_> {
         );
     }
 
-    pub(super) fn heading(&mut self, ui: &mut Ui<'_>, nodes: &[Value], size: f32, alignment: &str) {
+    pub(super) fn heading(&mut self, ui: &mut Ui<'_>, nodes: &[Value], metrics: TextMetrics, alignment: &str) {
         // The installed CJK stack uses its bold face for WebView's semibold headings.
-        let style = Style::base(size, true, self.content.palette.heading);
+        let mut style = Style::base(metrics.size, true, self.content.palette.heading);
+        if self.checked_paragraph {
+            style.color = self.content.palette.faint;
+            style.strike = true;
+        }
         self.draw_paragraph(
             ui,
             nodes,
             style,
-            1.25,
+            metrics.line_spacing,
             alignment,
         );
     }
@@ -209,7 +248,7 @@ impl Draw<'_, '_> {
             });
         } else {
             ui.column().w_fill().line_height(style.size * line_spacing).children(|ui| {
-                self.styled_inlines(ui, nodes, style, alignment);
+                self.styled_inlines(ui, nodes, style, alignment, line_spacing);
             });
         }
     }
@@ -223,10 +262,10 @@ impl Draw<'_, '_> {
         alignment: &str,
         color: Color,
     ) {
-        self.styled_inlines(ui, nodes, Style::base(size, bold, color), alignment);
+        self.styled_inlines(ui, nodes, Style::base(size, bold, color), alignment, self.content.presentation.line_height);
     }
 
-    fn styled_inlines(&mut self, ui: &mut Ui<'_>, nodes: &[Value], default: Style<'_>, alignment: &str) {
+    fn styled_inlines(&mut self, ui: &mut Ui<'_>, nodes: &[Value], default: Style<'_>, alignment: &str, line_spacing: f32) {
         let palette = self.content.palette;
         let Style { size, bold, color, .. } = default;
         if let [node] = nodes {
@@ -254,7 +293,7 @@ impl Draw<'_, '_> {
         }
         if nodes.is_empty() {
             ui.column()
-                .h(size * self.content.presentation.line_height)
+                .h(size * line_spacing)
                 .children(|_| {});
             return;
         }
@@ -283,7 +322,7 @@ impl Draw<'_, '_> {
                         let width = ui.available_width().max(1.0);
                         let row = ui
                             .row()
-                            .min_h(size * self.content.presentation.line_height)
+                            .min_h(size * line_spacing)
                             .w_fill()
                             .flex_wrap()
                             .items_baseline()

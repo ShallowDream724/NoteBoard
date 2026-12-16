@@ -665,7 +665,7 @@ fn format_bar_handle(ui: &mut Ui<'_>, banner_height: f32, palette: Palette) -> b
     let fill = palette.paper.mix(palette.bar, hover);
     let frame = Style::row().rounded(13.).border(1, palette.border.mix(palette.accent, hover))
         .bg(fill).opacity(visible * (0.85 + 0.15 * hover));
-    ui.overlay(place).children(|ui| ui.container(frame).shadow_sm().children(|ui| {
+    ui.overlay(place).scroll_through().children(|ui| ui.container(frame).shadow_sm().children(|ui| {
         ui.button("展开操作栏")
             .aria_label("展开顶部操作栏")
             .tooltip("展开顶部操作栏")

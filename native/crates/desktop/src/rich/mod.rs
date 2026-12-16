@@ -19,6 +19,7 @@ mod diagrams;
 mod viewer;
 mod inline;
 pub(crate) mod links;
+mod list_layout;
 mod media;
 mod markers;
 mod navigation;
@@ -1283,9 +1284,8 @@ impl Draw<'_, '_> {
         let name = kind(node);
         match name {
             "paragraph" | "heading" => {
-                let level = (name == "heading")
-                    .then(|| node["attrs"]["level"].as_u64().unwrap_or(1));
-                let size = self.content.presentation.size;
+                let presentation = self.content.presentation;
+                let metrics = inline::TextMetrics::new(node, presentation.size, presentation.line_height);
                 let indent =
                     node["attrs"]["indent"].as_u64().unwrap_or_default().min(8) as f32 * 14.0;
                 ui.column()
@@ -1293,18 +1293,17 @@ impl Draw<'_, '_> {
                     .pl(indent)
                     .children(|ui| {
                         let alignment = attr(node, "textAlign");
-                        if let Some(level) = level {
-                            let heading_size = heading_size(level) * size / 16.0;
-                            self.heading(ui, children(node), heading_size, alignment);
-                            if level <= 2 {
+                        if metrics.level.is_some() {
+                            self.heading(ui, children(node), metrics, alignment);
+                            let rule = metrics.rule_height();
+                            if rule > 0.0 {
                                 let width = ui.available_width();
-                                let padding = heading_size * 0.3;
-                                ui.canvas(width, padding + 1.0).paint(|p| {
-                                    p.rect(Rect::new(0.0, padding, width, 1.0), palette.border);
+                                ui.canvas(width, rule).paint(|p| {
+                                    p.rect(Rect::new(0.0, rule - 1.0, width, 1.0), palette.border);
                                 });
                             }
                         } else {
-                            self.paragraph(ui, children(node), size, false, alignment);
+                            self.paragraph(ui, children(node), metrics.size, false, alignment);
                         }
                     });
                 if let Some(line) = self.editor.last_first_line(self.index, &self.path) {
@@ -1472,47 +1471,18 @@ impl Draw<'_, '_> {
     }
 
     fn list(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let palette = self.content.palette;
         let items = children(node);
-        let start = node["attrs"]["start"].as_u64().unwrap_or(1);
         let ordered = kind(node) == "orderedList";
         let bullet = kind(node) == "bulletList";
-        let task = kind(node) == "taskList";
-        let size = self.content.presentation.size;
-        let line_height = size * self.content.presentation.line_height;
+        let presentation = self.content.presentation;
+        let size = presentation.size;
         self.bullet_level += usize::from(bullet);
         self.ordered_level += usize::from(ordered);
-        let number_style = noteboard_document::NumberingStyle::for_level(
-            attr(node, "numberStyle"),
-            self.ordered_level,
-        );
-        let preview = ordered
-            .then(|| self.content.numbering_preview.run(self.index, &self.path))
-            .flatten();
-        let number = |i: usize| match preview {
-            Some((first, base)) if i >= first => base.saturating_add((i - first) as u64),
-            _ => start.saturating_add(i as u64),
-        };
-        let marker_width = if ordered {
-            let key = (
-                "list-marker-width", self.version, preview, size.to_bits(),
-                self.content.presentation.font_revision,
-            );
-            ui.local(key, || None).unwrap_or_else(|| {
-                let width = (0..items.len())
-                    .map(|i| numbering::marker_width(ui, number_style, number(i), size))
-                    .fold(size * 1.35, f32::max);
-                ui.local_mut(key, || None, |cached| *cached = Some(width));
-                width
-            })
-        } else {
-            size * if self.bullet_level > 1 { 1.15 } else { 1.45 }
-        };
-        let marker_gap = size * if task { 0.5 } else if ordered { 0.45 } else { 0.35 };
+        let markers = list_layout::Markers::new(ui, self, node);
         let gap = |i| if i + 1 < items.len() { size * 0.25 } else { 0.0 };
         let width = ui.available_width();
-        let mut rows = self.windowed_rows(width, items.len(), marker_width.to_bits().into(), "list", |i| {
-            virtual_rows::list_item_height(&items[i], line_height) + gap(i)
+        let mut rows = self.windowed_rows(width, items.len(), markers.width.to_bits().into(), "list", |i| {
+            virtual_rows::list_item_height(&items[i], size, presentation.line_height) + gap(i)
         });
         let window = rows.as_ref().map(|rows| self.row_window(rows, 0.0, self.retained_row()));
         let ranges = window.as_ref().map_or([0..items.len(), 0..0], |window| window.ranges.clone());
@@ -1534,49 +1504,26 @@ impl Draw<'_, '_> {
                     }
                     let height = self.with_row_inset(inset, |view| {
                         ui.key(i, |ui| {
-                            let (_, region) = ui.row().w_fill().items_start().gap(marker_gap)
+                            let (_, region) = ui.row().w_fill().items_start().gap(size * 0.45)
                                 .children_with_response(|ui| {
-                                    if let Some(mut checked) = item["attrs"]["checked"].as_bool() {
-                                        if ui.row().h(line_height).items_center().children(|ui| {
-                                            let mut theme = ui.theme();
-                                            theme.accent_foreground = Color::hex(0xffffff);
-                                            theme.surface = palette.paper;
-                                            theme.radius_sm = 4.0;
-                                            theme.border_strong = palette.border.mix(palette.faint, 0.45);
-                                            ui.with_theme(theme, |ui| ui.checkbox(&mut checked, "")
-                                                .box_size(size * 1.05)
-                                                .aria_label("切换完成状态")
-                                                .disabled(view.content.read_only)
-                                                .tooltip("切换完成状态")
-                                                .changed())
-                                        }) {
-                                            let mut path = view.path.clone();
-                                            path.push(i);
-                                            *view.action = editing::task(view.block, view.raw, &path, checked);
-                                        }
-                                    } else if ordered {
-                                        numbering::marker(
-                                            ui, number_style, number(i), marker_width, size, line_height, palette,
-                                        );
-                                    } else {
-                                        ui.row().w(marker_width).h(line_height).justify_end().items_center().children(|ui| {
-                                            ui.text(match view.bullet_level { 1 => "•", 2 => "◦", _ => "▪" })
-                                                .text_size(size).text_color(palette.ink);
-                                        });
+                                    if let Some(checked) = markers.draw(ui, view, item, i) {
+                                        let mut path = view.path.clone();
+                                        path.push(i);
+                                        *view.action = editing::task(view.block, view.raw, &path, checked);
                                     }
                                     ui.column().w_fill().children(|ui| {
                                         view.at_child(i, |view| {
                                             let complete = item["attrs"]["checked"].as_bool() == Some(true);
-                                            for (child_index, child) in children(item).iter().enumerate() {
+                                            let start = noteboard_document::list_item_body_start(item);
+                                            for (child_index, child) in children(item).iter().enumerate().skip(start) {
                                                 view.nested_gap(ui, children(item), child_index, false);
                                                 ui.key(child_index, |ui| view.at_child(child_index, |view| {
                                                     let old = std::mem::replace(
                                                         &mut view.checked_paragraph,
-                                                        complete && kind(child) == "paragraph",
+                                                        complete && matches!(kind(child), "paragraph" | "heading"),
                                                     );
                                                     if matches!(kind(child), "taskList" | "orderedList" | "bulletList") {
-                                                        let task_inset = if kind(child) == "taskList" { size * 1.6 } else { 0.0 };
-                                                        ui.column().w_fill().pl(task_inset).py(size * 0.15).children(|ui| {
+                                                        ui.column().w_fill().py(size * 0.15).children(|ui| {
                                                             view.node(ui, child, depth + 1);
                                                         });
                                                     } else {

@@ -177,6 +177,7 @@ impl RichView {
         if nav.panel.is_none() {
             ui.key("navigation-trigger", |ui| {
                 ui.overlay(Place::At(trigger.x, trigger.y))
+                    .scroll_through()
                     .w(30)
                     .children(|ui| {
                         let response = glyph_control(
@@ -193,6 +194,11 @@ impl RichView {
                         if activated(ui, &response) {
                             nav.panel = Some(nav.surface.tab());
                             nav.surface.pin();
+                        } else if response.hovered()
+                            && (ui.input().scroll != 0. || ui.input().scroll_x != 0.)
+                        {
+                            nav.surface.hover_since = None;
+                            nav.surface.suppress_hover = true;
                         } else if response.hovered()
                             && !nav.surface.suppress_hover
                             && !ui.input().down
@@ -356,6 +362,7 @@ impl Navigation {
     fn resize(&mut self, ui: &mut Ui<'_>, rect: Rect, width: f32, max: f32, palette: Palette) {
         let handle = ui
             .overlay(Place::At(rect.x - 4.0, rect.y))
+            .scroll_through()
             .w(9)
             .children(|ui| {
                 ui.canvas(9.0, rect.h)

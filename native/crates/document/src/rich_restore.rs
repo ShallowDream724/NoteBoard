@@ -25,12 +25,14 @@ impl Document {
             return None;
         }
         let mut point = Point::read(self, at).ok()?;
-        if point.offset != 0 || point.path.pop()? != 0 {
+        let child = point.path.pop()?;
+        if point.offset != 0 {
             return None;
         }
         let root = self.block_slice().get(at.block_index)?.node.as_ref()?;
         let item = node_at(root, &point.path)?;
-        matches!(ty(item), "listItem" | "taskItem").then_some(point.path)
+        (matches!(ty(item), "listItem" | "taskItem") && child == crate::list_item_body_start(item))
+            .then_some(point.path)
     }
 
     pub(super) fn lift_rich_list_item(
@@ -70,14 +72,14 @@ impl Document {
             .ok_or_else(selection_error)?;
         let after = siblings.split_off(item + 1);
         let mut lifted = siblings.pop().ok_or_else(selection_error)?;
+        let mut paragraph = crate::list_item_body_start(&lifted);
         let content = lifted["content"]
             .as_array_mut()
             .ok_or_else(selection_error)?;
-        let mut paragraph = 0;
         if *item == 0 && after.is_empty() {
             let count = content.len();
             let restored = restore_body_parts(&inner, std::mem::take(content), true);
-            paragraph = restored.len() - count;
+            paragraph += restored.len() - count;
             *content = restored;
         } else if !after.is_empty() {
             content.push(retained_list_segment(&inner, *item, after));
@@ -315,7 +317,10 @@ impl Restore<'_> {
                 path.pop();
                 selected
             });
-            let content = self.contents(item, path);
+            let mut content = self.contents(item, path);
+            if selected && crate::list_item_body_start(item) != 0 {
+                content.remove(0);
+            }
             path.pop();
             if selected {
                 flush_list(list, &mut kept, &mut retained, &mut output);

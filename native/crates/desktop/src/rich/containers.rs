@@ -1,4 +1,4 @@
-use super::{Draw, RichAction, attr, parse_color, toolbar::swatches};
+use super::{Draw, RichAction, attr, parse_color, toolbar::{FILLS, INKS, style_swatches}};
 use crate::{glyphs::Glyph, palette::Palette};
 use cpui::{Color, Painter, Rect, Response, Ui};
 use noteboard_document::{
@@ -18,33 +18,6 @@ const EXTRA_ICONS: [(&str, &str, Glyph); 7] = [
 const EMOJI: [&str; 12] = [
     "💡", "📌", "✨", "🎯", "📝", "✅", "❓", "⚠️", "🔍", "🌱", "❤️", "🚀",
 ];
-const TEXT_COLORS: [(u32, &str); 7] = [
-    (0x64748b, "灰色"),
-    (0xdc2626, "红色"),
-    (0xc2410c, "橙色"),
-    (0xa16207, "金色"),
-    (0x15803d, "绿色"),
-    (0x2563eb, "蓝色"),
-    (0x7c3aed, "紫色"),
-];
-const BACKGROUND_COLORS: [(u32, &str); 16] = [
-    (0xf1f5f9, "浅灰"),
-    (0xfecaca, "浅红"),
-    (0xfed7aa, "浅橙"),
-    (0xfef08a, "浅黄"),
-    (0xbbf7d0, "浅绿"),
-    (0xbfdbfe, "浅蓝"),
-    (0xe9d5ff, "浅紫"),
-    (0xcbd5e1, "灰色"),
-    (0x94a3b8, "深灰"),
-    (0xf87171, "红色"),
-    (0xfb923c, "橙色"),
-    (0xfacc15, "黄色"),
-    (0x4ade80, "绿色"),
-    (0x93c5fd, "蓝色"),
-    (0xc4b5fd, "紫色"),
-    (0xffffff, "白色"),
-];
 const RANDOM_BACKGROUNDS: [u32; 7] = [
     0xf1f5f9, 0xfff1f2, 0xfff7ed, 0xfefce8, 0xf0fdf4, 0xeff6ff, 0xfaf5ff,
 ];
@@ -59,37 +32,32 @@ impl Draw<'_, '_> {
                 .node
                 .as_ref()
                 .is_some_and(|root| super::kind(root) == "disclosure");
-        let stripe = if palette.dark {
-            0x60a5fa
-        } else if palette.amber {
-            0xd97757
-        } else {
-            0x3b82f6
-        };
-        let (tint, opacity, body_ink) = if palette.dark {
-            (0x60a5fa, 0.10, 0x9ba8ba)
-        } else if palette.amber {
-            (0xd97757, 0.08, 0x6b6860)
-        } else {
-            (0x3b82f6, 0.08, 0x64748b)
-        };
         let fill = parse_color(attr(node, "blockBackground"))
             .map(|c| super::toolbar::screen_fill(c, palette));
-        let background = fill.unwrap_or_else(|| palette.paper.mix(Color::hex(tint), opacity));
+        let background = fill.unwrap_or_else(|| {
+            palette
+                .paper
+                .mix(palette.accent, if palette.dark { 0.09 } else { 0.045 })
+        });
         let ink = authored_ink(parse_color(attr(node, "blockTextColor")), fill, palette)
-            .unwrap_or(Color::hex(body_ink));
+            .unwrap_or_else(|| palette.muted.mix(palette.ink, 0.34));
         ui.row()
             .w_fill()
             .items_stretch()
             .bg(background)
-            .rounded(4)
+            .rounded_r(8)
+            .rounded_l(2)
             .children(|ui| {
-                ui.column().w(4).bg(Color::hex(stripe)).children(|_| {});
+                ui.column()
+                    .w(3)
+                    .rounded_l(2)
+                    .bg(palette.accent)
+                    .children(|_| {});
                 ui.row()
                     .w_fill()
                     .gap(0)
                     .items_start()
-                    .py(8)
+                    .py(10)
                     .pl(16)
                     .pr(self.corner_inset().max(16.))
                     .children(|ui| {
@@ -309,7 +277,7 @@ impl Draw<'_, '_> {
             .w_fill()
             .border(1, palette.border)
             .rounded(8)
-            .bg(palette.paper.mix(palette.ink, 0.04))
+            .bg(palette.code)
             .p(1)
             .children_with_response(|ui| {
                 let gutter = self.container_corner_inset(ui.container_rect().unwrap_or_default());
@@ -398,7 +366,8 @@ impl Draw<'_, '_> {
                         .pl(43)
                         .pr(20)
                         .py(16)
-                        .bg(palette.paper.mix(palette.ink, 0.015))
+                        .bg(palette.paper)
+                        .rounded_b(7)
                         .children(|ui| {
                             if annotation_body {
                                 self.nested(ui, node, depth);
@@ -846,14 +815,18 @@ fn appearance_popover(
                     |state| *state = scope,
                 );
                 let (label, reset, colors): (_, _, &[_]) = match scope {
-                    CalloutColor::Text => ("标题与图标颜色", "默认", &TEXT_COLORS),
-                    CalloutColor::Border => ("边框颜色", "默认", &TEXT_COLORS),
-                    CalloutColor::Background => ("背景颜色", "默认", &BACKGROUND_COLORS),
+                    CalloutColor::Text => ("标题与图标颜色", "默认标题与图标颜色", &INKS),
+                    CalloutColor::Border => ("边框颜色", "默认边框颜色", &INKS),
+                    CalloutColor::Background => ("背景颜色", "默认背景颜色", &FILLS),
                 };
-                if let Some(color) = swatches(ui, label, reset, colors) {
+                let source = attr(node, scope.field());
+                let current = u32::from_str_radix(source.trim_start_matches('#'), 16).ok();
+                let picked = ui.column().w_fill().items_center().gap(5).children(|ui| {
+                    style_swatches(ui, palette, "", reset, colors, scope == CalloutColor::Text, current)
+                });
+                if let Some(color) = picked {
                     edit = Some(ContainerEdit::Color(scope, color.map(rgb_hex)));
                 }
-                let source = attr(node, scope.field());
                 let mut custom = ui.local(("custom-color", scope.field(), source), || {
                     parse_color(source).unwrap_or_else(|| {
                         if scope == CalloutColor::Background {

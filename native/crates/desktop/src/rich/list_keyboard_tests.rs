@@ -1,0 +1,263 @@
+use super::{RichAction, handle_rich_action};
+use crate::{
+    format::{FileFormat, FileKind},
+    palette::ThemeName,
+    tab::{Note, Tab},
+};
+use cpui::{App, Context, Key, Offscreen, Ui};
+use noteboard_document::SemanticAnchor;
+
+struct Pane(Tab);
+
+impl Pane {
+    fn new(kind: FileKind, source: &str, byte: usize) -> Self {
+        let mut tab = Tab::draft(1, FileFormat::draft(kind));
+        let loaded = tab.ready_mut().unwrap();
+        loaded.source.replace(0..0, source);
+        loaded.sync_note().unwrap();
+        loaded.source.select_range(byte..byte);
+        let note = loaded.note.as_mut().unwrap();
+        let at = note
+            .document
+            .semantic_anchor_at(byte)
+            .unwrap_or_else(|| SemanticAnchor::block(0));
+        note.view
+            .restore_selection(loaded.source.revision(), (at.clone(), at));
+        Self(tab)
+    }
+
+    fn note(&self) -> &Note {
+        self.0.ready().unwrap().note.as_ref().unwrap()
+    }
+
+    fn history(&mut self, redo: bool) {
+        handle_rich_action(self.0.ready_mut().unwrap(), RichAction::History { redo }).unwrap();
+    }
+}
+
+impl App for Pane {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let loaded = self.0.ready_mut().unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        let caret = loaded.source.caret();
+        if let Some(action) = note.view.show(
+            ui,
+            &note.document,
+            loaded.source.revision(),
+            caret,
+            caret,
+            ThemeName::ChenGuang.palette(),
+            420.,
+            None,
+        ) {
+            handle_rich_action(loaded, action).unwrap();
+            ui.request_repaint();
+        }
+    }
+}
+
+#[test]
+fn list_keyboard_typing_enter_soft_break_exit_and_shared_history() {
+    for kind in [FileKind::Markdown, FileKind::NoteBoard] {
+        let mut pane = Pane::new(kind, "", 0);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+        for _ in 0..3 {
+            cx.frame(&mut surface, &mut pane);
+        }
+        cx.input.text.push_str("8.");
+        cx.frame(&mut surface, &mut pane);
+        assert_eq!(pane.note().document.block_slice()[0].text, "8.");
+        cx.input.text.push(' ');
+        cx.frame(&mut surface, &mut pane);
+        assert_eq!(
+            pane.note().document.block_slice()[0].node.as_ref().unwrap()["type"],
+            "orderedList"
+        );
+        pane.history(false);
+        assert_eq!(pane.note().document.block_slice()[0].text, "8. ");
+        pane.history(true);
+        for _ in 0..2 {
+            cx.frame(&mut surface, &mut pane);
+        }
+        cx.input.text.push_str("甲");
+        cx.frame(&mut surface, &mut pane);
+        cx.input.shift = true;
+        cx.input.keys.push(Key::Enter);
+        cx.frame(&mut surface, &mut pane);
+        cx.input.shift = false;
+        cx.input.text.push_str("乙");
+        cx.frame(&mut surface, &mut pane);
+        let doc = &pane.note().document;
+        assert_eq!(
+            doc.block_slice()[0].node.as_ref().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let before = doc.source().to_owned();
+        cx.input.keys.push(Key::Enter);
+        cx.frame(&mut surface, &mut pane);
+        let doc = &pane.note().document;
+        let end = doc.rich_block_text_range(0).unwrap().1;
+        assert_eq!(doc.numbering_context(&end).unwrap().start, 9);
+        assert_eq!(end.path, [1, 0]);
+        let split = doc.source().to_owned();
+        pane.history(false);
+        assert_eq!(pane.note().document.source(), before);
+        pane.history(true);
+        assert_eq!(pane.note().document.source(), split);
+        for _ in 0..2 {
+            cx.frame(&mut surface, &mut pane);
+        }
+        cx.input.keys.push(Key::Enter);
+        cx.frame(&mut surface, &mut pane);
+        let doc = &pane.note().document;
+        assert_eq!(doc.block_slice().len(), 2);
+        assert_eq!(
+            doc.block_slice()[1].node.as_ref().unwrap()["type"],
+            "paragraph"
+        );
+        pane.history(false);
+        assert_eq!(pane.note().document.source(), split);
+    }
+}
+
+#[test]
+fn list_keyboard_backspace_lifts_then_joins_as_separate_history_entries() {
+    let source = "7. 甲\n8. 乙\n9. 丙";
+    let mut pane = Pane::new(FileKind::NoteBoard, source, source.find('乙').unwrap());
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+    for _ in 0..3 {
+        cx.frame(&mut surface, &mut pane);
+    }
+    cx.input.keys.push(Key::Backspace);
+    cx.frame(&mut surface, &mut pane);
+    assert_eq!(pane.note().document.block_slice()[1].text, "乙");
+    let lifted = pane.note().document.source().to_owned();
+    cx.input.keys.push(Key::Backspace);
+    cx.frame(&mut surface, &mut pane);
+    assert_eq!(pane.note().document.block_slice()[0].text, "甲乙");
+    let joined = pane.note().document.source().to_owned();
+    pane.history(false);
+    assert_eq!(pane.note().document.source(), lifted);
+    pane.history(false);
+    assert_eq!(pane.note().document.source(), source);
+    pane.history(true);
+    pane.history(true);
+    assert_eq!(pane.note().document.source(), joined);
+}
+
+#[test]
+fn list_keyboard_ctrl_z_y_share_history_with_source_mode() {
+    use crate::{app::Desktop, session::View};
+    use cpui::Shortcut;
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("note.md");
+    let source = "7. first";
+    std::fs::write(&path, source).unwrap();
+    let mut desktop = Desktop::new(vec![path], false);
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut surface = Offscreen::new(1040., 640., 1.).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let id = loop {
+        cx.frame(&mut surface, &mut desktop);
+        if let Some(tab) = desktop.active_tab().filter(|tab| tab.ready().is_some()) {
+            break tab.id;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    };
+    desktop.set_view(View::Note);
+    let loaded = desktop.tab_mut(id).unwrap().ready_mut().unwrap();
+    let at = loaded
+        .note
+        .as_ref()
+        .unwrap()
+        .document
+        .rich_block_text_range(0)
+        .unwrap()
+        .1;
+    handle_rich_action(
+        loaded,
+        RichAction::BreakSelection {
+            from: at.clone(),
+            to: at,
+            soft: false,
+        },
+    )
+    .unwrap();
+    let split = loaded.source.text();
+    assert_ne!(split, source);
+    for (mode, redo) in [
+        (View::Source, false),
+        (View::Note, true),
+        (View::Note, false),
+        (View::Source, true),
+    ] {
+        desktop.set_view(mode);
+        for _ in 0..2 {
+            cx.frame(&mut surface, &mut desktop);
+        }
+        cx.input.keys.push(if redo { Key::Redo } else { Key::Undo });
+        cx.input
+            .shortcuts
+            .push(Shortcut::command(if redo { 'y' } else { 'z' }));
+        cx.frame(&mut surface, &mut desktop);
+        cx.frame(&mut surface, &mut desktop);
+        let loaded = desktop.tab(id).unwrap().ready().unwrap();
+        assert_eq!(
+            loaded.source.text(),
+            if redo { split.as_str() } else { source }
+        );
+        if mode == View::Note {
+            assert_eq!(
+                loaded.note.as_ref().unwrap().document.source(),
+                loaded.source.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn list_keyboard_empty_container_backspace_preserves_neighbors_and_undo() {
+    use noteboard_document::ContainerKind;
+    for kind in [
+        ContainerKind::Callout,
+        ContainerKind::Quote,
+        ContainerKind::Disclosure,
+    ] {
+        let mut pane = Pane::new(FileKind::NoteBoard, "前文后文", "前文".len());
+        let loaded = pane.0.ready_mut().unwrap();
+        let anchor = loaded
+            .note
+            .as_ref()
+            .unwrap()
+            .document
+            .semantic_anchor_at("前文".len())
+            .unwrap();
+        handle_rich_action(loaded, RichAction::InsertContainer { anchor, kind }).unwrap();
+        let before = loaded.source.text();
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+        for _ in 0..3 {
+            cx.frame(&mut surface, &mut pane);
+        }
+        cx.input.keys.push(Key::Backspace);
+        cx.frame(&mut surface, &mut pane);
+        let blocks = pane.note().document.block_slice();
+        assert_eq!(blocks.len(), 2, "{}", pane.note().document.source());
+        assert_eq!(
+            (blocks[0].text.as_str(), blocks[1].text.as_str()),
+            ("前文", "后文")
+        );
+        pane.history(false);
+        assert_eq!(pane.note().document.source(), before);
+        pane.history(true);
+        assert_eq!(pane.note().document.block_slice().len(), 2);
+    }
+}

@@ -40,6 +40,7 @@ impl Rail {
         };
         ui.key(label, |ui| {
             ui.overlay(Place::At(r.x, r.y))
+                .scroll_through()
                 .w(r.w)
                 .h(r.h)
                 .children(|ui| {
@@ -117,12 +118,14 @@ fn row_rail(index: usize, row: Rect, grid: Rect, outer: Rect, x: f32, full: Rect
     }
 }
 
-fn column_rail(index: usize, column: Rect, grid: Rect, outer: Rect, y: f32, full: Rect) -> Rail {
+fn column_rail(index: usize, column: Rect, grid: Rect, outer: Rect, y: f32, geometry: &Geometry) -> Rail {
     let top = y <= grid.y + grid.h * 0.5;
     let outside = if top {
         grid.y - RAIL >= outer.y
     } else {
-        grid.bottom() + 14.0 <= outer.bottom()
+        let below = Rect::new(column.x, grid.bottom() + 6., column.w, 8.);
+        let overlap = below.intersect(geometry.add_caption);
+        below.bottom() <= outer.bottom() && (overlap.w <= 0. || overlap.h <= 0.)
     };
     let (y, height, offset, ink) = match (top, outside) {
         (true, true) => (grid.y - RAIL, 16.0, 8.0, 8.0),
@@ -131,7 +134,7 @@ fn column_rail(index: usize, column: Rect, grid: Rect, outer: Rect, y: f32, full
         (false, false) => (
             grid.bottom()
                 - 6.0
-                - if grid.bottom() >= full.bottom() - 0.5 {
+                - if grid.bottom() >= geometry.grid.bottom() - 0.5 {
                     6.0
                 } else {
                     0.0
@@ -187,7 +190,10 @@ pub(super) fn show(
         return result;
     }
     if state.axis_drag.is_none()
-        && (state.toolbar.contains(x, y) || state.popup || !outer.contains(x, y))
+        && (state.toolbar.contains(x, y)
+            || geometry.add_caption.contains(x, y)
+            || state.popup
+            || !outer.contains(x, y))
     {
         return result;
     }
@@ -246,7 +252,7 @@ pub(super) fn show(
             x,
             geometry.grid,
         ),
-        column_rail(col, column.intersect(grid), grid, outer, y, geometry.grid),
+        column_rail(col, column.intersect(grid), grid, outer, y, geometry),
     ];
     let ranges = |axis| {
         if axis == Selection::Row {
@@ -366,12 +372,14 @@ pub(super) fn show(
                 };
                 let guide = guide.intersect(clip);
                 if guide.w > 0.0 && guide.h > 0.0 {
-                    ui.overlay(Place::At(guide.x, guide.y))
-                        .w(guide.w)
-                        .h(guide.h)
-                        .bg(palette.accent)
-                        .rounded(2)
-                        .children(|_| {});
+                    ui.decorative_overlay(
+                        Place::At(guide.x, guide.y),
+                        cpui::Style::column()
+                            .w(guide.w)
+                            .h(guide.h)
+                            .bg(palette.accent)
+                            .rounded(2),
+                    );
                 }
             }
             if released {

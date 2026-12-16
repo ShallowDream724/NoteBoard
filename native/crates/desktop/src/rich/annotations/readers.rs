@@ -271,6 +271,7 @@ impl Readers {
                 if panel.pinned {
                     let grip = ui
                         .overlay(Place::At(r.x + r.w - 16., r.y + r.h - 16.))
+                        .scroll_through()
                         .w(15)
                         .h(15)
                         .children(|ui| {

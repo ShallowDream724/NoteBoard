@@ -52,6 +52,35 @@ fn click(ctx: &mut Context, target: &mut Offscreen, note: &mut Note, label: &str
 }
 
 #[test]
+fn continuous_scroll_over_the_navigation_trigger_keeps_the_document_moving() {
+    let mut note = Note(
+        RichView::new(),
+        Document::open(Format::Markdown, &"正文\n\n".repeat(60)),
+    );
+    let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(800., 520., 1.).unwrap();
+    frames(&mut ctx, &mut target, &mut note);
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
+    hover(&mut ctx, &mut target, &mut note, "展开导航面板");
+    for _ in 0..6 {
+        let before = note.0.scroll.offset;
+        now += Duration::from_millis(60);
+        ctx.input.time = Some(now);
+        ctx.input.scroll = 18.;
+        ctx.frame(&mut target, &mut note);
+        assert!(note.0.scroll.offset > before + 16.);
+        assert!(note.0.navigation.panel.is_none());
+    }
+    ctx.input.pointer = Some((30., 400.));
+    ctx.frame(&mut target, &mut note);
+    hover(&mut ctx, &mut target, &mut note, "展开导航面板");
+    ctx.input.time = Some(now + PREVIEW_DELAY);
+    frames(&mut ctx, &mut target, &mut note);
+    assert!(note.0.navigation.surface.peek);
+}
+
+#[test]
 fn floating_navigation_preserves_reading_width_and_distinguishes_fold_from_jump() {
     let mut note = Note(
         RichView::new(),

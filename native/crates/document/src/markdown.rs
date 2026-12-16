@@ -321,7 +321,15 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
                 let table_cell = matches!(f.tag, Tag::TableCell);
                 let mut values = finish(f, &source[r.clone()]);
                 for n in &mut values {
-                    if table_cell {
+                    if matches!(ty(n), "listItem" | "taskItem")
+                        && let [only] = children(n)
+                        && ty(only) == "paragraph" && children(only).is_empty()
+                    {
+                        let paragraph = &mut n["content"][0];
+                        *paragraph = crate::positions::tracked(paragraph.take(), r.end..r.end);
+                    } else if ty(n) == "heading" && children(n).is_empty() {
+                        *n = crate::positions::tracked(n.take(), r.end..r.end);
+                    } else if table_cell {
                         *n = crate::positions::tracked(n.take(), r.clone());
                     } else if matches!(ty(n), "mermaidBlock" | "plantumlBlock" | "infographicBlock")
                     {
@@ -402,7 +410,7 @@ fn common_at(source: &str, bounds: Range<usize>, blocks: &mut Vec<Block>, depth:
                 )]
             }
             Event::SoftBreak => vec![text("\n")],
-            Event::HardBreak => vec![node("hardBreak", vec![])],
+            Event::HardBreak => vec![crate::positions::tracked(node("hardBreak", vec![]), range.clone())],
             Event::Rule => vec![node("horizontalRule", vec![])],
             Event::TaskListMarker(checked) => {
                 if let Some(frame) = stack.iter_mut().rev().find(|f| matches!(f.tag, Tag::Item)) {
@@ -829,9 +837,13 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
         "bulletList" | "orderedList" | "taskList" => {
             let mut rows = vec![];
             for (i, item) in children(n).iter().enumerate() {
-                let source = children(item)
+                let source = children(item)[crate::list_item_body_start(item)..]
                     .iter()
-                    .map(child_source)
+                    .map(|child| {
+                        if ty(child) == "paragraph" && children(child).is_empty() {
+                            String::new()
+                        } else { child_source(child) }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let marker = match ty(n) {
