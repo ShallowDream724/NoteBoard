@@ -9,8 +9,6 @@ use std::{
 pub const MAX_WORKSPACE_ENTRIES: usize = 8_000;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_DEPTH: usize = 24;
-const MAX_MENU_ROWS: usize = 300;
-const MAX_MENU_SCAN: usize = MAX_WORKSPACE_ENTRIES;
 
 pub struct WorkspaceFiles {
     pub paths: Vec<PathBuf>,
@@ -19,7 +17,6 @@ pub struct WorkspaceFiles {
 
 pub struct FolderMenu {
     pub entries: Vec<DirectoryEntry>,
-    pub limited: bool,
 }
 
 pub fn workspace_files(
@@ -80,26 +77,32 @@ fn collect_files(
     Ok(result)
 }
 
-pub fn folder_menu(path: &Path, show_hidden: bool) -> io::Result<FolderMenu> {
+pub fn folder_menu(
+    path: &Path,
+    show_hidden: bool,
+    still_needed: impl Fn() -> bool,
+) -> io::Result<FolderMenu> {
+    if !still_needed() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut entries = Vec::new();
-    let mut limited = false;
-    for (index, entry) in fs::read_dir(path)?.enumerate() {
-        if index == MAX_MENU_SCAN {
-            limited = true;
-            break;
+    for entry in fs::read_dir(path)? {
+        if !still_needed() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         if let Some(item) = navigable(entry?, show_hidden) {
             entries.push(item);
         }
+    }
+    if !still_needed() {
+        return Err(io::ErrorKind::Interrupted.into());
     }
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| natural_compare(&a.name, &b.name))
     });
-    limited |= entries.len() > MAX_MENU_ROWS;
-    entries.truncate(MAX_MENU_ROWS);
-    Ok(FolderMenu { entries, limited })
+    Ok(FolderMenu { entries })
 }
 
 fn navigable(entry: DirEntry, show_hidden: bool) -> Option<DirectoryEntry> {
@@ -166,7 +169,7 @@ mod tests {
         let found = workspace_files(root.path(), false, || true).unwrap();
         assert_eq!(found.paths.len(), MAX_DIRECTORIES - 1);
         assert!(found.limited);
-        let menu = folder_menu(root.path(), false).unwrap();
+        let menu = folder_menu(root.path(), false, || true).unwrap();
         assert_eq!(menu.entries.len(), MAX_DIRECTORIES + 20);
         assert!(menu.entries.iter().all(|entry| entry.is_dir));
         assert_eq!(menu.entries[2].name, "notes2");
@@ -177,5 +180,44 @@ mod tests {
                 .kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[test]
+    fn folder_menu_lists_every_direct_child_in_natural_order() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["notes10", "notes2", ".git"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        for index in 0..=MAX_WORKSPACE_ENTRIES {
+            fs::write(root.path().join(format!("page{index}.md")), "").unwrap();
+        }
+        fs::write(root.path().join(".private.md"), "").unwrap();
+        fs::write(root.path().join("notes2/nested.md"), "").unwrap();
+
+        let menu = folder_menu(root.path(), false, || true).unwrap();
+        assert_eq!(menu.entries.len(), MAX_WORKSPACE_ENTRIES + 3);
+        assert_eq!(menu.entries[0].name, "notes2");
+        assert_eq!(menu.entries[1].name, "notes10");
+        assert_eq!(menu.entries[12].name, "page10.md");
+        assert_eq!(
+            menu.entries.last().unwrap().name,
+            format!("page{MAX_WORKSPACE_ENTRIES}.md")
+        );
+        let show_hidden = folder_menu(root.path(), true, || true).unwrap();
+        assert_eq!(show_hidden.entries.len(), menu.entries.len() + 1);
+        assert_eq!(show_hidden.entries[2].name, ".private.md");
+    }
+
+    #[test]
+    fn folder_menu_cancels_an_in_progress_scan() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("page1.md"), "").unwrap();
+        fs::write(root.path().join("page2.md"), "").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let menu = folder_menu(root.path(), false, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        });
+        assert_eq!(menu.err().unwrap().kind(), io::ErrorKind::Interrupted);
     }
 }

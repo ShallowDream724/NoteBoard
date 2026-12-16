@@ -72,6 +72,24 @@ impl Harness {
         );
     }
 
+    fn menu_entry(&mut self, label: &str) -> (f32, f32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.frame();
+            if let Some(rect) = self.context.accessibility().nodes.iter().find_map(|(_, node)| {
+                (node.role() == cpui::accesskit::Role::MenuItem && node.label() == Some(label))
+                    .then(|| node.bounds()).flatten()
+            }) {
+                return (((rect.x0 + rect.x1) / 2.) as f32, ((rect.y0 + rect.y1) / 2.) as f32);
+            }
+            if Instant::now() >= deadline {
+                self.snapshot("footer-missing.png");
+                panic!("missing menu entry {label} at {:?}", self.context.input.pointer);
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+
     fn click_tab(&mut self, label: &str) {
         let bounds = self
             .context
@@ -574,6 +592,10 @@ fn breadcrumb_drills_through_folders_with_the_sidebar_hidden() {
     let target = nested.join("第二份.txt");
     fs::write(&first, "index").unwrap();
     fs::write(&target, "opened from breadcrumb").unwrap();
+    for name in ["2026年汇报.md", "图表.png", "整理数据.py", "准备幻灯片.mjs", "公式.tex"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    fs::write(folder.join("第一份.md"), "").unwrap();
     let mut harness = Harness {
         app: Desktop::new(vec![root.clone(), first], false),
         context: Context::new(ThemeName::ChenGuang.theme()),
@@ -583,32 +605,115 @@ fn breadcrumb_drills_through_folders_with_the_sidebar_hidden() {
     harness.click_label("收起左侧栏");
     assert!(harness.app.sidebar_hidden);
     harness.click_label("项目");
-    harness.wait_until(|app| {
-        app.navigation.browser.as_ref().is_some_and(|browser| {
-            browser.current == root && browser.result.as_ref().is_some_and(Result::is_ok)
-        })
-    });
+    let parent = harness.menu_entry("归档");
+    harness.context.input.pointer = Some(parent);
+    let child = harness.menu_entry("正文");
+    assert!(child.0 > parent.0);
+    assert_eq!(harness.menu_entry("归档"), parent);
+    harness.click(child.0, child.1);
+    let file = harness.menu_entry("第二份.txt");
+    assert!(file.0 > child.0);
+    assert_eq!(harness.menu_entry("目录.txt").0, parent.0);
+    thread::sleep(Duration::from_millis(180));
     harness.frame();
-    harness.click_label("归档");
-    harness.wait_until(|app| {
-        app.navigation.browser.as_ref().is_some_and(|browser| {
-            browser.current == folder && browser.result.as_ref().is_some_and(Result::is_ok)
-        })
-    });
-    harness.frame();
-    harness.click_label("正文");
-    harness.wait_until(|app| {
-        app.navigation.browser.as_ref().is_some_and(|browser| {
-            browser.current == nested && browser.result.as_ref().is_some_and(Result::is_ok)
-        })
-    });
-    harness.frame();
-    harness.click_label("第二份.txt");
+    harness.snapshot("footer-menu.png");
+    harness.click(file.0, file.1);
     harness.wait_until(|app| {
         app.active_tab()
             .is_some_and(|tab| tab.title == "第二份.txt" && tab.ready().is_some())
     });
     assert!(harness.app.sidebar_hidden);
+    assert_eq!(harness.app.tree.root.as_deref(), Some(root.as_path()));
+    assert_eq!(harness.app.tabs.len(), 2);
+    harness.frame();
+    harness.click_label("归档");
+    harness.menu_entry("正文");
+    assert!(harness.context.accessibility().nodes.iter().any(|(_, n)|
+        n.label() == Some("正文") && n.is_selected() == Some(true)));
+    harness.key(Key::Right);
+    harness.menu_entry("第二份.txt");
+    harness.key(Key::Left);
+    harness.menu_entry("第一份.md");
+    harness.key(Key::Enter);
+    harness.menu_entry("第二份.txt");
+    harness.key(Key::Enter);
+    assert_eq!(harness.app.tabs.len(), 2);
+    assert!(harness.app.sidebar_hidden);
+}
+
+#[test]
+fn breadcrumb_follows_the_explorer_root_and_exposes_each_external_ancestor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("liver");
+    let folder = root.join("汇报").join("素材");
+    let other = temp.path().join("其他项目");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let path = folder.join("讲稿.md");
+    fs::write(&path, "报告").unwrap();
+    let mut harness = Harness {
+        app: Desktop::new(vec![root.clone(), path], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1820., 540., 1.).unwrap(),
+    };
+    harness.app.sidebar_hidden = true;
+    harness.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    let labels = |h: &mut Harness| {
+        h.frame();
+        h.frame();
+        h.context.accessibility().nodes.iter().filter_map(|(_, node)| {
+            if node.role() != cpui::accesskit::Role::Button || node.bounds()?.y0 < 510. { return None; }
+            node.label().map(str::to_owned)
+        }).collect::<Vec<_>>()
+    };
+    assert!(labels(&mut harness).starts_with(&["liver".into(), "汇报".into(), "素材".into(), "讲稿.md".into()]));
+    harness.app.tree.reset(root.join("汇报"));
+    assert!(labels(&mut harness).starts_with(&["汇报".into(), "素材".into(), "讲稿.md".into()]));
+    harness.app.tree.reset(other);
+    assert!(labels(&mut harness).windows(4).any(|w| w == ["liver", "汇报", "素材", "讲稿.md"]));
+    harness.click_label("素材");
+    harness.menu_entry("讲稿.md");
+    harness.key(Key::Escape);
+}
+
+#[test]
+fn breadcrumb_reaches_the_current_file_beyond_the_first_page_and_moves_with_the_keyboard() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("liver");
+    let folder = root.join("素材");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 1..=335 {
+        fs::write(folder.join(format!("图片{i}.md")), "body").unwrap();
+    }
+    let mut h = Harness {
+        app: Desktop::new(vec![root, folder.join("图片326.md")], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1150., 530., 1.).unwrap(),
+    };
+    h.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    h.app.sidebar_hidden = true;
+    h.frame();
+    h.frame();
+    h.click_label("素材");
+    let (_, y) = h.menu_entry("图片326.md");
+    assert!(y > 0. && y < 506.);
+    h.frame();
+    h.key(Key::End);
+    h.menu_entry("图片335.md");
+    h.key(Key::Up);
+    h.key(Key::Enter);
+    h.wait_until(|app| app.active_tab().is_some_and(|t| t.title == "图片334.md"));
+    assert!(h.app.sidebar_hidden);
+    h.wait_until(|app| app.active_tab().is_some_and(|t| t.ready().is_some()));
+    h.click_label("素材");
+    h.menu_entry("图片334.md");
+    h.context.input.text.push_str("图片100.");
+    h.frame();
+    h.frame();
+    h.menu_entry("图片100.md");
+    h.key(Key::Enter);
+    h.wait_until(|app| app.active_tab().is_some_and(|t| t.title == "图片100.md"));
+    assert!(!h.app.tabs.iter().any(|tab| tab.dirty()));
 }
 
 #[test]

@@ -38,6 +38,7 @@ mod instance_app_tests;
 mod large_text_tests;
 mod linked;
 mod external;
+pub(crate) use external::same_path;
 mod source_status;
 pub(crate) mod windows;
 pub(crate) use files::{EntryNameIntent, MOVE_FOLDER, RenameInput};

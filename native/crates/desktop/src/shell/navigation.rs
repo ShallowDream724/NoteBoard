@@ -7,14 +7,13 @@ use crate::{
     source::{DataAction, DataScope},
     tab::TabId,
 };
-use cpui::{IconName, Key, Side, Sizing, Style, Ui};
+use cpui::{IconName, Key, Style, Ui};
 use noteboard_settings::shortcuts;
 use std::path::{Path, PathBuf};
 
 const QUICK_ACCESS: &str = "quick-access";
 const PAGE_ROWS: usize = 8;
 const RESULT_HEIGHT: f32 = 36.0;
-const FOLDER_ROW: f32 = 27.0;
 
 enum Target {
     OpenTab(TabId),
@@ -28,19 +27,6 @@ struct Choice {
     label: String,
     detail: String,
     target: Target,
-}
-
-enum BrowseAction {
-    File(PathBuf),
-    Folder(Option<PathBuf>),
-    Reveal(PathBuf),
-    Locate(PathBuf),
-}
-
-struct Crumb {
-    target: PathBuf,
-    folder: PathBuf,
-    label: String,
 }
 
 impl Desktop {
@@ -532,263 +518,6 @@ impl Desktop {
             tab.dirty(),
         ))
     }
-
-    pub(super) fn footer_path(&mut self, ui: &mut Ui<'_>, width: f32) -> bool {
-        let font_size = super::statusbar::font_size(ui);
-        let path = self
-            .active_tab()
-            .filter(|tab| {
-                !self
-                    .external_tab_notice(tab.id)
-                    .is_some_and(|(_, lost)| lost)
-            })
-            .and_then(|tab| tab.path.clone());
-        let Some(path) = path else {
-            self.navigation.browser = None;
-            ui.text(
-                self.active_tab()
-                    .map_or("NoteBoard", |tab| tab.title.as_str()),
-            )
-            .muted()
-            .text_size(font_size)
-            .truncate()
-            .w(width);
-            return false;
-        };
-        let root = self.tree.root.as_deref();
-        let crumbs = crumbs(&path, root);
-        let hidden = self.preferences.values().file.show_hidden_files;
-        let mut action = None;
-        let mut open = false;
-        ui.container(
-            Style::row()
-                .items_center()
-                .w(width)
-                .gap(1)
-                .overflow_hidden(),
-        )
-        .children(|ui| {
-            let mut natural = Vec::new();
-            ui.canvas(0, 0).decorative().paint(|p| {
-                natural.extend(
-                    crumbs
-                        .iter()
-                        .map(|crumb| p.measure(cpui::Font::ui(font_size), &crumb.label) + 10.0),
-                );
-            });
-            let visible = visible_crumbs(&natural, width);
-            let all_fit = natural.iter().sum::<f32>() + (natural.len() - 1) as f32 * 14.0 <= width;
-            let compact_budget = width - natural[natural.len() - 1] - 49.0;
-            let compact = visible.len() == 3 && visible[1].is_none();
-            let muted = ui.theme().muted_foreground;
-            for (index, crumb) in visible.into_iter().enumerate() {
-                if index > 0 {
-                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
-                }
-                let Some(crumb) = crumb.map(|index| &crumbs[index]) else {
-                    ui.text("…").text_size(font_size).muted();
-                    continue;
-                };
-                ui.key(&crumb.target, |ui| {
-                    let label = if all_fit || index > 0 {
-                        crumb.label.clone()
-                    } else if compact {
-                        shortened(&crumb.label, compact_budget)
-                    } else {
-                        shortened(&file_name(&crumb.target), (width - 10.0).max(0.0))
-                    };
-                    let anchor = super::statusbar::button_with_padding(ui, &label, 5.0)
-                        .tooltip(display_path(&crumb.target))
-                        .response();
-                    open |= ui
-                        .popover(&anchor)
-                        .side(Side::Top)
-                        .w(324.0)
-                        .children(|ui| {
-                            self.navigation.start_browser(
-                                crumb.target.clone(),
-                                crumb.folder.clone(),
-                                hidden,
-                                ui.waker(),
-                            );
-                            if let Some(browser) = &self.navigation.browser {
-                                action = folder_contents(ui, browser, &path, root);
-                            }
-                        })
-                        .is_some();
-                });
-            }
-        });
-        if !open {
-            self.navigation.browser = None;
-        }
-        match action {
-            Some(BrowseAction::Folder(path)) => {
-                self.navigation.browse(path, hidden, ui.waker());
-                ui.request_repaint();
-            }
-            Some(BrowseAction::File(path)) => self.open_file(&path, ui),
-            Some(BrowseAction::Reveal(path)) => {
-                self.tree.reveal(&path);
-                self.files.selected = Some(path);
-                self.sidebar_hidden = false;
-                self.refresh_tree(ui);
-            }
-            Some(BrowseAction::Locate(path)) => {
-                if let Err(error) = crate::platform::reveal_external(&path) {
-                    self.report(error, true);
-                }
-            }
-            None => {}
-        }
-        open
-    }
-}
-
-fn folder_contents(
-    ui: &mut Ui<'_>,
-    browser: &crate::navigation::Browser,
-    active: &Path,
-    root: Option<&Path>,
-) -> Option<BrowseAction> {
-    let mut picked = None;
-    ui.container(Style::row().w_fill().items_center().gap(5))
-        .children(|ui| {
-            if browser.can_go_back()
-                && ui
-                    .button("返回上一级")
-                    .icon(IconName::ChevronLeft)
-                    .icon_only()
-                .tooltip("返回上一级")
-                    .ghost()
-                    .small()
-                    .clicked()
-            {
-                picked = Some(BrowseAction::Folder(None));
-            }
-            ui.text(file_name(&browser.current))
-                .w_fill()
-                .truncate()
-                .font_semibold()
-                .tooltip(display_path(&browser.current));
-        });
-    match &browser.result {
-        None => {
-            ui.text("正在读取文件夹…").muted();
-        }
-        Some(Err(_)) => {
-            ui.text("无法读取文件夹。").muted();
-        }
-        Some(Ok(folder)) if folder.entries.is_empty() => {
-            ui.text("此文件夹为空。").muted();
-        }
-        Some(Ok(folder)) => {
-            ui.key(&browser.current, |ui| {
-                ui.list(folder.entries.len())
-                    .w(Sizing::FILL)
-                    .h(folder.entries.len().min(9) as f32 * FOLDER_ROW)
-                    .row_height(FOLDER_ROW)
-                    .show(|ui, index| {
-                        let entry = &folder.entries[index];
-                        let icon = if entry.is_dir {
-                            IconName::Folder
-                        } else {
-                            FileFormat::for_path(&entry.path).kind.icon()
-                        };
-                        let row = ui
-                            .button(shortened(&entry.name, 214.0))
-                            .icon(icon)
-                            .w_fill()
-                            .small()
-                            .ghost()
-                            .aria_label(&entry.name)
-                            .tooltip(display_path(&entry.path));
-                        let row = if entry.is_dir {
-                            row.icon_end(IconName::ChevronRight)
-                        } else if &entry.path == active {
-                            row.icon_end(IconName::Check)
-                        } else {
-                            row
-                        };
-                        if row.clicked() {
-                            picked = Some(if entry.is_dir {
-                                BrowseAction::Folder(Some(entry.path.clone()))
-                            } else {
-                                BrowseAction::File(entry.path.clone())
-                            });
-                        }
-                    });
-            });
-            if folder.limited {
-                ui.text("此菜单显示前 300 项。").text_sm().muted();
-            }
-        }
-    }
-    ui.menu_separator();
-    if root.is_some_and(|root| browser.anchor.starts_with(root))
-        && ui.menu_item("在文件树中定位").clicked()
-    {
-        picked = Some(BrowseAction::Reveal(browser.anchor.clone()));
-    }
-    if ui.menu_item("在文件管理器中定位").clicked() {
-        picked = Some(BrowseAction::Locate(browser.anchor.clone()));
-    }
-    if ui.menu_item("复制完整路径").clicked() {
-        ui.copy_text(display_path(&browser.anchor));
-        ui.close_popover();
-    }
-    if matches!(
-        picked,
-        Some(BrowseAction::File(_) | BrowseAction::Reveal(_) | BrowseAction::Locate(_))
-    ) {
-        ui.close_popover();
-    }
-    picked
-}
-
-fn crumbs(path: &Path, root: Option<&Path>) -> Vec<Crumb> {
-    let workspace = root.filter(|root| path.starts_with(root));
-    let mut paths: Vec<PathBuf> = if let Some(root) = workspace {
-        path.ancestors()
-            .take_while(|part| part.starts_with(root))
-            .map(Path::to_path_buf)
-            .collect()
-    } else {
-        vec![path.to_path_buf()]
-    };
-    paths.reverse();
-    paths
-        .into_iter()
-        .map(|target| {
-            let folder = if target == path {
-                target.parent().unwrap_or(&target).to_path_buf()
-            } else {
-                target.clone()
-            };
-            Crumb {
-                label: if workspace.is_none() {
-                    display_path(&target)
-                } else {
-                    file_name(&target)
-                },
-                target,
-                folder,
-            }
-        })
-        .collect()
-}
-
-fn visible_crumbs(widths: &[f32], width: f32) -> Vec<Option<usize>> {
-    let Some(last) = widths.len().checked_sub(1) else {
-        return Vec::new();
-    };
-    if widths.iter().sum::<f32>() + last as f32 * 14.0 <= width {
-        return (0..widths.len()).map(Some).collect();
-    }
-    if last >= 2 && width >= widths[last] + 14.0 * 2.0 + 25.0 + 24.0 {
-        return vec![Some(0), None, Some(last)];
-    }
-    vec![Some(last)]
 }
 
 fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool, width: f32) -> bool {
@@ -838,17 +567,4 @@ fn file_name(path: &Path) -> String {
         || display_path(path),
         |name| name.to_string_lossy().into_owned(),
     )
-}
-
-fn shortened(label: &str, width: f32) -> String {
-    let mut remaining = width;
-    let mut end = 0;
-    for (index, ch) in label.char_indices() {
-        remaining -= if ch.is_ascii() { 6.7 } else { 12.5 };
-        if remaining < 9.0 {
-            return format!("{}…", &label[..end]);
-        }
-        end = index + ch.len_utf8();
-    }
-    label.to_owned()
 }

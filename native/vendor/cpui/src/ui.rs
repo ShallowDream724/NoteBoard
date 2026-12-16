@@ -1420,6 +1420,11 @@ impl<'a> Ui<'a> {
         self.ctx.popups.contains_key(&trigger.id)
     }
 
+    /// A closing popup may still paint but must not request focus or consume input.
+    pub fn is_inert(&self) -> bool {
+        self.inert
+    }
+
     /// The turn of a popup indicator, keyed by its actual trigger. This is also
     /// used by custom toolbar buttons that paint their own icons.
     pub fn menu_turn(&mut self, trigger: &Response) -> f32 {

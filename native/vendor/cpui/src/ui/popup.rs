@@ -1008,6 +1008,16 @@ pub struct Popover<'u, 'a> {
 }
 
 impl<'a> Popover<'_, 'a> {
+    /// Let a focused trigger open a menu with Up or Down as well as Enter.
+    pub fn open_on_arrows(mut self) -> Self {
+        if self.trigger.focused() && !self.ui.popup_open(&self.trigger)
+            && (self.ui.take_key(Key::Down) || self.ui.take_key(Key::Up))
+        {
+            self.trigger.activate();
+        }
+        self
+    }
+
     /// Use menu insets and let the content control row spacing, e.g. for a searchable list.
     pub fn compact(mut self) -> Self {
         self.compact = true;

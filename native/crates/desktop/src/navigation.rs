@@ -1,5 +1,5 @@
 use cpui::Waker;
-use noteboard_workspace::navigation::{FolderMenu, WorkspaceFiles, folder_menu, workspace_files};
+use noteboard_workspace::navigation::{FolderMenu, WorkspaceFiles, workspace_files};
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
@@ -12,7 +12,10 @@ use std::{
     },
 };
 
+mod folders;
 pub(crate) mod symbols;
+
+use folders::Folders;
 
 const MAX_RECENT: usize = 32;
 pub(crate) const RESULT_LIMIT: usize = 50;
@@ -77,13 +80,13 @@ pub(crate) struct Navigator {
     pub selection: usize,
     pub focus: bool,
     pub document_context: Option<(crate::tab::TabId, crate::session::View)>,
-    pub browser: Option<Browser>,
     pub recent: VecDeque<PathBuf>,
     persist: bool,
     recent_changed: bool,
     index: Option<Index>,
     worker: Option<Worker>,
     next_ticket: u64,
+    folders: Folders,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -101,52 +104,29 @@ struct Index {
     ranked: Option<(String, Vec<PathBuf>)>,
 }
 
-pub(crate) struct Browser {
-    pub anchor: PathBuf,
-    pub current: PathBuf,
-    trail: Vec<PathBuf>,
-    ticket: u64,
-    pub result: Option<io::Result<FolderMenu>>,
-}
-
-enum Request {
-    Index(IndexKey, Arc<AtomicBool>),
-    Folder(PathBuf, bool),
-}
-
-enum Response {
-    Index(io::Result<WorkspaceFiles>),
-    Folder(io::Result<FolderMenu>),
-}
+type IndexRequest = (u64, IndexKey, Arc<AtomicBool>, Waker);
+type IndexResponse = (u64, io::Result<WorkspaceFiles>);
 
 struct Worker {
-    request: Sender<(u64, Request, Waker)>,
-    complete: Receiver<(u64, Response)>,
+    request: Sender<IndexRequest>,
+    complete: Receiver<IndexResponse>,
 }
 
 impl Worker {
     fn new() -> Self {
-        let (request, incoming) = channel::<(u64, Request, Waker)>();
+        let (request, incoming) = channel::<IndexRequest>();
         let (output, complete) = channel();
         std::thread::spawn(move || {
-            while let Ok((ticket, query, waker)) = incoming.recv() {
-                let result = match query {
-                    Request::Index(key, cancelled) => {
-                        if cancelled.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        let result = workspace_files(&key.root, key.show_hidden, || {
-                            !cancelled.load(Ordering::Relaxed)
-                        });
-                        if cancelled.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        Response::Index(result)
-                    }
-                    Request::Folder(path, show_hidden) => {
-                        Response::Folder(folder_menu(&path, show_hidden))
-                    }
-                };
+            while let Ok((ticket, key, cancelled, waker)) = incoming.recv() {
+                if cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let result = workspace_files(&key.root, key.show_hidden, || {
+                    !cancelled.load(Ordering::Relaxed)
+                });
+                if cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if output.send((ticket, result)).is_ok() {
                     waker.wake();
                 }
@@ -164,7 +144,6 @@ impl Navigator {
             selection: 0,
             focus: false,
             document_context: None,
-            browser: None,
             recent: if persist {
                 read_recent()
             } else {
@@ -175,6 +154,7 @@ impl Navigator {
             index: None,
             worker: None,
             next_ticket: 0,
+            folders: Folders::default(),
         }
     }
 
@@ -184,7 +164,7 @@ impl Navigator {
             self.selection = 0;
             self.cancel_index();
         }
-        self.browser = None;
+        self.close_folders();
         self.mode = Some(mode);
         self.focus = true;
     }
@@ -195,13 +175,6 @@ impl Navigator {
         self.cancel_index();
     }
 
-    fn request(&mut self, query: Request, waker: Waker) -> u64 {
-        self.next_ticket += 1;
-        let worker = self.worker.get_or_insert_with(Worker::new);
-        let _ = worker.request.send((self.next_ticket, query, waker));
-        self.next_ticket
-    }
-
     fn cancel_index(&mut self) {
         if let Some(index) = self.index.take() {
             index.cancelled.store(true, Ordering::Relaxed);
@@ -209,24 +182,11 @@ impl Navigator {
     }
 
     pub fn poll(&mut self) {
+        self.folders.poll();
         let Some(worker) = &self.worker else { return };
         while let Ok((ticket, result)) = worker.complete.try_recv() {
-            match result {
-                Response::Index(result) => {
-                    if let Some(index) = self.index.as_mut().filter(|index| index.ticket == ticket)
-                    {
-                        index.result = Some(result);
-                    }
-                }
-                Response::Folder(result) => {
-                    if let Some(browser) = self
-                        .browser
-                        .as_mut()
-                        .filter(|browser| browser.ticket == ticket)
-                    {
-                        browser.result = Some(result);
-                    }
-                }
+            if let Some(index) = self.index.as_mut().filter(|index| index.ticket == ticket) {
+                index.result = Some(result);
             }
         }
     }
@@ -241,11 +201,15 @@ impl Navigator {
             return;
         }
         self.cancel_index();
+        self.next_ticket += 1;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let ticket = self.request(Request::Index(scope.clone(), cancelled.clone()), waker);
+        let worker = self.worker.get_or_insert_with(Worker::new);
+        let _ = worker
+            .request
+            .send((self.next_ticket, scope.clone(), cancelled.clone(), waker));
         self.index = Some(Index {
             key: scope,
-            ticket,
+            ticket: self.next_ticket,
             cancelled,
             result: None,
             ranked: None,
@@ -308,46 +272,17 @@ impl Navigator {
         index.ranked.as_ref().map_or(&[], |(_, paths)| paths)
     }
 
-    pub fn start_browser(
+    pub fn folder(
         &mut self,
-        anchor: PathBuf,
-        directory: PathBuf,
+        path: &Path,
         show_hidden: bool,
         waker: Waker,
-    ) {
-        if self
-            .browser
-            .as_ref()
-            .is_some_and(|browser| browser.anchor == anchor)
-        {
-            return;
-        }
-        let ticket = self.request(Request::Folder(directory.clone(), show_hidden), waker);
-        self.browser = Some(Browser {
-            anchor,
-            current: directory,
-            trail: Vec::new(),
-            ticket,
-            result: None,
-        });
+    ) -> Option<&io::Result<Arc<FolderMenu>>> {
+        self.folders.get(path, show_hidden, waker)
     }
 
-    pub fn browse(&mut self, path: Option<PathBuf>, show_hidden: bool, waker: Waker) {
-        let Some(mut browser) = self.browser.take() else {
-            return;
-        };
-        let next = if let Some(path) = path {
-            browser.trail.push(browser.current.clone());
-            Some(path)
-        } else {
-            browser.trail.pop()
-        };
-        if let Some(next) = next {
-            browser.ticket = self.request(Request::Folder(next.clone(), show_hidden), waker);
-            browser.current = next;
-            browser.result = None;
-        }
-        self.browser = Some(browser);
+    pub fn close_folders(&mut self) {
+        self.folders.clear();
     }
 
     pub fn remember(&mut self, path: &Path) {
@@ -385,12 +320,6 @@ impl Navigator {
 impl Drop for Navigator {
     fn drop(&mut self) {
         self.cancel_index();
-    }
-}
-
-impl Browser {
-    pub fn can_go_back(&self) -> bool {
-        !self.trail.is_empty()
     }
 }
 

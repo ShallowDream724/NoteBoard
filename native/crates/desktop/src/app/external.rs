@@ -604,7 +604,7 @@ fn work(receive: Receiver<Request>, output: Sender<Completion>, inbox: Arc<Mutex
     }
 }
 
-pub(super) fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left) == path_key(right)
 }
 

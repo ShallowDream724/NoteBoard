@@ -10,6 +10,7 @@ use cpui::{
     App, IconName, Key, Rect, Shortcut, Style, Ui, Window,
 };
 
+mod breadcrumbs;
 mod close_dialog;
 pub(crate) mod disclosure;
 mod editor;

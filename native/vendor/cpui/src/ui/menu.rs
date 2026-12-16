@@ -88,6 +88,8 @@ pub(super) struct MenuRow {
     pub(super) text: Range<u32>,
     /// Whether a select option is current; `None` for menu items.
     pub(super) checked: Option<bool>,
+    /// Reserve a check column before the icon, independently of expansion.
+    pub(super) leading_check: Option<bool>,
     /// Whether an item that is switched on and off is on; `None` for the others.
     pub(super) toggled: Option<bool>,
     /// A second, quieter line under the text.
@@ -333,7 +335,7 @@ impl<'a> Ui<'a> {
     /// Whether the pointer on the row `id` of a menu acts now, opening its submenu or closing the
     /// open one: once each time it comes onto the row, at once while no submenu is open, and
     /// otherwise after [`SWITCH_DELAY`].
-    fn menu_hover_acts(&mut self, id: Id) -> bool {
+    fn menu_hover_acts(&mut self, id: Id, delay: Duration) -> bool {
         let (ctx, Some(scope)) = (&mut *self.ctx, &mut self.menu) else {
             return false;
         };
@@ -341,8 +343,12 @@ impl<'a> Ui<'a> {
         if scope.state.acted == Some(id) || ctx.input.down {
             return false;
         }
-        if scope.state.open.is_some_and(|open| open != id)
-            && let Some(at) = ctx.hot_since.map(|since| since + SWITCH_DELAY)
+        let delay = if scope.state.open.is_some_and(|open| open != id) {
+            SWITCH_DELAY
+        } else {
+            delay
+        };
+        if let Some(at) = ctx.hot_since.map(|since| since + delay)
             && ctx.now() < at
         {
             ctx.wake_at(at);
@@ -375,15 +381,18 @@ impl<'a> Ui<'a> {
         if row.submenu.is_none()
             && !disabled
             && response.hovered
-            && ui.menu_hover_acts(id)
+            && ui.menu_hover_acts(id, Duration::ZERO)
             && let Some(scope) = &mut ui.menu
         {
             scope.state.open = None;
         }
-        let lit = response.hovered || focused || row.submenu == Some(true);
+        let marked = row.leading_check.is_some();
+        let lit = response.hovered || (focused && (!marked || ui.ctx.focus_visible)) || row.submenu == Some(true);
         let hover = ui.ctx.animate(id, 0, if lit { 1.0 } else { 0.0 });
         let selected = row.choice == Some(true);
-        let color = if row.danger || (row.danger_on_hover && lit) {
+        let color = if marked && lit {
+            t.accent_foreground
+        } else if row.danger || (row.danger_on_hover && lit) {
             t.danger
         } else if selected {
             t.accent
@@ -393,6 +402,12 @@ impl<'a> Ui<'a> {
         let mut style = Style::item(&t, hover).dimmed(&t, disabled);
         if let Some(height) = ui.menu_row_height {
             style = style.min_h(height).px(8).gap(6).rounded(5);
+        }
+        if marked {
+            style = style.min_h(t.taller(24.)).pl(5).pr(8).gap(6).rounded(5);
+            if lit {
+                style = style.bg(t.accent);
+            }
         }
         if selected {
             style = style.bg(t.selection);
@@ -408,6 +423,13 @@ impl<'a> Ui<'a> {
         }
         ui.nested(id, |ui| {
             let icon_size = t.font_size + 2.0;
+            if let Some(checked) = row.leading_check {
+                if checked {
+                    ui.icon_leaf(crate::IconName::Check, 13., color);
+                } else {
+                    ui.leaf(Style::default().size(13, 13), (0., 0.), Content::Box);
+                }
+            }
             if let Some(icon) = row.icon {
                 ui.menu_icons.1 = true;
                 ui.icon_slot(&icon, icon_size, color);
@@ -426,11 +448,16 @@ impl<'a> Ui<'a> {
                     ui.text_leaf_range(description, t.font_size_sm, muted, false);
                     ui.ctx.tree.close();
                 }
+                None if marked => {
+                    ui.text_from(row.text.clone()).text_color(color).w_fill().truncate();
+                }
                 None => {
                     ui.text_leaf_range(row.text.clone(), t.font_size, color, false);
                 }
             }
-            ui.spacer();
+            if !marked {
+                ui.spacer();
+            }
             if selected {
                 check_mark(ui);
             }
@@ -445,7 +472,9 @@ impl<'a> Ui<'a> {
                     ui.text_leaf(shortcut, t.font_size_sm, muted, false);
                 }
             }
-            if row.submenu.is_some() {
+            if marked && row.submenu.is_some() {
+                ui.icon_leaf(crate::IconName::ChevronRight, 13., if lit { color } else { t.muted_foreground });
+            } else if row.submenu.is_some() {
                 ui.leaf(Style::default().w(SHORTCUT_GAP), (0.0, 0.0), Content::Box);
                 ui.chevron(ARROW, 0.0);
                 ui.part_of_parent();
@@ -467,7 +496,7 @@ impl<'a> Ui<'a> {
             (None, None) => accesskit::Role::MenuItem,
         };
         let access = ui.describe(id, node, role);
-        (access.label, access.selected) = (row.text, row.checked);
+        (access.label, access.selected) = (row.text, row.checked.or(row.leading_check));
         access.toggled = row.toggled.or(row.choice);
         access.expanded = row.submenu;
         if let Some(description) = row.description {
@@ -487,6 +516,12 @@ impl<'a> Ui<'a> {
 }
 
 impl<'a> Submenu<'_, 'a> {
+    /// Reserve a leading check column for the current branch in a compact menu.
+    pub fn leading_check(mut self, checked: bool) -> Self {
+        self.row.leading_check = Some(checked);
+        self
+    }
+
     /// Shows the icon `icon` before the text.
     ///
     /// # Examples
@@ -569,17 +604,22 @@ impl<'a> Submenu<'_, 'a> {
     /// # });
     /// ```
     pub fn children<R>(self, f: impl FnOnce(&mut Ui<'a>) -> R) -> Option<R> {
+        self.children_with_response(f).0
+    }
+
+    /// Like [`Self::children`], also returning the row for virtual list focus.
+    pub fn children_with_response<R>(self, f: impl FnOnce(&mut Ui<'a>) -> R) -> (Option<R>, Response) {
         let mut slot = None;
         let mut f = Some(f);
-        self.children_inner(&mut |ui| {
+        let response = self.children_inner(&mut |ui| {
             if let Some(f) = f.take() {
                 slot = Some(f(ui));
             }
         });
-        slot
+        (slot, response)
     }
 
-    fn children_inner(mut self, f: &mut dyn FnMut(&mut Ui<'a>)) {
+    fn children_inner(mut self, f: &mut dyn FnMut(&mut Ui<'a>)) -> Response {
         let ui = self.ui;
         debug_assert!(
             ui.menu.is_some(),
@@ -592,7 +632,9 @@ impl<'a> Submenu<'_, 'a> {
         let focused = !disabled && ui.ctx.focus == Some(id);
         let right = focused && ui.ctx.input.widget_keys().contains(&Key::Right);
         let key_open = !disabled && (right || ui.activated(focused));
-        let hover_opens = !disabled && row.hovered && ui.menu_hover_acts(id);
+        let compact = self.row.leading_check.is_some();
+        let delay = if compact { Duration::from_millis(160) } else { Duration::ZERO };
+        let hover_opens = !disabled && row.hovered && ui.menu_hover_acts(id, delay);
         let panel = ui.nested(id, |ui| ui.peek_id(Kind::Overlay));
 
         let mut open = was_open;
@@ -647,7 +689,7 @@ impl<'a> Submenu<'_, 'a> {
             false => 0.0,
         };
         if shown <= 0.0 {
-            return;
+            return response;
         }
         ui.nested(id, |ui| {
             let items_before = ui.ctx.menu_items.len();
@@ -657,8 +699,13 @@ impl<'a> Submenu<'_, 'a> {
                 align: Align::Start,
             }
             .following(response.id);
-            let radius = ui.ctx.theme.radius;
-            let style = ui.panel_style(4.0).gap(0).rounded(radius).min_w(MENU_MIN_WIDTH);
+            let style = ui.panel_style(4.0).gap(0);
+            let style = if compact {
+                // The list sets its own width. A wider panel would cover its next column.
+                style
+            } else {
+                style.rounded(ui.ctx.theme.radius).min_w(MENU_MIN_WIDTH)
+            };
             let style = style.opacity(shown);
             let outcome = ui.inert_unless(open, |ui| {
                 ui.menu_panel_inner(place, style, accesskit::Role::Menu, f)
@@ -680,10 +727,16 @@ impl<'a> Submenu<'_, 'a> {
                 ui.chosen = true;
             }
         });
+        response
     }
 }
 
 impl Element<'_, '_, MenuItem> {
+    /// Reserve a leading check column for the current item in a compact menu.
+    pub fn leading_check(self, checked: bool) -> Self {
+        self.with(|m| m.row.leading_check = Some(checked))
+    }
+
     /// Shows the danger color only under the pointer or when focused from the keyboard.
     pub fn danger_on_hover(self) -> Self {
         self.with(|item| item.row.danger_on_hover = true)
