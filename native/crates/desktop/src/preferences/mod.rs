@@ -344,6 +344,9 @@ impl Preferences {
         if close || self.page != Page::Export {
             self.pandoc.leave();
         }
+        if close || self.page != Page::Typography {
+            self.typefaces.leave();
+        }
     }
 }
 

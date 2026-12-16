@@ -8,6 +8,7 @@ use crate::text::font_path::FontSpec;
 fn families_are_sorted_and_deduplicated_ignoring_how_names_are_written() {
     let family = |name: &str| FontFamily {
         name: name.to_owned(),
+        aliases: Vec::new(),
         monospaced: false,
         file: FontFile::first("a.ttf"),
     };
@@ -21,6 +22,31 @@ fn families_are_sorted_and_deduplicated_ignoring_how_names_are_written() {
     .map(|family| family.name)
     .collect();
     assert_eq!(names, ["apple", "Maple Mono", "Zed"]);
+}
+
+#[test]
+fn localized_names_and_short_labels_do_not_guess_between_families() {
+    let family = |name: &str, alias: &str| FontFamily {
+        name: name.into(),
+        aliases: vec![alias.into()],
+        monospaced: false,
+        file: FontFile::first("a.ttf"),
+    };
+    let mut fonts = vec![
+        family("Sample Spring朝时体", "Sample Spring朝時體"),
+        family("Family GB", "文楷 GB 屏幕版"),
+    ];
+    let index = name_index(&fonts);
+    assert_eq!(index["朝时体"], Some(0));
+    assert_eq!(index["朝時體"], Some(0));
+    assert_eq!(index["文楷gb屏幕版"], Some(1));
+    assert!(!index.contains_key("时体"));
+    fonts.push(family("Other朝时体", "文楷 GB 屏幕版"));
+    let index = name_index(&fonts);
+    assert_eq!(index["朝时体"], None);
+    assert_eq!(index["文楷gb屏幕版"], None);
+    fonts.push(family("朝时体", "手书"));
+    assert_eq!(name_index(&fonts)["朝时体"], Some(3));
 }
 
 #[test]
