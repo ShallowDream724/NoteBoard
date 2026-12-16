@@ -17,6 +17,15 @@ type Selection = (SemanticAnchor, SemanticAnchor);
 #[path = "selection_boundary.rs"]
 mod boundary;
 
+#[path = "selection_pointer.rs"]
+mod pointer;
+#[path = "selection_wrap.rs"]
+mod wrapping;
+
+#[cfg(test)]
+#[path = "selection_pointer_tests.rs"]
+mod pointer_tests;
+
 #[path = "selection_clipboard.rs"]
 pub(super) mod clipboard;
 pub(crate) use clipboard::PreparedPaste;
@@ -33,6 +42,7 @@ enum InlineOverlay<'a> {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    caret_motion: crate::caret::Motion,
     pub(super) readers: super::annotations::Readers,
     pub(super) markers: super::markers::Decorations,
     pub(super) bindings: crate::preferences::Bindings,
@@ -44,7 +54,7 @@ pub(super) struct Editor {
     focus: bool,
     keyboard_block: Option<usize>,
     band: usize,
-    dragging: Option<(f32, f32)>,
+    dragging: Option<pointer::Drag>,
     regions: Vec<Region>,
     input: Option<Input>,
     slash: Option<Slash>,
@@ -407,7 +417,9 @@ impl Editor {
     pub(super) fn drag_scroll_distance(&self, ui: &Ui<'_>, viewport: Rect) -> f32 {
         let input = ui.input();
         let Some((_, y)) = input.pointer.filter(|point| {
-            self.dragging.is_some_and(|start| start != *point) && input.down && viewport.h > 0.0
+            self.dragging.as_ref().is_some_and(|drag| drag.moved(*point))
+                && input.down
+                && viewport.h > 0.0
         }) else {
             return 0.0;
         };
@@ -516,7 +528,7 @@ impl Editor {
         );
         let layout = cached.unwrap_or_else(|| {
             let layout = Arc::new(Layout::measure(
-                ui, nodes, style, palette, width, &formulas, &key.gaps,
+                ui, nodes, style, palette, width, &formulas, &key.gaps, true,
             ));
             ui.local_mut(
                 "rich-text-layout",
@@ -537,7 +549,9 @@ impl Editor {
                 input.command,
             )
         };
+        let presses = ui.press_count();
         let mut click = None;
+        self.caret_motion.begin(ui);
         layout.draw_formulas(ui, &formulas, nodes);
         let canvas = ui
             .canvas(Sizing::FILL, height)
@@ -588,7 +602,7 @@ impl Editor {
                 }
                 let selected = edit.selection(source, &region);
                 let colors = edit.highlights(&draft.text, palette);
-                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, self.focus, Some(InlineOverlay::Math(source, colors)));
+                region.paint(p, nodes, style, palette, &formulas, Some(&selected), pointer, false, self.focus, Some(InlineOverlay::Math(source, colors)), &mut self.caret_motion);
                 self.regions.push(region);
                 return;
             }
@@ -597,32 +611,7 @@ impl Editor {
                 && p.response().hovered()
                 && let Some((x, y)) = pointer
             {
-                let caret = region.hit(x, y);
-                self.move_to(caret, shift);
-                self.dragging = Some((x, y));
-            }
-            if p.response().double_clicked()
-                && !command
-                && let Some((x, y)) = pointer
-            {
-                let caret = region.hit(x, y);
-                if let Some(child) = caret.path.get(path.len()).copied()
-                    && let Some(text) = nodes[child]["text"].as_str()
-                    && let Some((start, word)) =
-                        text.split_word_bound_indices().find(|(start, word)| {
-                            (*start..start + word.len()).contains(&caret.byte_in_value)
-                                || caret.byte_in_value == text.len()
-                                    && start + word.len() == text.len()
-                        })
-                {
-                    let mut anchor = caret.clone();
-                    let mut head = caret;
-                    anchor.byte_in_value = start;
-                    head.byte_in_value = start + word.len();
-                    self.selection = Some((anchor, head));
-                    self.selection_changed = true;
-                    self.dragging = None;
-                }
+                self.press_text(&region, nodes, (x, y), presses, shift);
             }
             if p.response().focused()
                 && self.selection.is_none()
@@ -635,9 +624,12 @@ impl Editor {
                 self.find_hit = None;
             }
             let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
-            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash));
+            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash), &mut self.caret_motion);
             self.regions.push(region);
         });
+        if response.focused() {
+            self.caret_motion.finish(ui);
+        }
         if let Some((source, (draft, viewport))) = source.as_ref().zip(draft) {
             if response.hovered() {
                 ui.set_cursor(CursorIcon::Text);
@@ -741,7 +733,10 @@ impl Editor {
                 child.filter(|&child| kind(&nodes[child]) == "mathInline" && !command)
             {
                 ui.set_cursor(CursorIcon::Pointer);
-                if response.clicked() && !shift {
+                if response.clicked()
+                    && !shift
+                    && self.selection.as_ref().is_none_or(|(a, b)| a == b)
+                {
                     click = Some(InlineClick::EditFormula(child));
                     self.dragging = None;
                 }
@@ -853,8 +848,11 @@ impl Editor {
         } else {
             self.hovered_boundary = None;
         }
-        if self.dragging.is_some() {
-            if ui.input().down && !ui.input().cancel && ui.input().pointer != self.dragging {
+        if let Some(drag) = &self.dragging {
+            if ui.input().down
+                && !ui.input().cancel
+                && ui.input().pointer.is_some_and(|p| drag.moved(p))
+            {
                 ui.set_drag_cursor(CursorIcon::Text);
             }
             let (cancel, down, released, pressed, pointer) = {
@@ -880,16 +878,12 @@ impl Editor {
                         .min_by(|a, b| {
                             rect_distance(a.rect, x, y).total_cmp(&rect_distance(b.rect, x, y))
                         })
+                    && let Some((anchor, head)) =
+                        drag.extend(document, region, x, y, self.selection.as_ref())
                 {
-                    let caret = region.hit(x, y);
-                    if self
-                        .selection
-                        .as_ref()
-                        .is_some_and(|(_, head)| *head != caret)
-                    {
-                        self.move_to(caret, true);
-                        ui.request_repaint();
-                    }
+                    self.set_caret(anchor);
+                    self.move_to(head, true);
+                    ui.request_repaint();
                 }
                 if released {
                     self.dragging = None;
@@ -1065,7 +1059,12 @@ impl Editor {
         if input.insert_below {
             return Some(RichAction::InsertBelow(head));
         }
+        // Repeated arrow events can arrive together when a large frame is busy.
+        // All adjacent steps share this layout and publish one final selection.
+        let arrows_only = input.keys.iter().all(|key| matches!(key, Key::Left | Key::Right));
         for key in input.keys {
+            let (anchor, head) = self.selection.clone()?;
+            let (from, to) = ordered(&anchor, &head);
             if !input.shift && from == to && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
                 let after = matches!(key, Key::Right | Key::Down);
                 if let Some(boundary) = self.boundary_from_text(document, &head, after) {
@@ -1160,9 +1159,12 @@ impl Editor {
                 _ => None,
             };
             if let Some(caret) = next {
+                if from == to && !input.shift && matches!(key, Key::Left | Key::Right) {
+                    self.caret_motion.arrow(key == Key::Right);
+                }
                 self.move_to(caret, input.shift);
                 ui.request_repaint();
-                break;
+                if !arrows_only { break; }
             }
         }
         None
@@ -1322,12 +1324,12 @@ impl Editor {
 }
 
 fn node_at<'a>(document: &'a Document, anchor: &SemanticAnchor) -> Option<&'a Value> {
-    let mut node = document
-        .block_slice()
-        .get(anchor.block_index)?
-        .node
-        .as_ref()?;
-    for &index in &anchor.path {
+    node_at_path(document, anchor.block_index, &anchor.path)
+}
+
+fn node_at_path<'a>(document: &'a Document, block: usize, path: &[usize]) -> Option<&'a Value> {
+    let mut node = document.block_slice().get(block)?.node.as_ref()?;
+    for &index in path {
         node = children(node).get(index)?;
     }
     Some(node)
@@ -1478,6 +1480,7 @@ impl Region {
         finding: bool,
         moved: bool,
         overlay: Option<InlineOverlay<'_>>,
+        motion: &mut crate::caret::Motion,
     ) {
         // The legacy Windows WebView blends its text highlight over the content surface.
         let selection_background = if finding {
@@ -1655,12 +1658,50 @@ impl Region {
                 }
                 let rect = crate::caret::rect(p, f, x, y, height, 0.0..self.rect.w);
                 if selected.is_none() || composition.is_some() {
-                    crate::caret::paint(p, rect, palette, moved);
+                    motion.draw(p, rect, height, 0.0..self.rect.w, palette, moved);
                 }
                 p.ime_caret(rect);
             }
         }
     }
+}
+
+/// Captions and read-only text still use selectable CPUI labels. Compute their
+/// visual rows here so a link or a change in weight can't strand punctuation.
+pub(super) fn text_rows<'a>(
+    ui: &mut Ui<'_>,
+    nodes: &'a [Value],
+    style: TextStyle<'_>,
+    palette: Palette,
+) -> Vec<Vec<(&'a Value, &'a str)>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    type Cuts = Arc<Vec<Vec<(usize, std::ops::Range<usize>)>>>;
+    let width = ui.available_width().max(1.);
+    // A carousel can replace a caption without changing the document revision.
+    let mut key = DefaultHasher::new();
+    (width.to_bits(), style.font_revision, style.base.size.to_bits()).hash(&mut key);
+    for node in nodes {
+        let run = style.base.with_marks(node, palette);
+        (kind(node), node["text"].as_str(), run.bold, run.mono, run.italic).hash(&mut key);
+    }
+    let key = key.finish();
+    let cached = ui.local_mut(
+        "rich-static-lines",
+        || None::<(u64, Cuts)>,
+        |slot| slot.as_ref().filter(|(id, _)| *id == key).map(|(_, v)| Arc::clone(v)),
+    );
+    let cuts = cached.unwrap_or_else(|| {
+        let layout = Layout::measure(ui, nodes, style, palette, width, &[], &[], false);
+        let cuts: Cuts = Arc::new(layout.lines.into_iter().map(|line| {
+            line.fragments.into_iter().map(|f| (f.child, f.start..f.end)).collect()
+        }).collect());
+        ui.local_mut("rich-static-lines", || None, |slot| *slot = Some((key, Arc::clone(&cuts))));
+        cuts
+    });
+    cuts.iter().map(|row| row.iter().map(|(child, range)| {
+        let node = &nodes[*child];
+        (node, &node["text"].as_str().unwrap_or_default()[range.clone()])
+    }).collect()).collect()
 }
 
 impl Layout {
@@ -1672,9 +1713,10 @@ impl Layout {
         width: f32,
         formulas: &[Formula],
         gaps: &[super::markers::Gap],
+        compact_marks: bool,
     ) -> Self {
-        let mut lines = Vec::new();
-        let mut line = Line::default();
+        let paragraph = wrapping::paragraph(nodes);
+        let mut rows = wrapping::rows(width, &paragraph);
         let mut gaps = gaps;
         // Keep the endpoint and its badges on the same line. The caret stop
         // stays at the end of the text, before the reserved visual space.
@@ -1694,25 +1736,11 @@ impl Layout {
         for (child, node) in nodes.iter().enumerate() {
             let leading = take_gap(&mut gaps, child, 0);
             if leading > 0. {
-                if line.width > 0. && line.width + leading > width {
-                    line.wrap(&mut lines);
-                }
-                line.stops.push(Stop { child: Some(child), byte: 0, x: line.width });
-                line.width += leading;
+                rows.stop(child, 0, leading);
             }
             if kind(node) == "hardBreak" {
-                line.stops.push(Stop {
-                    child: Some(child),
-                    byte: 0,
-                    x: line.width,
-                });
-                lines.push(std::mem::take(&mut line));
-                line.stops.push(Stop {
-                    child: Some(child),
-                    byte: 1,
-                    x: 0.0,
-                });
-                line.width += take_gap(&mut gaps, child, 1);
+                rows.newline(child, 0, 1);
+                rows.stop(child, 1, take_gap(&mut gaps, child, 1));
                 continue;
             }
             if kind(node) == "mathInline" {
@@ -1729,68 +1757,30 @@ impl Layout {
                         },
                     )
                     .min((width - gap).max(1.));
-                if line.width > 0.0 && line.width + advance + gap > width {
-                    line.wrap(&mut lines);
-                }
-                line.append(child, 0, end, advance);
-                line.width += gap;
+                rows.formula(child, end, advance, gap);
                 continue;
             }
             let text = node["text"].as_str().unwrap_or_default();
-            let f = font(style.base.with_marks(node, palette));
-            let mut offset = 0;
-            // Word boundaries keep Latin words together; oversized words still wrap at graphemes.
-            for word in text.split_word_bounds() {
-                let word_width = ui.measure_text(f, word) + gaps.iter()
-                    .take_while(|g| g.child == child && g.byte <= offset + word.len())
-                    .map(|g| g.width).sum::<f32>();
-                if line.width > 0.0 && line.width + word_width > width && word_width <= width {
-                    line.wrap(&mut lines);
-                }
-                for grapheme in word.graphemes(true) {
-                    if grapheme == "\n" {
-                        if line
-                            .stops
-                            .last()
-                            .is_none_or(|stop| stop.child != Some(child))
-                        {
-                            line.stops.push(Stop {
-                                child: Some(child),
-                                byte: offset,
-                                x: line.width,
-                            });
-                        }
-                        lines.push(std::mem::take(&mut line));
-                        offset += grapheme.len();
-                        continue;
+            let run = style.base.with_marks(node, palette);
+            let f = font(run);
+            rows.prose_em = if compact_marks && !run.mono { run.size } else { f32::INFINITY };
+            for (offset, grapheme) in text.grapheme_indices(true) {
+                let end = offset + grapheme.len();
+                let gap = take_gap(&mut gaps, child, end);
+                if matches!(grapheme, "\n" | "\r\n" | "\r") {
+                    rows.newline(child, offset, grapheme.len());
+                    if end == text.len() || gap > 0. {
+                        rows.stop(child, end, gap);
                     }
-                    let advance = ui.measure_text(f, grapheme).max(0.0);
-                    let end = offset + grapheme.len();
-                    let gap = take_gap(&mut gaps, child, end);
-                    if line.width > 0.0 && line.width + advance + gap > width {
-                        line.wrap(&mut lines);
-                    }
-                    line.append(child, offset, end, advance);
-                    line.width += gap;
-                    offset = end;
+                } else {
+                    rows.add(grapheme, child, offset, end, ui.measure_text(f, grapheme).max(0.), gap);
                 }
             }
             if text.is_empty() {
-                line.stops.push(Stop {
-                    child: Some(child),
-                    byte: 0,
-                    x: line.width,
-                });
+                rows.stop(child, 0, 0.);
             }
         }
-        if line.stops.is_empty() {
-            line.stops.push(Stop {
-                child: None,
-                byte: 0,
-                x: 0.0,
-            });
-        }
-        lines.push(line);
+        let mut lines = rows.finish();
         for line in &mut lines {
             line.origin = match style.alignment {
                 "center" => (width - line.width).max(0.0) * 0.5,
@@ -1842,11 +1832,6 @@ impl Layout {
 }
 
 impl Line {
-    fn wrap(&mut self, lines: &mut Vec<Self>) {
-        self.wrapped = true;
-        lines.push(std::mem::take(self));
-    }
-
     fn justify(&mut self, nodes: &[Value], width: f32) {
         let extra = width - self.width;
         if extra <= 0.0 {
@@ -2579,10 +2564,10 @@ mod tests {
         assert_eq!(pane.document.source(), original);
     }
 
-    struct Pane {
-        view: RichView,
-        document: Document,
-        action: Option<RichAction>,
+    pub(super) struct Pane {
+        pub(super) view: RichView,
+        pub(super) document: Document,
+        pub(super) action: Option<RichAction>,
     }
 
     impl App for Pane {

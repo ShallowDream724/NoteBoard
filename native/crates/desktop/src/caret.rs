@@ -1,8 +1,11 @@
-use cpui::{Color, Font, Ime, Painter, Place, Rect, Style, Ui};
+use cpui::{Color, FillRule, Font, Id, Ime, Painter, Path, Place, Rect, Style, Ui};
+#[path = "caret_tip.rs"]
+mod tip;
 use std::{
     ops::Range,
     time::{Duration, Instant},
 };
+pub(crate) use tip::Tip;
 
 /// CPUI's native inputs put the insertion point after the segment being converted.
 pub(crate) fn preedit_prefix(ime: Ime<'_>) -> &str {
@@ -61,49 +64,170 @@ pub(crate) fn paint(p: &mut Painter<'_>, stem: Rect, palette: crate::Palette, mo
     }
 }
 
-const TAP: Duration = Duration::from_millis(300);
-const BETWEEN: Duration = Duration::from_millis(400);
+/// One track per editor, not per paragraph. The document and IME always use
+/// the final stop. Only the primary insertion mark interpolates between stops.
+#[derive(Default)]
+pub(crate) struct Motion {
+    last: Option<(Id, Rect)>,
+    travel: Option<Travel>,
+    step: Option<(Instant, bool)>,
+    clock: Option<Instant>,
+    active: bool,
+}
+
+struct Travel {
+    start: Instant,
+    from: f32,
+}
+
+impl Travel {
+    const DURATION: Duration = Duration::from_millis(54);
+
+    fn sample(&self, now: Instant, to: f32) -> f32 {
+        // Respond in the key frame itself. At a repeat interval of 33 ms the
+        // mark is within one pixel of the next normal Chinese text stop.
+        let t = (now.saturating_duration_since(self.start).as_secs_f32()
+            / Self::DURATION.as_secs_f32())
+        .min(1.);
+        to + (self.from - to) * 0.76 * (1. - t).powi(3)
+    }
+}
+
+impl Motion {
+    pub(crate) fn begin(&mut self, ui: &Ui<'_>) {
+        let input = ui.input();
+        self.active = ui.window_focused();
+        self.clock = input.time;
+        if !self.active
+            || ui.theme().motion <= 0.
+            || input.pressed
+            || input.down
+            || input.scroll != 0.
+            || input.scroll_x != 0.
+            || !input.text.is_empty()
+            || !input.preedit.is_empty()
+            || input.shift
+        {
+            self.travel = None;
+            self.step = None;
+            self.last = None;
+        }
+    }
+
+    pub(crate) fn arrow(&mut self, forward: bool) {
+        self.step = Some((self.clock.unwrap_or_else(Instant::now), forward));
+    }
+
+    fn position(&mut self, id: Id, target: Rect, now: Instant) -> f32 {
+        let pending = self.step.take();
+        if let Some((prev, last)) = self.last.replace((id, target)) {
+            if prev != id || last.y != target.y || last.h != target.h || last.w != target.w {
+                self.travel = None;
+            } else if last.x != target.x {
+                let delta = target.x - last.x;
+                let from = self.travel.take().map_or(last.x, |t| t.sample(now, last.x));
+                if let Some((start, right)) = pending
+                    && right == (delta > 0.)
+                    && delta.abs() <= target.h * 1.25
+                    && now.saturating_duration_since(start) < Travel::DURATION
+                {
+                    self.travel = Some(Travel { start, from });
+                }
+            }
+        }
+        if let Some(t) = &self.travel {
+            if now.saturating_duration_since(t.start) < Travel::DURATION {
+                return t.sample(now, target.x);
+            }
+            self.travel = None;
+        }
+        target.x
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        p: &mut Painter<'_>,
+        mut stem: Rect,
+        line_height: f32,
+        lane: Range<f32>,
+        palette: crate::Palette,
+        moved: bool,
+    ) {
+        if !self.active || p.ime().is_none() {
+            return;
+        }
+        let now = self.clock.unwrap_or_else(Instant::now);
+        let x = self.position(p.response().id(), stem, now);
+        let scale = p.scale_factor();
+        stem.x += ((x - stem.x) * scale).round() / scale;
+        let color = ink(palette);
+        let room = ((line_height - stem.h) * 0.5).min(5.);
+        if room < 1.5 || p.caret_shown(moved) || self.travel.is_some() {
+            p.rect(stem, color);
+        }
+        // The two small markers live in the line's existing leading and stay
+        // in view during the dark half of the blink. Leave the IME underline free.
+        if room >= 1.5 && lane.end - lane.start >= 4. {
+            let cx = stem.x + stem.w * 0.5;
+            let half = (room * 0.65 + 1.6)
+                .min(4.8)
+                .min((lane.end - lane.start) * 0.5);
+            // At a line edge tuck the shoulders in; keep the point exactly
+            // on the stem instead of clipping half the mark against the gutter.
+            let base = cx.clamp(lane.start + half, (lane.end - half).max(lane.start + half));
+            marker(p, cx, base, half, stem.y, room, color);
+            if p.ime().is_none_or(|ime| ime.preedit().is_empty()) {
+                marker(p, cx, base, half, stem.y + stem.h, -room, color);
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, ui: &mut Ui<'_>) {
+        if let Some(travel) = &self.travel {
+            if self
+                .clock
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(travel.start)
+                < Travel::DURATION
+            {
+                ui.request_repaint();
+            } else {
+                self.travel = None;
+            }
+        }
+    }
+}
+
+fn marker(p: &mut Painter<'_>, x: f32, base: f32, w: f32, y: f32, h: f32, color: Color) {
+    let mut path = Path::new();
+    let tip = (w * 0.2).min(0.7);
+    path.move_to(x - tip, y - h * 0.04)
+        .quad_to(x, y + h * 0.15, x + tip, y - h * 0.04)
+        .line_to(base + w * 0.90, y - h * 0.63)
+        .quad_to(base + w * 1.12, y - h, base + w * 0.48, y - h)
+        .line_to(base - w * 0.48, y - h)
+        .quad_to(base - w * 1.12, y - h, base - w * 0.90, y - h * 0.63)
+        .close();
+    p.fill_path(&path, FillRule::NonZero, color);
+}
+
+const BETWEEN: Duration = Duration::from_millis(330);
 const PULSE: Duration = Duration::from_millis(530);
 
 #[derive(Default)]
 struct Locator {
-    held: bool,
-    pressed: Option<Instant>,
-    released: Option<Instant>,
     pulse: Option<Instant>,
 }
 
 impl Locator {
-    fn update(&mut self, now: Instant, down: bool, interrupted: bool) -> Option<Duration> {
+    fn update(&mut self, now: Instant, released: bool, interrupted: bool) -> Option<Duration> {
         if interrupted {
-            *self = Self {
-                held: down,
-                ..Self::default()
-            };
+            self.pulse = None;
             return None;
         }
-        if down && !self.held {
-            self.pressed = Some(now);
-        } else if !down && self.held {
-            if self
-                .pressed
-                .take()
-                .is_some_and(|t| now.saturating_duration_since(t) <= TAP)
-            {
-                if self
-                    .released
-                    .take()
-                    .is_some_and(|t| now.saturating_duration_since(t) <= BETWEEN)
-                {
-                    self.pulse = Some(now);
-                } else {
-                    self.released = Some(now);
-                }
-            } else {
-                self.released = None;
-            }
+        if released {
+            self.pulse = Some(now);
         }
-        self.held = down;
         let elapsed = now.saturating_duration_since(self.pulse?);
         if elapsed >= PULSE {
             self.pulse = None;
@@ -113,30 +237,114 @@ impl Locator {
     }
 }
 
+fn interrupted(ui: &Ui<'_>) -> bool {
+    let input = ui.input();
+    !ui.window_focused()
+        || input.shift
+        || input.pressed
+        || input.secondary
+        || input.down
+        || input.middle_down
+        || !input.text.is_empty()
+        || !input.preedit.is_empty()
+        || !input.keys.is_empty()
+        || !input.shortcuts.is_empty()
+}
+
+/// Screen-edge direction only on request, only for the focused document.
+/// Two quick releases with the insertion point out of sight request a return.
+pub(crate) fn guide(
+    ui: &mut Ui<'_>,
+    palette: crate::Palette,
+    viewport: Rect,
+    center_y: Option<f32>,
+) -> bool {
+    let now = ui.input().time.unwrap_or_else(Instant::now);
+    let released = ui.input().control_released_alone;
+    let cancel = interrupted(ui) || center_y.is_none();
+    let (elapsed, again) = ui.local_mut("offscreen-insertion", Locator::default, |state| {
+        let again = released
+            && state.pulse.is_some_and(|t| {
+                let elapsed = now.saturating_duration_since(t);
+                !elapsed.is_zero() && elapsed < BETWEEN
+            });
+        (state.update(now, released, cancel), again)
+    });
+    let (Some(elapsed), Some(cy)) = (elapsed, center_y) else {
+        return false;
+    };
+    let above = cy < viewport.y;
+    if !above && cy < viewport.y + viewport.h {
+        return false;
+    }
+    if again {
+        ui.request_repaint();
+        return true;
+    }
+    // The left margin (or line-number gutter) keeps the text readable and
+    // stays clear of the right-hand outline and the first-use tip.
+    let x = viewport.x + 7.;
+    let y = if above {
+        viewport.y + 6.
+    } else {
+        viewport.y + viewport.h - 34.
+    };
+    let moving = ui.theme().motion > 0.;
+    let t = elapsed.as_secs_f32() / PULSE.as_secs_f32();
+    let alpha = if moving { 1. - t.powi(3) } else { 1. };
+    ui.decorative_overlay_with(Place::At(x, y), Style::column().size(28., 28.), |ui| {
+        ui.canvas(28., 28.).decorative().paint(|p| {
+            direction(p, palette, (14., 14.), above, alpha);
+        });
+    });
+    if moving {
+        ui.request_repaint();
+    } else {
+        ui.request_repaint_after(PULSE - elapsed);
+    }
+    false
+}
+
+fn direction(
+    p: &mut Painter<'_>,
+    palette: crate::Palette,
+    (x, y): (f32, f32),
+    above: bool,
+    alpha: f32,
+) {
+    let color = ink(palette).alpha(alpha);
+    let dy = if above { 1. } else { -1. };
+    p.rounded(
+        Rect::new(x - 13., y - 13., 26., 26.),
+        13.,
+        palette.paper.alpha(alpha * 0.94),
+    );
+    p.circle((x, y), 12., 1.5, color);
+    p.line((x - 5., y + dy * 2.), (x, y - dy * 3.), 2., color);
+    p.line((x + 5., y + dy * 2.), (x, y - dy * 3.), 2., color);
+}
+
 /// A transient overlay follows the active editor's measured insertion point.
 /// Observing modifier transitions never consumes a shortcut or changes focus.
 pub(crate) fn locate(ui: &mut Ui<'_>, palette: crate::Palette) {
     let input = ui.input();
     let now = input.time.unwrap_or_else(Instant::now);
-    let down = input.command;
+    let released = input.control_released_alone;
     // Without an insertion point CPUI can return the entire input canvas.
     let caret = ui.visible_ime_rect().filter(|r| r.w <= 6. && r.h >= 4.);
-    let cancel = !ui.window_focused()
-        || caret.is_none()
-        || input.shift
-        || input.pressed
-        || input.secondary
-        || input.down
-        || input.scroll != 0.
-        || input.scroll_x != 0.
-        || input.pinch.is_some()
-        || !input.text.is_empty()
-        || !input.preedit.is_empty()
-        || !input.keys.is_empty()
-        || !input.shortcuts.is_empty();
+    let cancel = interrupted(ui);
     let elapsed = ui.local_mut("locate-insertion", Locator::default, |state| {
-        state.update(now, down, cancel)
+        state.update(now, released, cancel)
     });
+    // The IME rectangle comes from the last completed layout. A scroll and
+    // release can be delivered together, even if that layout had no caret.
+    if released && !cancel {
+        ui.request_repaint();
+    }
+    if caret.is_none() && elapsed.is_some_and(|t| t < Duration::from_millis(120)) {
+        // Virtualized paragraphs can settle one frame after the scroll target.
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
     let (Some(caret), Some(elapsed)) = (caret, elapsed) else {
         return;
     };
@@ -200,7 +408,7 @@ mod tests {
         let start = Instant::now();
         let frame = |cx: &mut Context, image: &mut Offscreen, ms, ctrl| {
             cx.input.time = Some(start + Duration::from_millis(ms));
-            cx.input.command = ctrl;
+            cx.input.control_released_alone = ctrl;
             let output = cx.frame(image, &mut Field);
             output.ime_area
         };
@@ -210,7 +418,7 @@ mod tests {
         let target = frame(&mut cx, &mut image, 80, false).unwrap();
         let first = image.snapshot().pixels.to_vec();
         for (ms, ctrl) in [
-            (100, true),
+            (100, false),
             (165, false),
             (210, true),
             (270, false),
@@ -227,32 +435,25 @@ mod tests {
         }
         assert!(
             changed > 80,
-            "double tap should draw a visible ring, got {changed} pixels"
+            "one release should draw a visible ring, got {changed} pixels"
         );
         assert_eq!(frame(&mut cx, &mut image, 840, false), Some(target));
         assert!(image.snapshot().pixels.iter().eq(first.iter()));
     }
 
     #[test]
-    fn locate_caret_requires_two_clean_taps_and_cancels_on_input() {
+    fn independent_releases_restart_the_pulse_and_edits_cancel_it() {
         let mut state = Locator::default();
         let start = Instant::now();
-        let mut at =
-            |ms, down, cancel| state.update(start + Duration::from_millis(ms), down, cancel);
-        assert_eq!(at(0, true, false), None);
-        assert_eq!(at(60, false, false), None);
-        assert_eq!(at(120, true, false), None);
-        assert_eq!(at(170, true, true), None); // Ctrl+C or a wheel gesture
-        assert_eq!(at(200, false, false), None);
-        assert_eq!(at(210, true, false), None);
-        assert_eq!(at(240, false, false), None);
-        assert_eq!(at(300, true, false), None);
-        assert_eq!(at(340, false, false), Some(Duration::ZERO));
-        assert_eq!(at(440, false, true), None);
-        assert_eq!(at(450, false, false), None);
-        at(500, true, false);
-        at(540, false, false);
-        at(570, true, false);
-        assert_eq!(at(1000, false, false), None);
+        let mut at = |ms, released, cancel| {
+            state.update(start + Duration::from_millis(ms), released, cancel)
+        };
+        assert_eq!(at(0, false, false), None);
+        assert_eq!(at(1500, true, false), Some(Duration::ZERO));
+        assert_eq!(at(1600, false, false), Some(Duration::from_millis(100)));
+        assert_eq!(at(2300, true, false), Some(Duration::ZERO));
+        assert_eq!(at(2400, false, true), None);
+        assert_eq!(at(2500, true, true), None);
+        assert_eq!(at(2600, false, false), None);
     }
 }

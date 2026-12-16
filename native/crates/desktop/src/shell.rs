@@ -362,6 +362,17 @@ impl App for Desktop {
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
         crate::caret::locate(ui, palette);
+        if !closing && !menu_open && !rich_dialog && !self.quitting && !self.search.open
+            && self.save_dialog.is_none() && !self.preferences.is_open(ui)
+            && self.active_tab().is_some_and(|tab| !tab.parked && tab.ready().is_some()
+                && matches!(tab.view, View::Note | View::Source))
+        {
+            match self.caret_tip.show(ui, palette, editor_rect) {
+                Ok(true) => self.focus_editor = true,
+                Err(error) => self.report(format!("无法记住光标提示设置：{error}"), true),
+                Ok(false) => {}
+            }
+        }
         if self.quitting && self.confirm_window_exit(ui) {
             if self.finish_window_close() {
                 ui.close_window();

@@ -239,6 +239,61 @@ impl Line {
         }
     }
 
+    fn soft_break(&self, start: usize, cap: usize, end: usize) -> usize {
+        if cap == start + 1 {
+            return cap;
+        }
+        // Inspect only the tail of a visual row, even in multi-megabyte minified
+        // files. Include right context so the cap isn't a synthetic end of text.
+        let first = cap.saturating_sub(13).max(start);
+        let from = self.stop(first).byte;
+        let mut middle = self.stop(cap).byte;
+        let limit = middle - from;
+        let window = &self.text[from..self.stop((cap + 2).min(end)).byte];
+        let bytes = window.as_bytes();
+        if bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'\t'))
+        {
+            return bytes[..limit]
+                .iter()
+                .rposition(u8::is_ascii_whitespace)
+                .map_or(cap, |i| first + i + 1);
+        }
+        if let Some(offset) = cpui::line_breaks(window)
+            .take_while(|&at| at <= limit)
+            .filter(|&at| at > 0)
+            .last()
+        {
+            let index = self.index_at_byte(from + offset);
+            if self.stop(index).byte == from + offset {
+                return index;
+            }
+        }
+
+        // A single token can exceed a row. Keep its last letter with any
+        // closing marks, even if the marks extend past the lookback window.
+        let mut right = self.stop(cap + 1).byte;
+        let mut pair_start = None;
+        for at in (start + 1..=cap).rev() {
+            let left = self.stop(at - 1).byte;
+            let before = &self.text[left..middle];
+            let after = &self.text[middle..right];
+            if matches!(after, "—" | "…") && before != after {
+                pair_start.get_or_insert(at);
+            }
+            if cpui::allows_line_break(before, after)
+                && !matches!(before, "\"" | "'")
+                && !matches!(after, "\"" | "'")
+            {
+                return at;
+            }
+            right = middle;
+            middle = left;
+        }
+        pair_start.unwrap_or(cap)
+    }
+
     pub fn wrap(&mut self, width: f32, layout: Option<(u64, bool, &[Break])>) -> usize {
         let (epoch, hanging, breaks) = layout.unwrap_or((0, false, &[]));
         if width == self.wrap.width && epoch == self.wrap.epoch {
@@ -266,20 +321,7 @@ impl Line {
                 if cap >= end {
                     break;
                 }
-                let earliest = cap.saturating_sub(12).max(start + 1);
-                let bytes = self.stop(earliest - 1).byte..self.stop(cap).byte;
-                let preferred = if bytes.len() == cap - earliest + 1 {
-                    self.text.as_bytes()[bytes]
-                        .iter()
-                        .rposition(|&byte| char::from(byte).is_whitespace())
-                        .map(|i| earliest + i)
-                } else {
-                    (earliest..=cap).rev().find(|&at| {
-                        self.text[self.stop(at - 1).byte..self.stop(at).byte]
-                            .starts_with(char::is_whitespace)
-                    })
-                };
-                start = preferred.unwrap_or(cap);
+                start = self.soft_break(start, cap, end);
                 if hanging {
                     indent = (2. * self.cell).min((width - self.cell).max(0.));
                 }
@@ -336,6 +378,13 @@ impl Line {
         } else {
             byte.clamp(range.start, range.end)
         }
+    }
+
+    pub fn grapheme_in_part(&self, part: usize, x: f32) -> usize {
+        let range = self.part_bytes(part);
+        let last = self.index_at_byte(range.end).saturating_sub(1);
+        let at = self.index_at_x(self.x(range.start) + x - self.part_indent(part));
+        self.stop(at.min(last)).byte.max(range.start)
     }
 
     pub fn text(&self) -> &str {
@@ -561,7 +610,7 @@ pub(super) fn tone_color(tone: Tone, p: Palette) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, Stops, printable_prefix};
+    use super::{Break, Line, Stops, printable_prefix};
 
     #[test]
     fn hit_testing_uses_tab_stops_and_whole_graphemes() {
@@ -586,6 +635,54 @@ mod tests {
         assert_eq!(line.part_bytes(1), 3..6);
         assert_eq!(line.part_bytes(2), 6..9);
         assert_eq!(line.part_at(9), 3);
+    }
+
+    #[test]
+    fn soft_wrap_keeps_punctuation_with_its_text() {
+        for (text, columns, first) in [
+            ("今天下雨了，带伞。", 5, "今天下雨"),
+            ("甲乙丙；丁", 3, "甲乙"),
+            ("甲乙丙／丁", 4, "甲乙"),
+            ("甲乙丙·丁", 3, "甲乙"),
+            ("甲乙丙——丁", 4, "甲乙"),
+            ("甲乙丙……丁", 4, "甲乙"),
+            ("甲……乙", 2, "甲"),
+            ("甲乙《丙丁》", 3, "甲乙"),
+            ("甲乙「丙丁」", 3, "甲乙"),
+            ("甲乙丙丁！”然后", 5, "甲乙丙"),
+            ("hello world!", 8, "hello "),
+            ("abcdefgh, next", 8, "abcdefg"),
+            ("abcdefgh(ijkl)", 9, "abcdefgh"),
+            ("\"abcdefgh\"", 9, "\"abcdefg"),
+            ("abcde\u{301}）》！", 6, "abcd"),
+            ("abcdefghijklmnop)))))))))))))))", 30, "abcdefghijklmno"),
+        ] {
+            let mut line = Line::new(text.into(), 1., 4, |_| 1.);
+            let count = line.wrap(columns as f32, None);
+            assert_eq!(&text[line.part_bytes(0)], first, "{text}");
+            let rows: Vec<_> = (0..count).map(|i| &text[line.part_bytes(i)]).collect();
+            assert_eq!(rows.concat(), text);
+        }
+    }
+
+    #[test]
+    fn narrow_wrap_keeps_graphemes_and_respects_structural_breaks() {
+        let text = "abcde,fg👩‍💻！";
+        let mut line = Line::new(text.into(), 1., 4, |_| 2.);
+        let breaks = [Break {
+            byte: 5,
+            columns: 3,
+        }];
+        line.wrap(4., Some((1, true, &breaks)));
+        assert_eq!(line.part_bytes(0), 0..4);
+        assert_eq!(line.part_indent(1), 2.);
+        assert_eq!(line.part_bytes(1), 4..5);
+        assert_eq!(line.part_bytes(2), 5..6);
+        assert_eq!(line.part_indent(2), 3.);
+        let count = line.wrap(0., None);
+        assert_eq!(count, 10);
+        assert_eq!(&text[line.part_bytes(8)], "👩‍💻");
+        assert_eq!(&text[line.part_bytes(9)], "\u{ff01}");
     }
 
     #[test]

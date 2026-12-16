@@ -1908,6 +1908,12 @@ impl<'a> Ui<'a> {
         &self.ctx.input
     }
 
+    /// Consecutive primary presses, available on the down frame for selection
+    /// gestures that can become drags before a click is reported on release.
+    pub fn press_count(&self) -> u32 {
+        if self.ctx.input.pressed { self.ctx.clicks.max(1) } else { 0 }
+    }
+
     /// Measures the logical width of text painted with the given font.
     pub fn measure_text(&self, font: crate::Font, text: &str) -> f32 {
         self.renderer.font_system().measure(font, text)

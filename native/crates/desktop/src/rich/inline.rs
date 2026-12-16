@@ -297,23 +297,22 @@ impl Draw<'_, '_> {
                 .children(|_| {});
             return;
         }
-        let mut line = Vec::new();
-        let mut segments = Vec::new();
-        for node in nodes {
-            match kind(node) {
-                "hardBreak" => segments.push(Segment::Line(std::mem::take(&mut line))),
-                "image" => {
-                    if !line.is_empty() {
-                        segments.push(Segment::Line(std::mem::take(&mut line)));
-                    }
-                    segments.push(Segment::Image(node));
-                }
-                _ => line.push(node),
-            }
-        }
-        if !line.is_empty() {
-            segments.push(Segment::Line(line));
-        }
+        let measured = nodes.iter().all(|n| matches!(kind(n), "text" | "hardBreak"));
+        let segments = if measured {
+            let style = super::selection::TextStyle {
+                base: default,
+                alignment,
+                line_spacing,
+                render_math: false,
+                font_revision: self.content.presentation.font_revision,
+            };
+            super::selection::text_rows(ui, nodes, style, palette)
+                .into_iter()
+                .map(Segment::Line)
+                .collect()
+        } else {
+            object_segments(nodes)
+        };
         ui.column().w_fill().gap(2).children(|ui| {
             for (index, segment) in segments.into_iter().enumerate() {
                 ui.key(index, |ui| match segment {
@@ -324,24 +323,23 @@ impl Draw<'_, '_> {
                             .row()
                             .min_h(size * line_spacing)
                             .w_fill()
-                            .flex_wrap()
                             .items_baseline()
                             .gap(0)
                             .gap_y(2);
+                        let row = if measured { row } else { row.flex_wrap() };
                         let row = match alignment {
                             "center" => row.justify_center(),
                             "right" => row.justify_end(),
                             _ => row.justify_start(),
                         };
                         row.children(|ui| {
-                            for (index, node) in line.into_iter().enumerate() {
+                            for (index, (node, text)) in line.into_iter().enumerate() {
                                 ui.key(index, |ui| {
                                     let render_style = default.with_marks(node, palette);
                                     let mut draw = |ui: &mut Ui<'_>| match kind(node) {
                                         "text" => {
-                                            let text = node["text"].as_str().unwrap_or_default();
                                             if let Some(href) = render_style.link {
-                                                if inline_text(ui, text, render_style) {
+                                                if inline_text(ui, text, render_style, measured) {
                                                     if self.content.read_only
                                                         && let Ok(links::Target::External(url)) =
                                                             links::target(href, None)
@@ -353,11 +351,13 @@ impl Draw<'_, '_> {
                                                         );
                                                     }
                                                 }
+                                            } else if measured {
+                                                inline_text(ui, text, render_style, true);
                                             } else {
                                                 for part in
                                                     text.split_inclusive(char::is_whitespace)
                                                 {
-                                                    inline_text(ui, part, render_style);
+                                                    inline_text(ui, part, render_style, false);
                                                 }
                                             }
                                         }
@@ -403,9 +403,8 @@ impl Draw<'_, '_> {
                                             }
                                         }
                                         _ => {
-                                            let content = node["text"].as_str().unwrap_or_default();
-                                            if !content.is_empty() {
-                                                inline_text(ui, content, render_style);
+                                            if !text.is_empty() {
+                                                inline_text(ui, text, render_style, false);
                                             }
                                             self.inlines(
                                                 ui,
@@ -433,8 +432,29 @@ impl Draw<'_, '_> {
 }
 
 enum Segment<'a> {
-    Line(Vec<&'a Value>),
+    Line(Vec<(&'a Value, &'a str)>),
     Image(&'a Value),
+}
+
+fn object_segments(nodes: &[Value]) -> Vec<Segment<'_>> {
+    let mut line = Vec::new();
+    let mut segments = Vec::new();
+    for node in nodes {
+        match kind(node) {
+            "hardBreak" => segments.push(Segment::Line(std::mem::take(&mut line))),
+            "image" => {
+                if !line.is_empty() {
+                    segments.push(Segment::Line(std::mem::take(&mut line)));
+                }
+                segments.push(Segment::Image(node));
+            }
+            _ => line.push((node, node["text"].as_str().unwrap_or_default())),
+        }
+    }
+    if !line.is_empty() {
+        segments.push(Segment::Line(line));
+    }
+    segments
 }
 
 fn alignment_value(alignment: &str) -> Align {
@@ -445,11 +465,12 @@ fn alignment_value(alignment: &str) -> Align {
     }
 }
 
-fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>) -> bool {
+fn inline_text(ui: &mut Ui<'_>, text: &str, style: Style<'_>, measured: bool) -> bool {
     if text.is_empty() {
         return false;
     }
-    let body = ui.column().max_w(820.0);
+    let body = ui.column();
+    let body = if measured { body } else { body.max_w(820.0) };
     let body = if let Some(background) = style.background {
         body.bg(background).rounded(2)
     } else {

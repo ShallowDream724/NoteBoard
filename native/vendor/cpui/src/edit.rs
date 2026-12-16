@@ -284,16 +284,7 @@ pub(crate) fn next_word(text: &str, pos: usize) -> usize {
 }
 
 /// The word at `pos` (double click); the last word at the end.
-pub(crate) fn word_at(text: &str, pos: usize) -> Range<usize> {
-    let mut last = 0..0;
-    for (at, w) in text.split_word_bound_indices() {
-        last = at..at + w.len();
-        if pos < at + w.len() {
-            break;
-        }
-    }
-    last
-}
+pub(crate) use crate::words::at as word_at;
 
 #[cfg(test)]
 mod tests;

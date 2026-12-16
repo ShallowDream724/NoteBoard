@@ -2,6 +2,7 @@
 
 mod app;
 mod caret;
+mod words;
 #[cfg(windows)]
 mod cursors;
 mod diagram_editor;

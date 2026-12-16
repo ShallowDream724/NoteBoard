@@ -154,6 +154,60 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
 }
 
 #[test]
+fn arrows_follow_each_stop_while_the_insertion_position_updates_immediately() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("笔记.md");
+    fs::write(&path, "远处有一座小桥，桥下的溪流蜿蜒经过山谷。").unwrap();
+    let mut h = Harness {
+        app: Desktop::new(vec![path], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(860., 400., 2.).unwrap(),
+    };
+    h.app.preferences = crate::preferences::Preferences::with_values(noteboard_settings::Settings::default());
+    h.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+    h.app.sidebar_hidden = true;
+    for _ in 0..4 { h.frame(); }
+    let line = h.context.accessibility().nodes.iter()
+        .find(|(_, n)| n.label() == Some("正文段落")).unwrap().1.bounds().unwrap();
+    h.click(line.x0 as f32 + 64., line.y0 as f32 + 12.);
+    let now = Instant::now();
+    let frame = |h: &mut Harness, ms: u64| {
+        h.context.input.time = Some(now + Duration::from_millis(ms));
+        let caret = h.frame().ime_area.unwrap();
+        let snapshot = h.target.snapshot();
+        let y = ((caret.y + caret.h / 2.) * 2.) as usize;
+        let row = snapshot.pixels.chunks(snapshot.width as usize).nth(y).unwrap();
+        let painted = row.iter().position(|pixel| pixel & 0xffffff == 0x1464e8).unwrap() as f32 * 0.5;
+        (caret.x, painted)
+    };
+    let (first, _) = frame(&mut h, 0);
+    let mut last = first;
+    for n in 0..8 {
+        let ms = 10 + n * 33;
+        h.context.input.keys.push(Key::Right);
+        let (target, moving) = frame(&mut h, ms);
+        assert!(target > last && moving > last && moving < target, "key {n}: {last} → {moving} → {target}");
+        let (same, mid) = frame(&mut h, ms + 16);
+        assert_eq!(target, same);
+        assert!(moving < mid && mid <= target);
+        let (_, near) = frame(&mut h, ms + 32);
+        assert!(near >= mid && (target - near).abs() <= 1.5);
+        last = target;
+    }
+    assert_eq!(frame(&mut h, 310), (last, last));
+    h.context.input.keys.push(Key::Left);
+    let (target, moving) = frame(&mut h, 330);
+    assert!(target < moving && moving < last);
+    h.context.input.text.push('中');
+    let (target, actual) = frame(&mut h, 340);
+    assert_eq!(target, actual, "typing must cancel motion immediately");
+    h.context.input.keys.push(Key::Home);
+    let (target, actual) = frame(&mut h, 360);
+    assert_eq!(target, actual);
+    h.snapshot("caret-line-start.png");
+}
+
+#[test]
 fn locate_caret_keeps_the_insertion_point_in_visual_and_source_editors() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("山间札记.md");

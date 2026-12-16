@@ -118,6 +118,7 @@ mod date;
 pub mod doctest;
 mod drag_out;
 mod edit;
+pub mod words;
 mod element;
 mod file_dialog;
 #[cfg(feature = "i18n")]
@@ -137,6 +138,7 @@ mod theme;
 mod ui;
 mod window;
 mod wrap;
+pub use wrap::{allows_line_break, line_breaks};
 
 pub use accesskit;
 pub use action::{Action, Keymap, KeymapProblem};

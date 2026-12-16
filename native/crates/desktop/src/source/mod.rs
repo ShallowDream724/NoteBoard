@@ -47,7 +47,8 @@ const SUGGESTION_HEIGHT: f32 = 26.0;
 #[derive(Clone, Copy)]
 enum Drag {
     Text,
-    Lines { anchor: usize },
+    Words { start: usize, end: usize },
+    Lines { anchor: usize, from_gutter: bool },
     Scrollbar { grip: f32 },
 }
 
@@ -60,6 +61,7 @@ struct View {
     drag: Option<Drag>,
     last_auto_scroll: Option<Instant>,
     reveal: bool,
+    center_caret: bool,
     reading_anchor: Option<usize>,
     composing: bool,
     escape_tab: bool,
@@ -113,6 +115,7 @@ impl From<&cpui::Input> for Input {
 }
 
 pub(crate) struct SourceEditor {
+    caret_motion: crate::caret::Motion,
     quick_navigation: quick_navigation::CodeNavigation,
     comparison: Option<(Vec<Range<usize>>, cpui::Color)>,
     comparison_focused: bool,
@@ -153,6 +156,7 @@ impl SourceEditor {
 
     fn with_buffer(buffer: Buffer) -> Self {
         Self {
+            caret_motion: crate::caret::Motion::default(),
             quick_navigation: quick_navigation::CodeNavigation::default(),
             comparison: None,
             comparison_focused: false,
@@ -573,6 +577,7 @@ impl SourceEditor {
             self.replace(selection, &text);
         }
         self.dismiss_stale_completion();
+        let press_count = ui.press_count();
         let raw = ui.input();
         let mut input = Input::from(raw);
         input.authoring = if self.markdown_shortcuts {
@@ -584,8 +589,10 @@ impl SourceEditor {
         let mut repaint = false;
         let mut cursor = None;
         let mut text_region = Rect::default();
+        let mut insertion_y = None;
         let mut hovered_diagnostic = None;
         let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
+        self.caret_motion.begin(ui);
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
         // A fence shares a scroll chain with the document. Only apply the movement
@@ -638,7 +645,7 @@ impl SourceEditor {
                         &input,
                         pointer,
                         response.hovered(),
-                        response.double_clicked(),
+                        press_count,
                     );
                 }
                 let ime = p.ime();
@@ -703,6 +710,20 @@ impl SourceEditor {
                 }
                 let first = self.display.at(visible.start).line;
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
+                if ime.is_some() && !self.read_only && !self.presentation.embedded && self.selection().is_empty() {
+                    let byte = self.caret();
+                    let line = self.buffer.line(byte);
+                    let bounds = response.rect();
+                    insertion_y = Some(if line < first {
+                        bounds.y - 1.
+                    } else if line > last {
+                        bounds.y + bounds.h + 1.
+                    } else {
+                        let offset = byte - self.buffer.line_start(line);
+                        let row = self.display.first(line) + self.lines.get(&self.buffer, line, p).part_at(offset);
+                        bounds.y + area.y(row, self.view.top) + area.row_height * 0.5
+                    });
+                }
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
                 self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
                 if indexing && references { self.completion_for = None; }
@@ -722,7 +743,9 @@ impl SourceEditor {
                     text_region = Rect::new(rect.x + area.gutter, rect.y, area.track_x - area.gutter, rect.h);
                 }
                 cursor = match self.view.drag {
-                    Some(Drag::Text) => Some(CursorIcon::Text),
+                    Some(Drag::Text | Drag::Words { .. } | Drag::Lines { from_gutter: false, .. }) => {
+                        Some(CursorIcon::Text)
+                    }
                     Some(Drag::Lines { .. } | Drag::Scrollbar { .. }) => None,
                     None => pointer.filter(|_| response.hovered()).and_then(|(x, y)| {
                         if self.suggestion_rect.is_some_and(|rect| rect.contains(x, y)) {
@@ -748,6 +771,11 @@ impl SourceEditor {
                 self.lines
                     .keep(first.saturating_sub(16)..last.saturating_add(17));
             });
+        self.caret_motion.finish(ui);
+        if !self.presentation.embedded && crate::caret::guide(ui, palette, response.rect(), insertion_y) {
+            self.view.center_caret = true;
+            self.view.reveal = true;
+        }
         if focus || pending_focus {
             ui.focus(&response);
         }
@@ -950,7 +978,16 @@ impl SourceEditor {
         let bottom_inset = (area.height - row_height - top_pad).max(top_pad);
         let top_of = |row: usize| f64::from(top_pad) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
-        if row_top < self.view.top + f64::from(top_pad) {
+        if std::mem::take(&mut self.view.center_caret) {
+            if self.wraps() {
+                let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
+                self.ensure_preceding_rows(p, first, before);
+                area.rows = self.display.len();
+                row_top = top_of(self.display.first(line) + part);
+            }
+            self.view.top = (row_top - f64::from((area.height - row_height) * 0.5))
+                .clamp(0., area.max_top());
+        } else if row_top < self.view.top + f64::from(top_pad) {
             self.view.top = (row_top - f64::from(top_pad)).max(0.0);
         } else if row_top > self.view.top + f64::from(bottom_inset) {
             if self.wraps() {
@@ -1133,6 +1170,9 @@ impl SourceEditor {
                     } else {
                         self.buffer.offset_char(caret, forwards)
                     };
+                    if !input.shift && selection.is_empty() && target != caret && matches!(key, Key::Left | Key::Right) {
+                        self.caret_motion.arrow(forwards);
+                    }
                     self.buffer.move_to(target, input.shift);
                     self.reveal();
                 }
@@ -1230,7 +1270,7 @@ impl SourceEditor {
         input: &Input,
         pointer: Option<(f32, f32)>,
         hovered: bool,
-        double_click: bool,
+        press_count: u32,
     ) -> bool {
         if input.cancel {
             self.view.drag = None;
@@ -1301,12 +1341,22 @@ impl SourceEditor {
                 {
                     return false;
                 }
-                if x < area.gutter && !input.shift {
+                let from_gutter = x < area.gutter && !input.shift;
+                let clicks = if input.shift || input.command || x >= area.track_x {
+                    1
+                } else {
+                    press_count
+                };
+                if from_gutter || clicks >= 3 {
                     self.buffer.select(
                         self.buffer.line_start(line),
                         self.buffer.line_start(line + 1),
                     );
-                    self.view.drag = Some(Drag::Lines { anchor: line });
+                    self.view.drag = Some(Drag::Lines { anchor: line, from_gutter });
+                } else if clicks == 2 {
+                    let range = self.word_hit(p, area, (x, y));
+                    self.buffer.select(range.start, range.end);
+                    self.view.drag = Some(Drag::Words { start: range.start, end: range.end });
                 } else {
                     let head = self.hit(p, area, (x, y));
                     self.buffer.move_to(head, input.shift);
@@ -1328,8 +1378,8 @@ impl SourceEditor {
                     self.scroll_thumb(area, bar, y, grip);
                 }
             }
-            Some(Drag::Text | Drag::Lines { .. }) if input.down || input.released => {
-                if !input.pressed && !double_click {
+            Some(Drag::Text | Drag::Words { .. } | Drag::Lines { .. }) if input.down || input.released => {
+                if !input.pressed {
                     let outside = if y < 0.0 {
                         y
                     } else {
@@ -1352,7 +1402,7 @@ impl SourceEditor {
                         self.view.last_auto_scroll = None;
                     }
                     let y = y.clamp(0.0, (area.height - 1.0).max(0.0));
-                    if let Some(Drag::Lines { anchor }) = self.view.drag {
+                    if let Some(Drag::Lines { anchor, .. }) = self.view.drag {
                         let line = self
                             .display
                             .at(area.row_at(f64::from(y) + self.view.top))
@@ -1364,6 +1414,13 @@ impl SourceEditor {
                         };
                         self.buffer
                             .select(self.buffer.line_start(anchor), self.buffer.line_start(head));
+                    } else if let Some(Drag::Words { start, end }) = self.view.drag {
+                        let target = self.word_hit(p, area, (x, y));
+                        if target.start < start {
+                            self.buffer.select(end, target.start);
+                        } else {
+                            self.buffer.select(start, target.end);
+                        }
                     } else {
                         let head = self.hit(p, area, (x, y));
                         if head != self.caret() {
@@ -1373,11 +1430,6 @@ impl SourceEditor {
                 }
             }
             _ => {}
-        }
-        if double_click && x >= area.gutter && x < area.track_x {
-            let head = self.hit(p, area, (x, y));
-            let range = self.buffer.word_at(head);
-            self.buffer.select(range.start, range.end);
         }
         if !input.down {
             self.view.drag = None;
@@ -1402,6 +1454,17 @@ impl SourceEditor {
                 .lines
                 .get(&self.buffer, line, p)
                 .byte_in_part(part, x.min(area.text_right) - area.text_left + self.view.left)
+    }
+
+    fn word_hit(&mut self, p: &Painter<'_>, area: &Area, (x, y): (f32, f32)) -> Range<usize> {
+        let Visual { line, part } = self.display.at(area.row_at(f64::from(y) + self.view.top));
+        self.ensure_line(p, line);
+        let start = self.buffer.line_start(line);
+        let layout = self.lines.get(&self.buffer, line, p);
+        let local_x = x.min(area.text_right) - area.text_left + self.view.left;
+        let byte = layout.grapheme_in_part(part, local_x);
+        let word = crate::words::at(layout.text(), byte);
+        start + word.start..start + word.end
     }
 
     fn paint(
@@ -1614,7 +1677,7 @@ impl SourceEditor {
                 let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
                 p.ime_caret(rect);
                 if composition.is_some() || selection.is_empty() && x >= area.text_left && x <= area.text_right {
-                    crate::caret::paint(p, rect, palette, moved);
+                    self.caret_motion.draw(p, rect, area.row_height, area.text_left..area.text_right, palette, moved);
                 }
                 if composition.is_none() {
                     caret_for_suggestions = Some(rect);
@@ -1866,6 +1929,112 @@ mod tests {
                 std::mem::take(&mut self.focus),
             );
             ui.button("下一个");
+        }
+    }
+
+    #[test]
+    fn ctrl_location_centers_a_distant_source_caret_on_request() {
+        use std::time::{Duration, Instant};
+        let text = "0123456789\n".repeat(350);
+        let mut app = Pane { editor: SourceEditor::new(&text), focus: true };
+        let mut cx = Context::new(Theme::light());
+        let mut target = Offscreen::new(540., 330., 1.).unwrap();
+        let start = Instant::now();
+        let byte = 11 * 180;
+        app.editor.buffer.select(byte, byte);
+        for _ in 0..4 {
+            cx.frame(&mut target, &mut app);
+        }
+        app.editor.view.top = 0.;
+        for ms in [0u64, 800, 1020] {
+            cx.input.control_released_alone = true;
+            for i in 0..3 {
+                cx.input.time = Some(start + Duration::from_millis(ms + 16 * i));
+                cx.frame(&mut target, &mut app);
+            }
+            if ms < 1020 {
+                assert_eq!(app.editor.view.top, 0.);
+            }
+        }
+        assert!(app.editor.view.top > 2000.);
+        assert_eq!(app.editor.caret(), byte);
+    }
+
+    #[test]
+    fn source_multiclick_selects_the_clicked_word_and_wrapped_logical_line() {
+        use std::time::{Duration, Instant};
+
+        let line = "prefix snake_case+suffix ".repeat(12);
+        let text = format!("{line}\nlast");
+        for embedded in [false, true] {
+            let mut ctx = Context::new(Theme::light());
+            let mut target = Offscreen::new(540., 330., 1.).unwrap();
+            let mut pane = Pane { editor: SourceEditor::new(&text), focus: true };
+            if embedded {
+                pane.editor.configure_fence(14., true, false);
+            }
+            ctx.frame(&mut target, &mut pane);
+            let rect = ctx.accessibility().nodes.iter()
+                .find(|(_, node)| node.role() == cpui::accesskit::Role::MultilineTextInput)
+                .and_then(|(_, node)| node.bounds()).unwrap();
+            let editor = &pane.editor;
+            let cell = editor.lines.cell;
+            let area = super::Area::new(
+                (540., 300.), editor.buffer.line_count(), cell, editor.display.len(), editor.presentation,
+            );
+            let part = editor.lines.part_start(0, 1).unwrap();
+            let at = part + line[part..].find("snake_case").unwrap();
+            let word_end = at + "snake_case".len();
+            // The caret snaps after the letter, while the click still lands on it.
+            let left = rect.x0 as f32 + area.text_left;
+            let x = left + ((word_end - part) as f32 - 0.2) * cell;
+            let y = rect.y0 as f32 + area.y(1, 0.) + area.row_height / 2.;
+            let mut time = Instant::now();
+            ctx.input.pointer = Some((x, y));
+
+            for expected in [word_end..word_end, at..word_end, 0..line.len() + 1, 0..line.len() + 1] {
+                time += Duration::from_millis(40);
+                ctx.input.time = Some(time);
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(&mut target, &mut pane);
+                assert_eq!(pane.editor.selection(), expected);
+
+                time += Duration::from_millis(40);
+                ctx.input.time = Some(time);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut target, &mut pane);
+                assert_eq!(pane.editor.selection(), expected);
+            }
+
+            time += Duration::from_millis(40);
+            ctx.input.time = Some(time);
+            ctx.input.shift = true;
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut pane);
+            assert_eq!(pane.editor.selection(), 0..word_end);
+
+            ctx.input.shift = false;
+            for (delay, pointer, pressed, down, expected) in [
+                (40, (x, y), false, false, 0..word_end),
+                (600, (x, y), true, true, word_end..word_end),
+                (40, (x, y), false, false, word_end..word_end),
+                (40, (x, y), true, true, at..word_end),
+                (40, (left + 0.2 * cell, y - area.row_height), false, true, 0..word_end),
+                (40, (x, y), false, true, at..word_end),
+                (40, (x, y), false, false, at..word_end),
+            ] {
+                time += Duration::from_millis(delay);
+                ctx.input.time = Some(time);
+                ctx.input.pointer = Some(pointer);
+                ctx.input.pressed = pressed;
+                ctx.input.down = down;
+                ctx.input.released = !down;
+                ctx.frame(&mut target, &mut pane);
+                assert_eq!(pane.editor.selection(), expected);
+            }
         }
     }
 

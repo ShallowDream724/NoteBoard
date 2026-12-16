@@ -12,6 +12,53 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 mod breaks;
 
+/// Unicode line-break opportunities as UTF-8 offsets, shared by custom
+/// canvases and ordinary CPUI labels. These preserve punctuation clusters.
+pub fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
+    // ICU also treats curly quotation marks as Western quotation marks. In
+    // Chinese a break *before* an opening quote or *after* a closing quote
+    // is fine. Merge just these opportunities, leaving apostrophes alone.
+    let han = |c: char| matches!(c, '㐀'..='鿿' | '豈'..='﫿' | '\u{20000}'..='\u{323af}');
+    let mut quotes = text.match_indices(['‘', '“', '’', '”']).filter_map(move |(i, quote)| {
+        let end = i + quote.len();
+        match quote {
+            "‘" | "“" if text[..i].chars().next_back().is_some_and(han) => Some(i),
+            "’" | "”" if text[end..].chars().next().is_some_and(han) => Some(end),
+            _ => None,
+        }
+    }).peekable();
+    let mut rules = breaks::breaks(text).peekable();
+    std::iter::from_fn(move || {
+        let &next = rules.peek()?;
+        if let Some(at) = quotes.next_if(|&at| at <= next) {
+            if at == next {
+                rules.next();
+            }
+            return Some(at);
+        }
+        rules.next()
+    }).filter(move |&at| allows_line_break(&text[..at], &text[at..]))
+}
+
+/// Additional line-edge constraints for horizontal Chinese layout (GB/T
+/// 15834-2011 §5.1, CLReq §6.1.1 strict). Also used at emergency grapheme
+/// breaks, where the ordinary Unicode iterator may have no candidate.
+pub fn allows_line_break(left: &str, right: &str) -> bool {
+    let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
+        return true;
+    };
+    if matches!(a, '\r' | '\n') || matches!(b, '\r' | '\n') {
+        return true;
+    }
+    // Pair openers stay with the following character. The slash used as a
+    // separator stays between its two operands, including its full-width form.
+    !matches!(a,
+        '(' | '[' | '{' | '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【'
+        | '〔' | '〖' | '〘' | '〚' | '〝' | '｢' | '‘' | '“' | '«' | '‹'
+        | '﹙' | '﹛' | '﹝' | '/' | '／' | '￥' | '¥' | '$'
+    ) && !no_break_before(b)
+}
+
 /// Baseline distance of wrapped lines: 1.5 × `size`, at least `line`.
 pub(crate) fn line_advance(line: f32, size: f32) -> f32 {
     (size * 1.5).max(line).round()
@@ -361,7 +408,11 @@ fn trim_end(text: &str, range: Range<usize>) -> Range<usize> {
 /// what it closes, small kana and marks that sit on the character before them.
 fn no_break_before(c: char) -> bool {
     matches!(c,
-        ')' | ']' | '}' | '\u{00BB}' | '\u{203A}' | '\u{2019}' | '\u{201D}'
+        '.' | ',' | '!' | '?' | ';' | ':' | '%' | '％' | '‰' | '℃' | '℉' | '°'
+        | '﹐' | '﹑' | '﹒' | '﹔' | '﹕' | '﹖' | '﹗' | '﹚' | '﹜' | '﹞'
+        | '·' | '‧' | '～' | '‐' | '‑' | '–' | '—' | '―' | '…' | '‥' | '⸺'
+        | '⁇' | '⁈' | '⁉' | '‼' | '-' | '/' | '／'
+        | ')' | ']' | '}' | '\u{00BB}' | '\u{203A}' | '\u{2019}' | '\u{201D}'
         | '\u{3001}'..='\u{3002}' | '\u{3005}'                              // 、。々
         | '\u{3009}' | '\u{300B}' | '\u{300D}' | '\u{300F}' | '\u{3011}'    // 〉》」』】
         | '\u{3015}' | '\u{3017}' | '\u{3019}' | '\u{301B}'                 // 〕〗〙〛
@@ -394,7 +445,7 @@ fn first_ink(text: &str, range: Range<usize>) -> Option<usize> {
 fn break_before_marks(text: &str, least: usize, at: usize) -> usize {
     let mut cursor = GraphemeCursor::new(at, text.len(), true);
     let mut cut = at;
-    while cut > least && text[cut..].chars().next().is_some_and(no_break_before) {
+    while cut > least && !allows_line_break(&text[..cut], &text[cut..]) {
         match cursor.prev_boundary(text, 0) {
             Ok(Some(prev)) if prev >= least => cut = prev,
             _ => break,
@@ -715,7 +766,7 @@ fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 /// offset by `base`.
 fn units(text: &str, base: usize) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut start = 0;
-    breaks::breaks(text).filter(|&at| at > 0).map(move |at| {
+    line_breaks(text).filter(|&at| at > 0).map(move |at| {
         let unit = base + start..base + at;
         start = at;
         unit

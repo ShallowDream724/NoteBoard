@@ -801,6 +801,8 @@ pub struct Input {
     pub shift: bool,
     /// Command (macOS) or Control held, which toggles rows in a multiple selection.
     pub command: bool,
+    /// A physical Control key was released alone. Scrolling is allowed while held.
+    pub control_released_alone: bool,
     /// Key presses, including those also in `keys` and `text`.
     pub shortcuts: Vec<Shortcut>,
     /// Typed or committed text.
@@ -1039,6 +1041,7 @@ impl Input {
         }
         (self.pressed, self.released, self.cancel) = (false, false, false);
         self.secondary = false;
+        self.control_released_alone = false;
         (self.middle_pressed, self.middle_released) = (false, false);
         (self.back, self.forward) = (false, false);
         (self.scroll, self.scroll_x, self.touch_scroll) = (0.0, 0.0, false);

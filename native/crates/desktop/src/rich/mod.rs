@@ -814,6 +814,31 @@ impl RichView {
                 });
             });
         self.scroll.viewport = body.rect();
+        let mut returning_to_caret = false;
+        if !self.read_only && !self.annotation_body && self.source_draft.is_none()
+            && self.caption_draft.is_none() && self.viewer.is_none()
+            && self.form.is_none() && self.annotation.is_none() && self.insert.is_none()
+        {
+            let at = self.editor.selection()
+                .filter(|(a, b)| a == b && self.editor.keyboard_block() == Some(b.block_index))
+                .map(|(_, head)| head);
+            let y = at.and_then(|head| self.editor.caret_rect(head)).map(|rect| rect.y + rect.h * 0.5);
+            if crate::caret::guide(ui, palette, body.rect(), y)
+                && let Some(at) = at
+                && let Ok(slot) = self.visible_blocks.binary_search(&at.block_index)
+            {
+                // Keep the exact semantic anchor, even in a nested table cell.
+                returning_to_caret = true;
+                self.center = Some(Center {
+                    slot,
+                    anchor: Some(at.clone()),
+                    caption_source: None,
+                    pending_head: None,
+                    reveal_disclosure: false,
+                    within: None,
+                });
+            }
+        }
         if let Some(viewer) = &mut self.viewer && viewer.photo.is_some() {
             let (closed, action) = viewer.show_photo(ui, &mut self.media_actions, document_path);
             if closed {
@@ -859,6 +884,9 @@ impl RichView {
             if action.is_none() && self.form.is_none() && !self.annotation_body && !self.block_controls.obscures_selection_toolbar() {
                 action = self.selected_text_toolbar(ui, document, body.rect(), palette);
             }
+        }
+        if returning_to_caret {
+            self.navigation.placement = navigation::Placement::Center;
         }
         if self.caption_draft.is_some() && action.is_none() {
             action = self.caption_tools(ui, document, body.rect(), palette);
@@ -1837,6 +1865,45 @@ mod tests {
     use crate::palette::ThemeName;
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
+
+    #[test]
+    fn ctrl_location_does_not_pull_the_document_until_a_quick_second_release() {
+        use std::time::{Duration, Instant};
+        let source = (0..300).map(|i| format!("第 {i} 段")).collect::<Vec<_>>().join("\n\n");
+        let mut app = Example {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            theme: ThemeName::ChenGuang,
+            height: 420.,
+        };
+        let mut cx = Context::new(app.theme.theme());
+        let mut target = Offscreen::new(720., 420., 1.).unwrap();
+        let start = Instant::now();
+        let byte = source.find("第 180 段").unwrap() + 3;
+        let anchor = app.document.semantic_anchor_at(byte).unwrap();
+        app.view.scroll_to_source(byte);
+        let mut frames = |app: &mut Example, ms: u64, release, scroll| {
+            cx.input.pointer = Some((300., 250.));
+            cx.input.scroll = scroll;
+            cx.input.control_released_alone = release;
+            for i in 0..6 {
+                cx.input.time = Some(start + Duration::from_millis(ms + i * 16));
+                cx.frame(&mut target, app);
+            }
+        };
+        frames(&mut app, 0, false, 0.);
+        frames(&mut app, 200, false, -3800.);
+        let y = |app: &Example| app.view.editor.caret_rect(&anchor).unwrap().y;
+        assert!(y(&app) > 420.);
+        let before = app.view.scroll.offset;
+        for ms in [500, 1300, 2100] {
+            frames(&mut app, ms, true, 0.);
+            assert!((app.view.scroll.offset - before).abs() < 1.);
+        }
+        frames(&mut app, 2310, true, 0.);
+        assert!((y(&app) - 210.).abs() < 25., "caret y = {}", y(&app));
+        assert_eq!(app.view.editor.selection().unwrap().1, anchor);
+    }
 
     #[test]
     fn long_notes_mount_a_small_window_and_keep_the_source_target_centered_on_reflow() {

@@ -9,7 +9,7 @@ use cpui_render::{Font, Rect, Renderer};
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
     Fullscreen, ResizeDirection, Theme as WinitTheme, Window as WinitWindow, WindowLevel,
 };
@@ -31,6 +31,49 @@ use crate::wrap;
 
 /// Momentum that starts this soon after a finger lifts from a trackpad goes on with its gesture.
 const MOMENTUM_HANDOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Track key events before shortcut dispatch. A modifier snapshot alone loses
+/// fast taps, consumed shortcuts and combinations released between two paints.
+#[derive(Default)]
+struct SoloControl {
+    held: Vec<PhysicalKey>,
+    candidate: Option<PhysicalKey>,
+}
+
+impl SoloControl {
+    fn observe(&mut self, event: &WindowEvent, modifiers: ModifiersState) -> bool {
+        match event {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                use winit::keyboard::KeyCode::{ControlLeft, ControlRight};
+                let key = event.physical_key;
+                if event.state == ElementState::Released {
+                    self.held.retain(|k| *k != key);
+                    return self.candidate.take() == Some(key)
+                        && !is_synthetic && self.held.is_empty()
+                        && (modifiers - ModifiersState::CONTROL).is_empty();
+                }
+                if !event.repeat && !self.held.contains(&key) {
+                    self.candidate = (self.held.is_empty()
+                        && !is_synthetic
+                        && matches!(key, PhysicalKey::Code(ControlLeft | ControlRight))
+                        && (modifiers - ModifiersState::CONTROL).is_empty()).then_some(key);
+                    self.held.push(key);
+                } else if self.candidate != Some(key) {
+                    self.candidate = None;
+                }
+            }
+            WindowEvent::ModifiersChanged(m) if !(m.state() - ModifiersState::CONTROL).is_empty() => {
+                self.candidate = None;
+            }
+            WindowEvent::Focused(false) => *self = Self::default(),
+            WindowEvent::MouseInput { .. } | WindowEvent::Ime(Ime::Commit(_) | Ime::Preedit(..)) => {
+                self.candidate = None;
+            }
+            _ => {}
+        }
+        false
+    }
+}
 
 /// Whether a window without decorations is resized by its edges here, in [`EDGE`]. macOS does
 /// it itself, and the web and mobile have no windows to resize.
@@ -181,6 +224,7 @@ pub(super) struct View {
     /// Appearance last sent to the window.
     pub(super) appearance: Appearance,
     pub(super) modifiers: ModifiersState,
+    solo_control: SoloControl,
     /// Shown on the screen: after the first frame, and again after each frame that ends being
     /// hidden.
     pub(super) shown: bool,
@@ -301,6 +345,7 @@ impl View {
             dialog_parent: Default::default(),
             appearance,
             modifiers: ModifiersState::empty(),
+            solo_control: SoloControl::default(),
             shown: false,
             hidden,
             visible: !hidden,
@@ -1183,6 +1228,13 @@ impl View {
 
     pub(super) fn input(&mut self, event: WindowEvent, trace: bool) {
         let scale = self.input_scale();
+        if self.solo_control.observe(&event, self.modifiers) {
+            self.ctx.input.control_released_alone = true;
+            self.redraw();
+        }
+        if !self.ctx.input.preedit.is_empty() || self.ctx.input.down || self.ctx.input.middle_down {
+            self.solo_control.candidate = None;
+        }
         match event {
             WindowEvent::Resized(_) => self.resized(),
             WindowEvent::ScaleFactorChanged { .. } => {
