@@ -37,9 +37,6 @@ pub struct AppState {
     /// 窗口序号（单调递增，不复用）
     pub next_window_seq: u32,
 
-    /// 设置 revision（单调递增，用于广播去重）
-    pub settings_revision: u64,
-
     /// 🔴 S04 打开请求队列：label → 未确认请求（窗口存活期间的权威来源）
     pub open_requests: HashMap<String, Vec<OpenRequestDto>>,
 
@@ -135,7 +132,6 @@ impl Default for AppState {
             closing_windows: HashSet::new(),
             intents: HashMap::new(),
             next_window_seq: 1, // nb-main 是 0，后续从 1 开始
-            settings_revision: 0,
             open_requests: HashMap::new(),
             orphan_requests: Vec::new(),
             open_queue_version: 0,
