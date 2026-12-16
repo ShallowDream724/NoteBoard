@@ -22,13 +22,15 @@ pub(crate) fn rect(
 ) -> Rect {
     let scale = p.scale_factor();
     let origin = p.response().rect();
-    let height = (p.font_line_height(font).min(line_height - 2.) * scale)
+    let height = (p
+        .font_line_height(font)
+        .min(font.size * 1.12)
+        .min(line_height - 2.)
+        * scale)
         .round()
         .max(1.);
-    let width = (height * 0.09)
-        .clamp(2. * scale, 2.5 * scale)
-        .round()
-        .max(1.);
+    // Weight stays constant between headings and body text.
+    let width = (1.25 * scale).round().max(1.);
     let left = ((origin.x + lane.start) * scale).ceil();
     let right = ((origin.x + lane.end) * scale).floor() - width;
     let x = ((origin.x + x) * scale - width * 0.5)
@@ -53,43 +55,9 @@ fn ink(palette: crate::Palette) -> Color {
     }
 }
 
-/// The stem is the insertion boundary. Only its ends flare into the leading,
-/// so locating the caret never adds tracking or shifts the next glyph.
 pub(crate) fn paint(p: &mut Painter<'_>, stem: Rect, palette: crate::Palette, moved: bool) {
-    let Some(bright) = p.caret_blink_phase(moved) else {
-        return;
-    };
-    let bright = bright || p.theme().motion == 0.;
-    let color = ink(palette).alpha(if bright { 1. } else { 0.42 });
-    let scale = p.scale_factor();
-    let px = 1. / scale;
-    // One device pixel of separation keeps the beam legible on highlighted
-    // text and between adjacent dark strokes without covering the letters.
-    let edge = palette.paper.alpha(if bright { 0.82 } else { 0.32 });
-    for x in [stem.x - px, stem.x + stem.w] {
-        p.rect(Rect::new(x, stem.y, px, stem.h), edge);
-    }
-    let cap = (1.5 * scale).round().max(1.) * px;
-    if stem.h < 14. || p.ime().is_some_and(|ime| !ime.preedit().is_empty()) {
-        p.rect(stem, color);
-        return;
-    }
-    let wing = (stem.h * 0.085 * scale)
-        .round()
-        .clamp(1., (2. * scale).max(1.))
-        * px;
-    let left = (stem.x - wing).max(0.);
-    let right = (stem.x + stem.w + wing).min(p.size().0);
-    p.rect(
-        Rect::new(stem.x, stem.y + cap, stem.w, stem.h - 2. * cap),
-        color,
-    );
-    for y in [stem.y, stem.y + stem.h - cap] {
-        p.rounded(
-            Rect::new(left, y, (right - left).max(0.), cap),
-            cap * 0.5,
-            color,
-        );
+    if p.caret_shown(moved) {
+        p.rect(stem, ink(palette));
     }
 }
 

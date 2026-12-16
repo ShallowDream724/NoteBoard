@@ -452,20 +452,15 @@ impl<'p> Painter<'p> {
     /// editor changed its position or contents. A press or composition keeps the
     /// caret steady. Continue to set [`ime_caret`](Self::ime_caret) in both phases.
     pub fn caret_shown(&mut self, moved: bool) -> bool {
-        self.caret_blink_phase(moved) == Some(true)
-    }
-
-    /// Like [`Self::caret_shown`], distinguishing a dim blink phase from a
-    /// canvas that must draw no caret at all (lost focus or inactive window).
-    pub fn caret_blink_phase(&mut self, moved: bool) -> Option<bool> {
-        let phase = self.caret_phase?;
-        let ime = self.ime()?;
-        if self.response.pressed() || !ime.preedit().is_empty() {
-            return Some(true);
+        let (Some(phase), Some(ime)) = (self.caret_phase, self.ime()) else {
+            return false;
+        };
+        if self.theme().motion == 0. || self.response.pressed() || !ime.preedit().is_empty() {
+            return true;
         }
         let restart = moved || !ime.text().is_empty() || !ime.input.keys.is_empty();
         self.blink = Some(self.blink.unwrap_or(false) || restart);
-        Some(phase || self.blink == Some(true))
+        phase || self.blink == Some(true)
     }
 
     /// Tells the input method where the caret is, in canvas coordinates, for a canvas that

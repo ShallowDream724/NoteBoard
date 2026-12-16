@@ -14,7 +14,7 @@ Windows 精确触控板通过 Direct Manipulation 上报手指移动和系统惯
 
 菜单触发器用 `menu_chevron`，自绘按钮通过 `menu_turn` 和 `Painter::menu_arrow` 共用开启状态与旋转进度。改变方向时从当前角度继续。嵌入式编辑器借助 `decorate_input` 按 UTF-8 字节范围绘制前景和括号背景。输入法组合、选区和光标仍归文本控件管理。自动增高的多行输入按本帧高度限制滚动位置。
 
-自绘编辑区用 `Painter::caret_blink_phase` 区分闪烁暗相和窗口失焦，复用框架的输入计时。定位提示用 `Ui::visible_ime_rect` 取得同一焦点控件上一次布局后仍在视口内的插入位置。提示层只绘制，既不请求焦点也不接收鼠标。
+自绘编辑区用 `Painter::caret_shown` 复用框架的输入计时，关闭动效时保持光标可见。定位提示用 `Ui::visible_ime_rect` 取得同一焦点控件上一次布局后仍在视口内的插入位置。提示层只绘制，既不请求焦点也不接收鼠标。
 
 框架、渲染器与图标使用 [CPUI 0.3.0 之后的同一份快照](https://github.com/DEEIX-AI/cpui/commit/39fdfe8ddd05b12c5b149a082a6388a0e3002e99)，通过工作区路径依赖锁定。
 
