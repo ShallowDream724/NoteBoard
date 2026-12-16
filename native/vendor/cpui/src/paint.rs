@@ -529,8 +529,20 @@ fn paint_node<A: App>(
         } => switch(frame, theme, rect, clip, (*on, *hover, *press), *thumb),
         Content::Drawing { cmds, .. } => {
             let paths = (&ctx.paths, ctx.replay_path, ctx.canvas_images.as_slice());
+            let mut text_clip = None;
             for cmd in &ctx.cmds[cmds.start as usize..cmds.end as usize] {
-                replay(frame, cmd, &ctx.strings, paths, (rect.x, rect.y), visible);
+                let bounds = match cmd {
+                    Cmd::TextClip { left, right } => {
+                        text_clip = Some(visible.intersect(Rect::new(rect.x + left, rect.y, right - left, rect.h)));
+                        continue;
+                    }
+                    Cmd::Text { .. } => text_clip.take().unwrap_or(visible),
+                    Cmd::Path { outset, .. } if *outset > 0. => {
+                        clip.intersect(rect.inset(-*outset, 0.))
+                    }
+                    _ => visible,
+                };
+                replay(frame, cmd, &ctx.strings, paths, (rect.x, rect.y), bounds);
             }
         }
         Content::Image(bitmap) => {
@@ -937,6 +949,7 @@ fn replay(
                 clip,
             );
         }
+        Cmd::TextClip { .. } => unreachable!("handled by the canvas command loop"),
         Cmd::Text {
             at,
             text,

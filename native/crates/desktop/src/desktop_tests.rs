@@ -204,7 +204,22 @@ fn arrows_follow_each_stop_while_the_insertion_position_updates_immediately() {
     h.context.input.keys.push(Key::Home);
     let (target, actual) = frame(&mut h, 360);
     assert_eq!(target, actual);
+    // The marker is centered on the insertion line even when its left half
+    // extends beyond the canvas. Moving again must invalidate that overhang.
+    let edge = (line.x0 * 2.).round() as usize;
+    let left_pixels = |h: &mut Harness| {
+        let image = h.target.snapshot();
+        image.pixels.chunks_exact(image.width as usize)
+            .take((line.y1 * 2.) as usize).skip((line.y0 * 2.) as usize)
+            .flat_map(|row| &row[edge.saturating_sub(10)..edge])
+            .filter(|&&px| px & 0xffffff == 0x1464e8).count()
+    };
+    assert!(left_pixels(&mut h) > 4);
     h.snapshot("caret-line-start.png");
+    h.context.input.keys.push(Key::Right);
+    frame(&mut h, 380);
+    frame(&mut h, 480);
+    assert_eq!(left_pixels(&mut h), 0);
 }
 
 #[test]

@@ -179,6 +179,46 @@ fn text_edges_clamp_to_visible_graphemes() {
 }
 
 #[test]
+fn stops_and_pointer_hits_follow_the_drawn_run_across_adjacent_marks() {
+    struct Paragraph;
+    impl cpui::App for Paragraph {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let palette = ThemeName::ChenGuang.palette();
+            let style = TextStyle {
+                base: Style::base(17., false, palette.ink),
+                alignment: "left",
+                line_spacing: 1.6,
+                render_math: false,
+                font_revision: 0,
+            };
+            for text in ["事情？（是否缺我）", "看《〈山海经〉》的注释", "他说：“你好。”", "试试👩‍💻，e\u{301}。"] {
+                let nodes = [json!({"type":"text", "text":text})];
+                let layout = Layout::measure(ui, &nodes, style, palette, 520., &[], &[], true);
+                let region = Region {
+                    block: 0,
+                    band: 0,
+                    path: vec![],
+                    rect: Rect::new(0., 0., 520., layout.line_height),
+                    layout: Arc::new(layout),
+                };
+                let line = &region.layout.lines[0];
+                assert_eq!(line.stops.len(), text.graphemes(true).count() + 1);
+                let width = ui.measure_text(font(style.base), text);
+                assert!((line.width - width).abs() < 0.1, "{text}: {} vs {width}", line.width);
+                if let Some(pos) = text.find('是') {
+                    let at = ui.measure_text(font(style.base), &text[..pos]);
+                    assert_eq!(region.hit(at, 10.).byte_in_value, pos);
+                    assert!((line.stops.iter().find(|s| s.byte == pos).unwrap().x - at).abs() < 0.1);
+                }
+            }
+        }
+    }
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(560., 100., 2.).unwrap();
+    cx.frame(&mut target, &mut Paragraph);
+}
+
+#[test]
 fn blank_rows_keep_their_caret_and_belong_to_the_paragraph() {
     struct BlankRows;
     impl cpui::App for BlankRows {

@@ -241,8 +241,8 @@ fn demo(p: &mut Painter<'_>, palette: Palette, t: f32, second: bool) {
     }
     if cy >= 9. {
         p.rect(Rect::new(cx - 0.8, cy - 6., 1.6, 12.), accent);
-        marker(p, cx, cx, 3.5, cy - 6., 3., accent);
-        marker(p, cx, cx, 3.5, cy + 6., -3., accent);
+        marker(p, cx, 3.5, cy - 6., 3., accent);
+        marker(p, cx, 3.5, cy + 6., -3., accent);
         let start = if second { 1.29 } else { 0.46 };
         if t >= start {
             let phase = ease(start, start + 0.52);

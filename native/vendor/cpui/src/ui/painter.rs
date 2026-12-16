@@ -37,6 +37,7 @@ pub struct Painter<'p> {
     pub(super) strings: &'p mut String,
     pub(super) paths: &'p mut PathList,
     pub(super) replay_path: &'p mut Option<ReplayPath>,
+    pub(super) path_outset: f32,
     pub(super) renderer: &'p Renderer,
     pub(super) theme: &'p Theme,
     pub(super) size: (f32, f32),
@@ -279,6 +280,15 @@ impl<'p> Painter<'p> {
         self.push_path(drawn);
     }
 
+    /// Lets this path reach horizontally past the canvas, within the ancestor
+    /// clip. The canvas's layout, hit region and other commands are unchanged.
+    pub fn fill_path_overhanging(&mut self, path: &Path, rule: FillRule, color: Color, outset: f32) {
+        let drawn = self.paths.fill(path, rule, color);
+        let outset = outset.max(0.);
+        self.path_outset = self.path_outset.max(outset);
+        self.record_path(drawn, outset);
+    }
+
     /// Fills `path` using `rule` with a gradient of `stops` laid out over `area` as `shape`.
     /// Coordinates are from the canvas's top left.
     ///
@@ -332,10 +342,14 @@ impl<'p> Painter<'p> {
         self.push_path(drawn);
     }
 
-    fn push_path(&mut self, (index, hash): (u32, u64)) {
+    fn push_path(&mut self, drawn: (u32, u64)) {
+        self.record_path(drawn, 0.);
+    }
+
+    fn record_path(&mut self, (index, hash): (u32, u64), outset: f32) {
         *self.replay_path = Some(PathList::draw);
         let hash = [hash as u32, (hash >> 32) as u32];
-        self.cmds.push(Cmd::Path { index, hash });
+        self.cmds.push(Cmd::Path { index, hash, outset });
     }
 
     /// Draws the icon `name` in a square at `rect` with the side `rect.w`.
@@ -392,6 +406,15 @@ impl<'p> Painter<'p> {
             font,
             color,
         });
+    }
+
+    /// Paint a horizontal slice of a full text run without shaping a substring.
+    /// The clipping range is in canvas coordinates, like the text origin.
+    pub fn text_clipped_x(&mut self, font: Font, at: (f32, f32), text: &str, color: Color, x: std::ops::Range<f32>) {
+        if x.end > x.start {
+            self.cmds.push(Cmd::TextClip { left: x.start, right: x.end });
+            self.text(font, at, text, color);
+        }
     }
 
     /// Returns the width of `text` in `font`, in logical pixels.

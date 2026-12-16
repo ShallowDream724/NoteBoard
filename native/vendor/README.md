@@ -18,7 +18,9 @@ Windows 精确触控板通过 Direct Manipulation 上报手指移动和系统惯
 
 自绘编辑区通过 `Ui::press_count` 在按下时取得连续点击次数，使双击后的拖选从词边界开始。原生输入框和自绘编辑区共用 `cpui::words::at` 的离线分词。正文与源码通过 `cpui::line_breaks` 使用框架的 Unicode 断行规则，返回值均为 UTF-8 字节位置。普通折行与超长词的应急断行通过 `cpui::allows_line_break` 共用中文行首行尾禁则。
 
-窗口在快捷键分发之前跟踪左右 Ctrl 和组合键。只有完整的独立按下和松开会置位单帧事件 `Input::control_released_alone`，按住时可以滚动。这样即使按键被编辑器消费，或在两帧之间完成，手势判定也能保留。
+窗口在快捷键分发之前识别左右 Ctrl 的独立按下和松开，触发单帧事件 `Input::control_released_alone`。Windows 在每次真正按下 Ctrl 时读取当前窗口线程的按键状态。按住期间可滚动，组合键、鼠标点击、实际组字和失焦会取消本次手势。忽略合成按键、迟到的无关松键和空预编辑，避免一次漏收松键持续阻塞后续定位。
+
+正文通过 `Ui::grapheme_advances` 在完整文本中测量字素位置。部分选中的文字用 `Painter::text_clipped_x` 在原文上分区着色，保持标点挤压和字形组合。`Painter::fill_path_overhanging` 只扩大指定路径的横向绘制范围，重绘区域包含超出的部分，父级裁切与命中区域保持原样。
 
 框架、渲染器与图标使用 [CPUI 0.3.0 之后的同一份快照](https://github.com/DEEIX-AI/cpui/commit/39fdfe8ddd05b12c5b149a082a6388a0e3002e99)，通过工作区路径依赖锁定。
 

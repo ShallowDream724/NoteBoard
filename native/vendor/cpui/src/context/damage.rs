@@ -731,6 +731,10 @@ fn hash_cmd(cmd: &Cmd, strings: &str, h: &mut FxHasher) {
             bits(&[center.0, center.1, radius, width], h);
             hash_color(Some(color), h);
         }
+        Cmd::TextClip { left, right } => {
+            9u8.hash(h);
+            bits(&[left, right], h);
+        }
         Cmd::Text {
             at,
             text,
@@ -749,9 +753,10 @@ fn hash_cmd(cmd: &Cmd, strings: &str, h: &mut FxHasher) {
             bits(&[rect.x, rect.y, rect.w, rect.h], h);
             hash_color(Some(color), h);
         }
-        Cmd::Path { hash, .. } => {
+        Cmd::Path { hash, outset, .. } => {
             5u8.hash(h);
             hash.hash(h);
+            outset.to_bits().hash(h);
         }
         Cmd::Blur { rect, radius } => {
             7u8.hash(h);

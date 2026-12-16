@@ -32,44 +32,57 @@ use crate::wrap;
 /// Momentum that starts this soon after a finger lifts from a trackpad goes on with its gesture.
 const MOMENTUM_HANDOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Track key events before shortcut dispatch. A modifier snapshot alone loses
-/// fast taps, consumed shortcuts and combinations released between two paints.
+/// Observe a single physical press before shortcut dispatch. An IME or a
+/// native dialog may consume key-up, so never carry a set of held keys forward.
 #[derive(Default)]
 struct SoloControl {
-    held: Vec<PhysicalKey>,
     candidate: Option<PhysicalKey>,
 }
 
 impl SoloControl {
-    fn observe(&mut self, event: &WindowEvent, modifiers: ModifiersState) -> bool {
+    fn observe(&mut self, event: &WindowEvent, modifiers: ModifiersState, busy: bool) -> bool {
         match event {
-            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
                 use winit::keyboard::KeyCode::{ControlLeft, ControlRight};
                 let key = event.physical_key;
-                if event.state == ElementState::Released {
-                    self.held.retain(|k| *k != key);
-                    return self.candidate.take() == Some(key)
-                        && !is_synthetic && self.held.is_empty()
-                        && (modifiers - ModifiersState::CONTROL).is_empty();
-                }
-                if !event.repeat && !self.held.contains(&key) {
-                    self.candidate = (self.held.is_empty()
-                        && !is_synthetic
-                        && matches!(key, PhysicalKey::Code(ControlLeft | ControlRight))
-                        && (modifiers - ModifiersState::CONTROL).is_empty()).then_some(key);
-                    self.held.push(key);
-                } else if self.candidate != Some(key) {
-                    self.candidate = None;
-                }
+                let alone = !busy
+                    && (modifiers - ModifiersState::CONTROL).is_empty()
+                    && matches!(key, PhysicalKey::Code(ControlLeft | ControlRight))
+                    && (event.state == ElementState::Released
+                        || event.repeat
+                        || !platform::other_key_held());
+                return self.key(key, event.state, event.repeat, alone);
             }
-            WindowEvent::ModifiersChanged(m) if !(m.state() - ModifiersState::CONTROL).is_empty() => {
+            WindowEvent::ModifiersChanged(m)
+                if !(m.state() - ModifiersState::CONTROL).is_empty() =>
+            {
                 self.candidate = None;
             }
-            WindowEvent::Focused(false) => *self = Self::default(),
-            WindowEvent::MouseInput { .. } | WindowEvent::Ime(Ime::Commit(_) | Ime::Preedit(..)) => {
+            WindowEvent::Focused(false) | WindowEvent::MouseInput { .. } => self.candidate = None,
+            WindowEvent::Ime(Ime::Commit(text) | Ime::Preedit(text, _)) if !text.is_empty() => {
                 self.candidate = None;
             }
             _ => {}
+        }
+        false
+    }
+
+    fn key(&mut self, key: PhysicalKey, state: ElementState, repeat: bool, alone: bool) -> bool {
+        match state {
+            ElementState::Released if self.candidate == Some(key) => {
+                self.candidate = None;
+                return alone;
+            }
+            ElementState::Released => {}
+            ElementState::Pressed if !alone || self.candidate.is_some_and(|k| k != key) => {
+                self.candidate = None;
+            }
+            ElementState::Pressed if !repeat => self.candidate = Some(key),
+            ElementState::Pressed => {}
         }
         false
     }
@@ -1228,12 +1241,11 @@ impl View {
 
     pub(super) fn input(&mut self, event: WindowEvent, trace: bool) {
         let scale = self.input_scale();
-        if self.solo_control.observe(&event, self.modifiers) {
+        let input = &self.ctx.input;
+        let busy = !input.preedit.is_empty() || input.down || input.middle_down;
+        if self.solo_control.observe(&event, self.modifiers, busy) {
             self.ctx.input.control_released_alone = true;
             self.redraw();
-        }
-        if !self.ctx.input.preedit.is_empty() || self.ctx.input.down || self.ctx.input.middle_down {
-            self.solo_control.candidate = None;
         }
         match event {
             WindowEvent::Resized(_) => self.resized(),
@@ -1713,6 +1725,56 @@ fn named_key(key: NamedKey) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_control_recovers_from_missing_key_up_and_ignores_late_releases() {
+        use ElementState::{Pressed, Released};
+        use winit::keyboard::KeyCode::{ControlLeft, KeyC};
+
+        let mut tap = SoloControl::default();
+        let (ctrl, c) = (PhysicalKey::Code(ControlLeft), PhysicalKey::Code(KeyC));
+        tap.key(c, Pressed, false, false);
+        tap.key(ctrl, Pressed, false, true);
+        assert!(!tap.key(c, Released, false, false));
+        tap.observe(
+            &WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+            ModifiersState::CONTROL,
+            false,
+        );
+        tap.key(ctrl, Pressed, true, true);
+        assert!(tap.key(ctrl, Released, false, true));
+        assert!(!tap.key(ctrl, Released, false, true));
+    }
+
+    #[test]
+    fn solo_control_stays_cancelled_until_a_new_press() {
+        use ElementState::{Pressed, Released};
+        use winit::keyboard::KeyCode::{ControlLeft, ControlRight, KeyV};
+
+        let mut tap = SoloControl::default();
+        let ctrl = PhysicalKey::Code(ControlRight);
+        for other in [ControlLeft, KeyV] {
+            tap.key(ctrl, Pressed, false, true);
+            tap.key(PhysicalKey::Code(other), Pressed, false, other == ControlLeft);
+            assert!(!tap.key(PhysicalKey::Code(other), Released, false, true));
+            tap.key(ctrl, Pressed, true, true);
+            assert!(!tap.key(ctrl, Released, false, true));
+        }
+        for event in [
+            WindowEvent::Focused(false),
+            WindowEvent::Ime(Ime::Preedit("ni".into(), None)),
+            WindowEvent::Ime(Ime::Commit("你".into())),
+            WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
+        ] {
+            tap.key(ctrl, Pressed, false, true);
+            tap.observe(&event, ModifiersState::CONTROL, false);
+            assert!(!tap.key(ctrl, Released, false, true));
+        }
+        tap.key(ctrl, Pressed, false, false);
+        assert!(!tap.key(ctrl, Released, false, true));
+        tap.key(ctrl, Pressed, false, true);
+        assert!(tap.key(ctrl, Released, false, true));
+    }
 
     #[test]
     fn an_old_dialog_cannot_consume_a_new_request_with_the_same_id() {

@@ -1584,12 +1584,21 @@ impl Region {
                     if first == last {
                         continue;
                     }
+                    let range = first..last;
                     let first = line.stops[first];
                     let last = line.stops[last];
                     let x = line.origin + first.x;
                     let end_x = line.origin + last.x;
-                    let bytes = first.byte - fragment.start..last.byte - fragment.start;
-                    p.text(font, (x, top), &text[bytes], color);
+                    if range == (start..end) {
+                        p.text(font, (x, top), text, color);
+                    } else {
+                        // A selection changes ink only. Preserve punctuation
+                        // squeezing, ligatures and font fallback at both edges.
+                        let origin = line.origin + line.stops[start].x;
+                        let left = if range.start == start { 0. } else { x };
+                        let right = if range.end == end { p.size().0 } else { end_x };
+                        p.text_clipped_x(font, (origin, top), text, color, left..right);
+                    }
                     if run.underline {
                         let baseline = top + run.size + 1.0;
                         p.line((x, baseline), (end_x, baseline), 1.0, color);
@@ -1764,7 +1773,8 @@ impl Layout {
             let run = style.base.with_marks(node, palette);
             let f = font(run);
             rows.prose_em = if compact_marks && !run.mono { run.size } else { f32::INFINITY };
-            for (offset, grapheme) in text.grapheme_indices(true) {
+            let advances = ui.grapheme_advances(f, text);
+            for ((offset, grapheme), advance) in text.grapheme_indices(true).zip(advances) {
                 let end = offset + grapheme.len();
                 let gap = take_gap(&mut gaps, child, end);
                 if matches!(grapheme, "\n" | "\r\n" | "\r") {
@@ -1773,7 +1783,7 @@ impl Layout {
                         rows.stop(child, end, gap);
                     }
                 } else {
-                    rows.add(grapheme, child, offset, end, ui.measure_text(f, grapheme).max(0.), gap);
+                    rows.add(grapheme, child, offset, end, advance.max(0.), gap);
                 }
             }
             if text.is_empty() {

@@ -193,6 +193,11 @@ impl FontSystem {
         self.0.borrow_mut().measure(kind, style, size, text)
     }
 
+    /// Logical widths of extended grapheme clusters in the context of the run.
+    pub fn grapheme_advances(&self, font: Font, text: &str) -> Vec<f32> {
+        self.0.borrow_mut().grapheme_advances(font.parts(), text)
+    }
+
     /// Measures one line of a paragraph of direction `dir`, as [`Frame::text_line`] draws it.
     ///
     /// # Examples

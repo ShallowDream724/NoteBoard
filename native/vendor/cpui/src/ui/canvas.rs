@@ -641,6 +641,7 @@ impl Canvas<'_, '_> {
             strings,
             paths,
             replay_path,
+            path_outset: 0.,
             renderer: ui.renderer,
             theme,
             size,
@@ -653,6 +654,7 @@ impl Canvas<'_, '_> {
             scroll_y: None,
         };
         draw(&mut painter);
+        let path_outset = painter.path_outset;
         let scroll_y = painter.scroll_y;
         let (opaque, caret) = (painter.opaque, painter.caret);
         if self.ime {
@@ -678,7 +680,7 @@ impl Canvas<'_, '_> {
         } else {
             style
         };
-        let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size });
+        let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size, path_outset });
         if let Some((offset, extent)) = scroll_y {
             ui.ctx.scroll_canvas(id, node, offset, extent);
         }

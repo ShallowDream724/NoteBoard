@@ -1919,6 +1919,11 @@ impl<'a> Ui<'a> {
         self.renderer.font_system().measure(font, text)
     }
 
+    /// Width between adjacent grapheme stops in the same run, in logical pixels.
+    pub fn grapheme_advances(&self, font: crate::Font, text: &str) -> Vec<f32> {
+        self.renderer.font_system().grapheme_advances(font, text)
+    }
+
     /// Shows the tooltip `text` once the pointer rests on the widget of `response`, as
     /// [`Element::tooltip`] does. Use it when the text depends on where the pointer is, such as
     /// the value under it in a chart. For another side, alignment or delay, use

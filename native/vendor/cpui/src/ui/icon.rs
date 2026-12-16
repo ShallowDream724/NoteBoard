@@ -185,6 +185,7 @@ impl<'a> Ui<'a> {
         let element = Content::Drawing {
             cmds,
             size: (size, size),
+            path_outset: 0.,
         };
         self.leaf(style, (0.0, 0.0), element)
     }

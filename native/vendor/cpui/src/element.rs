@@ -107,6 +107,7 @@ pub(crate) enum Content {
     Drawing {
         cmds: Range<u32>,
         size: (f32, f32),
+        path_outset: f32,
     },
     Image(Bitmap),
     Custom {
@@ -116,11 +117,12 @@ pub(crate) enum Content {
 }
 
 impl Content {
-    /// How far glyphs taller than their lines reach past the node.
+    /// Extra paint bounds for glyphs and for explicitly overhanging paths.
     pub(crate) fn overflow(&self) -> f32 {
         match self {
             Content::Text { metrics, .. } | Content::Rich { metrics, .. } => metrics.overflow(),
             Content::Switch { .. } => 2.0,
+            Content::Drawing { path_outset, .. } => *path_outset,
             _ => 0.0,
         }
     }
@@ -147,6 +149,9 @@ pub(crate) enum Cmd {
         width: f32,
         color: Color,
     },
+    /// Horizontal mask for the immediately following text run. Kept separate
+    /// so ordinary text commands and the canvas command buffer stay compact.
+    TextClip { left: f32, right: f32 },
     Text {
         at: (f32, f32),
         text: (u32, u32),
@@ -160,7 +165,7 @@ pub(crate) enum Cmd {
     },
     /// A path in `Context::paths`, with the hash of what it draws in halves: a `u64` would align
     /// `Cmd` to 8 bytes and grow it.
-    Path { index: u32, hash: [u32; 2] },
+    Path { index: u32, hash: [u32; 2], outset: f32 },
     Bitmap {
         rect: Rect,
         index: u32,

@@ -172,12 +172,9 @@ impl Motion {
             let half = (room * 0.65 + 1.6)
                 .min(4.8)
                 .min((lane.end - lane.start) * 0.5);
-            // At a line edge tuck the shoulders in; keep the point exactly
-            // on the stem instead of clipping half the mark against the gutter.
-            let base = cx.clamp(lane.start + half, (lane.end - half).max(lane.start + half));
-            marker(p, cx, base, half, stem.y, room, color);
+            marker(p, cx, half, stem.y, room, color);
             if p.ime().is_none_or(|ime| ime.preedit().is_empty()) {
-                marker(p, cx, base, half, stem.y + stem.h, -room, color);
+                marker(p, cx, half, stem.y + stem.h, -room, color);
             }
         }
     }
@@ -198,17 +195,17 @@ impl Motion {
     }
 }
 
-fn marker(p: &mut Painter<'_>, x: f32, base: f32, w: f32, y: f32, h: f32, color: Color) {
+fn marker(p: &mut Painter<'_>, x: f32, w: f32, y: f32, h: f32, color: Color) {
     let mut path = Path::new();
     let tip = (w * 0.2).min(0.7);
     path.move_to(x - tip, y - h * 0.04)
         .quad_to(x, y + h * 0.15, x + tip, y - h * 0.04)
-        .line_to(base + w * 0.90, y - h * 0.63)
-        .quad_to(base + w * 1.12, y - h, base + w * 0.48, y - h)
-        .line_to(base - w * 0.48, y - h)
-        .quad_to(base - w * 1.12, y - h, base - w * 0.90, y - h * 0.63)
+        .line_to(x + w * 0.90, y - h * 0.63)
+        .quad_to(x + w * 1.12, y - h, x + w * 0.48, y - h)
+        .line_to(x - w * 0.48, y - h)
+        .quad_to(x - w * 1.12, y - h, x - w * 0.90, y - h * 0.63)
         .close();
-    p.fill_path(&path, FillRule::NonZero, color);
+    p.fill_path_overhanging(&path, FillRule::NonZero, color, w.ceil());
 }
 
 const BETWEEN: Duration = Duration::from_millis(330);

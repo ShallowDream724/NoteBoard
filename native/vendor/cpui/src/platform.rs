@@ -62,6 +62,14 @@ pub(crate) fn wheel_control() -> bool {
     false
 }
 
+/// At a fresh Control press, check for a key already held before this event.
+pub(crate) fn other_key_held() -> bool {
+    #[cfg(windows)]
+    return windows::other_key_held();
+    #[cfg(not(windows))]
+    false
+}
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

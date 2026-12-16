@@ -90,6 +90,28 @@ pub(crate) fn wheel_control() -> bool {
     WHEEL_CONTROL.get()
 }
 
+/// Read the event thread's keyboard state at this message, including mouse
+/// buttons. Only the high bit means down. Ignore IME and Unicode placeholders.
+pub(crate) fn other_key_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_PACKET, VK_PROCESSKEY, VK_RCONTROL,
+    };
+
+    let mut keys = [0u8; 256];
+    // SAFETY: GetKeyboardState writes 256 bytes to the supplied buffer.
+    if unsafe { GetKeyboardState(keys.as_mut_ptr()) } == 0 {
+        return false;
+    }
+    let both = keys[VK_LCONTROL as usize] & keys[VK_RCONTROL as usize] & 0x80 != 0;
+    both || keys.iter().enumerate().any(|(vk, state)| {
+        state & 0x80 != 0
+            && !matches!(
+                vk as u16,
+                VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_PROCESSKEY | VK_PACKET
+            )
+    })
+}
+
 /// Keeps showing what `window` draws once it is a layered window, as winit makes one the
 /// pointer goes through: the system shows such a window only after it is told how. Not for a
 /// window that keeps alpha, which is shown from its own bitmap.

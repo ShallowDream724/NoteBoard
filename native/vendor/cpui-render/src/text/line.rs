@@ -1258,6 +1258,55 @@ impl GlyphCache {
         text.len()
     }
 
+    /// Logical widths between adjacent grapheme stops, with the same punctuation
+    /// context and shaping as drawing the whole run. Computing every caret_x
+    /// separately would repeatedly measure the prefix of a long paragraph.
+    pub(crate) fn grapheme_advances(
+        &mut self,
+        face: (FontKind, FontStyle, f32),
+        text: &str,
+    ) -> Vec<f32> {
+        let mut widths: Vec<f32> = Vec::with_capacity(text.chars().count());
+        if needs_line(text, face.1, Direction::Ltr) {
+            let line = self.line_in(face, text, (text, 0), None);
+            let mut clusters = line.logical.iter().map(|&i| &line.clusters[i as usize]).peekable();
+            // A cluster can contain several graphemes (ligature), or several
+            // clusters can contribute to one grapheme (combining sequences).
+            let mut shared = (0, 0.);
+            for (at, g) in text.grapheme_indices(true) {
+                let end = at + g.len();
+                let mut width = if at < shared.0 { shared.1 } else { 0. };
+                while let Some(c) = clusters.next_if(|c| (c.range.start as usize) < end) {
+                    let last = c.range.end as usize;
+                    if last > end {
+                        let count = 1 + text[end..last].graphemes(true).count();
+                        shared = (last, c.w / count as f32);
+                        width += shared.1;
+                    } else {
+                        width += c.w;
+                    }
+                }
+                widths.push(width);
+            }
+            return widths;
+        }
+        let mut context = PunctuationContext::new(text);
+        for (at, g) in text.grapheme_indices(true) {
+            let mut width = self.measure_run(face, &mut context, at, g).0;
+            if let Some(trim) = self.trim_at(face, &mut context, text, at) {
+                // Keep the caret in the space between the actual ink. A pair
+                // of openers loses the second mark's leading blank instead.
+                if trim.first && let Some(prev) = widths.last_mut() {
+                    *prev -= trim.width;
+                } else {
+                    width -= trim.width;
+                }
+            }
+            widths.push(width);
+        }
+        widths
+    }
+
     /// Returns the caret x at byte `index`, from the line start.
     pub(crate) fn caret_x(
         &mut self,
