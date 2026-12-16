@@ -503,13 +503,30 @@ impl Editor {
                 .as_ref()
                 .map(|source| (source.child, source.text.clone())),
         };
-        let cached: Option<(LayoutKey, Arc<Layout>)> = ui.local("rich-text-layout", || None);
-        let cached = cached
-            .filter(|(previous, _)| *previous == key)
-            .map(|(_, layout)| layout);
-        let height = cached.as_ref().map_or(style.line_height(), |layout| {
-            layout.lines.len() as f32 * layout.line_height
+        // Declare the canvas at its measured height even on the first pass of a
+        // revision. A one-line placeholder would clamp the enclosing scroll area.
+        let cached = ui.local_mut(
+            "rich-text-layout",
+            || None::<(LayoutKey, Arc<Layout>)>,
+            |slot| {
+                slot.as_ref()
+                    .filter(|(previous, _)| *previous == key)
+                    .map(|(_, layout)| Arc::clone(layout))
+            },
+        );
+        let layout = cached.unwrap_or_else(|| {
+            let layout = Arc::new(Layout::measure(
+                ui, nodes, style, palette, width, &formulas, &key.gaps,
+            ));
+            ui.local_mut(
+                "rich-text-layout",
+                || None,
+                |slot| *slot = Some((key, Arc::clone(&layout))),
+            );
+            ui.request_repaint();
+            layout
         });
+        let height = layout.lines.len() as f32 * layout.line_height;
         let (pointer, pressed, down, shift, command) = {
             let input = ui.input();
             (
@@ -520,11 +537,8 @@ impl Editor {
                 input.command,
             )
         };
-        let mut next_layout = None;
         let mut click = None;
-        if let Some(layout) = &cached {
-            layout.draw_formulas(ui, &formulas, nodes);
-        }
+        layout.draw_formulas(ui, &formulas, nodes);
         let canvas = ui
             .canvas(Sizing::FILL, height)
             .ime()
@@ -544,11 +558,6 @@ impl Editor {
             canvas
         };
         let response = canvas.paint(|p| {
-            let layout = cached.clone().unwrap_or_else(|| {
-                let layout = Arc::new(Layout::measure(p, nodes, style, palette, width, &formulas, &key.gaps));
-                next_layout = Some(Arc::clone(&layout));
-                layout
-            });
             let rect = p.response().rect();
             if rect.w <= 0.0 {
                 return;
@@ -629,16 +638,6 @@ impl Editor {
             region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash));
             self.regions.push(region);
         });
-        if let Some(layout) = next_layout {
-            ui.local_mut(
-                "rich-text-layout",
-                || None,
-                |slot| {
-                    *slot = Some((key, layout));
-                },
-            );
-            ui.request_repaint();
-        }
         if let Some((source, (draft, viewport))) = source.as_ref().zip(draft) {
             if response.hovered() {
                 ui.set_cursor(CursorIcon::Text);
@@ -1655,8 +1654,8 @@ impl Region {
                     x += p.measure(f, crate::caret::preedit_prefix(ime));
                 }
                 let rect = crate::caret::rect(p, f, x, y, height, 0.0..self.rect.w);
-                if (selected.is_none() || composition.is_some()) && p.caret_shown(moved) {
-                    p.rect(rect, palette.accent);
+                if selected.is_none() || composition.is_some() {
+                    crate::caret::paint(p, rect, palette, moved);
                 }
                 p.ime_caret(rect);
             }
@@ -1666,7 +1665,7 @@ impl Region {
 
 impl Layout {
     fn measure(
-        p: &Painter<'_>,
+        ui: &Ui<'_>,
         nodes: &[Value],
         style: TextStyle<'_>,
         palette: Palette,
@@ -1723,7 +1722,7 @@ impl Layout {
                 let max_height = style.line_height() - 3.0;
                 let advance = formula(formulas, child)
                     .map_or_else(
-                        || p.measure(Font::mono(style.base.size), latex).max(8.0),
+                        || ui.measure_text(Font::mono(style.base.size), latex).max(8.0),
                         |formula| {
                             let (w, h) = formula.bitmap.logical_size;
                             w * (max_height / h.max(1.0)).min(1.0)
@@ -1742,7 +1741,7 @@ impl Layout {
             let mut offset = 0;
             // Word boundaries keep Latin words together; oversized words still wrap at graphemes.
             for word in text.split_word_bounds() {
-                let word_width = p.measure(f, word) + gaps.iter()
+                let word_width = ui.measure_text(f, word) + gaps.iter()
                     .take_while(|g| g.child == child && g.byte <= offset + word.len())
                     .map(|g| g.width).sum::<f32>();
                 if line.width > 0.0 && line.width + word_width > width && word_width <= width {
@@ -1765,7 +1764,7 @@ impl Layout {
                         offset += grapheme.len();
                         continue;
                     }
-                    let advance = p.measure(f, grapheme).max(0.0);
+                    let advance = ui.measure_text(f, grapheme).max(0.0);
                     let end = offset + grapheme.len();
                     let gap = take_gap(&mut gaps, child, end);
                     if line.width > 0.0 && line.width + advance + gap > width {

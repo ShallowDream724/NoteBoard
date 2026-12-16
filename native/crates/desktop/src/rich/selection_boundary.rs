@@ -96,9 +96,7 @@ impl Editor {
                                 p.text(font, (0., 0.), ime.preedit(), palette.ink);
                                 let x = p.measure(font, crate::caret::preedit_prefix(ime));
                                 let rect = crate::caret::rect(p, font, x, 0., height, 0.0..p.size().0);
-                                if p.caret_shown(false) {
-                                    p.rect(rect, palette.accent);
-                                }
+                                crate::caret::paint(p, rect, palette, false);
                                 p.ime_caret(rect);
                             } else {
                                 if p.caret_shown(self.selection_changed) {

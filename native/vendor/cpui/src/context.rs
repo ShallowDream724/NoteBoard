@@ -727,6 +727,7 @@ pub struct Context {
     /// Input text set by assistive technology for its target to take this pass.
     pub(crate) access_value: Option<(Id, String)>,
     pub(crate) ime: Option<ImeTarget>,
+    pub(crate) visible_caret: Option<(Id, Rect)>,
     pub(crate) repaint: bool,
     /// This pass handled input that may change app state: build again.
     pub(crate) settle: bool,
@@ -1009,6 +1010,7 @@ impl Context {
             assistive_focus: None,
             access_value: None,
             ime: None,
+            visible_caret: None,
             repaint: false,
             settle: false,
             relayout: false,
@@ -1123,6 +1125,7 @@ impl Context {
         }
         self.sync_zoom(renderer);
         let ime_area = self.run_passes(renderer, app);
+        self.visible_caret = self.ime.zip(ime_area).map(|(target, rect)| (target.id, rect));
         self.sync_renderer(renderer);
         self.declare_hints(renderer);
         let damaged = self.declare_damage(renderer);

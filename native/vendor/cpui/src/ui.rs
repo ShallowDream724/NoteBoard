@@ -1826,6 +1826,13 @@ impl<'a> Ui<'a> {
         })
     }
 
+    /// Last laid-out IME rectangle, in window coordinates, for the current input.
+    /// Returns nothing when the input changed or the caret was outside its clip.
+    pub fn visible_ime_rect(&self) -> Option<Rect> {
+        let (id, rect) = self.ctx.visible_caret?;
+        (self.ctx.ime?.id == id && self.ctx.focus == Some(id)).then_some(rect)
+    }
+
     /// Tells the input method where the caret of the canvas or custom area of `response` is, in
     /// its own coordinates: the candidate window opens next to `rect` without covering it.
     /// Without it, candidates open at the whole widget. Does nothing unless the widget

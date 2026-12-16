@@ -361,6 +361,7 @@ impl App for Desktop {
         #[cfg(not(windows))]
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
+        crate::caret::locate(ui, palette);
         if self.quitting && self.confirm_window_exit(ui) {
             if self.finish_window_close() {
                 ui.close_window();

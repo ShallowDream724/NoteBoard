@@ -73,7 +73,7 @@ impl Preferences {
         Self::with_values(values)
     }
 
-    fn with_values(values: Settings) -> Self {
+    pub(crate) fn with_values(values: Settings) -> Self {
         let bindings = Bindings::new(&values.shortcuts);
         Self {
             values,

@@ -1603,9 +1603,9 @@ impl SourceEditor {
                     let byte = cursor.head - start;
                     if line.part_at(byte) == part {
                         let x = origin + line.x(byte);
-                        if x >= area.text_left && x <= area.text_right && p.caret_shown(moved) {
+                        if x >= area.text_left && x <= area.text_right {
                             let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
-                            p.rect(rect, palette.accent);
+                            crate::caret::paint(p, rect, palette, moved);
                         }
                     }
                 }
@@ -1613,10 +1613,8 @@ impl SourceEditor {
             if ime.is_some() && let Some(x) = caret_x {
                 let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
                 p.ime_caret(rect);
-                if (composition.is_some() || selection.is_empty() && x >= area.text_left && x <= area.text_right)
-                    && p.caret_shown(moved)
-                {
-                    p.rect(rect, palette.accent);
+                if composition.is_some() || selection.is_empty() && x >= area.text_left && x <= area.text_right {
+                    crate::caret::paint(p, rect, palette, moved);
                 }
                 if composition.is_none() {
                     caret_for_suggestions = Some(rect);

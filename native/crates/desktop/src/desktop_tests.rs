@@ -154,6 +154,56 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
 }
 
 #[test]
+fn locate_caret_keeps_the_insertion_point_in_visual_and_source_editors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("山间札记.md");
+    fs::write(&path, "雨后天晴，风从白桦林间吹来。\n\n清晨的雾气渐渐散开，远处传来几声鸟鸣。\n\n沿着溪流，山谷里有一座小桥。").unwrap();
+    for (theme, scale, id) in [
+        (ThemeName::ChenGuang, 2., "chen-guang"),
+        (ThemeName::MoYe, 1.25, "mo-ye"),
+        (ThemeName::HuPo, 1., "hu-po"),
+    ] {
+        let mut h = Harness {
+            app: Desktop::new(vec![path.clone()], false),
+            context: Context::new(theme.theme()),
+            target: Offscreen::new(820., 420., scale).unwrap(),
+        };
+        let mut settings = noteboard_settings::Settings::default();
+        settings.appearance.theme_mode = id.into();
+        h.app.preferences = crate::preferences::Preferences::with_values(settings);
+        h.wait_until(|app| app.active_tab().is_some_and(|tab| tab.ready().is_some()));
+        h.app.sidebar_hidden = true;
+        let start = Instant::now();
+        for (mode, label) in [("visual", "正文段落"), ("source", "源码编辑器")] {
+            if mode == "source" {
+                h.app.set_view(View::Source);
+            }
+            for _ in 0..3 { h.frame(); }
+            assert_eq!(h.app.theme, theme);
+            let row = h.context.accessibility().nodes.iter()
+                .filter(|(_, node)| node.label() == Some(label))
+                .nth(usize::from(mode == "visual")).unwrap().1.bounds().unwrap();
+            h.click(row.x0 as f32 + 145., row.y0 as f32 + 14.);
+            let rect = h.frame().ime_area.expect("focused editor");
+            assert!(rect.h > 10. && rect.w <= 3.);
+            let name = format!("caret-{mode}-{theme:?}");
+            h.snapshot(&format!("{name}.png"));
+            let start = start + Duration::from_secs(u64::from(mode == "source"));
+            for (ms, ctrl) in [(20, true), (80, false), (140, true), (210, false), (250, false)] {
+                h.context.input.time = Some(start + Duration::from_millis(ms));
+                h.context.input.command = ctrl;
+                assert_eq!(h.frame().ime_area, Some(rect));
+            }
+            h.snapshot(&format!("{name}-locate.png"));
+            h.context.input.time = Some(start + Duration::from_millis(840));
+            assert_eq!(h.frame().ime_area, Some(rect));
+            h.snapshot(&format!("{name}-rest.png"));
+            assert!(!h.app.active_tab().unwrap().dirty());
+        }
+    }
+}
+
+#[test]
 fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
     let dir = tempfile::tempdir().unwrap();
     let bounds = |h: &Harness, label: &str| {

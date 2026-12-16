@@ -327,12 +327,20 @@ impl Scroll {
             .count();
         let old_tail = self.stamps.len() - suffix;
         let new_tail = stamps.len() - suffix;
+        // A local edit changes the byte length, not necessarily the line count.
+        // Keep the last height until the mounted block reports its new bounds;
+        // clamping to the text-length estimate here can scroll back a whole page.
+        let edited_in_place = old_tail == prefix + 1
+            && new_tail == old_tail
+            && self.stamps[prefix].start == stamps[prefix].start
+            && self.stamps[prefix].class == stamps[prefix].class
+            && self.stamps[prefix].flow == stamps[prefix].flow;
         let rows = shown
             .iter()
             .enumerate()
             .map(|(slot, &index)| {
                 let gap = stamped_gap(&stamps, slot, layout);
-                let reusable = if slot < prefix {
+                let reusable = if slot < prefix || (slot == prefix && edited_in_place) {
                     Some(slot)
                 } else if slot >= new_tail {
                     Some(old_tail + slot - new_tail)

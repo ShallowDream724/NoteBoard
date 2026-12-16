@@ -88,6 +88,104 @@ fn assert_continuous(context: &Context, row_label: &str, max: usize) {
 }
 
 #[test]
+fn editing_near_the_end_of_a_tall_paragraph_keeps_each_frame_in_place() {
+    let source = format!("{}末尾", "一段中文".repeat(800));
+    let (context, target, pane) = harness(&source);
+    assert_eq!(pane.document.block_slice().len(), 1);
+    check_edit_offsets(context, target, pane);
+}
+
+#[test]
+fn editing_near_the_end_after_a_table_and_image_keeps_each_frame_in_place() {
+    use super::super::assets;
+    use base64::Engine;
+
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120"><rect width="160" height="120" fill="red"/></svg>"#;
+    let src = format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(svg)
+    );
+    // A wide word takes more lines than the initial byte-count estimate.
+    let source = format!(
+        "{}![插图]({src})\n\n| 甲 | 乙 |\n| --- | --- |\n| 一 | 二 |\n\n{}末尾",
+        "上文\n\n".repeat(10),
+        "W".repeat(180)
+    );
+    let (mut context, mut target, mut pane) = harness(&source);
+    let key = assets::Key::photo(&src, None).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !assets::ready(&key) {
+        context.frame(&mut target, &mut pane);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frames(&mut context, &mut target, &mut pane);
+    check_edit_offsets(context, target, pane);
+}
+
+fn check_edit_offsets(mut context: Context, mut target: Offscreen, mut pane: Pane) {
+    let byte = pane.document.source().find("末尾").unwrap();
+    pane.view.scroll_to_source(byte);
+    frames(&mut context, &mut target, &mut pane);
+    let before = pane.view.scroll.offset;
+    assert!(before > 100.0, "expected a scrolled document, got {before}");
+    let caret_y = |pane: &Pane| {
+        let (_, caret) = pane.view.editor.selection().unwrap();
+        pane.view.editor.caret_rect(caret).unwrap().y
+    };
+    let y = caret_y(&pane);
+    assert!((0.0..HEIGHT).contains(&y));
+    context.input.preedit = "zhong".into();
+    context.input.preedit_cursor = Some((5, 5));
+    context.frame(&mut target, &mut pane);
+    assert!(pane.action.is_none());
+    context.input.preedit.clear();
+    context.input.preedit_cursor = None;
+    for insert in [true, false] {
+        if insert {
+            context.input.text.push('中');
+        } else {
+            context.input.keys.push(cpui::Key::Backspace);
+        }
+        context.frame(&mut target, &mut pane);
+        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+            panic!("expected a text edit");
+        };
+        assert_eq!(text, if insert { "中" } else { "" });
+        let caret = pane
+            .document
+            .replace_rich_selection(&from, &to, &text)
+            .unwrap();
+        pane.view
+            .restore_selection(pane.document.revision(), (caret.clone(), caret));
+        // Sampling only the final frame misses a jump and correction on consecutive frames.
+        for frame in 0..5 {
+            context.frame(&mut target, &mut pane);
+            let offset = pane.view.scroll.offset;
+            let current_y = caret_y(&pane);
+            assert!(
+                (offset - before).abs() <= 0.5 && (current_y - y).abs() <= 0.5,
+                "frame {frame} after {text:?}, scroll {before} → {offset}, caret {y} → {current_y}"
+            );
+        }
+    }
+    assert_eq!(pane.document.source().find("末尾"), Some(byte));
+
+    // A real line wrap must still grow the scroll range and follow the end.
+    let (_, at) = pane.view.editor.selection().unwrap();
+    let caret = pane
+        .document
+        .replace_rich_selection(at, at, &"字".repeat(48))
+        .unwrap();
+    pane.view
+        .restore_selection(pane.document.revision(), (caret.clone(), caret));
+    frames(&mut context, &mut target, &mut pane);
+    let end = pane.view.scroll.clamp(f32::MAX, HEIGHT);
+    assert!(end > before + 10.0);
+    assert!((pane.view.scroll.offset - end).abs() < 0.5);
+}
+
+#[test]
 fn large_task_list_keeps_logical_rows_and_accepts_drag_after_scrolling() {
     let source = (0..COUNT)
         .map(|i| {
