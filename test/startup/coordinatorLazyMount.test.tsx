@@ -10,9 +10,11 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { Editor } from '@tiptap/core';
+import { EditorState } from '@tiptap/pm/state';
+import { EditorView } from '@tiptap/pm/view';
 import { emit } from '@/core/emitter';
 import { TooltipProvider } from '@/components/Tooltip';
-import { documentParser } from '@/features/editor-md/documentExtensions';
+import { documentParser, parseMarkdownDocument } from '@/features/editor-md/documentExtensions';
 
 // ── 模块级 mock（vi.mock 提升）：内核替身与序列化替身 ──
 
@@ -23,20 +25,27 @@ let kernelMounts = 0;
 
 vi.mock('@/features/editor-md/VisualKernel', () => ({
   VisualKernel: ({ onReady }: { onReady: (e: Editor | null) => void }) => {
+    const host = React.useRef<HTMLDivElement>(null);
     React.useEffect(() => {
       kernelMounts += 1;
       const chain = { setTextSelection: () => chain, focus: () => chain, scrollIntoView: () => chain, run: () => true };
-      // 替身内核：挂载即 ready；提供 prosemirrorUndoDepth 所需的最小 history 插件状态
+      // 保留真实的视图和事务，以便协调器在切换后恢复选区。
+      const { schema, manager } = documentParser();
+      const view = new EditorView(host.current, { state: EditorState.create({ schema }) });
       const fake = {
-        isFakeKernel: true,
-        storage: {},
+        view,
+        storage: { markdown: { manager } },
         chain: () => chain,
-        state: { doc: documentParser().schema.topNodeType.createAndFill()!, history$: { done: { eventCount: 0 }, undone: { eventCount: 0 } }, 'history$1': { done: { eventCount: 0 }, undone: { eventCount: 0 } }, 'history$2': { done: { eventCount: 0 }, undone: { eventCount: 0 } } },
+        get state() { return view.state; },
+        get isDestroyed() { return view.isDestroyed; },
       } as unknown as Editor;
       onReady(fake);
-      return () => onReady(null);
-      }, [onReady]);
-    return React.createElement('div', { 'data-testid': 'visual-kernel-stub' });
+      return () => {
+        onReady(null);
+        view.destroy();
+      };
+    }, [onReady]);
+    return React.createElement('div', { ref: host, 'data-testid': 'visual-kernel-stub' });
   },
 }));
 
@@ -44,9 +53,10 @@ vi.mock('@/features/editor-md/serialize', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/editor-md/serialize')>();
   return {
     ...actual,
-    parseMarkdown: (_editor: Editor, content: string) => {
-      // 替身无法真实解析：只记录程序化设置的内容
+    parseMarkdown: (editor: Editor, content: string) => {
       parseCalls.push(content);
+      const { tr, doc } = editor.state;
+      editor.view.dispatch(tr.replaceWith(0, doc.content.size, parseMarkdownDocument(content).content));
     },
     serializeMarkdown: () => {
       // 替身内核的"序列化结果"：以最近一次程序化设置内容代替
