@@ -1,11 +1,8 @@
-// NoteBoard 系统字体枚举 — IPC 接口
-// 🔴 S06 改造（docs/启动性能与低内存根治计划.md §F）：
-//   1. Windows 正常路径不再启动 PowerShell 子进程 / WPF / Add-Type；
-//      使用进程内 GDI EnumFontFamiliesExW 原生枚举（与原 PowerShell 方案同一底层 API，
-//      保持中文族名、同族去重与"纯 SYMBOL_CHARSET 字体不列出"行为一致）。
-//   2. 枚举在 blocking worker 线程执行（async command），不再阻塞 UI。
-//   3. 结果按进程缓存；force_refresh=true 提供设置页强制重新获取的内部路径。
-//   4. GDI 失败时回退 font-kit（保持原有兜底）。
+//! 系统字体目录在工作线程中枚举。Windows 以 DirectWrite 为主，
+//! 同时保留旧版 GDI 可见的族名。
+
+#[cfg(windows)]
+mod directwrite;
 
 use crate::dto::FontFamily;
 use std::collections::BTreeSet;
@@ -22,7 +19,7 @@ pub mod commands {
     use super::*;
 
     /// 枚举本机真实安装的系统字体（不掺杂未安装的虚假推荐项）
-    /// S06：async command，枚举移入 blocking worker；force_refresh 跳过进程缓存
+    /// force_refresh 跳过进程缓存，供重新打开字体选择器时使用。
     #[tauri::command]
     pub async fn list_system_fonts(force_refresh: Option<bool>) -> Result<Vec<FontFamily>, String> {
         let force = force_refresh.unwrap_or(false);
@@ -41,23 +38,24 @@ pub mod commands {
     }
 }
 
-/// 枚举并按现有启发式分类（等宽/中文字体标识行为与改造前一致）
 fn enumerate_and_classify() -> Result<Vec<FontFamily>, String> {
-    let raw_names = enumerate_system_fonts();
-    if raw_names.is_empty() {
-        return Err("empty".to_string());
+    let mut fonts = enumerate_system_fonts();
+    if fonts.is_empty() {
+        fonts = classify_names(fallback_font_kit_enumeration());
     }
-    let mut font_names = BTreeSet::new();
-
-    for name in raw_names {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('@') {
-            font_names.insert(trimmed.to_string());
-        }
+    if fonts.is_empty() {
+        return Err("empty".into());
     }
+    fonts.sort_unstable_by(|left, right| left.family.cmp(&right.family));
+    Ok(fonts)
+}
 
-    // 识别字体属性：等宽字体与中文字体
-    Ok(font_names
+fn classify_names(raw_names: Vec<String>) -> Vec<FontFamily> {
+    raw_names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty() && !name.starts_with('@'))
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|name| {
             let lower = name.to_lowercase();
@@ -73,7 +71,9 @@ fn enumerate_and_classify() -> Result<Vec<FontFamily>, String> {
                 || lower.contains("jetbrains mono")
                 || lower.contains("maple mono")
                 || lower.contains("cascadia");
-            let has_cjk = name.chars().any(|c| (c as u32) >= 0x4E00 && (c as u32) <= 0x9FFF)
+            let has_cjk = name
+                .chars()
+                .any(|c| (c as u32) >= 0x4E00 && (c as u32) <= 0x9FFF)
                 || lower.contains("yahei")
                 || lower.contains("simsun")
                 || lower.contains("simhei")
@@ -97,23 +97,30 @@ fn enumerate_and_classify() -> Result<Vec<FontFamily>, String> {
                 || lower.contains("maple")
                 || lower.contains("wenquanyi");
             FontFamily {
-                family: name,
+                family: name.into(),
+                aliases: Vec::new(),
+                user_faces: Vec::new(),
                 is_monospace,
                 has_cjk,
             }
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(windows)]
-fn enumerate_system_fonts() -> Vec<String> {
-    // 首选：进程内 GDI 原生枚举（消除 PowerShell/WPF/Add-Type 子进程）
-    let native = enumerate_system_fonts_gdi();
-    if !native.is_empty() {
-        return native;
-    }
-    // 兜底：font-kit
-    fallback_font_kit_enumeration()
+fn enumerate_system_fonts() -> Vec<FontFamily> {
+    let mut fonts = directwrite::enumerate().unwrap_or_default();
+    let directwrite_names: BTreeSet<_> = fonts
+        .iter()
+        .flat_map(|font| std::iter::once(&font.family).chain(&font.aliases))
+        .map(|name| name.to_lowercase())
+        .collect();
+    fonts.extend(
+        classify_names(enumerate_system_fonts_gdi())
+            .into_iter()
+            .filter(|font| !directwrite_names.contains(&font.family.to_lowercase())),
+    );
+    fonts
 }
 
 /// GDI EnumFontFamiliesExW 原生枚举。
@@ -160,9 +167,7 @@ fn enumerate_system_fonts_gdi() -> Vec<String> {
     }
 
     unsafe {
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW,
-        };
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW};
 
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
@@ -195,28 +200,21 @@ fn enumerate_system_fonts_gdi() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-fn enumerate_system_fonts() -> Vec<String> {
+fn enumerate_system_fonts() -> Vec<FontFamily> {
     if let Ok(output) = std::process::Command::new("fc-list")
         .args([":", "family"])
         .output()
     {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
-            let mut set = std::collections::HashSet::new();
-            for line in text.lines() {
-                if let Some(first) = line.split(',').next() {
-                    let trimmed = first.trim();
-                    if !trimmed.is_empty() {
-                        set.insert(trimmed.to_string());
-                    }
-                }
-            }
-            if !set.is_empty() {
-                return set.into_iter().collect();
-            }
+            return classify_names(
+                text.lines()
+                    .filter_map(|line| line.split(',').next().map(str::to_owned))
+                    .collect(),
+            );
         }
     }
-    fallback_font_kit_enumeration()
+    Vec::new()
 }
 
 /// font-kit 兜底枚举
@@ -246,6 +244,10 @@ mod tests {
         assert!(!fonts.is_empty(), "GDI 枚举不应为空");
         // Windows 一定存在 Segoe UI
         let has_segoe = fonts.iter().any(|f| f.eq_ignore_ascii_case("Segoe UI"));
-        assert!(has_segoe, "应包含 Segoe UI，实际样例: {:?}", &fonts[..fonts.len().min(5)]);
+        assert!(
+            has_segoe,
+            "应包含 Segoe UI，实际样例: {:?}",
+            &fonts[..fonts.len().min(5)]
+        );
     }
 }

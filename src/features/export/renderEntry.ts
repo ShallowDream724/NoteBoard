@@ -5,6 +5,16 @@ import { paperSize, type PdfPayload, type PdfOptions } from './model';
 import './document.css';
 import { waitForExportFonts } from './fontsReady';
 import { pdfFontStack } from './pdfPreferences';
+import { syncUserFontFaces } from '../../app/userFontFaces';
+import type { FontFamily } from '../../core/ipc/types';
+
+async function prepareFonts(root: HTMLElement) {
+  // The hidden pagination window has its own FontFaceSet. Reuse the host's
+  // inventory, including any refresh made while the print dialog was open.
+  const fonts = await invoke<FontFamily[]>('list_system_fonts').catch(() => []);
+  syncUserFontFaces(fonts);
+  await waitForExportFonts(root);
+}
 
 async function render() {
   const id = location.hash.slice(1);
@@ -30,7 +40,7 @@ async function render() {
       try {
         applyTypography(options);
         if (family !== options.fontFamily) {
-          await waitForExportFonts(root);
+          await prepareFonts(root);
           family = options.fontFamily;
         }
         await invoke('pdf_layout_started', { id, revision });
@@ -39,7 +49,7 @@ async function render() {
       } catch (error) { await invoke('pdf_ready', { id, revision, issues: [], adjustable: [], error: String(error) }); }
     };
     await listen<{ options: PdfOptions; revision: number }>('export-options', ({ payload }) => void update(payload.options, payload.revision));
-    await waitForExportFonts(root);
+    await prepareFonts(root);
     await Promise.all(Array.from(root.querySelectorAll('img')).map(image => image.decode().catch(() => {})));
     await update(options, 0);
   } catch (error) { await invoke('pdf_ready', { id, issues: [], error: String(error) }); }

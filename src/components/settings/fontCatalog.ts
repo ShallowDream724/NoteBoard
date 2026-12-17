@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import * as ipc from '../../core/ipc/commands';
+import { syncUserFontFaces } from '../../app/userFontFaces';
 import type { FontFamily } from '../../core/ipc/types';
 import { getApplicationFontFamilies, PACKAGED_FONT_FAMILIES, subscribeApplicationFontFamilies } from '../../app/fontPack';
 
@@ -26,11 +27,12 @@ const subscribe = (listener: () => void) => { listeners.add(listener); return ()
 const dormant = () => () => {};
 subscribeApplicationFontFamilies(() => publish({ fonts: mergeFonts(), applicationFonts: applicationFonts() }));
 
-export function loadFontCatalog(): Promise<void> {
-  if (systemFonts) return Promise.resolve();
+export function loadFontCatalog(refresh = true): Promise<void> {
   if (request) return request;
-  publish({ loading: true, error: '' });
-  request = ipc.listSystemFonts().then(fonts => {
+  if (!refresh && systemFonts) return Promise.resolve();
+  publish({ loading: systemFonts === null, error: '' });
+  request = ipc.listSystemFonts(refresh).then(fonts => {
+    syncUserFontFaces(fonts);
     systemFonts = fonts; publish({ fonts: mergeFonts(), loading: false });
   }).catch(() => publish({ loading: false, error: '无法读取系统字体，请重试。' })).finally(() => { request = null; });
   return request;
@@ -53,6 +55,8 @@ export function filterFonts(fonts: FontFamily[], category: FontFilterCategory, q
   const classified = fonts.filter(font => category === 'all' || (category === 'mono' ? isMono(font) : category === 'zh' ? isCjk(font) : !isCjk(font)));
   const term = query.trim().toLowerCase();
   if (!term) return classified;
-  const matches = classified.filter(font => font.family.toLowerCase().includes(term));
-  return matches.length || category === 'all' ? matches : fonts.filter(font => font.family.toLowerCase().includes(term));
+  const matchesQuery = (font: FontFamily) => font.family.toLowerCase().includes(term)
+    || font.aliases?.some(name => name.toLowerCase().includes(term));
+  const matches = classified.filter(matchesQuery);
+  return matches.length || category === 'all' ? matches : fonts.filter(matchesQuery);
 }

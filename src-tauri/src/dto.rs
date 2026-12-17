@@ -355,8 +355,20 @@ pub enum RegisterResult {
 #[serde(rename_all = "camelCase")]
 pub struct FontFamily {
     pub family: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_faces: Vec<UserFontFace>,
     pub is_monospace: bool,
     pub has_cjk: bool,
+}
+
+/// DirectWrite 登记的当前用户字体，供无法按族名访问它们的 WebView 使用。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UserFontFace {
+    pub path: String,
+    pub weight: u16,
+    pub style: String,
 }
 
 /// 应用内字体资源包中的单个可注册字形；path 只指向校验通过的应用数据目录文件。

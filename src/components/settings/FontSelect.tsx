@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ChevronDown, Search, Loader2, Check, X } from 'lucide-react';
@@ -15,12 +15,13 @@ interface FontSelectProps {
 
 export function FontSelect({ value, onChange, label, isMonospaceOnly = false, filterType, placeholder = '选择或输入字体', defaultLabel }: FontSelectProps) {
   const [open, setOpen] = useState(false);
+  useEffect(() => { if (value) void loadFontCatalog(false); }, [value]);
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Anchor asChild>
       <div className="nb-font-select" data-open={open || undefined}>
         <Popover.Trigger asChild>
           <button type="button" className="nb-font-trigger" aria-label={label ?? placeholder}>
-            <span className="nb-font-name" style={{ fontFamily: value ? `"${value}", var(--ui-font-family)` : undefined, color: value ? undefined : 'var(--editor-text-muted)' }}>{value || placeholder}</span>
+            <span className="nb-font-name" style={{ fontFamily: value ? `${JSON.stringify(value)}, var(--ui-font-family)` : undefined, color: value ? undefined : 'var(--editor-text-muted)' }}>{value || placeholder}</span>
             <ChevronDown size={14} />
           </button>
         </Popover.Trigger>
@@ -43,6 +44,10 @@ function FontMenu({ value, label, defaultLabel, initialCategory, choose }: {
   const [active, setActive] = useState(-1);
   const catalog = useFontCatalog(true);
   const fonts = useMemo(() => filterFonts(catalog.fonts, category, query), [catalog.fonts, category, query]);
+  const typed = query.trim();
+  const normalized = typed.toLowerCase();
+  const exact = fonts.find(font => font.family.toLowerCase() === normalized
+    || font.aliases?.some(name => name.toLowerCase() === normalized));
   const search = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -65,7 +70,7 @@ function FontMenu({ value, label, defaultLabel, initialCategory, choose }: {
                 event.preventDefault();
                 if (active === 0) choose('');
                 else if (active > 0 && fonts[active - 1]) choose(fonts[active - 1].family);
-                else if (query.trim()) choose(query.trim());
+                else if (typed) choose(exact?.family ?? (fonts.length === 1 ? fonts[0].family : typed));
               }
             }} />
         </div>
@@ -85,13 +90,13 @@ function FontMenu({ value, label, defaultLabel, initialCategory, choose }: {
                 className="nb-font-option" data-active={active === item.index || undefined}
                 style={{ position: 'absolute', top: 0, left: 0, transform: `translateY(${item.start}px)` }}
                 onClick={() => choose(font?.family ?? '')}>
-                <span className="nb-font-name" style={{ fontFamily: font ? `"${font.family}", sans-serif` : undefined }}>{font?.family ?? defaultLabel ?? '系统默认（跟随系统）'}</span>
+                <span className="nb-font-name" style={{ fontFamily: font ? `${JSON.stringify(font.family)}, sans-serif` : undefined }}>{font?.family ?? defaultLabel ?? '系统默认（跟随系统）'}</span>
                 {font && catalog.applicationFonts.has(font.family.toLowerCase()) && <small>应用字体</small>}
                 {font?.isMonospace && <small>等宽</small>}{selected && <Check size={14} />}
               </button>;
             })}
           </div>
         </div>
-        {query.trim() && <button type="button" className="nb-font-custom" onClick={() => choose(query.trim())}>使用“{query.trim()}”</button>}
+        {typed && !exact && <button type="button" className="nb-font-custom" onClick={() => choose(typed)}>使用“{typed}”</button>}
       </Popover.Content>;
 }

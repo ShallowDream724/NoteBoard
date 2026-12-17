@@ -235,6 +235,8 @@ export type RegisterResult =
 
 export interface FontFamily {
   family: string;
+  aliases?: string[];
+  userFaces?: { path: string; weight: number; style: string }[];
   isMonospace: boolean;
   hasCjk: boolean;
 }
