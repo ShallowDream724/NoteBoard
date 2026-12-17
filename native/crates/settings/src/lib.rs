@@ -6,3 +6,4 @@ mod image_editor;
 mod pdf_preferences;
 
 pub use model::*;
+pub use pdf_preferences::pdf_paper_dimensions_mm;

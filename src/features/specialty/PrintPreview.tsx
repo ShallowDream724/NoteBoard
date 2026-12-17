@@ -48,7 +48,7 @@ export default function PrintPreview({ snapshot }: { snapshot: PrintSource }) {
     }
   });
   const capture = useCallback(async () => ({
-    title: snapshot.title, source: snapshot.source, inputFormat: snapshot.kind,
+    title: snapshot.title, source: snapshot.source, inputFormat: snapshot.kind, sourcePath: snapshot.path ?? undefined,
     baseDirectory: snapshot.path ? parentDirectory(snapshot.path) : '',
   }), [snapshot]);
   const exported = useCallback(async (path: string, warnings?: string) => {

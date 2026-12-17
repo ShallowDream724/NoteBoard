@@ -82,13 +82,16 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
     return pages;
   }, [loaded]);
   const pageHeight = width * (loaded ? loaded.height / loaded.width : 297 / 210);
-  const virtual = useVirtualizer({ count: loaded?.pdf.numPages ?? 0, getScrollElement: () => scroll.current, estimateSize: () => pageHeight + 36, overscan: 1 });
-  useEffect(() => { virtual.measure(); }, [pageHeight, virtual]);
+  // The previous document stays visible while an updated PDF is loading.
+  const outsideNumbers = loaded?.receipt?.pageNumbers === false;
+  const pageStride = pageHeight + (outsideNumbers ? 36 : 20);
+  const virtual = useVirtualizer({ count: loaded?.pdf.numPages ?? 0, getScrollElement: () => scroll.current, estimateSize: () => pageStride, overscan: 1 });
+  useEffect(() => { virtual.measure(); }, [pageStride, virtual]);
   useEffect(() => {
     if (!navigation?.id || !loaded || loaded.key !== documentKey) return;
     const location = receipt?.locations.find(location => location.id === navigation.id);
-    if (location) virtual.scrollToOffset(Math.max(0, (location.page - 1) * (pageHeight + 36) + (loaded.height - location.rect[3]) * width / loaded.width - 50));
-  }, [navigation, receipt, loaded, documentKey, virtual, pageHeight, width]);
+    if (location) virtual.scrollToOffset(Math.max(0, (location.page - 1) * pageStride + (loaded.height - location.rect[3]) * width / loaded.width - 50));
+  }, [navigation, receipt, loaded, documentKey, virtual, pageStride, width]);
   return <div ref={scroll} className="export-preview" role="region" tabIndex={0} aria-label="PDF 预览"
     onPointerDown={event => {
       if (!(event.target instanceof Element && event.target.closest('button'))) event.currentTarget.focus({ preventScroll: true });
@@ -102,7 +105,7 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
     <div style={{ height: virtual.getTotalSize(), position: 'relative', width, margin: '20px auto' }}>
       {loaded && virtual.getVirtualItems().map(item => <div key={item.key} style={{ position: 'absolute', top: item.start, left: 0 }}>
         <Page pdf={loaded.pdf} index={item.index} width={width} locations={locations.get(item.index + 1) ?? EMPTY_LOCATIONS} selected={selected} onSelect={onSelect} issues={loaded.key === documentKey ? issues : undefined}/>
-        <div className="export-page-number">{item.index + 1}</div>
+        {outsideNumbers && <div className="export-page-number" aria-hidden="true">{item.index + 1}</div>}
       </div>)}
     </div>
   </div>;

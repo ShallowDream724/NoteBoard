@@ -24,6 +24,8 @@ async function render() {
     const style = document.createElement('style'); style.textContent = payload.fontCss; document.head.append(style);
     document.title = payload.title;
     const applyTypography = (options: PdfOptions) => {
+      // System print uses CSS margin boxes. PDF page numbers are drawn separately.
+      document.head.querySelector('style#nb-system-print-page')?.remove();
       document.documentElement.style.setProperty('--export-font-family', pdfFontStack(options.fontFamily));
       document.documentElement.style.setProperty('--export-font', `${options.fontPt}pt`);
       document.documentElement.style.setProperty('--export-line', String(options.lineHeight));

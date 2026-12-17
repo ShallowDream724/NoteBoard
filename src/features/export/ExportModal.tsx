@@ -10,11 +10,13 @@ import { ExportDiagnostics, ExportSidebarFeedback } from './ExportDiagnostics';
 import { ExportProgress } from './ExportProgress';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { DEFAULT_NATIVE_EXTENSION } from '../../core/nativeDocument';
+import { isPdfPaper, paperChoices } from '../../core/pdfPaper';
 import { richExportDiagnostics } from './richDiagnostics';
 import { formatFileSize } from '../../core/formatFileSize';
 import { DraftNumberField } from './DraftNumberField';
 import { FontSelect } from '../../components/settings/FontSelect';
 import { validPdfFont } from './pdfPreferences';
+import { sameKey } from '../explorer/pathUtils';
 import './export.css';
 
 type ExportCapture = (signal: AbortSignal) => Promise<ExportSnapshot>;
@@ -33,6 +35,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   const [captureError, setCaptureError] = useState('');
   const [captureStartedAt, setCaptureStartedAt] = useState(() => performance.now());
   const [format, setFormat] = useState('pdf');
+  const [omitAnnotations, setOmitAnnotations] = useState(false);
   const [error, setError] = useState(''); const [saving, setSaving] = useState(false);
   const [printing, setPrinting] = useState(false);
   const { options, updatePage, updateItem, resetPage } = usePdfOptions(error => setError(`无法记住页面设置：${String(error)}`));
@@ -44,7 +47,10 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   const navigateToItem = (id: string) => { setItem(id); setNavigation(value => ({ id, serial: (value?.serial ?? 0) + 1 })); };
   const [itemSearch, setItemSearch] = useState('');
   const path = useSettingsStore(s => s.settings.export?.pandocPath ?? '');
-  const { document, PdfPreview, summary, loading, error: preparationError } = useExportPreparation(snapshot, format);
+  const exportSource = useMemo(() => snapshot && omitAnnotations ? { ...snapshot, omitAnnotations: true } : snapshot,
+    [snapshot, omitAnnotations]);
+  const { document, PdfPreview, summary, loading, error: preparationError } = useExportPreparation(
+    format === 'noteboard' ? snapshot : exportSource, format);
   const pdf = usePdfJob(document, options, format === 'pdf', captureStartedAt);
   const preparing = (!snapshot && !captureError) || loading;
   useEffect(() => {
@@ -53,7 +59,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   useEffect(() => { setAcceptedReceipt(undefined); }, [document, pdf.receipt?.id]);
   useEffect(() => {
     let disposed = false;
-    setSnapshot(null); setCaptureError(''); setCaptureStartedAt(performance.now());
+    setSnapshot(null); setOmitAnnotations(false); setCaptureError(''); setCaptureStartedAt(performance.now());
     const controller = new AbortController();
     const current = { controller } as { controller: AbortController; pandoc?: string }; session.current = current;
     const pending = capture ? capture(controller.signal)
@@ -86,8 +92,10 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   const issueIds = useMemo(() => new Set(pdf.receipt?.issues.filter(issue => issue.blocking).map(issue => issue.id) ?? []), [pdf.receipt]);
   const richDiagnostics = useMemo(() => richExportDiagnostics(summary, format), [summary, format]);
   const failure = captureError || preparationError || error;
-  const diagnostics = useMemo(() => [failure, pdf.error,
-    ...richDiagnostics, ...(pdf.receipt?.issues.map(issue => `${itemIndex.get(issue.id)?.label ?? issue.id}: ${issue.message}`) ?? [])].filter(Boolean).join('\n\n'), [failure, pdf.error, pdf.receipt, itemIndex, richDiagnostics]);
+  const diagnostics = useMemo(() => [failure, format === 'pdf' && pdf.error,
+    ...(format === 'pdf' ? pdf.receipt?.issues.filter(issue => issue.blocking)
+      .map(issue => `${itemIndex.get(issue.id)?.label ?? issue.id}：${issue.message}`) ?? [] : []),
+  ].filter(Boolean).join('\n\n'), [failure, format, pdf.error, pdf.receipt, itemIndex]);
   const visibleItems = useMemo(() => {
     const result = []; const query = itemSearch.toLowerCase();
     for (const id of pdf.receipt?.adjustable ?? []) {
@@ -101,7 +109,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   const blocked = pdf.receipt?.issues.some(issue => issue.blocking);
   const receiptKey = pdf.receipt ? `${pdf.receipt.id}:${pdf.receipt.revision}` : undefined;
   const accepted = acceptedReceipt !== undefined && acceptedReceipt === receiptKey;
-  const footerMessage = failure || pdf.error || (blocked ? '有内容超出页面，点击红色标记调整。' : '');
+  const footerMessage = failure || (format === 'pdf' && pdf.error) || (blocked ? '请检查标记的内容，确认后再导出。' : '');
   const pdfSummary = format === 'pdf' && pdf.receipt
     ? <span className="export-pdf-meta" aria-label="已生成 PDF 信息">{pdf.receipt.pages} 页 · {formatFileSize(pdf.receipt.size)}{pdf.busy ? ' · 正在更新' : ''}</span>
     : undefined;
@@ -114,17 +122,25 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
     setSaving(true); setError('');
     try {
       const extension = format === 'noteboard' ? DEFAULT_NATIVE_EXTENSION : format === 'html5' ? 'html' : format === 'latex' ? 'tex' : format;
-      const destination = await save({ defaultPath: snapshot.title.replace(/\.[^.]+$/, '') + '.' + extension,
+      const copy = snapshot.sourcePath && ((format === 'noteboard' && snapshot.inputFormat === 'noteboard') ||
+        (format === 'md' && snapshot.inputFormat === 'markdown'));
+      const destination = await save({ defaultPath: snapshot.title.replace(/\.[^.]+$/, '') + (copy ? ' - 副本' : '') + '.' + extension,
         filters: [{ name: format === 'noteboard' ? 'NoteBoard 文档' : format.toUpperCase(), extensions: [extension] }] });
       signal.throwIfAborted();
       if (!destination) return;
+      if (snapshot.sourcePath && sameKey(destination, snapshot.sourcePath)) {
+        throw new Error('请选择其他文件名，避免覆盖正在编辑的原文档。');
+      }
       let warnings = '';
       if (format === 'pdf' && pdf.receipt) await invoke('save_pdf', { id: pdf.receipt.id, revision: pdf.receipt.revision, path: destination });
       else if (format === 'md' || format === 'noteboard' || format === 'html5') {
         const { prepareTextExport, prepareHtmlExport } = await import('./documentConversion');
         const content = format === 'html5'
-          ? await prepareHtmlExport(snapshot.source, snapshot.title, snapshot.baseDirectory, signal, snapshot.inputFormat)
-          : await prepareTextExport(snapshot.source, format, snapshot.baseDirectory, signal, snapshot.inputFormat);
+          ? await prepareHtmlExport(snapshot.source, snapshot.title, snapshot.baseDirectory, signal, snapshot.inputFormat, omitAnnotations)
+          : await prepareTextExport(format === 'noteboard' && snapshot.nativeCopySource ? snapshot.nativeCopySource() : snapshot.source,
+            format, snapshot.baseDirectory, signal, snapshot.inputFormat,
+            undefined, format === 'noteboard' ? { sourcePath: snapshot.sourcePath, destination } : undefined,
+            format !== 'noteboard' && omitAnnotations);
         signal.throwIfAborted();
         const { writeDocument } = await import('../../core/ipc/commands');
         const result = await writeDocument(destination, content, 'utf8', 'lf');
@@ -134,10 +150,10 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
         const id = crypto.randomUUID(); current.pandoc = id;
         await invoke('begin_pandoc', { id }); signal.throwIfAborted();
         const { preparePandoc } = await import('./documentConversion');
-        const source = await preparePandoc(snapshot.source, signal, snapshot.inputFormat, snapshot.baseDirectory); signal.throwIfAborted();
+        const source = await preparePandoc(snapshot.source, signal, snapshot.inputFormat, snapshot.baseDirectory, omitAnnotations); signal.throwIfAborted();
         warnings = await invoke<string>('pandoc_export', { id, path, format, source, directory: snapshot.baseDirectory, destination });
       }
-      const notices = [...richDiagnostics, warnings].filter(Boolean).join('\n') || undefined;
+      const notices = warnings || undefined;
       if (onExported) {
         await onExported(destination, notices);
         onClose();
@@ -177,31 +193,29 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
           <option value="noteboard">{snapshot?.inputFormat === 'noteboard' ? 'NoteBoard 副本 (.nb)' : 'NoteBoard 文档 (.nb)'}</option>
           <option value="docx">Word (.docx)</option><option value="html5">HTML</option><option value="latex">LaTeX</option>
         </select></label>
+        {format !== 'noteboard' && (snapshot?.inputFormat === 'noteboard' || !!summary?.annotations || omitAnnotations) &&
+          <label className="export-field export-format">补充说明<select disabled={saving || printing} value={omitAnnotations ? 'omit' : 'include'}
+            onChange={e => { setError(''); setCaptureStartedAt(performance.now()); setOmitAnnotations(e.target.value === 'omit'); }}>
+            <option value="include">全部保留</option><option value="omit">全部排除</option>
+          </select></label>}
       </section>
       {format === 'pdf' ? <>
         <section className="export-settings-section">
         <div className="export-section-title"><h4>页面</h4>
           <button type="button" className="export-reset" aria-label="恢复 PDF 默认设置" onClick={() => { setError(''); resetPage(); }}>恢复默认</button>
         </div>
-        <div className="export-two"><label className="export-field">纸张<select value={options.paper} onChange={e => updatePage('paper', e.target.value as 'A4' | 'Letter')}><option>A4</option><option>Letter</option></select></label>
-          <label className="export-field">方向<select value={String(options.landscape)} onChange={e => updatePage('landscape', e.target.value === 'true')}><option value="false">纵向</option><option value="true">横向</option></select></label></div>
-        <div className="export-two">{number('marginMm', '上下边距 (mm)', 0, 40, 1)}{number('horizontalMarginMm', '左右边距 (mm)', 0, 40, 1)}</div>
-        </section>
-        <section className="export-settings-section"><h4>正文</h4>
-        <div className="export-two export-typography">
-          <div className="export-field">字体
-            <FontSelect label="正文字体" placeholder="跟随正文" defaultLabel="跟随正文" value={options.fontFamily}
-              onChange={family => {
-                if (!validPdfFont(family)) { setError('请输入有效的字体名称，长度不超过 128 个字符。'); return; }
-                setError(''); updatePage('fontFamily', family);
-              }} />
-          </div>
-          {number('fontPt', '字号 (pt)', 8, 24, .5)}
+        <label className="export-field">纸张<select value={options.paper} onChange={e => {
+          if (isPdfPaper(e.target.value)) updatePage('paper', e.target.value);
+        }}>
+          {paperChoices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <div className="export-two">
+          <label className="export-field">方向<select value={String(options.landscape)} onChange={e => updatePage('landscape', e.target.value === 'true')}><option value="false">纵向</option><option value="true">横向</option></select></label>
+          <label className="export-field export-page-numbers">页码<select value={String(options.pageNumbers)} onChange={e => updatePage('pageNumbers', e.target.value === 'true')}>
+            <option value="true">显示页码</option><option value="false">不显示页码</option>
+          </select></label>
         </div>
-        <div className="export-two">{number('lineHeight', '段内行距 (倍)', 1, 2.5, .1)}{number('paragraphSpacingEm', '段后距 (em)', 0, 2, .05)}</div>
-        </section>
-        <section className="export-settings-section">
-        <label className="export-check export-page-numbers"><input type="checkbox" checked={options.pageNumbers} onChange={e => updatePage('pageNumbers', e.target.checked)}/>页码</label>
+        <div className="export-two">{number('marginMm', '上下边距 (mm)', 0, 40, 1)}{number('horizontalMarginMm', '左右边距 (mm)', 0, 40, 1)}</div>
         {options.pageNumbers && <div className="export-two">
           <label className="export-field">页码位置<select value={options.pageNumberPosition} onChange={e => updatePage('pageNumberPosition', e.target.value as typeof options.pageNumberPosition)}>
             <option value="bottom-center">底部居中</option><option value="bottom-left">左下角</option><option value="bottom-right">右下角</option>
@@ -211,6 +225,19 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
             <option value="number">1</option><option value="total">1 / 10</option><option value="dashes">– 1 –</option>
           </select></label>
         </div>}
+        </section>
+        <section className="export-settings-section"><h4>正文</h4>
+        <div className="export-two export-typography">
+          <div className="export-field">字体
+            <FontSelect installedOnly label="正文字体" placeholder="跟随正文" defaultLabel="跟随正文" value={options.fontFamily}
+              onChange={family => {
+                if (!validPdfFont(family)) { setError('请输入有效的字体名称，长度不超过 128 个字符。'); return; }
+                setError(''); updatePage('fontFamily', family);
+              }} />
+          </div>
+          {number('fontPt', '字号 (pt)', 8, 24, .5)}
+        </div>
+        <div className="export-two">{number('lineHeight', '段内行距 (倍)', 1, 2.5, .1)}{number('paragraphSpacingEm', '段后距 (em)', 0, 2, .05)}</div>
         </section>
         {!!pdf.receipt?.adjustable.length && <section className="export-sidebar-section export-item-settings"><h4>超宽内容</h4>
           {pdf.receipt.adjustable.length > 20 && <input aria-label="搜索超宽内容" placeholder="搜索公式或表格" value={itemSearch} onChange={e => setItemSearch(e.target.value)}/>}
@@ -232,7 +259,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
     </> : <div className="export-empty"><FileOutput size={36}/><p>{preparing ? '正在准备文档…' : format === 'md' ? 'Markdown 文档' : format === 'noteboard' ? 'NoteBoard 文档' : format === 'docx' ? '可编辑的 Word 文档' : format === 'latex' ? 'LaTeX 源文件' : '独立 HTML 文件'}</p></div>}</main></div>
     <footer><ExportDiagnostics message={footerMessage} details={diagnostics}>{pdfSummary}</ExportDiagnostics>
       {!!footerMessage && pdfSummary}
-      {onPrint && format === 'pdf' && <button className="export-primary export-print" disabled={pdf.busy || saving || printing || !pdf.receipt || !!pdf.error || (blocked && !accepted)}
+      {onPrint && format === 'pdf' && <button className="export-primary export-print" disabled={preparing || !!preparationError || pdf.busy || saving || printing || !pdf.receipt || !!pdf.error || (blocked && !accepted)}
         onClick={() => void print()}><Printer size={16}/>打印</button>}
       <button className="export-primary" onClick={() => void download()} disabled={!snapshot || preparing || !!preparationError || saving || printing || (format === 'pdf' && (pdf.busy || !pdf.receipt || !!pdf.error || (blocked && !accepted)))}><Download size={16}/>{saving ? '导出中…' : '导出'}</button></footer>
   </div></div>;

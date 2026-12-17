@@ -6,6 +6,7 @@ mod pdf_document;
 mod output;
 
 use serde::{Deserialize, Serialize};
+use noteboard_settings::pdf_paper_dimensions_mm;
 use std::{collections::HashMap, io::{Read, Seek, SeekFrom}, sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WebviewUrl};
 
@@ -49,6 +50,11 @@ impl From<RawPdfOptions> for PdfOptions {
     }
 }
 impl PdfOptions {
+    fn paper_dimensions_mm(&self) -> Option<(f64, f64)> {
+        let (width, height) = pdf_paper_dimensions_mm(&self.paper)?;
+        Some(if self.landscape { (height, width) } else { (width, height) })
+    }
+
     fn vertical_margins_mm(&self) -> (f64, f64) {
         let top = if self.page_numbers && self.page_number_position.starts_with("top") { self.margin_mm.max(8.0) } else { self.margin_mm };
         let bottom = if self.page_numbers && self.page_number_position.starts_with("bottom") { self.margin_mm.max(8.0) } else { self.margin_mm };
@@ -125,7 +131,7 @@ fn validate(o: &PdfOptions) -> Result<(), String> {
         || !(8.0..=24.0).contains(&o.font_pt)
         || o.font_family.encode_utf16().count() > 128 || o.font_family.contains(char::is_control)
         || !(1.0..=2.5).contains(&o.line_height) || !(0.0..=2.0).contains(&o.paragraph_spacing_em)
-        || !["A4", "Letter"].contains(&o.paper.as_str())
+        || o.paper_dimensions_mm().is_none()
         || !["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].contains(&o.page_number_position.as_str())
         || !["number", "total", "dashes"].contains(&o.page_number_style.as_str()) {
         return Err("排版参数超出范围".into());
@@ -198,7 +204,7 @@ pub async fn update_pdf(app: AppHandle, window: WebviewWindow, id: String, optio
     let (tx, rx) = mpsc::channel();
     let (revision, reuse) = {
         let mut run = job.run.lock().unwrap();
-        if run.completion.is_some() { return Err("预览仍在更新".into()); }
+        if run.completion.is_some() || run.printing { return Err("预览正忙，请稍后重试".into()); }
         let reuse = if same_body_layout(&run.options, &options) { run.raw_revision.zip(run.report.clone()) } else { None };
         run.revision += 1; run.keep_revision = keep_revision; run.options = options.clone(); run.completion = Some(tx); run.printing = reuse.is_some();
         (run.revision, reuse)
@@ -257,6 +263,34 @@ pub fn read_pdf(app: AppHandle, window: WebviewWindow, id: String, revision: Opt
     } else { file.read_to_end(&mut bytes).map_err(|e| e.to_string())?; }
     Ok(tauri::ipc::Response::new(bytes))
 }
+
+#[cfg(windows)]
+struct SystemPrint(Arc<Job>);
+
+#[cfg(windows)]
+impl Drop for SystemPrint {
+    fn drop(&mut self) {
+        self.0.run.lock().unwrap().printing = false;
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn show_system_print_dialog(app: AppHandle, window: WebviewWindow, id: String, revision: u64) -> Result<(), String> {
+    let job = job(&app, &id, window.label())?;
+    let preview = app.get_webview_window(&format!("nb-export-{id}")).ok_or("打印预览已关闭")?;
+    let options = {
+        let mut run = job.run.lock().unwrap();
+        if run.revision != revision || run.printing || run.completion.is_some()
+            || !job.files.lock().unwrap().contains(&revision) {
+            return Err("打印预览已更新，请等待当前版本完成".into());
+        }
+        run.printing = true;
+        run.options.clone()
+    };
+    let reservation = Arc::new(SystemPrint(job));
+    pdf::show_system_print_dialog(&preview, &options, reservation).await
+}
+
 #[tauri::command]
 pub fn save_pdf(app: AppHandle, window: WebviewWindow, id: String, revision: Option<u64>, path: String) -> Result<(), String> {
     let job = job(&app, &id, window.label())?;
@@ -319,5 +353,54 @@ mod tests {
         assert!(validate(&value).is_err());
         value.horizontal_margin_mm = f64::NAN;
         assert!(validate(&value).is_err());
+    }
+
+    #[test]
+    fn supported_paper_sizes_use_portrait_and_landscape_dimensions() {
+        let mut value = options();
+        for (paper, width, height) in [
+            ("A3", 297.0, 420.0), ("A4", 210.0, 297.0), ("A5", 148.0, 210.0),
+            ("A6", 105.0, 148.0), ("B4", 250.0, 353.0), ("B5", 176.0, 250.0),
+            ("B6", 125.0, 176.0), ("JIS-B4", 257.0, 364.0), ("JIS-B5", 182.0, 257.0),
+            ("Letter", 215.9, 279.4), ("Legal", 215.9, 355.6), ("Tabloid", 279.4, 431.8),
+        ] {
+            value.paper = paper.into();
+            value.landscape = false;
+            assert!(validate(&value).is_ok());
+            assert_eq!(value.paper_dimensions_mm(), Some((width, height)));
+            value.landscape = true;
+            assert_eq!(value.paper_dimensions_mm(), Some((height, width)));
+        }
+        value.paper = "A0".into();
+        assert!(validate(&value).is_err());
+    }
+
+    #[test]
+    fn system_print_uses_selected_page_geometry_and_numbering() {
+        let mut value = options();
+        value.paper = "JIS-B5".into();
+        value.landscape = true;
+        value.margin_mm = 4.0;
+        value.horizontal_margin_mm = 15.0;
+        value.page_number_position = "top-right".into();
+        value.page_number_style = "total".into();
+        let css = super::pdf::system_print_css(&value).unwrap();
+        assert!(css.starts_with("@page { size: 257mm 182mm; margin: 8mm 15mm 4mm;"));
+        assert!(css.contains(r#"@top-right { content: counter(page) " / " counter(pages);"#));
+
+        value.page_number_position = "bottom-left".into();
+        value.page_number_style = "dashes".into();
+        let css = super::pdf::system_print_css(&value).unwrap();
+        assert!(css.contains("margin: 4mm 15mm 8mm;"));
+        assert!(css.contains(r#"@bottom-left { content: "- " counter(page) " -";"#));
+
+        value.page_number_style = "number".into();
+        let css = super::pdf::system_print_css(&value).unwrap();
+        assert!(css.contains("@bottom-left { content: counter(page);"));
+
+        value.page_numbers = false;
+        let css = super::pdf::system_print_css(&value).unwrap();
+        assert!(css.contains("margin: 4mm 15mm 4mm;"));
+        assert!(!css.contains("counter("));
     }
 }

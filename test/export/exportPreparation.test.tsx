@@ -36,3 +36,26 @@ it('drops stale PDF preparation, shares one summary across text formats and reus
   expect(conversion.prepareSummary).toHaveBeenCalledTimes(1);
   await act(async () => root.unmount());
 });
+
+it('invalidates the print preview and summary when the annotation preference changes', async () => {
+  const root = createRoot(document.createElement('div'));
+  const capture = { title: '草稿.nb', baseDirectory: '', source: 'unsaved', inputFormat: 'noteboard' as const };
+  const withoutNotes = { ...capture, omitAnnotations: true };
+  let current!: ReturnType<typeof useExportPreparation>;
+  let finish!: (value: unknown) => void;
+  function Harness({ omit }: { omit: boolean }) { current = useExportPreparation(omit ? withoutNotes : capture, 'pdf'); return null; }
+  conversion.prepareDocument
+    .mockResolvedValueOnce({ html: 'with notes', richSummary: { annotations: 2 } })
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<Harness omit={false}/>));
+  expect(current.document?.html).toBe('with notes');
+  expect(current.summary?.annotations).toBe(2);
+  await act(async () => root.render(<Harness omit/>));
+  expect(conversion.prepareDocument.mock.lastCall?.[5]).toBe(true);
+  expect(current.document).toBeNull();
+  expect(current.summary).toBeUndefined();
+  await act(async () => finish({ html: 'without notes', richSummary: { annotations: 0 } }));
+  expect(current.document?.html).toBe('without notes');
+  expect(current.summary?.annotations).toBe(0);
+  await act(async () => root.unmount());
+});

@@ -323,7 +323,7 @@ export interface ImageEditorPreferences {
 
 /** Reusable page defaults; document item overrides and export acceptance are session state. */
 export interface PdfPagePreferences {
-  paper: 'A4' | 'Letter';
+  paper: import('../pdfPaper').PdfPaper;
   landscape: boolean;
   marginMm: number;
   horizontalMarginMm: number;

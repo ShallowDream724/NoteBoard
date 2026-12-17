@@ -74,6 +74,61 @@ it('keeps NB-looking Markdown prose as Markdown when its input format is explici
   expect(postMessage.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'result', result: expect.stringContaining('#!noteboard 1') });
 });
 
+it.each(['md', 'pandoc', 'standalone-html', 'html', 'summary', 'noteboard'])('omits only supplementary annotations during %s export', async format => {
+  const postMessage = vi.fn();
+  const scope = { postMessage, onmessage: undefined as undefined | ((event: { data: unknown }) => Promise<void>) };
+  vi.stubGlobal('self', scope);
+  for (const name of ['window', 'document', 'DOMParser']) vi.stubGlobal(name, undefined);
+  const { encodeNativeDocument, decodeNativeFile } = await import('../../src/core/nativeDocument');
+  const source = encodeNativeDocument({ type: 'doc', content: [
+    { type: 'paragraph', content: [
+      { type: 'text', text: 'KeepInlineText', marks: [{ type: 'bold' }, { type: 'annotationReference', attrs: { id: 'inline' } }] },
+    ] },
+    { type: 'image', attrs: { src: 'https://example.test/body.png', caption: 'KeepFigureCaption', annotationId: 'image' } },
+    { type: 'table', attrs: { caption: 'KeepTableCaption', annotationId: 'table' }, content: [
+      { type: 'tableRow', content: [{ type: 'tableCell', content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'KeepCellText' }] },
+      ] }] },
+    ] },
+    { type: 'annotationStore', content: [
+      { type: 'annotationBody', attrs: { id: 'inline' }, content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'OmitInlineNote' }] },
+      ] },
+      { type: 'annotationBody', attrs: { id: 'image' }, content: [
+        { type: 'image', attrs: { src: 'OmitImageAsset.png' } },
+      ] },
+      { type: 'annotationBody', attrs: { id: 'table' }, content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'OmitTableNote' }] },
+      ] },
+      { type: 'annotationBody', attrs: { id: 'orphan' }, content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'OmitOrphanNote' }] },
+      ] },
+    ] },
+  ] });
+  await startWorker();
+  await scope.onmessage!({ data: { type: 'convert', format, title: 'Notes', directory: 'C:/Notes', inputFormat: 'noteboard',
+    markdown: source, omitAnnotations: true,
+    ...(format === 'noteboard' ? { nativeCopy: { sourcePath: 'C:/Notes/Notes.nb', destination: 'C:/Notes/Copy.nb' } } : {}),
+  } });
+
+  const message = postMessage.mock.calls.at(-1)?.[0];
+  expect(message?.type, JSON.stringify(message)).toBe('result');
+  expect(postMessage.mock.calls.map(([message]) => message.type)).toEqual(['result']);
+  if (format === 'summary') {
+    expect(message.result.annotations).toBe(0);
+  } else if (format === 'noteboard') {
+    expect(decodeNativeFile(message.result).document).toEqual(decodeNativeFile(source).document);
+  } else {
+    const output = typeof message.result === 'string' ? message.result : message.result.html;
+    expect(output).toContain('KeepInlineText');
+    expect(output).toContain('KeepCellText');
+    expect(output).toContain('KeepFigureCaption');
+    expect(output).toContain('KeepTableCaption');
+    expect(output).toContain('https://example.test/body.png');
+    expect(output).not.toMatch(/OmitInlineNote|OmitImageAsset|OmitTableNote|OmitOrphanNote|data-export-annotation=|"t":"Note"|export-note-\d/);
+  }
+});
+
 it('summarizes non-PDF exports without rendering diagrams or requesting image assets', async () => {
   const postMessage = vi.fn();
   const scope = { postMessage, onmessage: undefined as undefined | ((event: { data: unknown }) => Promise<void>) };

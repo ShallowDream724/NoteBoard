@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { ExportSettings } from '../../src/core/ipc/types';
-import { DEFAULT_PDF } from '../../src/features/export/model';
+import { DEFAULT_PDF, paperSize } from '../../src/features/export/model';
 import { pdfFontStack, restorePdfOptions } from '../../src/features/export/pdfPreferences';
 import { usePdfOptions } from '../../src/features/export/usePdfOptions';
 import { DraftNumberField } from '../../src/features/export/DraftNumberField';
@@ -31,11 +31,18 @@ it('restores every reusable page choice with fresh document-specific state', () 
 });
 
 it('falls back for invalid values without discarding valid preferences', () => {
-  expect(restorePdfOptions({ paper: 'A3', landscape: 'yes', marginMm: -1, horizontalMarginMm: 41,
+  expect(restorePdfOptions({ paper: 'toString', landscape: 'yes', marginMm: -1, horizontalMarginMm: 41,
     fontFamily: 'bad\nname', fontPt: Infinity, lineHeight: NaN, paragraphSpacingEm: null, pageNumbers: 1,
     pageNumberPosition: 'middle', pageNumberStyle: 'total',
   })).toEqual({ ...DEFAULT_PDF, pageNumberStyle: 'total' });
   expect(restorePdfOptions([])).toEqual(DEFAULT_PDF);
+});
+
+it.each([
+  ['A3', 297, 420], ['B4', 250, 353], ['B5', 176, 250], ['JIS-B5', 182, 257], ['Letter', 215.9, 279.4],
+])('restores %s sheets and rotates the page without changing the default dimensions', (paper, w, h) => {
+  expect(paperSize(restorePdfOptions({ paper, landscape: true }))).toEqual([h, w]);
+  expect(paperSize(restorePdfOptions({ paper }))).toEqual([w, h]);
 });
 
 it('keeps family names as one CSS string, with a reset back to the document font', () => {

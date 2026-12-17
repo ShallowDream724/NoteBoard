@@ -728,7 +728,7 @@ mod tests {
         let mut current = parse_settings(r#"{"export":{"pandocPath":"custom-pandoc.exe"},"editor":{"softWrap":false}}"#).unwrap();
         assert_eq!(current.export.pdf.font_pt, 10.5);
         commit_patch(&mut current, &serde_json::json!({"export":{"pdf":{
-            "paper":"Letter", "landscape":true, "marginMm":22, "horizontalMarginMm":18,
+            "paper":"JIS-B5", "landscape":true, "marginMm":22, "horizontalMarginMm":18,
             "fontFamily":"宋体", "fontPt":16, "lineHeight":1.8, "paragraphSpacingEm":1.2, "pageNumbers":false,
             "pageNumberPosition":"top-right", "pageNumberStyle":"total"
         }}}), |_| Ok(())).unwrap();
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(restored.export.pandoc_path, "custom-pandoc.exe");
         assert!(!restored.editor.soft_wrap);
         assert_eq!(serde_json::to_value(restored.export.pdf).unwrap(), serde_json::json!({
-            "paper":"Letter", "landscape":true, "marginMm":22.0, "horizontalMarginMm":18.0,
+            "paper":"JIS-B5", "landscape":true, "marginMm":22.0, "horizontalMarginMm":18.0,
             "fontFamily":"宋体", "fontPt":18.0, "lineHeight":1.8, "paragraphSpacingEm":1.2, "pageNumbers":false,
             "pageNumberPosition":"top-right", "pageNumberStyle":"total"
         }));
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn invalid_saved_pdf_fields_use_defaults_without_discarding_valid_settings() {
         let settings = parse_settings(r#"{"editor":{"softWrap":false},"export":{"pandocPath":"pandoc.exe","pdf":{
-            "paper":"A3", "landscape":"yes", "marginMm":-1, "horizontalMarginMm":41,
+            "paper":"A0", "landscape":"yes", "marginMm":-1, "horizontalMarginMm":41,
             "fontPt":"large", "lineHeight":3, "paragraphSpacingEm":null, "pageNumbers":1,
             "pageNumberPosition":"middle", "pageNumberStyle":"total", "items":{"private":"wrap"}, "acceptedReceipt":"old"
         }}}"#).unwrap();
@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn pdf_preferences_reject_invalid_or_document_specific_writes() {
         for pdf in [
-            serde_json::json!({"paper":"A3"}), serde_json::json!({"landscape":"true"}),
+            serde_json::json!({"paper":"A0"}), serde_json::json!({"landscape":"true"}),
             serde_json::json!({"marginMm":41}), serde_json::json!({"horizontalMarginMm":-1}),
             serde_json::json!({"fontPt":0}), serde_json::json!({"lineHeight":3}),
             serde_json::json!({"fontFamily":"a\nb"}), serde_json::json!({"fontFamily":"字".repeat(129)}),

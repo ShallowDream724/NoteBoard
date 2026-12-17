@@ -27,7 +27,7 @@ export function useExportPreparation(snapshot: ExportSnapshot | null, format: st
     const prepare = async (): Promise<Prepared> => {
       if (mode === 'summary') return { snapshot, summary: await prepareSummary(snapshot, signal) };
       const [document, { PdfPreview }] = await Promise.all([
-        prepareDocument(snapshot.source, snapshot.title, snapshot.baseDirectory, signal, snapshot.inputFormat),
+        prepareDocument(snapshot.source, snapshot.title, snapshot.baseDirectory, signal, snapshot.inputFormat, snapshot.omitAnnotations),
         import('./PdfPreview'),
       ]);
       return { snapshot, document, preview: PdfPreview, summary: document.richSummary };

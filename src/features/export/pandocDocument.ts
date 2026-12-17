@@ -9,6 +9,7 @@ import { documentTableStyle } from '../editor-md/documentPresentation';
 import { documentColor } from '../document-style/colors';
 import { figureCaptionContent, normalizeFigureCaption } from '../editor-md/figureCaption';
 import { resolveDocumentImageSource } from '../../core/documentImageSource';
+import { imageGridColumns } from '../../core/document/imageGrid';
 
 type Ast = { t: string; c?: unknown };
 type Attributes = Record<string, string>;
@@ -75,7 +76,7 @@ export function pandocSource(source: string | DocumentNode, baseDirectory = ''):
       else if (mark.type.name === 'link') result = [node('Link', [attr(), result, [mark.attrs.href, mark.attrs.title ?? '']])];
       else if (mark.type.name === 'highlight') presentation['nb-background'] = isSafeHighlightColor(mark.attrs.color) ? mark.attrs.color : '#ffff00';
       else if (mark.type.name === 'textColor' && documentColor(mark.attrs.color)) presentation['nb-color'] = documentColor(mark.attrs.color)!;
-      else if (!['conceal', 'annotationReference', 'textColor'].includes(mark.type.name)) throw new Error(`无法导出标记 ${mark.type.name}，请保留原生文档。`);
+      else if (!['conceal', 'annotationReference', 'textColor', 'authoringLiteral'].includes(mark.type.name)) throw new Error(`无法导出标记 ${mark.type.name}，请保留原生文档。`);
     }
     return Object.keys(presentation).length ? [node('Span', [attr(['noteboard-presentation'], presentation), result])] : result;
   }
@@ -103,6 +104,7 @@ export function pandocSource(source: string | DocumentNode, baseDirectory = ''):
       }
       case 'heading': return [node('Header', [value.attrs.level, attr([], paragraphAttributes(value)), inlines(value)])];
       case 'codeBlock': return [node('CodeBlock', [attr(value.attrs.language ? [value.attrs.language] : []), value.textContent])];
+      case 'authoringRaw': return [node('CodeBlock', [attr(), value.textContent])];
       case 'nativeError': return [node('CodeBlock', [attr(), String(value.attrs.raw ?? '')])];
       case 'blockquote': return [node('BlockQuote', children(value, block))];
       case 'horizontalRule': return [node('HorizontalRule')];
@@ -175,4 +177,3 @@ export function pandocSource(source: string | DocumentNode, baseDirectory = ''):
   for (const id of bodies.keys()) if (!usedNotes.has(id)) blocks.push(node('Para', [note(id)]));
   return JSON.stringify({ blocks, meta: {} });
 }
-import { imageGridColumns } from '../../core/document/imageGrid';

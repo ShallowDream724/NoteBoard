@@ -21,7 +21,7 @@ export function indexRichContent(source: JSONContent) {
   const index = (value: JSONContent, path: string) => {
     // An unknown block has an explicit, lossless portable representation. The
     // native error block already carries the exact original source fragment.
-    if (!knownNodes.has(value.type ?? '') || value.type === 'nativeError') { summary.recovered = (summary.recovered ?? 0) + 1; return; }
+    if (!knownNodes.has(value.type ?? '') || value.type === 'nativeError' || value.type === 'authoringRaw') { summary.recovered = (summary.recovered ?? 0) + 1; return; }
     for (const mark of value.marks ?? []) {
       if (!knownMarks.has(mark.type)) throw new Error(`无法导出标记 ${mark.type}（${path}），请保留原生文档。`);
       if (mark.type === 'conceal') summary.concealed++;
@@ -41,6 +41,7 @@ export function indexRichContent(source: JSONContent) {
   index(source, '正文');
   for (const id of references) if (!bodies.has(id)) throw new Error(`补充说明 ${id} 缺少正文，无法完整导出。`);
   const ids = [...references];
+  for (const id of bodies.keys()) if (!references.has(id)) ids.push(id);
   summary.annotations = ids.length;
   return { summary, bodies, ids };
 }

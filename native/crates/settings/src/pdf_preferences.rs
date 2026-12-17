@@ -3,6 +3,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Returns the portrait dimensions for a persisted PDF paper identifier.
+pub fn pdf_paper_dimensions_mm(paper: &str) -> Option<(f64, f64)> {
+    Some(match paper {
+        "A3" => (297.0, 420.0),
+        "A4" => (210.0, 297.0),
+        "A5" => (148.0, 210.0),
+        "A6" => (105.0, 148.0),
+        "B4" => (250.0, 353.0),
+        "B5" => (176.0, 250.0),
+        "B6" => (125.0, 176.0),
+        "JIS-B4" => (257.0, 364.0),
+        "JIS-B5" => (182.0, 257.0),
+        "Letter" => (215.9, 279.4),
+        "Legal" => (215.9, 355.6),
+        "Tabloid" => (279.4, 431.8),
+        _ => return None,
+    })
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PdfPagePreferences {
@@ -32,7 +51,7 @@ impl Default for PdfPagePreferences {
 
 fn valid_field(field: &str, value: &Value) -> bool {
     match field {
-        "paper" => value.as_str().is_some_and(|v| ["A4", "Letter"].contains(&v)),
+        "paper" => value.as_str().and_then(pdf_paper_dimensions_mm).is_some(),
         "landscape" | "pageNumbers" => value.is_boolean(),
         "fontFamily" => value.as_str().is_some_and(|v| v.encode_utf16().count() <= 128 && !v.contains(char::is_control)),
         "pageNumberPosition" => value.as_str().is_some_and(|v| ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].contains(&v)),

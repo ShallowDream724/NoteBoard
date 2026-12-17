@@ -139,13 +139,13 @@ describe('rich document export conservation', () => {
     expect(projection.content![1].content![0].content!.filter(node => node.type === 'paragraph')).toHaveLength(1);
   });
 
-  it('keeps shared annotation IDs and leaves unused definitions out of rendered exports without deleting source bodies', async () => {
+  it('keeps shared annotation IDs and renders unanchored bodies in all exports', async () => {
     const source: JSONContent = { type: 'doc', content: [
       { ...paragraph('一处锚点'), attrs: { annotationId: 'shared' } },
       { type: 'codeBlock', attrs: { language: 'py', annotationId: 'shared' }, content: [{ type: 'text', text: 'print("<tag>")\n  # keep spaces' }] },
       { type: 'annotationStore', content: [
-        { type: 'annotationBody', attrs: { id: 'shared' }, content: [paragraph('共享正文')] },
         { type: 'annotationBody', attrs: { id: 'orphan' }, content: [paragraph('没有锚点但必须可读')] },
+        { type: 'annotationBody', attrs: { id: 'shared' }, content: [paragraph('共享正文')] },
       ] },
     ] };
     const original = structuredClone(source), doc = documentParser().schema.nodeFromJSON(source);
@@ -153,16 +153,36 @@ describe('rich document export conservation', () => {
     const root = document.createElement('div'); root.innerHTML = html.html;
     expect(root.querySelectorAll('[data-export-annotation="shared"]')).toHaveLength(2);
     expect(root.querySelectorAll('[data-annotation-body="shared"]')).toHaveLength(1);
-    expect(root.querySelector('[data-annotation-body="orphan"]')).toBeNull();
-    expect(html.html).not.toContain('没有锚点但必须可读');
+    expect(root.querySelector('.export-annotations [data-annotation-body="orphan"]')?.textContent).toBe('没有锚点但必须可读');
+    expect(root.querySelector('[data-export-annotation="orphan"]')).toBeNull();
+    expect(html.richSummary?.annotations).toBe(2);
     expect(root.querySelector('.export-code-language')?.textContent).toBe('Python');
     expect(root.querySelector('.export-code-block pre code')?.textContent).toBe('print("<tag>")\n  # keep spaces');
     expect(root.querySelector('[data-code-copy]')).not.toBeNull();
     expect(root.querySelector('[contenteditable=true],script,textarea,input,select')).toBeNull();
     const print = await renderDocument('', '', '', undefined, doc);
-    expect(print.html).toContain('export-note-1');
+    root.innerHTML = print.html;
+    expect(root.querySelector('#export-note-1')?.textContent).toContain('共享正文');
+    expect(root.querySelector('#export-note-2')?.textContent).toContain('没有锚点但必须可读');
     expect(print.html).not.toContain('export-code-toolbar');
+    const markdown = portableMarkdown(source);
+    expect(markdown).toContain('没有锚点但必须可读');
+    expect(markdown.indexOf('共享正文')).toBeLessThan(markdown.indexOf('没有锚点但必须可读'));
+    expect(pandocSource(doc)).toContain('没有锚点但必须可读');
     expect(source).toEqual(original);
+  });
+
+  it('writes literal recovery text and the original raw block to the Pandoc AST', () => {
+    const raw = ':::broken\n  preserve indentation';
+    const source: JSONContent = { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: '@broken{}', marks: [{ type: 'authoringLiteral' }] }] },
+      { type: 'authoringRaw', content: [{ type: 'text', text: raw }] },
+    ] };
+    const doc = documentParser().schema.nodeFromJSON(source); doc.check();
+    expect(JSON.parse(pandocSource(doc)).blocks).toEqual([
+      { t: 'Para', c: [{ t: 'Str', c: '@broken{}' }] },
+      { t: 'CodeBlock', c: [['', [], []], raw] },
+    ]);
   });
 
   it('preserves unknown/error blocks as ordinary code and rejects missing annotation bodies', () => {

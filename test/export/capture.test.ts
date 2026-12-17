@@ -6,6 +6,8 @@ import { EditorView } from '@codemirror/view';
 import { registerMdSourceView, registerMdTipTapEditor } from '../../src/features/editor-md/editorInstances';
 import { registerEditorCapabilities, resetEditorRegistryForTest } from '../../src/core/editor/editorRegistry';
 import { captureDocument } from '../../src/features/export/capture';
+import { decodeNativeFile } from '../../src/core/nativeDocument';
+import { setEditorNativeMetadata } from '../../src/features/editor-md/editorDocumentCodec';
 
 const fixture = vi.hoisted(() => ({
   tab: { key: 'draft', kind: 'noteboard', viewMode: 'visual', displayName: '草稿.nb' },
@@ -39,6 +41,7 @@ afterEach(() => { dispose.splice(0).reverse().forEach(cleanup => cleanup()); res
 describe('export current unsaved content without saving the source', () => {
   it('captures live visual edits instead of a delayed store mirror, without dispatching history', async () => {
     const editor = visual('旧内容');
+    setEditorNativeMetadata(editor, { extension: { saved: true } });
     editor.commands.insertContentAt(4, '最新未保存修改');
     const flush = capability('stale capability mirror'), transaction = vi.fn();
     editor.on('transaction', transaction);
@@ -51,7 +54,11 @@ describe('export current unsaved content without saving the source', () => {
     expect(transaction).not.toHaveBeenCalled(); expect(editor.state).toBe(state);
     expect(fixture.document).toEqual({ content: 'last saved text', dirPath: 'C:/notes', dirty: true });
     editor.commands.insertContent('later edit');
+    setEditorNativeMetadata(editor, {});
     expect(result.source).toEqual(expected);
+    const copy = decodeNativeFile(result.nativeCopySource!());
+    expect(copy.document).toEqual(expected);
+    expect(copy.metadata).toEqual({ extension: { saved: true } });
   });
 
   it('uses current source-mode text even when a visual instance still exists', async () => {

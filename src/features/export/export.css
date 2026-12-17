@@ -13,7 +13,7 @@
 .export-section-title,.export-format { display:flex;align-items:center;justify-content:space-between;flex-direction:row;gap:12px; }
 .export-section-title { min-height:20px; }
 .export-format select { flex:1; }
-.export-settings-section h4,.export-format,.export-page-numbers { margin:0;color:var(--editor-text);font-size:13px;font-weight:600;line-height:1.4; }
+.export-settings-section h4,.export-format { margin:0;color:var(--editor-text);font-size:13px;font-weight:600;line-height:1.4; }
 .export-dialog .export-reset { border:none;background:transparent;padding:2px 0;color:var(--editor-accent);font-size:12px; }
 .export-reset:hover { text-decoration:underline; }
 .export-dialog select,.export-dialog input[type=number],.export-dialog .nb-font-select { width:100%;height:32px;box-sizing:border-box;border:1px solid var(--editor-border);border-radius:6px;background:var(--editor-bg);color:var(--editor-text);font:400 13px var(--ui-font-family);min-width:0; }
@@ -23,8 +23,6 @@
 .export-dialog :where(button, input, select):focus-visible { outline:2px solid var(--editor-accent);outline-offset:2px; }
 .export-dialog .nb-font-trigger { padding:4px 7px; }
 .export-check { display:flex;gap:8px;align-items:center;line-height:1.55;cursor:pointer; }.export-check input { flex:none;margin:0;accent-color:var(--editor-accent); }
-.export-page-numbers { flex-direction:row-reverse;justify-content:space-between; }
-.export-page-numbers input { width:15px;height:15px;cursor:pointer; }
 @media (max-height: 685px) {
   .export-settings-section { padding:10px 0;gap:7px; }
   .export-dialog header,.export-dialog footer { padding-block:8px; }
@@ -73,3 +71,16 @@
 .export-diagnostics [role=status] { flex: 1; min-width: 0; max-height: 90px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text; }
 .export-copy { flex-shrink: 0; display: flex; align-items: center; gap: 5px; color: var(--editor-text-secondary); background: transparent; border: 1px solid var(--editor-border); border-radius: 5px; padding: 6px 8px; }
 .export-copy:hover { background: var(--toolbar-hover); }
+@media (max-width: 640px) {
+  .export-dialog footer { flex-wrap:wrap;justify-content:flex-end;gap:8px;padding:10px 12px; }
+  .export-diagnostics { flex:1 1 100%; }
+  .export-dialog footer > .export-pdf-meta { margin-right:auto; }
+  .export-primary { padding:7px 12px; }
+  .export-body aside { width:min(256px,52%);padding-inline:12px; }
+  .export-typography { grid-template-columns:minmax(0,1fr) 64px; }
+}
+@media (max-width: 460px) {
+  .export-body { flex-direction:column; }
+  .export-body aside { width:100%;max-height:50%;border-right:none;border-bottom:1px solid var(--editor-border); }
+  .export-dialog footer > .export-pdf-meta { flex-basis:100%; }
+}

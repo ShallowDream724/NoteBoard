@@ -14,7 +14,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Context, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
+    AppHandle, Context, Emitter, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tauri_plugin_fs::FsExt;
@@ -526,40 +526,11 @@ async fn native_specialty_print_preview(
     id: String,
     revision: u64,
 ) -> Result<(), String> {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_16, COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM,
-    };
-    use windows61::core::Interface;
-
     require_editor(&window)?;
     if !matches!(session.input, Input::Print(_)) {
         return Err("打印预览未打开".into());
     }
-    export::read_pdf(
-        app.clone(),
-        window,
-        id.clone(),
-        Some(revision),
-        None,
-        Some(1),
-    )?;
-    let preview = app
-        .get_webview_window(&format!("nb-export-{id}"))
-        .ok_or("打印预览已关闭")?;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    preview
-        .with_webview(move |webview| {
-            let result = unsafe {
-                webview
-                    .controller()
-                    .CoreWebView2()
-                    .and_then(|core| core.cast::<ICoreWebView2_16>())
-                    .and_then(|core| core.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM))
-            };
-            let _ = send.send(result.map_err(|error| error.to_string()));
-        })
-        .map_err(|error| error.to_string())?;
-    receive.await.map_err(|error| error.to_string())?
+    export::show_system_print_dialog(app, window, id, revision).await
 }
 
 #[tauri::command]

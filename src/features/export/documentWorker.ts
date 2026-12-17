@@ -2,10 +2,11 @@ import { installWorkerDocumentDom } from '../../core/workerDocumentDom';
 import type { ExportDocument, ExportInputFormat } from './model';
 import type { JSONContent } from '@tiptap/core';
 import type { DiagramRenderer, DiagramResult } from './diagramRendering';
+import type { NativeCopyDestination } from './nativeDocumentCopy';
 
 installWorkerDocumentDom();
 
-type Request = { type: 'convert'; markdown: string | JSONContent; title: string; directory: string; format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard' | 'summary'; inputFormat?: ExportInputFormat; imageSources?: Array<[string, string]> }
+type Request = { type: 'convert'; markdown: string | JSONContent; title: string; directory: string; format: 'html' | 'standalone-html' | 'pandoc' | 'md' | 'noteboard' | 'summary'; inputFormat?: ExportInputFormat; imageSources?: Array<[string, string]>; nativeCopy?: NativeCopyDestination; omitAnnotations?: boolean }
   | { type: 'asset-urls'; urls: string[] } | { type: 'diagram-results'; results: DiagramResult[] };
 let started = false;
 let receiveAssetUrls: ((urls: string[]) => void) | undefined;
@@ -16,8 +17,22 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
   if (started) return;
   started = true;
   try {
-    const content = typeof data.markdown === 'string' && data.inputFormat === 'noteboard'
-      ? (await import('../../core/nativeDocument')).decodeNativeDocument(data.markdown) : data.markdown;
+    const nativeSource = typeof data.markdown === 'string' && data.inputFormat === 'noteboard' ? data.markdown : undefined;
+    if (nativeSource !== undefined && data.format === 'noteboard' && data.nativeCopy) {
+      const { prepareNativeDocumentCopy } = await import('./nativeDocumentCopy');
+      const result = prepareNativeDocumentCopy(nativeSource, data.directory, data.nativeCopy);
+      self.postMessage({ type: 'result', result });
+      return;
+    }
+    const nativeFile = nativeSource === undefined ? undefined : (await import('../../core/nativeDocument')).decodeNativeFile(nativeSource);
+    let content = nativeFile?.document ?? data.markdown;
+    if (data.omitAnnotations && data.format !== 'noteboard') {
+      const { withoutAnnotations } = await import('./withoutAnnotations');
+      const document = typeof content === 'string'
+        ? (await import('../editor-md/documentExtensions')).parseMarkdownDocument(content).toJSON()
+        : content;
+      content = withoutAnnotations(document);
+    }
     if (data.format === 'md' || data.format === 'noteboard' || data.format === 'summary') {
       const json = typeof content !== 'string' ? content
         : (await import('../editor-md/documentExtensions')).parseMarkdownDocument(content).toJSON();
@@ -34,7 +49,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
       const result = data.format === 'md'
         ? (await import('./portableMarkdown')).portableMarkdown(json)
-        : (await import('../../core/nativeDocument')).encodeNativeDocument(json);
+        : (await import('../../core/nativeDocument')).encodeNativeDocument(json, nativeFile?.metadata);
       self.postMessage({ type: 'result', result });
       return;
     }

@@ -1,4 +1,5 @@
 import type { PdfPagePreferences } from '../../core/ipc/types';
+import { isPdfPaper } from '../../core/pdfPaper';
 import { DEFAULT_PDF, type PdfOptions } from './model';
 
 const ranges = { marginMm: [0, 40], horizontalMarginMm: [0, 40], fontPt: [8, 24], lineHeight: [1, 2.5], paragraphSpacingEm: [0, 2] } as const;
@@ -21,7 +22,7 @@ export function restorePdfOptions(saved: unknown): PdfOptions {
     const value = values[key], [min, max] = ranges[key];
     if (typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max) options[key] = value;
   }
-  if (values.paper === 'A4' || values.paper === 'Letter') options.paper = values.paper;
+  if (isPdfPaper(values.paper)) options.paper = values.paper;
   if (validPdfFont(values.fontFamily)) options.fontFamily = values.fontFamily;
   if (typeof values.landscape === 'boolean') options.landscape = values.landscape;
   if (typeof values.pageNumbers === 'boolean') options.pageNumbers = values.pageNumbers;

@@ -48,7 +48,7 @@ export function usePdfJob(document: ExportDocument | null, options: PdfOptions, 
           // A receipt is not yet a reader handoff. The previous PDF can still
           // request native ranges until PDF.js has loaded and replaced it.
           if (alive && current === latest.current) {
-            pendingRevision = result.revision; setReceipt(result); setError('');
+            pendingRevision = result.revision; setReceipt({ ...result, pageNumbers: current.pageNumbers }); setError('');
             setProgress(value => value ? { ...value, phase: 'loading' } : value);
           }
         }

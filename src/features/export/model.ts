@@ -1,4 +1,5 @@
 import type { PdfPagePreferences } from '../../core/ipc/types';
+import { PDF_PAPERS } from '../../core/pdfPaper';
 
 export type ItemMode = 'auto' | 'fit' | 'wrap' | 'columns' | 'original';
 export interface PdfOptions extends PdfPagePreferences {
@@ -14,6 +15,9 @@ export interface LayoutIssue { id: string; message: string; blocking: boolean }
 export type ExportInputFormat = 'markdown' | 'noteboard';
 export interface ExportSnapshot {
   title: string;
+  omitAnnotations?: boolean;
+  nativeCopySource?: () => string;
+  sourcePath?: string;
   baseDirectory: string;
   source: string | import('@tiptap/core').JSONContent;
   inputFormat: ExportInputFormat;
@@ -22,8 +26,8 @@ export interface ExportDocument { title: string; html: string; items: ExportItem
 export interface PdfPayload { html: string; options: PdfOptions; title: string; fontCss: string }
 export interface ItemLocation { id: string; page: number; rect: [number, number, number, number] }
 export interface LayoutReport { issues: LayoutIssue[]; adjustable: string[] }
-export interface PdfReceipt extends LayoutReport { id: string; revision: number; size: number; pages: number; locations: ItemLocation[] }
+export interface PdfReceipt extends LayoutReport { id: string; revision: number; size: number; pages: number; locations: ItemLocation[]; pageNumbers?: boolean }
 export function paperSize(options: PdfOptions) {
-  const size = options.paper === 'Letter' ? [215.9, 279.4] : [210, 297];
-  return options.landscape ? size.reverse() : size;
+  const [width, height] = PDF_PAPERS[options.paper];
+  return options.landscape ? [height, width] : [width, height];
 }
