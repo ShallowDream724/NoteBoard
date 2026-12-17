@@ -1,6 +1,8 @@
 use noteboard_document::{BlockKind, Document, Format, SemanticAnchor, authored_block};
 use serde_json::Value;
 
+const GUIDE: &str = include_str!("../../../../skills/noteboard-authoring/SKILL.md");
+
 fn node_at<'a>(node: &'a Value, path: &[usize]) -> &'a Value {
     path.iter().fold(node, |n, &i| &n["content"][i])
 }
@@ -162,4 +164,59 @@ fn native_inline_and_incomplete_command_stop_at_real_block_boundaries() {
     assert_eq!(blocks[0].node.as_ref().unwrap()["content"][1], atom);
     assert_eq!(blocks[1].text, r"\b{未完成");
     assert_eq!(blocks[2].kind, BlockKind::Heading(1));
+}
+
+#[test]
+fn built_in_guide_body_examples_render_in_the_native_editor() {
+    let guide = GUIDE.replace("\r\n", "\n");
+    let source = guide
+        .split("```noteboard\n")
+        .skip(1)
+        .map(|example| example.split_once("\n```").unwrap().0)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let document = Document::open(Format::Markdown, &source);
+    let blocks = document.block_slice();
+    let types: Vec<_> = blocks
+        .iter()
+        .map(|block| block.node.as_ref().unwrap()["type"].as_str().unwrap())
+        .collect();
+    for kind in [
+        "disclosure",
+        "table",
+        "image",
+        "imageCollection",
+        "annotationStore",
+    ] {
+        assert!(types.contains(&kind), "missing {kind} in {types:?}");
+    }
+    assert!(!types.contains(&"authoringRaw"), "{types:?}");
+}
+
+#[test]
+fn built_in_guide_nb_file_opens_and_round_trips_after_editing() {
+    let guide = GUIDE.replace("\r\n", "\n");
+    let disk = guide
+        .split_once("```nb\n")
+        .and_then(|(_, example)| example.split_once("\n```"))
+        .unwrap()
+        .0;
+    let mut document = Document::open(Format::NoteBoard, disk);
+    let source = document.source().to_owned();
+    assert_eq!(document.try_serialize().unwrap(), disk);
+    assert_eq!(document.blocks().len(), 3);
+    assert_eq!(document.blocks()[0].kind, BlockKind::Heading(1));
+    assert!(source.contains("**复测**"));
+
+    document
+        .set_source(&source.replace("温度", "湿度"))
+        .unwrap();
+    let edited = document.try_serialize().unwrap();
+    let reopened = Document::open(Format::NoteBoard, &edited);
+    let blocks = reopened.blocks();
+    let table = blocks[2].node.as_ref().unwrap();
+    assert_eq!(table["type"], "table");
+    assert_eq!(table["attrs"]["tableAlign"], "center");
+    assert_eq!(node_at(table, &[0, 0])["type"], "tableHeader");
+    assert_eq!(node_at(table, &[1, 0, 0, 0])["text"], "湿度");
 }

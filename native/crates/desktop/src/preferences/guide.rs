@@ -87,7 +87,7 @@ impl Guide {
 
     fn guide(&mut self, ui: &mut Ui<'_>, theme: ThemeName, width: f32) {
         ui.column().w_fill().gap(12).children(|ui| {
-            layout::hint(ui, "将指南粘贴到 AI 对话中，或保存为 SKILL.md，让 AI 生成可在 NoteBoard 中编辑的 Markdown 文档。");
+            layout::hint(ui, "把指南交给 AI，即可生成适合粘贴到源码模式的正文，或直接读写 NB 文档。");
             self.actions(ui);
         });
         let height = (ui.window_size().1 * 0.42).clamp(90., 340.);

@@ -132,4 +132,4 @@
 - 表格用真正的表头和单元格；合并应表达关系。避免用固定行高裁内容，行高本来就是最小值。
 - 可以导出干净 Markdown，但图片布局、折叠和浮窗等交互会降级；所有正文、图片及说明内容仍保留。原生文件是完整可编辑的交付物。
 
-本文与 `examples/rich-document.nb` 说明磁盘模型；面向 AI 的正文生成约定维护在 [内置 Skill](../../skills/noteboard-authoring/SKILL.md)，入口与解析边界见 [声明式编写](declarative-authoring.md)。应用不对预发布历史文件添加迁移层；未来正式格式版本变化应单独评估。
+本文与 `examples/rich-document.nb` 说明磁盘模型。面向 AI 的正文生成约定及可独立使用的 v1 读写示例维护在 [内置 Skill](../../skills/noteboard-authoring/SKILL.md)，入口与解析边界见 [声明式编写](declarative-authoring.md)。应用不对预发布历史文件添加迁移层；未来正式格式版本变化应单独评估。

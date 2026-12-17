@@ -1,6 +1,6 @@
 # 声明式编写
 
-NoteBoard 的可编辑源码以 Markdown 为主体，用 `\name[参数]{内容}` 和 `::: name 参数` 补充精确样式、图片布局和作者说明。`.md` 与 `.nb` 使用同一正文语法；`.md` 保存扩展文本，`.nb` 的源码视图展示正文，磁盘保存仍经过原生格式适配层。AI 只需生成正文，无需生成 `.nb` 存储帧。Ctrl+/、短命令与 `/` 菜单继续作为互补的输入入口。
+NoteBoard 的可编辑源码以 Markdown 为主体，用 `\name[参数]{内容}` 和 `::: name 参数` 补充精确样式、图片布局和作者说明。`.md` 与 `.nb` 使用同一正文语法。`.md` 保存扩展文本，`.nb` 的源码视图展示正文，磁盘保存经过原生格式适配层。交给应用编辑时可以只生成正文；直接读写 `.nb` 时使用 [NB v1 磁盘协议](native-authoring.md)。Ctrl+/、短命令与 `/` 菜单继续作为互补的输入入口。
 
 ## Windows 原生源码
 
@@ -54,7 +54,7 @@ Markdown 代码围栏根据声明语言着色，包括嵌套在 `::: fold` 等�
 
 ## 内置 AI 编写指南
 
-`skills/noteboard-authoring/SKILL.md` 是可独立交给 AI 的语法指南，也是应用内展示、复制和下载的唯一正文。它只描述本地文本编写能力，不需要网络、API key 或额外权限，不安装到用户个人 Codex skills。
+`skills/noteboard-authoring/SKILL.md` 是可独立交给 AI 的语法指南，也是应用内展示、复制和下载的唯一正文。它区分可粘贴到源码模式的声明式正文和可直接打开的 NB v1 文件，提供两种格式的完整示例、直接编辑 NB 时的原文保留规则，以及 Windows 原生版支持的扩展写法。
 
 `src/features/authoring-guide/AuthoringGuide.tsx` 通过 Vite raw import 嵌入这份文件。欢迎页按钮打开 Radix Dialog，设置的应用分组直接展示同一个 `AuthoringGuideContent`；没有新增常驻面板或工具栏按钮。独立 CSS 只使用主题颜色、字号和已有按钮风格。
 
@@ -64,4 +64,4 @@ Windows 原生端的主页和设置共用同一份编译时内嵌文本。系统
 
 ## 验证
 
-`test/authoring-guide/authoringGuide.test.tsx` 通过 mock 文件出口覆盖同源全文复制、保存入口、取消和失败反馈，不写用户文件。Skill 使用 skill-creator 的 `quick_validate.py` 检查元数据与完整性；`skillExamples.test.ts` 提取指南里的 `noteboard` 示例，经过实际共享解析器检查零诊断、布局与说明模型，并验证精确行内样式与嵌套颜色。
+`test/authoring-guide/authoringGuide.test.tsx` 通过 mock 文件出口覆盖同源全文复制、保存入口、取消和失败反馈。`skillExamples.test.ts` 使用 Web 正文解析器检查 `noteboard` 示例的布局与说明，并使用 NB 解码器检查 `nb` 示例。原生文档测试覆盖相同的正文示例，并验证 NB 文件示例打开、编辑及再次打开后的表格和文字。

@@ -33,13 +33,13 @@ export function AuthoringGuideContent() {
   return <section className="nb-authoring-guide">
     <header>
       <h3>AI 编写指南</h3>
-      <p>把这份 Skill 交给 AI，让它用 Markdown 和 NoteBoard 声明式语法生成可编辑内容。</p>
+      <p>把指南交给 AI，即可生成适合粘贴到源码模式的正文，或直接读写 NB 文档。</p>
     </header>
     <div className="nb-authoring-guide-actions">
       <button type="button" className="nb-btn-primary" disabled={busy} onClick={() => void run('copy')}><Copy size={14} aria-hidden="true" />复制完整 Skill</button>
       <button type="button" className="nb-btn-secondary" disabled={busy} onClick={() => void run('save')}><Download size={14} aria-hidden="true" />保存 SKILL.md</button>
     </div>
-    <p className="nb-authoring-guide-hint">生成后粘贴到源码模式，用 Ctrl+/ 切换预览；日常编辑也可以使用短命令与 / 菜单。</p>
+    <p className="nb-authoring-guide-hint">生成的是正文时，粘贴到源码模式，用 Ctrl+/ 切换预览。生成的是 NB 文件时，直接用 NoteBoard 打开。</p>
     {message && <p role={failed ? 'alert' : 'status'} className={failed ? 'nb-authoring-guide-error' : 'nb-authoring-guide-status'}>{message}</p>}
     <label className="nb-authoring-guide-source-label" htmlFor="noteboard-authoring-skill">完整 Skill</label>
     <textarea id="noteboard-authoring-skill" className="nb-authoring-guide-source" readOnly spellCheck={false} value={authoringSkill} />
