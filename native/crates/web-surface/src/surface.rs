@@ -28,13 +28,17 @@ use windows::{
                 VK_P, VK_RWIN, VK_SHIFT, VK_W,
             },
             Shell::SHCreateMemStream,
-            WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
+            WindowsAndMessaging::{
+                DestroyWindow, GetWindowThreadProcessId, IsWindow, SW_HIDE, SW_SHOWNA,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+            },
         },
     },
     core::{Error, HSTRING, Interface, PCWSTR, PWSTR, Result as WindowsResult, w},
 };
 
 use crate::document::{PreviewDocument, ResourceKind, SCRIPT_NOTICE_PROBE};
+use crate::{OverlayHost, host};
 
 const RESPONSE_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-DNS-Prefetch-Control: off\r\nReferrer-Policy: no-referrer\r\n";
 
@@ -81,6 +85,7 @@ pub enum ScriptNotice {
 /// must be called on the HWND's UI thread, which must keep pumping messages.
 pub struct WebSurface {
     state: Rc<SurfaceState>,
+    clip: host::Clip,
 }
 
 impl WebSurface {
@@ -96,6 +101,7 @@ impl WebSurface {
 
         let state = Rc::new(SurfaceState {
             parent,
+            host: host::create_host(parent, PreviewBounds::default()).map_err(|e| e.to_string())?,
             wake: Box::new(wake),
             bounds: Cell::new(PreviewBounds::default()),
             visible: Cell::new(false),
@@ -108,8 +114,17 @@ impl WebSurface {
             action: Cell::new(None),
             error: RefCell::new(None),
         });
-        start_webview(&state).map_err(|error| error.to_string())?;
-        Ok(Self { state })
+        let surface = Self { state, clip: host::Clip::default() };
+        start_webview(&surface.state).map_err(|error| error.to_string())?;
+        Ok(surface)
+    }
+
+    pub fn overlay_host(&mut self) -> Option<OverlayHost<'_>> {
+        (self.state.visible.get() && self.state.active.borrow().is_some()).then(|| OverlayHost {
+            hwnd: self.state.host,
+            bounds: self.state.bounds.get(),
+            clip: &mut self.clip,
+        })
     }
 
     /// Display the in-memory editor buffer. The optional saved path supplies
@@ -190,11 +205,13 @@ impl Drop for WebSurface {
         // not observe a borrowed RefCell or try to re-use a closing view.
         let active = self.state.active.borrow_mut().take();
         drop(active);
+        unsafe { let _ = DestroyWindow(self.state.host); }
     }
 }
 
 struct SurfaceState {
     parent: HWND,
+    host: HWND,
     wake: Box<dyn Fn()>,
     bounds: Cell<PreviewBounds>,
     visible: Cell<bool>,
@@ -226,10 +243,15 @@ impl SurfaceState {
         if let Some(active) = self.active() {
             let bounds = self.bounds.get();
             unsafe {
-                active.controller.SetBounds(bounds.rect())?;
-                active
-                    .controller
-                    .SetIsVisible(self.visible.get() && bounds.has_area())?;
+                let visible = self.visible.get() && bounds.has_area();
+                SetWindowPos(
+                    self.host, None, bounds.x, bounds.y, bounds.width.max(0), bounds.height.max(0),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+                let local = PreviewBounds { x: 0, y: 0, ..bounds };
+                active.controller.SetBounds(local.rect())?;
+                active.controller.SetIsVisible(visible)?;
+                let _ = ShowWindow(self.host, if visible { SW_SHOWNA } else { SW_HIDE });
             }
         }
         Ok(())
@@ -350,7 +372,7 @@ fn start_controller(
     unsafe {
         let options = environment.CreateCoreWebView2ControllerOptions()?;
         options.SetIsInPrivateModeEnabled(true)?;
-        environment.CreateCoreWebView2ControllerWithOptions(state.parent, &options, &handler)
+        environment.CreateCoreWebView2ControllerWithOptions(state.host, &options, &handler)
     }
 }
 

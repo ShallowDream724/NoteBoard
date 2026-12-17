@@ -1130,6 +1130,8 @@ impl Context {
         self.declare_hints(renderer);
         let damaged = self.declare_damage(renderer);
         self.shrink_images();
+        #[cfg(windows)]
+        app.sync_native_overlays(self.window, self.scale, &mut self.overlay_panels());
         let drawn = renderer.draw_frame(app_frame, |frame| paint(self, frame, app));
         if drawn {
             self.keep_paints(renderer.logical_size());
@@ -1137,6 +1139,29 @@ impl Context {
         let mut output = self.finish_output(drawn, ime_area, damaged);
         output.applied_fonts = applied_fonts;
         output
+    }
+
+    /// Only the first painted background on each branch covers the child. A
+    /// transparent floating container can span the entire window (e.g. toasts).
+    #[cfg(windows)]
+    fn overlay_panels(&self) -> impl Iterator<Item = (Rect, f32)> + '_ {
+        let mut covered = Vec::<u32>::new();
+        let count = if self.top_layer > 0 { self.layers.len() } else { 0 };
+        self.tree.nodes.iter().take(count).enumerate().filter_map(move |(i, node)| {
+            let layer = self.layers[i] as usize;
+            if layer == 0 || covered.get(layer).is_some_and(|&end| i < end as usize)
+                || node.style.opacity <= 0.0 || !node.style.background.is_some_and(|c| c.a > 0.0)
+            {
+                return None;
+            }
+            if layer >= covered.len() {
+                covered.resize(layer + 1, 0);
+            }
+            covered[layer] = node.end;
+            let r = node.style.radius;
+            let radius = r.top_left.min(r.top_right).min(r.bottom_left).min(r.bottom_right);
+            Some((node.rect, radius))
+        })
     }
 
     /// Passes the theme's background, which text is also tuned for, and the text antialiasing to

@@ -91,6 +91,10 @@ impl HtmlPreview {
         Ok(())
     }
 
+    pub fn overlay_host(&mut self) -> Option<noteboard_web_surface::OverlayHost<'_>> {
+        self.surface.as_mut()?.overlay_host()
+    }
+
     pub fn shutdown(&mut self) {
         if self.surface.take().is_some()
             && let Some(hwnd) = window_handle()
@@ -223,7 +227,11 @@ fn find_window(expected: &str) -> Option<isize> {
 
 #[cfg(windows)]
 pub(crate) fn preview_bounds(hwnd: isize, rect: Rect) -> PreviewBounds {
-    let scale = f32::from(window_dpi(hwnd)) / 96.0;
+    physical_bounds(rect, f32::from(window_dpi(hwnd)) / 96.0)
+}
+
+#[cfg(windows)]
+pub(crate) fn physical_bounds(rect: Rect, scale: f32) -> PreviewBounds {
     let px = |value: f32| (value * scale).round() as i32;
     PreviewBounds {
         x: px(rect.x),

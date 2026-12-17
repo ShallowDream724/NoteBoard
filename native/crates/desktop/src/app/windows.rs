@@ -391,6 +391,18 @@ impl Windows {
 
 impl App for Windows {
     #[cfg(windows)]
+    fn sync_native_overlays(
+        &mut self,
+        window: Window,
+        scale: f32,
+        panels: &mut dyn Iterator<Item = (cpui::Rect, f32)>,
+    ) {
+        if let Some((_, desktop)) = self.desktop.get_mut(&window) {
+            desktop.sync_native_overlays(window, scale, panels);
+        }
+    }
+
+    #[cfg(windows)]
     fn cursor_image(&self, icon: cpui::CursorIcon, side: u16) -> Option<(Vec<u8>, u16, u16)> {
         crate::cursors::image(icon, side)
     }

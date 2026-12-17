@@ -20,18 +20,17 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId,
+                DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId,
                 GA_ROOT, GetAncestor, IsChild, IsIconic, IsWindowVisible, PostMessageW, RemovePropW,
                 SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
                 SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos, ShowWindow, WM_CLOSE,
-                WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
             },
         },
     },
     core::{PCWSTR, w},
 };
 
-use crate::PreviewBounds;
+use crate::{OverlayHost, PreviewBounds, host};
 
 const EXPORT_RESULT_NAME: &str = "result.json";
 const DOCUMENT_SAVED: PCWSTR = w!("NoteBoard.Specialty.DocumentSaved");
@@ -83,6 +82,7 @@ pub struct ExportResult {
 pub struct SpecialtySurface {
     parent: HWND,
     host: HWND,
+    clip: host::Clip,
     shared: Arc<ChildState>,
     bounds: Cell<PreviewBounds>,
     visible: Cell<bool>,
@@ -275,23 +275,7 @@ impl SpecialtySurface {
             return Err("专用视图需要当前 UI 线程的有效窗口".into());
         }
         let executable = companion_executable(companion)?;
-        let host = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                w!("STATIC"),
-                w!(""),
-                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                bounds.x,
-                bounds.y,
-                bounds.width.max(0),
-                bounds.height.max(0),
-                Some(parent),
-                None,
-                None,
-                None,
-            )
-        }
-        .map_err(|error| error.to_string())?;
+        let host = host::create_host(parent, bounds).map_err(|error| error.to_string())?;
         let shared = Arc::new(ChildState::default());
         let status = shared.clone();
         let host_raw = host.0 as isize;
@@ -317,10 +301,19 @@ impl SpecialtySurface {
         Ok(Self {
             parent,
             host,
+            clip: host::Clip::default(),
             shared,
             bounds: Cell::new(bounds),
             visible: Cell::new(false),
             placement: Cell::new(None),
+        })
+    }
+
+    pub fn overlay_host(&mut self) -> Option<OverlayHost<'_>> {
+        (self.visible.get() && !self.has_exited()).then(|| OverlayHost {
+            hwnd: self.host,
+            bounds: self.bounds.get(),
+            clip: &mut self.clip,
         })
     }
 

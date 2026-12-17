@@ -56,6 +56,18 @@ pub trait App: 'static {
     /// Declares the interface of this frame.
     fn ui(&mut self, ui: &mut Ui<'_>);
 
+    /// Sync native child windows with the final floating panels for this frame.
+    /// Includes tooltips and other non-interactive panels. Each pair is the logical
+    /// bounds and corner radius. An empty iterator restores the unobstructed view.
+    #[cfg(windows)]
+    fn sync_native_overlays(
+        &mut self,
+        _window: Window,
+        _scale: f32,
+        _panels: &mut dyn Iterator<Item = (Rect, f32)>,
+    ) {
+    }
+
     /// Optional Windows cursor artwork for shapes the system does not provide.
     /// Return a square of straight RGBA pixels with the hot spot in physical pixels.
     /// Results, including the system fallback, are cached until the display scale changes.

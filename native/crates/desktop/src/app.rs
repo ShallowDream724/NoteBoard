@@ -106,6 +106,8 @@ pub(crate) struct Desktop {
     #[cfg(windows)]
     pub html: crate::platform::HtmlPreview,
     #[cfg(windows)]
+    pub web_menu_open: bool,
+    #[cfg(windows)]
     pub specialties: crate::specialty::SpecialtyViews,
 }
 
@@ -411,6 +413,8 @@ impl Desktop {
             source_formats: source_status::SourceFormats::default(),
             #[cfg(windows)]
             html: crate::platform::HtmlPreview::default(),
+            #[cfg(windows)]
+            web_menu_open: false,
             #[cfg(windows)]
             specialties: crate::specialty::SpecialtyViews::default(),
         }

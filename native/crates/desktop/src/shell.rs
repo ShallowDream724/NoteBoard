@@ -330,8 +330,8 @@ impl App for Desktop {
         #[cfg(windows)]
         {
             let embedded = embedded.filter(|pane| Some(pane.id) == self.active);
+            self.web_menu_open = menu_open;
             let visible = !closing
-                && !menu_open
                 && self.save_dialog.is_none()
                 && !self.move_dialog_open()
                 && !self.quitting;
@@ -382,6 +382,22 @@ impl App for Desktop {
                 self.recovery.reset_retention();
                 ui.request_repaint();
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_native_overlays(
+        &mut self,
+        _: Window,
+        scale: f32,
+        panels: &mut dyn Iterator<Item = (Rect, f32)>,
+    ) {
+        let Some(id) = self.active else { return };
+        if let Some(host) = self.html.overlay_host().or_else(|| self.specialties.overlay_host(id)) {
+            let physical = panels.map(|(rect, radius)| {
+                (crate::platform::physical_bounds(rect, scale), (radius * scale).round() as i32)
+            });
+            host.sync(physical, self.web_menu_open);
         }
     }
 

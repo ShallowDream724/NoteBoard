@@ -217,6 +217,10 @@ impl SpecialtyViews {
         Ok(())
     }
 
+    pub fn overlay_host(&mut self, id: TabId) -> Option<noteboard_web_surface::OverlayHost<'_>> {
+        self.surfaces.get_mut(&id)?.surface.overlay_host()
+    }
+
     pub fn present(&mut self, active: Option<TabId>, visible: bool) -> bool {
         let mut cancelled = false;
         for (&id, entry) in &mut self.surfaces {

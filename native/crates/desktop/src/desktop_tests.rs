@@ -354,6 +354,47 @@ fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn tab_close_tooltip_reaches_the_embedded_pane_until_hover_ends() {
+    struct Probe {
+        desktop: Desktop,
+        panels: Vec<Rect>,
+    }
+    impl App for Probe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.desktop.ui(ui);
+        }
+
+        fn sync_native_overlays(
+            &mut self,
+            _: Window,
+            _: f32,
+            panels: &mut dyn Iterator<Item = (Rect, f32)>,
+        ) {
+            self.panels.clear();
+            self.panels.extend(panels.map(|(rect, _)| rect));
+        }
+    }
+    let (_temp, _, mut h) = close_fixture(1);
+    h.app.sidebar_hidden = true;
+    h.frame();
+    let bounds = h.context.accessibility().nodes.iter()
+        .find(|(_, n)| n.label() == Some("关闭标签")).unwrap().1.bounds().unwrap();
+    let x = (bounds.x0 + bounds.x1) as f32 * 0.5;
+    let mut probe = Probe { desktop: h.app, panels: vec![] };
+    let now = Instant::now();
+    for step in 0..24 {
+        h.context.input.time = Some(now + Duration::from_millis(step * 30));
+        h.context.input.pointer = (step < 12).then_some((x, 18.));
+        h.context.frame(&mut h.target, &mut probe);
+        if step == 11 {
+            assert!(probe.panels.iter().any(|r| r.contains(x, HEADER + 5.)), "{:?}", probe.panels);
+        }
+    }
+    assert!(probe.panels.is_empty(), "{:?}", probe.panels);
+}
+
 #[test]
 fn titlebar_home_keeps_open_tabs_and_document_close_targets_the_clicked_tab() {
     let (_temp, _, mut harness) = close_fixture(2);
