@@ -28,6 +28,38 @@ interface DrawioEditorProps {
 /** 🔴 S12：实例代际序号（同 docKey 重挂载递增；注册表删除保护） */
 let nextDrawioInstanceId = 0;
 const DRAWIO_ORIGIN = 'https://embed.diagrams.net';
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+type ImageExportFormat = 'svg' | 'png';
+
+async function decodeImageExport(data: unknown, format: ImageExportFormat): Promise<Blob | null> {
+  if (typeof data !== 'string' || !data.trim()) return null;
+
+  if (format === 'png') {
+    if (!/^data:image\/png[;,]/i.test(data)) return null;
+    const response = await fetch(data);
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    const signature = new Uint8Array(await blob.slice(0, PNG_SIGNATURE.length).arrayBuffer());
+    return PNG_SIGNATURE.every((byte, index) => signature[index] === byte) ? blob : null;
+  }
+
+  let svg = data.trimStart();
+  if (/^data:/i.test(svg)) {
+    if (!/^data:image\/svg\+xml[;,]/i.test(svg)) return null;
+    const response = await fetch(svg);
+    if (!response.ok) return null;
+    svg = await response.text();
+  }
+  const root = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
+  const svgNamespace = 'http://www.w3.org/2000/svg';
+  if (root.localName !== 'svg' || (root.namespaceURI && root.namespaceURI !== svgNamespace)) return null;
+  if (!root.namespaceURI) {
+    root.setAttribute('xmlns', svgNamespace);
+    svg = new XMLSerializer().serializeToString(root);
+  }
+  return new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+}
 
 const DEFAULT_DRAWIO_XML = `<mxfile host="NoteBoard" modified="${new Date().toISOString()}" agent="NoteBoard" version="0.1.3" etag="noteboard">
   <diagram id="diagram_1" name="第 1 页">
@@ -74,7 +106,7 @@ function DrawioSession({ docKey, onSave }: DrawioEditorProps) {
     resolve: (xml: string | null) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null>(null);
-  const pendingImageExportRef = useRef<{ requestId: string; format: 'svg' | 'png'; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pendingImageExportRef = useRef<{ requestId: string; format: ImageExportFormat; timer: ReturnType<typeof setTimeout> } | null>(null);
   /** 导出请求序号（单调递增；每个请求持有唯一 ID） */
   const nextExportRequestIdRef = useRef(0);
   const docKeyRef = useRef(docKey);
@@ -265,40 +297,36 @@ function DrawioSession({ docKey, onSave }: DrawioEditorProps) {
           } else {
             const request = typeof msg.message === 'string' ? JSON.parse(msg.message) : msg.message;
             const pending = pendingImageExportRef.current;
-            if (!pending || msg.format !== pending.format || request?.action !== 'export'
+            if (!pending || (msg.format !== pending.format && !(msg.error && msg.format == null)) || request?.action !== 'export'
               || request?.format !== pending.format || request?.requestId !== pending.requestId) return;
             clearTimeout(pending.timer);
             pendingImageExportRef.current = null;
-            if (msg.error || typeof msg.data !== 'string' || !msg.data) return;
             const format = pending.format;
-            let blob: Blob;
-            if (typeof msg.data === 'string' && msg.data.startsWith('data:')) {
-              const resp = await fetch(msg.data);
-              blob = await resp.blob();
-            } else if (typeof msg.data === 'string' && format === 'svg') {
-              blob = new Blob([msg.data], { type: 'image/svg+xml;charset=utf-8' });
-            } else {
-              blob = new Blob([msg.data], { type: 'image/png' });
+            const label = format.toUpperCase();
+            if (msg.error) {
+              showToast(`导出 ${label} 失败，绘图引擎未能生成图片`, 'error');
+              return;
             }
+
+            const blob = await decodeImageExport(msg.data, format).catch(() => null);
             if (!isCurrent()) return;
+            if (!blob) {
+              showToast(`导出 ${label} 失败，绘图引擎返回的图片无效`, 'error');
+              return;
+            }
 
             const baseName = buildExportFileName(useDocumentStore.getState().getDocument(docKey)?.displayName, 'drawio');
-            const defaultFilename = `${baseName}.${format}`;
-            const filters =
-              format === 'svg'
-                ? [
-                    { name: 'SVG 矢量图 (*.svg)', extensions: ['svg'] },
-                    { name: '全部文件 (*.*)', extensions: ['*'] },
-                  ]
-                : [
-                    { name: 'PNG 图片 (*.png)', extensions: ['png'] },
-                    { name: '全部文件 (*.*)', extensions: ['*'] },
-                  ];
-
-            // 唤起系统原生保存文件对话框
-            const saved = await exportBlobWithDialog(blob, defaultFilename, filters);
-            if (saved && isCurrent()) {
-              showToast(`绘图已成功导出为 ${format.toUpperCase()}`, 'success');
+            const filters = [
+              { name: format === 'svg' ? 'SVG 矢量图 (*.svg)' : 'PNG 图片 (*.png)', extensions: [format] },
+              { name: '全部文件 (*.*)', extensions: ['*'] },
+            ];
+            try {
+              const saved = await exportBlobWithDialog(blob, `${baseName}.${format}`, filters);
+              if (saved && isCurrent()) showToast(`绘图已成功导出为 ${label}`, 'success');
+            } catch (error) {
+              if (!isCurrent()) return;
+              const detail = error instanceof Error && error.message ? error.message : '无法保存文件';
+              showToast(`导出 ${label} 失败，${detail}`, 'error');
             }
           }
         }
@@ -329,20 +357,25 @@ function DrawioSession({ docKey, onSave }: DrawioEditorProps) {
   }, [docKey, onlineEnabled, reloadAttempt, setContent, setTabDirty, onSave]);
 
   // 触发导出请求 (SVG 或 PNG)
-  const handleRequestExport = (format: 'png' | 'svg') => {
-    if (!onlineEnabled || !isLoadedRef.current || !iframeRef.current?.contentWindow || pendingImageExportRef.current) return;
+  const handleRequestExport = (format: ImageExportFormat) => {
+    const frameWindow = iframeRef.current?.contentWindow;
+    if (!onlineEnabled || !isLoadedRef.current || !frameWindow || pendingImageExportRef.current) return;
     const requestId = `${drawioInstanceIdRef.current}:${++nextExportRequestIdRef.current}`;
-    const timer = setTimeout(() => { if (pendingImageExportRef.current?.requestId === requestId) pendingImageExportRef.current = null; }, 30000);
+    const label = format.toUpperCase();
+    const timer = setTimeout(() => {
+      if (pendingImageExportRef.current?.requestId !== requestId) return;
+      pendingImageExportRef.current = null;
+      if (getSessionGeneration(docKey) === generation.current) showToast(`导出 ${label} 超时，请重试`, 'error');
+    }, 30000);
     pendingImageExportRef.current = { requestId, format, timer };
 
-    iframeRef.current.contentWindow.postMessage(
-      JSON.stringify({
-        action: 'export',
-        format,
-        requestId,
-      }),
-      DRAWIO_ORIGIN,
-    );
+    try {
+      frameWindow.postMessage(JSON.stringify({ action: 'export', format, requestId }), DRAWIO_ORIGIN);
+    } catch {
+      clearTimeout(timer);
+      pendingImageExportRef.current = null;
+      showToast(`导出 ${label} 失败，无法联系绘图引擎`, 'error');
+    }
   };
 
   return (

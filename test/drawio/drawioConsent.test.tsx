@@ -139,6 +139,39 @@ it('opens an image export dialog only for the matching requested format and requ
   await act(async () => button.click());
   const expired = JSON.parse(String(post.mock.calls.at(-1)![0]));
   await act(async () => vi.advanceTimersByTimeAsync(30001));
+  expect(showToast).toHaveBeenCalledWith('导出 SVG 超时，请重试', 'error');
   await act(async () => send(frame, { event: 'export', format: 'svg', data: '<svg/>', message: expired }));
   expect(exportBlobWithDialog).toHaveBeenCalledOnce();
+});
+
+it('reports export and write failures, validates image data, and leaves cancellation silent', async () => {
+  seed(); await act(async () => root.render(<DrawioEditor docKey={KEY} />));
+  const frame = await enable(), post = vi.spyOn(frame.contentWindow!, 'postMessage');
+  await act(async () => send(frame, { event: 'init' }));
+  const exportReply = async (format: 'svg' | 'png', response: object) => {
+    const label = format === 'svg' ? '导出为 SVG 矢量图' : '导出为 PNG 图片';
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
+    const message = JSON.parse(String(post.mock.calls.at(-1)![0]));
+    await act(async () => send(frame, { event: 'export', format, message, ...response }));
+  };
+
+  await exportReply('svg', { format: undefined, error: 'export failed' });
+  expect(showToast).toHaveBeenLastCalledWith('导出 SVG 失败，绘图引擎未能生成图片', 'error');
+  await exportReply('svg', { data: '<svg>' });
+  expect(showToast).toHaveBeenLastCalledWith('导出 SVG 失败，绘图引擎返回的图片无效', 'error');
+  await exportReply('png', { data: '<svg/>' });
+  await exportReply('png', { data: 'data:image/png;base64,aGVsbG8=' });
+  expect(showToast).toHaveBeenLastCalledWith('导出 PNG 失败，绘图引擎返回的图片无效', 'error');
+  expect(exportBlobWithDialog).not.toHaveBeenCalled();
+
+  vi.mocked(showToast).mockClear();
+  vi.mocked(exportBlobWithDialog).mockResolvedValueOnce(false);
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAuoAAAAASUVORK5CYII=';
+  await exportReply('png', { data: png });
+  expect(exportBlobWithDialog).toHaveBeenCalledWith(expect.objectContaining({ type: 'image/png' }), 'local.png', expect.any(Array));
+  expect(showToast).not.toHaveBeenCalled();
+
+  vi.mocked(exportBlobWithDialog).mockRejectedValueOnce(new Error('磁盘空间不足'));
+  await exportReply('svg', { data: 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E' });
+  expect(showToast).toHaveBeenCalledWith('导出 SVG 失败，磁盘空间不足', 'error');
 });
