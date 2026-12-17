@@ -11,7 +11,11 @@ pub(super) fn complete_catalog(fonts: &mut Vec<FontFamily>) {
     let Some(local_app_data) = dirs::data_local_dir() else {
         return;
     };
-    let directory = local_app_data.join(r"Microsoft\Windows\Fonts");
+    load_registered(&local_app_data.join(r"Microsoft\Windows\Fonts"), fonts);
+    load_local(&local_app_data.join(r"NoteBoard\UserFonts"), fonts);
+}
+
+fn load_registered(directory: &Path, fonts: &mut Vec<FontFamily>) {
     let Ok(registry) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
         r"Software\Microsoft\Windows NT\CurrentVersion\Fonts",
         KEY_QUERY_VALUE,
@@ -25,7 +29,22 @@ pub(super) fn complete_catalog(fonts: &mut Vec<FontFamily>) {
         .filter(|value| value.vtype == REG_SZ)
         .filter_map(|value| OsString::from_reg_value(&value).ok())
         .map(PathBuf::from);
-    let paths = missing_files(&directory, entries, fonts);
+    for path in missing_files(directory, entries, fonts) {
+        if let Some(family) = file_family(&path) {
+            merge_family(fonts, family);
+        }
+    }
+}
+
+// Files explicitly installed for NoteBoard do not require a per-user Windows
+// registration. Keep the same file checks and the same face in both WebViews.
+fn load_local(directory: &Path, fonts: &mut Vec<FontFamily>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let entries = entries.filter_map(Result::ok).map(|entry| entry.path());
+    let mut paths = missing_files(directory, entries, fonts);
+    paths.sort_unstable();
     for path in paths {
         if let Some(family) = file_family(&path) {
             merge_family(fonts, family);
@@ -169,7 +188,15 @@ fn merge_family(fonts: &mut Vec<FontFamily>, registered: FontFamily) {
             .any(|name| names.contains(&name.to_lowercase()))
     });
     if let Some(existing) = existing {
-        existing.user_faces.extend(registered.user_faces);
+        for face in registered.user_faces {
+            if !existing
+                .user_faces
+                .iter()
+                .any(|other| other.weight == face.weight && other.style == face.style)
+            {
+                existing.user_faces.push(face);
+            }
+        }
         existing.aliases.extend(
             std::iter::once(registered.family)
                 .chain(registered.aliases)
@@ -225,6 +252,14 @@ mod tests {
             &[family("Sample", &regular, 400)],
         );
         assert_eq!(found, [dunce::canonicalize(bold).unwrap()]);
+    }
+
+    #[test]
+    fn local_copies_do_not_replace_an_installed_face_or_duplicate_the_weight() {
+        let mut fonts = vec![family("Ink", Path::new("Windows.ttf"), 400)];
+        merge_family(&mut fonts, family("Ink", Path::new("Copy.ttf"), 400));
+        assert_eq!(fonts[0].user_faces.len(), 1);
+        assert_eq!(fonts[0].user_faces[0].path, "Windows.ttf");
     }
 
     #[test]
