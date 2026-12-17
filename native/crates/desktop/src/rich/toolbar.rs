@@ -38,8 +38,7 @@ const CLEAR_TEXT: (IconName, &str, Command) = (
     "清除文字样式",
     Command::Format(RichFormat::ClearText),
 );
-const NAVIGATION: [(IconName, &str, NavigationAction); 3] = [
-    (IconName::Search, "查找正文", NavigationAction::Find),
+const NAVIGATION: [(IconName, &str, NavigationAction); 2] = [
     (IconName::Bookmark, "添加书签", NavigationAction::Bookmark),
     (IconName::ListTree, "大纲", NavigationAction::Outline),
 ];
@@ -422,6 +421,16 @@ impl RichView {
                     toolbar.navigation_items(ui);
                 }
             });
+        }
+        if !self.annotation_body {
+            let find = toolbar_button(ui, palette, "查找", self.navigation.find_open)
+                .icon(IconName::Search)
+                .aria_label("查找正文")
+                .tooltip("查找正文 (Ctrl+F)");
+            let find = if width < 900. { find.icon_only() } else { find };
+            if find.clicked() {
+                toolbar.action = Some(RichAction::Navigate(NavigationAction::Find));
+            }
         }
         toolbar.action
     }

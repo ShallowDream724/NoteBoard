@@ -1,19 +1,20 @@
 use super::{Command, Desktop, display_path};
 mod document;
-use document::{DocumentCommand, DocumentScope};
 use crate::{
-    format::{FileFormat, FileKind},
+    file_icons,
+    format::FileKind,
     navigation::{IndexKey, Mode, RESULT_LIMIT, score, search_terms, unique_paths},
     source::{DataAction, DataScope},
     tab::TabId,
 };
-use cpui::{IconName, Key, Style, Ui};
+use cpui::{IconName, Key, Scrollbar, Style, Ui};
+use document::{DocumentCommand, DocumentScope};
 use noteboard_settings::shortcuts;
 use std::path::{Path, PathBuf};
 
 const QUICK_ACCESS: &str = "quick-access";
-const PAGE_ROWS: usize = 8;
 const RESULT_HEIGHT: f32 = 36.0;
+const MAX_RESULT_HEIGHT: f32 = RESULT_HEIGHT * 8.0;
 
 enum Target {
     OpenTab(TabId),
@@ -38,10 +39,7 @@ impl Desktop {
     pub(super) fn quick_access_shortcut(&self, ui: &Ui<'_>) -> Option<Mode> {
         if self.preferences.shortcut(ui, "workspace.commandPalette") {
             Some(Mode::Commands)
-        } else if self
-            .preferences
-            .shortcut(ui, "workspace.quickOpen")
-        {
+        } else if self.preferences.shortcut(ui, "workspace.quickOpen") {
             Some(Mode::Files)
         } else {
             None
@@ -81,23 +79,14 @@ impl Desktop {
             generation: self.tree.generation,
             show_hidden: hidden,
         });
-        self.navigation.request_index(scope.clone(), ui.waker());
         let document_scope = self.document_navigation_scope();
         let document_context = document_scope.map(|scope| (scope.tab, scope.view));
-        if mode == Mode::Document && self.navigation.document_context != document_context {
+        let context_changed =
+            mode == Mode::Document && self.navigation.document_context != document_context;
+        if context_changed {
             self.navigation.selection = 0;
         }
         self.navigation.document_context = document_context;
-        let mut document_status = None;
-        let choices = match mode {
-            Mode::Files => self.quick_files(),
-            Mode::Commands => self.quick_commands(),
-            Mode::Document => {
-                let (choices, status) = self.quick_document(document_scope, ui.waker());
-                document_status = status;
-                choices
-            }
-        };
         let title = match mode {
             Mode::Files => "快速打开文件",
             Mode::Commands => "命令面板",
@@ -108,47 +97,30 @@ impl Desktop {
             Mode::Commands => "输入命令名称",
             Mode::Document => "输入标题、书签或代码符号",
         };
-        let status = document_status.or(match (mode, self.navigation.index()) {
-            (Mode::Files, _) if self.navigation.loading_index() => Some("正在查找文件…"),
-            (Mode::Files, Some(Ok(index))) if index.limited => {
-                Some("已达到工作区查找上限。可以在路径菜单中浏览其他文件。")
-            }
-            (Mode::Files, Some(Err(_))) => Some("无法读取工作区文件。"),
-            _ if choices.is_empty() && !self.navigation.query.is_empty() => Some("无匹配结果"),
-            _ if mode == Mode::Files && choices.is_empty() => {
-                Some("搜索工作区文件，或先打开工作文件夹。")
-            }
-            _ => None,
-        });
         let mut activated = None;
         let mut switch = None;
         let mut query_after_switch = None;
-        let width = (ui.window_size().0 - 150.0).clamp(320.0, 570.0);
+        let max_result_height =
+            (ui.window_size().1 - 192.0).clamp(RESULT_HEIGHT, MAX_RESULT_HEIGHT);
         ui.dialog(QUICK_ACCESS).title(title).children(|ui| {
             switch = self.quick_access_shortcut(ui).filter(|new| *new != mode);
-            ui.container(Style::column().w(width).gap(8))
+            ui.container(Style::column().w_fill().gap(8))
                 .children(|ui| {
-                    ui.container(Style::row().gap(5)).children(|ui| {
-                        for (label, target) in [
-                            ("文件", Mode::Files),
-                            ("命令", Mode::Commands),
-                            ("导航", Mode::Document),
-                        ].into_iter().filter(|(_, target)| {
-                            *target != Mode::Document || document_scope.is_some() || mode == Mode::Document
-                        }) {
-                            let button = ui.button(label).small();
-                            let selected = target == mode;
-                            if (if selected {
-                                button.outline()
-                            } else {
-                                button.ghost()
-                            })
-                            .clicked()
-                            {
-                                switch = (!selected).then_some(target);
+                    let mut current = mode;
+                    if ui
+                        .segmented(&mut current)
+                        .small()
+                        .aria_label("快速查找模式")
+                        .children(|group| {
+                            group.item(Mode::Files, "文件");
+                            group.item(Mode::Commands, "命令");
+                            if document_scope.is_some() || mode == Mode::Document {
+                                group.item(Mode::Document, "导航");
                             }
-                        }
-                    });
+                        })
+                    {
+                        switch = Some(current);
+                    }
                     let last = self.navigation.query.clone();
                     let input = ui
                         .text_input(&mut self.navigation.query)
@@ -157,102 +129,103 @@ impl Desktop {
                         .aria_label(placeholder)
                         .w_fill()
                         .response();
-                    if std::mem::take(&mut self.navigation.focus) {
+                    let focus = std::mem::take(&mut self.navigation.focus);
+                    if focus {
                         ui.focus(&input);
                     }
-                    if last != self.navigation.query {
+                    let query_changed = last != self.navigation.query;
+                    if query_changed {
                         self.navigation.selection = 0;
-                        if mode == Mode::Files
-                            && let Some(stripped) = self.navigation.query.strip_prefix('@')
-                            && document_scope.is_some()
-                        {
-                            switch = Some(Mode::Document);
-                            query_after_switch = Some(stripped.trim_start().to_owned());
-                        } else {
-                            self.navigation.request_index(scope.clone(), ui.waker());
+                        if mode == Mode::Files {
+                            let target = match self.navigation.query.as_bytes().first() {
+                                Some(b'@') if document_scope.is_some() => Some(Mode::Document),
+                                Some(b'>') => Some(Mode::Commands),
+                                _ => None,
+                            };
+                            if let Some(target) = target {
+                                switch = Some(target);
+                                query_after_switch =
+                                    Some(self.navigation.query[1..].trim_start().to_owned());
+                            }
                         }
-                        ui.request_repaint();
-                        return;
                     }
+                    if switch.is_none() {
+                        self.navigation.request_index(scope, ui.waker());
+                    }
+                    let (mut choices, document_status) = match mode {
+                        Mode::Files => (self.quick_files(), None),
+                        Mode::Commands => (self.quick_commands(), None),
+                        Mode::Document => self.quick_document(document_scope, ui.waker()),
+                    };
+                    let status = document_status.or(match (mode, self.navigation.index()) {
+                        (Mode::Files, _) if self.navigation.loading_index() => {
+                            Some("正在查找文件…")
+                        }
+                        (Mode::Files, Some(Ok(index))) if index.limited => {
+                            Some("已达到工作区查找上限。可以在路径菜单中浏览其他文件。")
+                        }
+                        (Mode::Files, Some(Err(_))) => Some("无法读取工作区文件。"),
+                        _ if choices.is_empty() && !self.navigation.query.trim().is_empty() => {
+                            Some("无匹配结果")
+                        }
+                        _ if mode == Mode::Files && choices.is_empty() => {
+                            Some("搜索工作区文件，或先打开工作文件夹。")
+                        }
+                        _ => None,
+                    });
+                    let page_rows = (max_result_height / RESULT_HEIGHT) as usize;
+                    let mut navigating = false;
                     if input.focused()
                         && !ui.input().command
                         && !ui.input().shift
                         && ui.input().preedit.is_empty()
                     {
-                        if ui.input().keys.contains(&Key::Up) {
-                            self.navigation.selection = self.navigation.selection.saturating_sub(1);
-                        }
-                        if ui.input().keys.contains(&Key::Down) {
-                            self.navigation.selection += 1;
+                        let step = ui.input().keys.iter().find_map(|key| match key {
+                            Key::Up => Some(-1),
+                            Key::Down => Some(1),
+                            Key::PageUp => Some(-(page_rows as isize)),
+                            Key::PageDown => Some(page_rows as isize),
+                            _ => None,
+                        });
+                        if let Some(step) = step {
+                            self.navigation.selection =
+                                self.navigation.selection.saturating_add_signed(step);
+                            navigating = true;
                         }
                     }
-                    self.navigation.selection = self
+                    let selected = self
                         .navigation
                         .selection
                         .min(choices.len().saturating_sub(1));
-                    let page = self.navigation.selection / PAGE_ROWS * PAGE_ROWS;
-                    for (index, item) in choices.iter().enumerate().skip(page).take(PAGE_ROWS) {
-                        let selected = index == self.navigation.selection;
-                        if result_row(ui, item, selected, width) {
-                            activated = Some(index);
-                        }
-                    }
-                    if input.submitted() && !choices.is_empty() {
-                        activated = Some(self.navigation.selection);
-                    }
-                    if choices.len() > PAGE_ROWS {
-                        ui.container(Style::row().w_fill().items_center().gap(5))
-                            .children(|ui| {
-                                ui.spacer();
-                                if ui
-                                    .button("上一组结果")
-                                    .icon(IconName::ChevronLeft)
-                                    .icon_only()
-                            .tooltip("上一组结果")
-                                    .ghost()
-                                    .small()
-                                    .disabled(page == 0)
-                                    .clicked()
-                                {
-                                    self.navigation.selection = page.saturating_sub(PAGE_ROWS);
-                                    self.navigation.focus = true;
-                                    ui.request_repaint();
-                                }
-                                ui.text(format!(
-                                    "{}–{} / {}",
-                                    page + 1,
-                                    (page + PAGE_ROWS).min(choices.len()),
-                                    choices.len()
-                                ))
-                                .muted()
-                                .text_sm();
-                                if ui
-                                    .button("下一组结果")
-                                    .icon(IconName::ChevronRight)
-                                    .icon_only()
-                            .tooltip("下一组结果")
-                                    .ghost()
-                                    .small()
-                                    .disabled(page + PAGE_ROWS >= choices.len())
-                                    .clicked()
-                                {
-                                    self.navigation.selection = page + PAGE_ROWS;
-                                    self.navigation.focus = true;
-                                    ui.request_repaint();
-                                }
-                            });
-                    }
+                    let reveal = navigating || selected != self.navigation.selection;
+                    self.navigation.selection = selected;
+                    let clicked = result_list(
+                        ui,
+                        &choices,
+                        selected,
+                        max_result_height,
+                        focus || query_changed || context_changed,
+                        reveal,
+                    );
                     if let Some(status) = status {
-                        ui.text(status).text_sm().muted().w_fill();
+                        ui.text(status).text_sm().muted().w_fill().line_clamp(2);
                     }
-                    if let Some(preview) = choices.get(self.navigation.selection)
+                    if let Some(preview) = choices
+                        .get(selected)
                         .and_then(|item| match &item.target {
-                            Target::Document(_, DocumentCommand::Jump(destination)) => Some(destination.preview.as_str()),
+                            Target::Document(_, DocumentCommand::Jump(destination)) => {
+                                Some(destination.preview.as_str())
+                            }
                             _ => None,
                         })
                         .filter(|preview| !preview.is_empty())
                     {
                         ui.text(preview).text_sm().muted().w_fill().truncate();
+                    }
+                    if let Some(index) = clicked.or_else(|| input.submitted().then_some(selected))
+                        && index < choices.len()
+                    {
+                        activated = Some(choices.swap_remove(index));
                     }
                 });
         });
@@ -262,7 +235,7 @@ impl Desktop {
                 self.navigation.query = query;
             }
             ui.request_repaint();
-        } else if let Some(item) = activated.and_then(|index| choices.into_iter().nth(index)) {
+        } else if let Some(item) = activated {
             self.navigation.close();
             ui.close_dialog(QUICK_ACCESS);
             match item.target {
@@ -272,7 +245,9 @@ impl Desktop {
                 Target::DataFormat(id, action, scope) => {
                     self.request_source_data_format(id, action, scope, ui)
                 }
-                Target::Document(scope, command) => self.apply_document_navigation(scope, command, ui),
+                Target::Document(scope, command) => {
+                    self.apply_document_navigation(scope, command, ui)
+                }
             }
         }
         true
@@ -520,34 +495,101 @@ impl Desktop {
     }
 }
 
-fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool, width: f32) -> bool {
-    let icon = match &item.target {
-        Target::File(path) => FileFormat::for_path(path).kind.icon(),
-        Target::OpenTab(_) => IconName::File,
-        Target::Command(_) | Target::DataFormat(..) => IconName::Code,
-        Target::Document(_, command) => command.icon(),
-    };
+fn result_list(
+    ui: &mut Ui<'_>,
+    choices: &[Choice],
+    selected: usize,
+    max_height: f32,
+    reset: bool,
+    reveal: bool,
+) -> Option<usize> {
+    let total_height = choices.len() as f32 * RESULT_HEIGHT;
+    let height = max_height.min(total_height);
+    let mut scroll = ui.scroll().w_fill().h(height).scrollbar(Scrollbar::Auto);
+    if total_height > height {
+        scroll = scroll.scrollbar_gutter();
+    }
+    let previous = scroll.scroll_offset().unwrap_or_default();
+    let top = selected as f32 * RESULT_HEIGHT;
+    let offset = if reset {
+        0.
+    } else if reveal {
+        previous.min(top).max(top + RESULT_HEIGHT - height)
+    } else {
+        previous
+    }
+    .clamp(0., total_height - height);
+    if offset != previous {
+        scroll = scroll.scroll_to_offset(offset);
+    }
+    // Mount the visible rows plus a small margin. The spacers keep a continuous
+    // scroll range while wheel and thumb movement pick a new visible window.
+    let start = ((offset / RESULT_HEIGHT) as usize).saturating_sub(2);
+    let end = ((((offset + height) / RESULT_HEIGHT).ceil() as usize) + 2).min(choices.len());
+    scroll.children(|ui| {
+        let mut clicked = None;
+        if start > 0 {
+            ui.column().h(start as f32 * RESULT_HEIGHT).children(|_| {});
+        }
+        for (index, item) in choices.iter().enumerate().take(end).skip(start) {
+            if ui.key(index, |ui| result_row(ui, item, index == selected)) {
+                clicked = Some(index);
+            }
+        }
+        if end < choices.len() {
+            ui.column()
+                .h((choices.len() - end) as f32 * RESULT_HEIGHT)
+                .children(|_| {});
+        }
+        clicked
+    })
+}
+
+fn result_row(ui: &mut Ui<'_>, item: &Choice, selected: bool) -> bool {
     let colors = ui.theme();
     let style = Style::row()
-        .size(width, RESULT_HEIGHT)
+        .w_fill()
+        .h(RESULT_HEIGHT)
         .items_center()
         .px(7)
         .gap(7)
         .rounded(4)
+        .overflow_hidden()
         .bg(if selected {
-            colors.background.mix(colors.accent, 0.10)
+            colors.background.mix(colors.accent, 0.15)
         } else {
             colors.background
         });
-    let (_, response) = ui.container(style).children_with_response(|ui| {
-        ui.icon(icon).size(15);
-        ui.container(Style::column().w_fill()).children(|ui| {
-            ui.text(&item.label).aria_label(&item.label).w_fill().truncate();
-            if !item.detail.is_empty() {
-                ui.text(&item.detail).text_sm().muted().w_fill().truncate();
+    let (_, response) = ui
+        .container(style)
+        .hover(|style| {
+            style.bg(colors
+                .background
+                .mix(colors.accent, if selected { 0.18 } else { 0.07 }))
+        })
+        .children_with_response(|ui| {
+            match &item.target {
+                Target::File(_) | Target::OpenTab(_) => {
+                    let icon = file_icons::bitmap(&item.label, false, false, colors.is_dark());
+                    ui.image(icon).size(16, 16);
+                }
+                Target::Command(_) | Target::DataFormat(..) => {
+                    ui.icon(IconName::Code).size(16);
+                }
+                Target::Document(_, command) => {
+                    ui.icon(command.icon()).size(16);
+                }
             }
+            ui.container(Style::column().w_fill()).children(|ui| {
+                ui.text(&item.label)
+                    .aria_label(&item.label)
+                    .w_fill()
+                    .truncate();
+                if !item.detail.is_empty() {
+                    ui.text(&item.detail).text_sm().muted().w_fill().truncate();
+                }
+            });
         });
-    });
     if response.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
         ui.tooltip(

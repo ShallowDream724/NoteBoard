@@ -14,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod find;
+
 #[derive(Clone, Copy)]
 pub(crate) enum NavigationAction {
     Outline,
@@ -26,7 +28,6 @@ pub(crate) enum NavigationAction {
 enum Panel {
     Outline,
     Bookmarks,
-    Find,
 }
 
 #[derive(Default)]
@@ -34,6 +35,7 @@ pub(super) struct Navigation {
     panel: Option<Panel>,
     surface: panel::Surface,
     bookmarks: Bookmarks,
+    pub(super) find_open: bool,
     query: String,
     focus_query: bool,
     outline_for: Option<u64>,
@@ -42,7 +44,6 @@ pub(super) struct Navigation {
     matches: Vec<FindHit>,
     selected_match: Option<usize>,
     center_match: bool,
-    before_find: Option<Panel>,
     selected_bookmark: Option<usize>,
     focus_bookmark: bool,
     marker_revision: Option<u64>,
@@ -122,7 +123,7 @@ impl RichView {
     pub(super) fn update_find_hit(&mut self, version: u64, document: &Document) {
         let nav = &mut self.navigation;
         let center = std::mem::take(&mut nav.center_match);
-        if nav.panel != Some(Panel::Find)
+        if !nav.find_open
             || nav.matches_for.as_ref().is_none_or(|(rev, _)| *rev != version)
             || nav.selected_match.is_none()
         {
@@ -238,12 +239,13 @@ impl Navigation {
     }
 
     pub(super) fn open_find(&mut self) {
-        if self.panel != Some(Panel::Find) {
-            self.before_find = self.panel.filter(|_| !self.surface.peek);
+        if !self.find_open {
+            if self.surface.peek {
+                self.close();
+            }
             self.selected_match = None;
         }
-        self.surface.pin();
-        self.panel = Some(Panel::Find);
+        self.find_open = true;
         self.focus_query = true;
     }
 

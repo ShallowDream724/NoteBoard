@@ -1,5 +1,4 @@
 mod bookmarks;
-mod find;
 mod outline;
 #[cfg(test)]
 mod tests;
@@ -430,89 +429,85 @@ impl Navigation {
                 if collapse_button(ui, palette) {
                     self.close();
                 }
-                if panel == Panel::Find {
-                    ui.text("查找").text_size(12).text_color(palette.ink);
-                } else {
-                    ui.row().gap(2).items_center().children(|ui| {
-                        for (tab, label) in [(Panel::Outline, "大纲"), (Panel::Bookmarks, "书签")]
-                        {
-                            let selected = tab == panel;
-                            let font = if selected {
-                                Font::ui(12.).bold()
-                            } else {
-                                Font::ui(12.)
-                            };
-                            let width = ui.measure_text(font, label) + 14.;
-                            let r = ui
-                                .canvas(width, 27.)
-                                .keys(&[
-                                    Key::Home,
-                                    Key::End,
-                                    Key::Left,
-                                    Key::Right,
-                                    Key::Enter,
-                                    Key::Space,
-                                ])
-                                .aria_role(cpui::accesskit::Role::Tab)
-                                .aria_label(label)
-                                .paint(|p| {
-                                    let hot =
-                                        p.response().hovered() || p.response().focus_ring() > 0.;
-                                    if selected || hot {
-                                        p.rounded(Rect::new(0., 0., width, 27.), 4., palette.hover);
-                                    }
-                                    p.text(
-                                        font,
-                                        (7., 5.),
-                                        label,
-                                        if selected || hot {
-                                            palette.ink
-                                        } else {
-                                            palette.faint
-                                        },
-                                    );
-                                });
-                            if self.surface.focus_tab == Some(tab) {
-                                ui.focus(&r);
-                                self.surface.focus_tab = None;
-                            }
-                            let next = if activated(ui, &r) {
-                                Some(tab)
-                            } else if r.focused() {
-                                if ui.key_pressed_on(&r, Key::Home) {
-                                    Some(Panel::Outline)
-                                } else if ui.key_pressed_on(&r, Key::End) {
-                                    Some(Panel::Bookmarks)
-                                } else if ui.key_pressed_on(&r, Key::Left)
-                                    || ui.key_pressed_on(&r, Key::Right)
-                                {
-                                    Some(if selected {
-                                        if tab == Panel::Outline {
-                                            Panel::Bookmarks
-                                        } else {
-                                            Panel::Outline
-                                        }
-                                    } else {
-                                        tab
-                                    })
-                                } else {
-                                    None
+                ui.row().gap(2).items_center().children(|ui| {
+                    for (tab, label) in [(Panel::Outline, "大纲"), (Panel::Bookmarks, "书签")]
+                    {
+                        let selected = tab == panel;
+                        let font = if selected {
+                            Font::ui(12.).bold()
+                        } else {
+                            Font::ui(12.)
+                        };
+                        let width = ui.measure_text(font, label) + 14.;
+                        let r = ui
+                            .canvas(width, 27.)
+                            .keys(&[
+                                Key::Home,
+                                Key::End,
+                                Key::Left,
+                                Key::Right,
+                                Key::Enter,
+                                Key::Space,
+                            ])
+                            .aria_role(cpui::accesskit::Role::Tab)
+                            .aria_label(label)
+                            .paint(|p| {
+                                let hot =
+                                    p.response().hovered() || p.response().focus_ring() > 0.;
+                                if selected || hot {
+                                    p.rounded(Rect::new(0., 0., width, 27.), 4., palette.hover);
                                 }
+                                p.text(
+                                    font,
+                                    (7., 5.),
+                                    label,
+                                    if selected || hot {
+                                        palette.ink
+                                    } else {
+                                        palette.faint
+                                    },
+                                );
+                            });
+                        if self.surface.focus_tab == Some(tab) {
+                            ui.focus(&r);
+                            self.surface.focus_tab = None;
+                        }
+                        let next = if activated(ui, &r) {
+                            Some(tab)
+                        } else if r.focused() {
+                            if ui.key_pressed_on(&r, Key::Home) {
+                                Some(Panel::Outline)
+                            } else if ui.key_pressed_on(&r, Key::End) {
+                                Some(Panel::Bookmarks)
+                            } else if ui.key_pressed_on(&r, Key::Left)
+                                || ui.key_pressed_on(&r, Key::Right)
+                            {
+                                Some(if selected {
+                                    if tab == Panel::Outline {
+                                        Panel::Bookmarks
+                                    } else {
+                                        Panel::Outline
+                                    }
+                                } else {
+                                    tab
+                                })
                             } else {
                                 None
-                            };
-                            if let Some(next) = next {
-                                if tab != next {
-                                    self.surface.focus_tab = Some(next);
-                                }
-                                self.panel = Some(next);
-                                self.surface.bookmarks_tab = next == Panel::Bookmarks;
-                                self.surface.bookmark_menu = None;
-                                ui.request_repaint();
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next {
+                            if tab != next {
+                                self.surface.focus_tab = Some(next);
+                            }
+                            self.panel = Some(next);
+                            self.surface.bookmarks_tab = next == Panel::Bookmarks;
+                            self.surface.bookmark_menu = None;
+                            ui.request_repaint();
                         }
-                    });
-                }
+                    }
+                });
                 ui.spacer();
                 if self.surface.peek
                     && tool(ui, palette, "固定导航面板", IconName::Pin, 24., 14.).clicked()
@@ -564,7 +559,6 @@ impl Navigation {
                 Panel::Bookmarks => {
                     self.bookmark_list(ui, document, version, selection, palette, width - 20., max_height)
                 }
-                Panel::Find => self.find_list(ui, document, version, palette, max_height),
             };
             if list.is_some() {
                 action = list;

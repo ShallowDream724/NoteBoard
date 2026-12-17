@@ -360,7 +360,7 @@ impl RichView {
         if !docked {
             // Document navigation floats over prose. Selection tools and their
             // menus are declared later so they retain hit priority on overlap.
-            let navigation = if self.annotation_body || self.read_only || self.viewer.is_some() || self.dialog_open(ui) {
+            let navigation = if self.annotation_body || self.read_only || self.viewer.is_some() || self.dialog_open(ui) || self.navigation.find_open {
                 None
             } else {
                 ui.key("floating-document-navigation", |ui| self.draw_document_navigation(ui, document, source_version, source_caret, palette, false, area_height))
@@ -405,6 +405,11 @@ impl RichView {
         area_height: f32,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
+        if self.navigation.find_open && !self.read_only && !self.annotation_body
+            && self.viewer.is_none() && !self.dialog_open(ui)
+        {
+            self.draw_document_find(ui, document, source_version, source_caret, palette);
+        }
         let blocks = document.block_slice();
         let changed = self.version != Some(source_version);
         self.numbering_preview.invalidate(document.revision());

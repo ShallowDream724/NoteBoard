@@ -152,7 +152,7 @@ fn floating_navigation_preserves_reading_width_and_distinguishes_fold_from_jump(
 fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
     let mut doc = Document::empty(Format::NoteBoard);
     doc.set_source(
-        "开始\n\n问题：\\blur{湖畔}**木屋**和\\blur{树下的答案}\n\n湖畔木屋和未公开的答案",
+        "# 开始\n\n问题：\\blur{湖畔}**木屋**和\\blur{树下的答案}\n\n湖畔木屋和未公开的答案",
     )
     .unwrap();
     doc.edit_rich_blocks(2..3, noteboard_document::BlockEdit::Conceal)
@@ -163,8 +163,13 @@ fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
     let mut target = Offscreen::new(800., 520., 1.).unwrap();
     frames(&mut ctx, &mut target, &mut note);
     let original = note.0.editor.selection().cloned();
+    let width = note.0.scroll.viewport.w;
+    assert!(note.0.navigation.panel == Some(Panel::Outline));
     note.0.open_find();
     frames(&mut ctx, &mut target, &mut note);
+    assert!(note.0.navigation.panel == Some(Panel::Outline));
+    assert_eq!(note.0.scroll.viewport.w, width);
+    assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("关闭查找")));
     ctx.input.text.push_str("湖畔木屋");
     frames(&mut ctx, &mut target, &mut note);
     let nav = &note.0.navigation;
@@ -200,6 +205,7 @@ fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
     ctx.input.keys.push(Key::Escape);
     frames(&mut ctx, &mut target, &mut note);
     assert!(note.0.editor.find_hit.is_none());
-    assert!(note.0.navigation.panel.is_none());
+    assert!(!note.0.navigation.find_open);
+    assert!(note.0.navigation.panel == Some(Panel::Outline));
     assert_eq!((note.1.revision(), note.1.source().to_owned()), before);
 }

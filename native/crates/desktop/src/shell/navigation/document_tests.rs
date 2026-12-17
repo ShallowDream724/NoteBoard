@@ -50,6 +50,55 @@ fn wait_for_label(harness: &mut Harness, label: &str) {
 }
 
 #[test]
+fn quick_access_fits_long_paths_and_reveals_keyboard_selection() {
+    use cpui::accesskit::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("original.txt");
+    fs::write(&file, "").unwrap();
+    let mut harness = harness_with(vec![file]);
+    harness.target = Offscreen::new(760., 520., 1.).unwrap();
+    let long_folder = dir.path().join("项目文件夹".repeat(28));
+    for index in (0..40).rev() {
+        harness.app.navigation.remember(&long_folder.join(format!("result-{index:02}.txt")));
+    }
+    harness.context.input.shortcuts.push(Shortcut::command('p').alt());
+    for _ in 0..4 {
+        harness.frame();
+    }
+    harness.snapshot("quick-access-long-paths.png");
+    let tree = harness.context.accessibility();
+    let dialog = tree.nodes.iter().find(|(_, node)| node.role() == Role::Dialog)
+        .unwrap().1.bounds().unwrap();
+    let input = tree.nodes.iter().find(|(_, node)| node.label() == Some("输入文件名或路径"))
+        .unwrap().1.bounds().unwrap();
+    // CPUI exposes the editable area inside the search icon and its frame.
+    assert!(input.x0 >= dialog.x0 + 18. && input.x1 <= dialog.x1 - 18., "input {input:?}, dialog {dialog:?}");
+    let results = tree.nodes.iter().filter_map(|(_, node)| {
+        node.label().filter(|label| label.starts_with("result-"))?;
+        node.bounds()
+    }).collect::<Vec<_>>();
+    assert!((8..20).contains(&results.len()), "{results:?}");
+    assert!(results.iter().all(|rect| rect.x0 >= dialog.x0 + 18. && rect.x1 <= dialog.x1 - 18.));
+    assert!(!contains_label(&harness, "下一组结果"));
+
+    harness.key(Key::PageDown);
+    harness.key(Key::PageDown);
+    assert_eq!(harness.app.navigation.selection, 16);
+    assert!(!contains_label(&harness, "result-00.txt"));
+    let tree = harness.context.accessibility();
+    let selected = tree.nodes.iter().find(|(_, node)| node.label() == Some("result-15.txt"))
+        .unwrap().1.bounds().unwrap();
+    assert!(selected.y0 > input.y1 && selected.y1 <= dialog.y1);
+    harness.context.input.text.push_str(">打开设置");
+    harness.frame();
+    harness.frame();
+    assert!(harness.app.navigation.mode == Some(Mode::Commands));
+    assert_eq!(harness.app.navigation.query, "打开设置");
+    assert!(contains_label(&harness, "打开设置"));
+}
+
+#[test]
 fn quick_access_jumps_to_a_matching_code_symbol_and_restores_reverse_selection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("program.py");
