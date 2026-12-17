@@ -38,6 +38,25 @@ struct Layout {
     inset: f32,
 }
 
+#[derive(Default)]
+pub(super) struct Navigation {
+    active: Page,
+    jump: Option<Page>,
+    reveal: bool,
+}
+
+impl Navigation {
+    pub(super) fn select(&mut self, page: Page) {
+        self.active = page;
+        self.jump = Some(page);
+        self.reveal = true;
+    }
+
+    pub(super) fn reopen(&mut self) {
+        self.select(self.active);
+    }
+}
+
 impl Layout {
     fn new(ui: &Ui<'_>) -> Self {
         // CPUI reserves a 16 px margin and a 1 px frame on each side.
@@ -58,7 +77,7 @@ pub(super) fn content_width(ui: &Ui<'_>) -> f32 {
     Layout::new(ui).content()
 }
 
-pub(super) fn header(ui: &mut Ui<'_>, palette: Palette, page: &mut Page) -> bool {
+pub(super) fn header(ui: &mut Ui<'_>, palette: Palette, nav: &mut Navigation) -> bool {
     let compact = Layout::new(ui).nav == 0.;
     ui.container(Style::row().h(HEADER).w_fill().px(18).gap(9).items_center())
         .children(|ui| {
@@ -81,7 +100,14 @@ pub(super) fn header(ui: &mut Ui<'_>, palette: Palette, page: &mut Page) -> bool
                     .iter()
                     .flat_map(|(_, group)| group.iter().map(|&(page, label, _)| (page, label)))
                     .collect();
-                ui.select(page, &choices).aria_label("设置页面");
+                let mut page = nav.active;
+                if ui
+                    .select(&mut page, &choices)
+                    .aria_label("设置分区")
+                    .changed()
+                {
+                    nav.select(page);
+                }
             }
             ui.button("关闭")
                 .icon(IconName::Close)
@@ -96,15 +122,17 @@ pub(super) fn header(ui: &mut Ui<'_>, palette: Palette, page: &mut Page) -> bool
 pub(super) fn body(
     ui: &mut Ui<'_>,
     theme: ThemeName,
-    page: &mut Page,
+    nav: &mut Navigation,
     height: f32,
-    content: impl FnOnce(&mut Ui<'_>, Page, f32),
+    shortcut_chunks: usize,
+    mut content: impl FnMut(&mut Ui<'_>, Page, usize, f32),
 ) {
     let p = theme.palette();
     let font = ui.theme().font_size;
     let layout = Layout::new(ui);
     ui.row().w_fill().h(height).gap(0).children(|ui| {
         if layout.nav > 0. {
+            let reveal = std::mem::take(&mut nav.reveal);
             ui.scroll()
                 .w(layout.nav - 1.)
                 .h(height)
@@ -119,8 +147,13 @@ pub(super) fn body(
                                 ui.text(group).text_size(font - 1.).text_color(p.muted);
                             });
                             for &(target, label, icon) in entries {
-                                if nav_item(ui, label, icon, target == *page, layout.nav - 21., p) {
-                                    *page = target;
+                                let selected = target == nav.active;
+                                let hit = nav_item(ui, label, icon, selected, layout.nav - 21., p);
+                                if selected && reveal {
+                                    ui.scroll_into_view(&hit);
+                                }
+                                if clicked(ui, &hit) {
+                                    nav.select(target);
                                 }
                             }
                         });
@@ -129,33 +162,61 @@ pub(super) fn body(
             ui.container(Style::column().w(1).h(height).bg(p.border))
                 .children(|_| {});
         }
-        let title = GROUPS
+        // The sidebar and the list share their order. A long shortcut section
+        // spans several variable-height rows, all in the same scroll area.
+        let rows: Vec<_> = GROUPS
             .iter()
             .flat_map(|(_, entries)| entries.iter())
-            .find(|(id, _, _)| id == page)
-            .expect("registered settings page")
-            .1;
-        ui.key(*page as u8, |ui| {
-            ui.scroll()
-                .w(layout.body)
-                .h(height)
-                .bg(p.paper)
-                .children(|ui| {
+            .flat_map(|&(page, title, _)| {
+                let count = if page == Page::Shortcuts {
+                    shortcut_chunks
+                } else {
+                    1
+                };
+                (0..count).map(move |chunk| (page, title, chunk))
+            })
+            .collect();
+        ui.key("settings-content", |ui| {
+            let inset = if layout.nav == 0. { 18. } else { 24. };
+            let list = ui
+                .list(rows.len())
+                .style(Style::column().w(layout.body).h(height).bg(p.paper))
+                .estimated_row_height(420)
+                .row_key(|row| (rows[row].0 as u8, rows[row].2))
+                .show(|ui, row| {
+                    let (page, title, chunk) = rows[row];
+                    let last = row + 1 == rows.len() || rows[row + 1].0 != page;
                     ui.column()
-                        .w(layout.body)
+                        .w_fill()
+                        .min_h(if page == Page::About { height } else { 0. })
                         .px(layout.inset)
-                        .py(if layout.nav == 0. { 18. } else { 24. })
+                        .pt(if chunk == 0 { inset } else { 0. })
+                        .pb(if last { inset } else { 0. })
                         .gap(20)
                         .children(|ui| {
-                            if layout.nav > 0. {
+                            if chunk == 0 {
                                 ui.text(title)
                                     .text_size(font + 7.)
                                     .font_semibold()
                                     .text_color(p.heading);
                             }
-                            content(ui, *page, layout.content());
+                            content(ui, page, chunk, layout.content());
                         });
                 });
+            if let Some(target) = nav.jump.take() {
+                let row = rows.iter().position(|r| r.0 == target).unwrap();
+                ui.set_top_row(&list, row, 0);
+                ui.request_repaint();
+            } else {
+                let (row, _) = ui.top_row(&list);
+                if let Some(&(page, _, _)) = rows.get(row)
+                    && page != nav.active
+                {
+                    nav.active = page;
+                    nav.reveal = true;
+                    ui.request_repaint();
+                }
+            }
         });
     });
 }
@@ -215,7 +276,7 @@ fn nav_item(
     selected: bool,
     width: f32,
     p: Palette,
-) -> bool {
+) -> cpui::Response {
     let fg = if selected { p.accent_strong } else { p.ink };
     let bg = if selected {
         p.selected
@@ -223,8 +284,7 @@ fn nav_item(
         Color::hex(0).alpha(0.)
     };
     let height = ui.theme().font_size + 23.;
-    let hit = ui
-        .container(Style::stack().size(width, height).rounded(6).bg(bg))
+    ui.container(Style::stack().size(width, height).rounded(6).bg(bg))
         .hover(|s| s.bg(if selected { bg } else { p.hover }))
         .children(|ui| {
             ui.row()
@@ -245,11 +305,10 @@ fn nav_item(
             ui.canvas(width, height)
                 .aria_role(Role::Button)
                 .aria_label(label)
-                .aria_value(if selected { "当前页面" } else { "" })
+                .aria_value(if selected { "当前分区" } else { "" })
                 .keys(&[Key::Space, Key::Enter])
                 .paint(|_| {})
-        });
-    clicked(ui, &hit)
+        })
 }
 
 pub(super) fn clicked(ui: &mut Ui<'_>, hit: &cpui::Response) -> bool {

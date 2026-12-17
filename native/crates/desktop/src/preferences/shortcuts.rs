@@ -197,7 +197,9 @@ fn captured(key: Shortcut) -> Option<String> {
     (!matches!(text.as_str(), "Enter" | "Space" | "Tab" | "Escape")).then_some(text)
 }
 
-const PAGE_SIZE: usize = 7;
+// Group a few commands per virtual row so its estimated height is close
+// to that of the other settings sections. There are no page boundaries.
+const COMMANDS_PER_ROW: usize = 6;
 type Changes = BTreeMap<String, Option<Vec<String>>>;
 struct Change {
     overrides: Changes,
@@ -207,31 +209,79 @@ struct Change {
 #[derive(Default)]
 pub(super) struct Editor {
     query: String,
-    page: usize,
+    matches: Vec<&'static Definition>,
+    revision: Option<u64>,
     manual: Option<String>,
     focus_manual: bool,
     close_editor: bool,
     editing: bool,
     feedback: Option<(String, bool)>,
+    feedback_chunk: usize,
 }
 
 impl Editor {
-    pub fn ui(&mut self, ui: &mut Ui<'_>, current: &mut Settings, bindings: &mut Bindings) {
+    pub(super) fn chunks(&mut self, current: &Settings) -> usize {
+        if self.revision != Some(current.revision) {
+            self.matches.clear();
+            self.matches
+                .extend(shortcuts::definitions().iter().filter(|item| {
+                    registered(&item.id)
+                        && (self.query.is_empty() || search(item, &current.shortcuts, &self.query))
+                }));
+            self.revision = Some(current.revision);
+        }
+        self.matches.len().div_ceil(COMMANDS_PER_ROW).max(1)
+    }
+
+    pub(super) fn ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        chunk: usize,
+        current: &mut Settings,
+        bindings: &mut Bindings,
+    ) {
         let changes = ui.column().w_fill().gap(8).children(|ui| {
-            let reset = self.search_bar(ui, &current.shortcuts);
+            let mut change = None;
+            if chunk == 0 {
+                change = self.search_bar(ui, &current.shortcuts);
+                ui.text(format!("{} 条命令", self.matches.len()))
+                    .text_sm()
+                    .muted();
+                if self.matches.is_empty() {
+                    layout::hint(ui, "找不到匹配的命令，试试命令名称或组合键。");
+                }
+            }
             self.editing = false;
-            let change = self.results(ui, &current.shortcuts).or(reset);
+            let start = chunk * COMMANDS_PER_ROW;
+            ui.column().w_fill().gap(0).children(|ui| {
+                for index in start..(start + COMMANDS_PER_ROW).min(self.matches.len()) {
+                    let definition = self.matches[index];
+                    layout::divider(ui);
+                    ui.key(&definition.id, |ui| {
+                        if let Some(edit) = self.row(ui, definition, &current.shortcuts) {
+                            change = Some(edit);
+                        }
+                    });
+                }
+            });
             if !self.editing
-                && let Some((text, true)) = &self.feedback
+                && chunk == self.feedback_chunk
+                && let Some((text, error)) = &self.feedback
             {
-                let danger = ui.theme().danger;
-                ui.text(text).text_sm().text_color(danger).w_fill();
+                let color = if *error {
+                    ui.theme().danger
+                } else {
+                    ui.theme().muted_foreground
+                };
+                ui.text(text).text_sm().text_color(color).w_fill();
             }
             change
         });
         if let Some(changes) = changes {
+            self.feedback_chunk = chunk;
             match save(current, changes.overrides) {
                 Ok(()) => {
+                    self.revision = None;
                     *bindings = Bindings::new(&current.shortcuts);
                     self.feedback = Some(("已保存快捷键".to_owned(), false));
                     self.manual = None;
@@ -259,8 +309,9 @@ impl Editor {
         });
         if query != self.query {
             self.query = query;
-            self.page = 0;
+            self.revision = None;
             self.feedback = None;
+            ui.request_repaint();
         }
         reset.then(|| Change {
             overrides: settings
@@ -271,71 +322,6 @@ impl Editor {
                 .collect(),
             close_editor: false,
         })
-    }
-
-    fn results(&mut self, ui: &mut Ui<'_>, settings: &ShortcutSettings) -> Option<Change> {
-        let matches: Vec<_> = shortcuts::definitions()
-            .iter()
-            .filter(|item| registered(&item.id) && search(item, settings, &self.query))
-            .collect();
-        self.pager(ui, matches.len());
-        if matches.is_empty() {
-            layout::hint(ui, "找不到匹配的命令，试试命令名称或组合键。");
-            return None;
-        }
-        let mut changes = None;
-        ui.column().w_fill().gap(0).children(|ui| {
-            for definition in matches.iter().skip(self.page * PAGE_SIZE).take(PAGE_SIZE) {
-                layout::divider(ui);
-                ui.key(&definition.id, |ui| {
-                    if let Some(change) = self.row(ui, definition, settings) {
-                        changes = Some(change);
-                    }
-                });
-            }
-        });
-        changes
-    }
-
-    fn pager(&mut self, ui: &mut Ui<'_>, total: usize) {
-        let pages = total.div_ceil(PAGE_SIZE).max(1);
-        self.page = self.page.min(pages - 1);
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(format!("{total} 条命令")).text_sm().muted();
-            if let Some((text, false)) = &self.feedback {
-                ui.text(text).text_sm().muted();
-            }
-            ui.spacer();
-            if pages > 1 {
-                if ui
-                    .button("上一页")
-                    .icon(IconName::ChevronLeft)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .tooltip("上一页")
-                    .disabled(self.page == 0)
-                    .clicked()
-                {
-                    self.page -= 1;
-                }
-                ui.text(format!("{} / {pages}", self.page + 1))
-                    .muted()
-                    .text_sm();
-                if ui
-                    .button("下一页")
-                    .icon(IconName::ChevronRight)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .tooltip("下一页")
-                    .disabled(self.page + 1 >= pages)
-                    .clicked()
-                {
-                    self.page += 1;
-                }
-            }
-        });
     }
 
     fn row(
@@ -617,7 +603,9 @@ mod tests {
             ui.dialog("shortcut-settings-test")
                 .title("快捷键")
                 .children(|ui| {
-                    self.editor.ui(ui, &mut self.settings, &mut self.bindings);
+                    self.editor.chunks(&self.settings);
+                    self.editor
+                        .ui(ui, 0, &mut self.settings, &mut self.bindings);
                 });
             self.visible = ui.is_dialog_open("shortcut-settings-test");
         }

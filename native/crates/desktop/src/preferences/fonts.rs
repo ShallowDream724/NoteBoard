@@ -58,7 +58,10 @@ pub(super) struct Picker {
 
 impl Picker {
     pub(super) fn ui(&mut self, ui: &mut Ui<'_>, typography: &mut TypographySettings) {
-        self.load(ui);
+        // Settings prelays adjacent sections. Enumerate only after a font field opens.
+        if self.loading.is_some() {
+            self.load(ui);
+        }
         self.showing = false;
         for (label, default, value, source) in [
             (
@@ -185,6 +188,7 @@ impl Picker {
                     // Only a fresh activation may reset the shared search.
                     let opening = trigger.clicked() && !ui.is_inert();
                     if opening {
+                        self.load(ui);
                         self.category = category;
                         self.query.clear();
                         self.cursor = None;

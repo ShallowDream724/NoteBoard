@@ -25,7 +25,7 @@ pub(crate) struct Preferences {
     values: Settings,
     bindings: Bindings,
     draft: Option<Draft>,
-    page: Page,
+    navigation: layout::Navigation,
     applied_theme: Option<ThemeConfig>,
     update: update::Updates,
     autosave: autosave::Autosave,
@@ -44,8 +44,9 @@ struct Draft {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Page {
+    #[default]
     Appearance,
     Typography,
     Editor,
@@ -79,7 +80,7 @@ impl Preferences {
             values,
             bindings,
             draft: None,
-            page: Page::Appearance,
+            navigation: layout::Navigation::default(),
             applied_theme: None,
             update: update::Updates::default(),
             autosave: autosave::Autosave::default(),
@@ -109,7 +110,7 @@ impl Preferences {
 
     pub(crate) fn update_status(&mut self, ui: &mut Ui<'_>) {
         if self.update.status(ui, &self.values.updates.ignored_version) {
-            self.page = Page::About;
+            self.navigation.select(Page::About);
             if self.draft.is_none() {
                 self.open(ui);
             }
@@ -132,6 +133,7 @@ impl Preferences {
     }
 
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>) {
+        self.navigation.reopen();
         self.draft = Some(Draft {
             values: self.values.clone(),
             baseline: self.values.clone(),
@@ -249,24 +251,28 @@ impl Preferences {
         };
         let mut close = !ui.is_dialog_open(DIALOG);
         let mut ignore = None;
+        let mut export_mounted = false;
+        let mut typography_mounted = false;
         let palette = theme.palette();
         let height = (ui.window_size().1 - 32.).clamp(0., 660.);
         ui.dialog(DIALOG)
             .title("NoteBoard 设置")
             .frame(layout::WIDTH, height)
             .children(|ui| {
-                close |= layout::header(ui, palette, &mut self.page);
+                close |= layout::header(ui, palette, &mut self.navigation);
                 ui.container(cpui::Style::row().h(1).w_fill().bg(palette.border))
                     .children(|_| {});
                 let error_height = if draft.error.is_some() { 38. } else { 0. };
                 layout::body(
                     ui,
                     theme,
-                    &mut self.page,
+                    &mut self.navigation,
                     (height - layout::HEADER - 3. - error_height).max(0.),
-                    |ui, page, width| match page {
+                    draft.shortcuts_editor.chunks(&self.values),
+                    |ui, page, chunk, width| match page {
                         Page::Appearance => appearance::show(ui, &mut draft.values, theme, width),
                         Page::Typography => {
+                            typography_mounted = true;
                             pages::typography(ui, &mut draft.values.typography, &mut self.typefaces)
                         }
                         Page::Editor => pages::editor(ui, &mut draft.values.editor),
@@ -275,12 +281,16 @@ impl Preferences {
                             self.staging
                                 .ui(ui, &mut draft.values.file.staging_directory);
                         }
-                        Page::Export => self.pandoc.ui(ui, &mut draft.values.export.pandoc_path),
-                        Page::Shortcuts => {
-                            draft
-                                .shortcuts_editor
-                                .ui(ui, &mut self.values, &mut self.bindings)
+                        Page::Export => {
+                            export_mounted = true;
+                            self.pandoc.ui(ui, &mut draft.values.export.pandoc_path);
                         }
+                        Page::Shortcuts => draft.shortcuts_editor.ui(
+                            ui,
+                            chunk,
+                            &mut self.values,
+                            &mut self.bindings,
+                        ),
                         Page::Authoring => self.guide.content(ui, theme),
                         Page::About => {
                             ignore = self.update.ui(ui, &self.values.updates.ignored_version);
@@ -341,10 +351,10 @@ impl Preferences {
             self.draft = None;
             ui.request_repaint();
         }
-        if close || self.page != Page::Export {
+        if close || !export_mounted {
             self.pandoc.leave();
         }
-        if close || self.page != Page::Typography {
+        if close || !typography_mounted {
             self.typefaces.leave();
         }
     }
@@ -501,6 +511,122 @@ mod tests {
         }
     }
 
+    fn mounted(width: f32, height: f32, page: Page) -> (Context, impl FnMut(&mut Context)) {
+        let mut pane = Pane {
+            preferences: Preferences::with_values(Settings::default()),
+            show: true,
+            title_theme: ThemeName::ChenGuang,
+            size: 0.,
+            save_shortcut: false,
+        };
+        pane.preferences.navigation.select(page);
+        let mut target = Offscreen::new(width, height, 1.).unwrap();
+        (Context::new(Theme::light()), move |ctx: &mut Context| {
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut pane);
+            }
+        })
+    }
+
+    fn click(ctx: &mut Context, frames: &mut impl FnMut(&mut Context), x: f32, y: f32) {
+        ctx.input.pointer = Some((x, y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        frames(ctx);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        frames(ctx);
+    }
+
+    #[test]
+    fn sidebar_and_wheel_share_one_scroll_area_across_shortcut_results() {
+        use cpui::accesskit::Role;
+        let (mut context, mut frames) = mounted(960., 720., Page::Appearance);
+        let active = |ctx: &Context, label: &str| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label) && node.value() == Some("当前分区"))
+        };
+        let button = |ctx: &Context, label: &str| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == Role::Button && node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"))
+        };
+        frames(&mut context);
+        assert!(active(&context, "外观主题"));
+        let nav = button(&context, "快捷键");
+        click(
+            &mut context,
+            &mut frames,
+            nav.x0 as f32 + 12.,
+            nav.y0 as f32 + 12.,
+        );
+        assert!(active(&context, "快捷键"));
+        context.input.pointer = Some((530., 340.));
+        context.input.scroll = 340.;
+        frames(&mut context);
+        // Save As follows the original seven-command page boundary.
+        let save_as = button(&context, "Ctrl+Shift+S");
+        assert!(save_as.y0 > 80. && save_as.y1 < 690.);
+        assert!(active(&context, "快捷键"));
+        context.input.scroll = 50_000.;
+        frames(&mut context);
+        assert!(active(&context, "关于"));
+        context.input.scroll = -50_000.;
+        frames(&mut context);
+        assert!(active(&context, "外观主题"));
+    }
+
+    #[test]
+    fn compact_shortcut_search_keeps_focus_as_results_shrink() {
+        let (mut context, mut frames) = mounted(460., 480., Page::Shortcuts);
+        frames(&mut context);
+        let search = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("搜索快捷键"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        click(
+            &mut context,
+            &mut frames,
+            search.x0 as f32 + 12.,
+            search.y0 as f32 + 10.,
+        );
+        for fragment in ["search.", "replaceAll"] {
+            context.input.text = fragment.into();
+            frames(&mut context);
+        }
+        let tree = context.accessibility();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("搜索快捷键")
+                    && node.value() == Some("search.replaceAll"))
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Ctrl+Alt+Enter"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Ctrl+Alt+P"))
+        );
+    }
+
     #[test]
     fn render_preferences() {
         let Some(dir) = std::env::var_os("NOTEBOARD_PREFERENCES_RENDER_DIR") else {
@@ -537,7 +663,7 @@ mod tests {
                 Page::Authoring,
                 Page::About,
             ] {
-                pane.preferences.page = page;
+                pane.preferences.navigation.select(page);
                 for _ in 0..4 {
                     context.input.time = Some(time);
                     time += std::time::Duration::from_millis(180);
