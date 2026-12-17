@@ -1,7 +1,7 @@
 //! Delivers the visible pages before cataloguing the rest of a file.
 use crate::{
     Pixels,
-    pdf::{PageSize, PdfFile},
+    pdf::{PageRaster, PageSize, PdfFile},
     pdf_text::PageText,
 };
 use std::{
@@ -17,7 +17,7 @@ const MAX_COPY_PAGES: u32 = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageRequest {
     pub index: u32,
-    pub width: u32,
+    pub raster: PageRaster,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,7 +194,7 @@ fn render_page(document: &PdfFile, request: PageRequest) -> PageEvent {
         Ok(size) => PageEvent::Page {
             request,
             size: Some(size),
-            bitmap: document.render_page(request.index, size, request.width),
+            bitmap: document.render_page(request.index, size, request.raster),
         },
         Err(error) => PageEvent::Page {
             request,

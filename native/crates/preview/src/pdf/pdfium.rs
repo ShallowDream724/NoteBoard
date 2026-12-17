@@ -1,4 +1,4 @@
-use super::{PageSize, raster_dimensions};
+use super::{PageRaster, PageSize};
 use crate::{
     Pixels,
     pdf_text::{Glyph, PageText, TextBounds},
@@ -201,19 +201,21 @@ impl Document {
         PageSize::new(size.width, size.height)
     }
 
-    pub(super) fn render(&self, index: u32, size: PageSize, width: u32) -> Result<Pixels, String> {
+    pub(super) fn render(&self, index: u32, raster: PageRaster) -> Result<Pixels, String> {
         let _lock = LOCK.lock().expect("PDFium lock");
         let page = self.load_page(index)?;
-        let (width, height) = raster_dimensions(size, width);
+        let (width, height) = (raster.width, raster.height);
         let stride = width as c_int * 4;
-        let mut rgba = vec![255; stride as usize * height as usize];
+        let mut rgba = std::sync::Arc::<[u8]>::new_uninit_slice(stride as usize * height as usize);
+        let buffer = std::sync::Arc::get_mut(&mut rgba).expect("new PDF bitmap");
+        buffer.fill(std::mem::MaybeUninit::new(255));
         let bitmap = Owned::new(
             unsafe {
                 (self.api.FPDFBitmap_CreateEx)(
                     width as c_int,
                     height as c_int,
                     BITMAP_BGRA,
-                    rgba.as_mut_ptr().cast(),
+                    buffer.as_mut_ptr().cast(),
                     stride,
                 )
             },
@@ -224,10 +226,10 @@ impl Document {
             (self.api.FPDF_RenderPageBitmap)(
                 bitmap.raw(),
                 page.raw(),
-                0,
-                0,
-                width as c_int,
-                height as c_int,
+                -(raster.x as c_int),
+                -(raster.y as c_int),
+                raster.page_width as c_int,
+                raster.page_height as c_int,
                 0,
                 RENDER_ANNOTATIONS | REVERSE_BYTE_ORDER | LIMITED_IMAGE_CACHE,
             )
@@ -236,7 +238,8 @@ impl Document {
         Ok(Pixels {
             width,
             height,
-            rgba: rgba.into(),
+            // The entire buffer was initialized to white before rendering.
+            rgba: unsafe { rgba.assume_init() },
         })
     }
 

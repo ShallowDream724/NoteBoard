@@ -21,6 +21,67 @@ impl App for Pane {
 
 #[test]
 #[ignore = "requires the packaged PDFium DLL next to the test executable"]
+fn moving_to_high_dpi_and_pinching_replaces_cached_pages_and_stale_tiles() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("缩放测试.pdf");
+    write_fixture(&path);
+    let mut pane = Pane {
+        pdf: PdfView::default(),
+        path,
+    };
+    let mut ctx = Context::new(Theme::light());
+    let mut screen = Offscreen::new(760., 580., 1.).unwrap();
+    let wait_rendered = |ctx: &mut Context, screen: &mut Offscreen, pane: &mut Pane| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            ctx.frame(screen, pane);
+            let pdf = &pane.pdf;
+            assert!(pdf.bitmap_bytes <= PIXEL_BUDGET);
+            if !pdf.visible_bitmaps.is_empty()
+                && pdf.visible_bitmaps.iter().all(|r| {
+                    pdf.bitmaps
+                        .iter()
+                        .any(|b| b.request == *r && b.pixels.is_ok())
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "PDF did not settle after zoom");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_rendered(&mut ctx, &mut screen, &mut pane);
+    let normal = pane.pdf.visible_bitmaps[0].raster;
+    screen = Offscreen::new(760., 580., 2.).unwrap();
+    wait_rendered(&mut ctx, &mut screen, &mut pane);
+    let dense = pane.pdf.visible_bitmaps[0].raster;
+    assert_eq!(dense.width, normal.width * 2);
+    for factor in [1.3, 1.75, 1.8, 2.0] {
+        ctx.input.pinch = Some(cpui::Pinch {
+            factor,
+            center: (366., 284.),
+        });
+        ctx.frame(&mut screen, &mut pane);
+    }
+    wait_rendered(&mut ctx, &mut screen, &mut pane);
+    assert_eq!(pane.pdf.zoom(), 8.);
+    assert!(
+        pane.pdf
+            .visible_bitmaps
+            .iter()
+            .any(|r| { !r.raster.is_full() && r.raster.page_width == dense.width * 8 })
+    );
+    ctx.input.pointer = Some((360., 282.));
+    ctx.input.scroll = 900.;
+    let before = pane.pdf.view.y;
+    ctx.frame(&mut screen, &mut pane);
+    assert!(pane.pdf.view.y > before);
+    assert_eq!(pane.pdf.zoom(), 8.);
+    wait_rendered(&mut ctx, &mut screen, &mut pane);
+}
+
+#[test]
+#[ignore = "requires the packaged PDFium DLL next to the test executable"]
 fn selects_pdf_text_copies_and_preserves_the_zoom_anchor() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("读取测试.pdf");
@@ -73,12 +134,33 @@ fn selects_pdf_text_copies_and_preserves_the_zoom_anchor() {
     let before = pane.pdf.view.rect(pane.pdf.layout.as_ref().unwrap(), 0);
     ctx.input.pointer = Some(at);
     ctx.input.command = true;
-    ctx.input.scroll = -120.0;
+    ctx.input.scroll_notches = true;
+    ctx.input.scroll = -140.0;
     ctx.frame(&mut screen, &mut pane);
     let after = pane.pdf.view.rect(pane.pdf.layout.as_ref().unwrap(), 0);
-    assert!(after.w > before.w);
+    assert!((after.w / before.w - 1.2).abs() < 0.001);
     assert!(((at.0 - before.x) / before.w - (at.0 - after.x) / after.w).abs() < 0.003);
     assert!(((at.1 - before.y) / before.h - (at.1 - after.y) / after.h).abs() < 0.003);
+
+    ctx.input.command = false;
+    ctx.input.pointer = None;
+    ctx.input.pinch = Some(cpui::Pinch {
+        factor: 1.5,
+        center: at,
+    });
+    ctx.frame(&mut screen, &mut pane);
+    let pinched = pane.pdf.view.rect(pane.pdf.layout.as_ref().unwrap(), 0);
+    assert!((pinched.w / after.w - 1.5).abs() < 0.001);
+    assert!(((at.0 - after.x) / after.w - (at.0 - pinched.x) / pinched.w).abs() < 0.003);
+    assert!(((at.1 - after.y) / after.h - (at.1 - pinched.y) / pinched.h).abs() < 0.003);
+    ctx.input.pointer = Some(at);
+    for (key, expected) in [('0', 1.), ('=', 1.2), ('-', 1.)] {
+        ctx.input.shortcuts.push(Shortcut::command(key));
+        ctx.frame(&mut screen, &mut pane);
+        ctx.frame(&mut screen, &mut pane);
+        assert!((pane.pdf.zoom() - expected).abs() < 0.001);
+    }
+    let after = pane.pdf.view.rect(pane.pdf.layout.as_ref().unwrap(), 0);
 
     pane.pdf.suspend();
     assert!(pane.pdf.layout.is_none() && pane.pdf.bitmaps.is_empty() && pane.pdf.text.is_empty());

@@ -1,5 +1,7 @@
 # 媒体查看与手势
 
+桌面 PDF 阅读器通过 CPUI 的 `pinch_on` 接收双指捏合和 Ctrl + 滚轮，兼容 Windows 仅在滚轮消息中提供 Ctrl 标志的情况。缩放时保持手势中心对应的 PDF 坐标，刻度滚轮每次最多放大 1.2 倍或按相同比例缩小，普通滚轮纵向滚动，Shift + 滚轮横向滚动。鼠标悬停或焦点在阅读区时，Ctrl + 加号、减号调整比例，Ctrl + 0 恢复适宽。高倍显示按可见区域重绘，详见[原生阅读器](../../native/crates/preview/README.md)。
+
 Windows WebView2 的 pinch 开关与 `zoomHotkeysEnabled` 绑定。主窗口配置和后续创建窗口均启用这个原生开关，使 Precision Touchpad 双指手势能到达前端。`core/mediaGestures` 在捕获阶段取消页面级缩放默认行为，不停止事件传播；局部媒体视口用非 passive wheel listener 接管 Ctrl/Meta + wheel（Chromium pinch），普通正文滚动仍由浏览器处理。
 
 图片标签页、单图放大及图片组合的放大视图共用 `imageWheelGesture`。连续手势直接积累变换引用，不等 React 下一帧提交后才计算下一次缩放；缩放以指针所在点为中心并限制范围。图片组合中的有效图片单击进入 body portal 放大视图，避免 NodeView 和正文滚动容器裁剪。

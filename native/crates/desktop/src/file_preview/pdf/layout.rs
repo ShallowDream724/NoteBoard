@@ -1,6 +1,14 @@
 use cpui::Rect;
-use noteboard_preview::pdf::PageSize;
+use noteboard_preview::{
+    pages::PageRequest,
+    pdf::{PageRaster, PageSize},
+};
 use std::{collections::HashMap, ops::Range};
+
+use super::{CACHE_PAGES, PIXEL_BUDGET, clip};
+
+const TILE: u32 = 768;
+const FULL_PAGE_PIXELS: u64 = 6 * 1024 * 1024;
 
 pub(super) const PAGE_GAP: f64 = 12.0;
 pub(super) const TRACK: f64 = 12.0;
@@ -167,6 +175,87 @@ impl Viewport {
         first..end.min(layout.count)
     }
 
+    pub fn page_requests(self, layout: &Layout, device_scale: f32) -> Vec<PageRequest> {
+        let mut scale = device_scale.clamp(0.01, 8.0);
+        let mut pages = Vec::new();
+        // Only reduce sampling if even the visible tiles cannot fit together.
+        loop {
+            pages.clear();
+            'visible: for index in self.visible(layout).take(CACHE_PAGES) {
+                let rect = self.rect(layout, index);
+                let Some(visible) = clip(rect, self.width as f32, self.height as f32) else {
+                    continue;
+                };
+                let width = (rect.w * scale).round().max(1.0) as u32;
+                let height = (rect.h * scale).round().max(1.0) as u32;
+                let page = PageRaster::full(width, height);
+                if u64::from(width) * u64::from(height) <= FULL_PAGE_PIXELS
+                    && width.max(height) <= 16384
+                {
+                    pages.push(PageRequest {
+                        index,
+                        raster: page,
+                    });
+                    continue;
+                }
+                // One stable overview behind the tiles keeps the page readable
+                // while panning or pinching, even as obsolete tiles are cancelled.
+                let ratio = TILE as f32 / rect.w.max(rect.h);
+                pages.push(PageRequest {
+                    index,
+                    raster: PageRaster::full(
+                        (rect.w * ratio).round().max(1.0) as u32,
+                        (rect.h * ratio).round().max(1.0) as u32,
+                    ),
+                });
+                let span = |start: f32, length: f32, extent: f32, pixels: u32| {
+                    let px = pixels as f32 / extent;
+                    let first = (start * px).floor() as u32 / TILE;
+                    let end = (((start + length) * px).ceil() as u32)
+                        .min(pixels)
+                        .div_ceil(TILE);
+                    first..end
+                };
+                let across = span(visible.x - rect.x, visible.w, rect.w, width);
+                let down = span(visible.y - rect.y, visible.h, rect.h, height);
+                let first_tile = pages.len();
+                for row in down {
+                    for col in across.clone() {
+                        let (x, y) = (col * TILE, row * TILE);
+                        let raster = PageRaster {
+                            x,
+                            y,
+                            width: TILE.min(width - x),
+                            height: TILE.min(height - y),
+                            ..page
+                        };
+                        pages.push(PageRequest { index, raster });
+                        if pages.len() > super::CACHE_BITMAPS {
+                            break 'visible;
+                        }
+                    }
+                }
+                // Restore detail at the reading position before the margins.
+                let cx = (visible.x + visible.w * 0.5 - rect.x) * scale;
+                let cy = (visible.y + visible.h * 0.5 - rect.y) * scale;
+                pages[first_tile..].sort_unstable_by_key(|p| {
+                    let r = p.raster;
+                    let x = r.x as f32 + r.width as f32 * 0.5 - cx;
+                    let y = r.y as f32 + r.height as f32 * 0.5 - cy;
+                    (x * x + y * y) as u64
+                });
+            }
+            let pixels: usize = pages
+                .iter()
+                .map(|p| (p.raster.width * p.raster.height) as usize)
+                .sum();
+            if pages.len() <= super::CACHE_BITMAPS && pixels <= PIXEL_BUDGET / 4 {
+                return pages;
+            }
+            scale *= 0.8;
+        }
+    }
+
     pub fn jump(&mut self, layout: &Layout, page: u32) {
         self.y = (layout.start(page, self.scale) - PAGE_GAP).clamp(0.0, self.max_y(layout));
     }
@@ -175,6 +264,67 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_dpi_fit_and_zoom_request_physical_pixels_for_only_the_visible_area() {
+        let layout = Layout::new(
+            4,
+            PageSize {
+                width: 842.,
+                height: 1191.,
+            },
+        );
+        let mut view = Viewport {
+            width: 1440.,
+            height: 860.,
+            ..Default::default()
+        };
+        view.scale = layout.scale(view.width, 1.);
+        view.jump(&layout, 2);
+        for (device, width) in [(1., 960), (1.5, 1440), (2., 1920)] {
+            let requests = view.page_requests(&layout, device);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].index, 2);
+            assert!(requests[0].raster.is_full());
+            assert_eq!(requests[0].raster.width, width);
+        }
+        let center = (720., 430.);
+        let anchor = view.anchor(&layout, center);
+        view.scale = layout.scale(view.width, 8.);
+        view.restore(&layout, anchor, center);
+        let requests = view.page_requests(&layout, 2.);
+        let page = view.rect(&layout, 2);
+        let mut area = 0;
+        for request in &requests {
+            let r = request.raster;
+            assert_eq!(request.index, 2);
+            area += r.width * r.height;
+            if !r.is_full() {
+                assert_eq!(r.page_width, 15360);
+                assert_eq!(r.page_height, (page.h * 2.).round() as u32);
+                assert!(r.width <= TILE && r.height <= TILE);
+            }
+        }
+        assert!((area as usize) * 4 <= PIXEL_BUDGET);
+        for y in (0..1720).step_by(19) {
+            for x in (0..2880).step_by(19) {
+                let px = x + (-page.x * 2.).round() as u32;
+                let py = y + (-page.y * 2.).round() as u32;
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| {
+                            let r = request.raster;
+                            !r.is_full()
+                                && (r.x..r.x + r.width).contains(&px)
+                                && (r.y..r.y + r.height).contains(&py)
+                        })
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 
     #[test]
     fn late_mixed_sizes_preserve_scrolled_content_and_zoom_anchor() {

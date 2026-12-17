@@ -28,6 +28,61 @@ impl PageSize {
             Err("PDF 页面尺寸无效".into())
         }
     }
+
+    fn raster_dimensions(self, width: u32) -> (u32, u32) {
+        let aspect = f64::from(self.height) / f64::from(self.width);
+        let budget = MAX_PAGE_PIXELS;
+        let width = f64::from(width.clamp(1, 4096))
+            .min((f64::from(budget) / aspect).sqrt())
+            .min(16384.0 / aspect)
+            .max(1.0) as u32;
+        let height = (f64::from(width) * aspect)
+            .round()
+            .clamp(1.0, f64::from((budget / width).min(16384))) as u32;
+        (width, height)
+    }
+}
+
+/// A rectangle in the full page's physical pixel coordinate system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRaster {
+    pub page_width: u32,
+    pub page_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PageRaster {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            page_width: width,
+            page_height: height,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn is_full(self) -> bool {
+        self.width == self.page_width && self.height == self.page_height
+    }
+
+    fn validate(self) -> Result<(), String> {
+        if self.width == 0
+            || self.height == 0
+            || self.page_width > 8_000_000
+            || self.page_height > 8_000_000
+            || self.x.saturating_add(self.width) > self.page_width
+            || self.y.saturating_add(self.height) > self.page_height
+            || u64::from(self.width) * u64::from(self.height) > u64::from(MAX_PAGE_PIXELS)
+        {
+            return Err("PDF 渲染区域无效".into());
+        }
+        Ok(())
+    }
 }
 
 /// Used on one dedicated worker thread. Release apartment-bound objects before uninitializing.
@@ -71,19 +126,22 @@ impl PdfFile {
     }
 
     pub fn render(&self, index: u32, width: u32) -> Result<Pixels, String> {
-        self.render_page(index, self.page_size(index)?, width)
+        let size = self.page_size(index)?;
+        let (w, h) = size.raster_dimensions(width);
+        self.render_page(index, size, PageRaster::full(w, h))
     }
 
     pub(crate) fn render_page(
         &self,
         index: u32,
         size: PageSize,
-        width: u32,
+        raster: PageRaster,
     ) -> Result<Pixels, String> {
+        raster.validate()?;
         match &self.backend {
-            Backend::Pdfium(doc) => doc.render(index, size, width),
+            Backend::Pdfium(doc) => doc.render(index, raster),
             Backend::Windows(doc) => doc
-                .render(index, size, width)
+                .render(index, size, raster)
                 .map_err(|error| error.to_string()),
         }
     }
@@ -96,18 +154,8 @@ impl PdfFile {
     }
 }
 
-fn raster_dimensions(size: PageSize, width: u32) -> (u32, u32) {
-    // 16 MiB of straight RGBA, even for extraordinarily tall pages.
-    let aspect = f64::from(size.height) / f64::from(size.width);
-    let width = f64::from(width.clamp(1, 4096))
-        .min((4_194_304.0 / aspect).sqrt())
-        .clamp(1., 4096.)
-        .floor() as u32;
-    let height = (f64::from(width) * aspect)
-        .round()
-        .clamp(1., (4_194_304 / width) as f64) as u32;
-    (width, height)
-}
+// Two complete pages at up to 32 MiB each fit in the desktop reader's cache.
+const MAX_PAGE_PIXELS: u32 = 8 * 1024 * 1024;
 
 struct WindowsPdf {
     doc: PdfDocument,
@@ -142,11 +190,26 @@ impl WindowsPdf {
         size.map(|s| (s.Width, s.Height))
     }
 
-    fn render(&self, index: u32, size: PageSize, width: u32) -> windows::core::Result<Pixels> {
+    fn render(
+        &self,
+        index: u32,
+        size: PageSize,
+        raster: PageRaster,
+    ) -> windows::core::Result<Pixels> {
         let page = self.doc.GetPage(index)?;
         let result = (|| {
-            let (w, h) = raster_dimensions(size, width);
+            let (w, h) = (raster.width, raster.height);
             let options = PdfPageRenderOptions::new()?;
+            if !raster.is_full() {
+                let sx = size.width / raster.page_width as f32;
+                let sy = size.height / raster.page_height as f32;
+                options.SetSourceRect(windows::Foundation::Rect {
+                    X: raster.x as f32 * sx,
+                    Y: raster.y as f32 * sy,
+                    Width: w as f32 * sx,
+                    Height: h as f32 * sy,
+                })?;
+            }
             options.SetDestinationWidth(w)?;
             options.SetDestinationHeight(h)?;
             options.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
@@ -154,7 +217,7 @@ impl WindowsPdf {
             page.RenderWithOptionsToStreamAsync(&stream, &options)?
                 .get()?;
             let length = stream.Size()?;
-            if length > 24 * 1024 * 1024 {
+            if length > u64::from(MAX_PAGE_PIXELS) * 4 + 8 * 1024 * 1024 {
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                     0x8007000eu32 as i32,
                 )));

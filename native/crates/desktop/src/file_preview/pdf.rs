@@ -2,7 +2,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
-use cpui::{Bitmap, CursorIcon, Font, IconName, Key, Rect, Response, Style, Ui};
+use cpui::{Bitmap, CursorIcon, Font, IconName, Key, Rect, Response, Shortcut, Style, Ui};
 use noteboard_preview::{
     pages::{PageEvent, PageReader, PageRequest, TextPosition},
     pdf_text::PageText,
@@ -15,6 +15,7 @@ const TEXT_BUDGET: usize = 32 * 1024 * 1024;
 const IMMEDIATE_TEXT_PAGES: usize = 4;
 const PIXEL_BUDGET: usize = 64 * 1024 * 1024;
 const CACHE_PAGES: usize = 24;
+const CACHE_BITMAPS: usize = 72;
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -49,6 +50,7 @@ pub(super) struct PdfView {
     selection: Option<(TextPosition, TextPosition)>,
     drag: Option<Drag>,
     last_requests: (Vec<PageRequest>, Vec<u32>),
+    visible_bitmaps: Vec<PageRequest>,
 }
 
 impl PdfView {
@@ -88,6 +90,7 @@ impl PdfView {
         self.text.clear();
         self.text_bytes = 0;
         self.last_requests = Default::default();
+        self.visible_bitmaps.clear();
         self.drag = None;
     }
 
@@ -130,10 +133,11 @@ impl PdfView {
             self.view.clamp(layout);
         }
 
+        let mut pages = self.view.page_requests(layout, ui.scale_factor());
         let response = ui
             .container(Style::stack().size(width, body).overflow_hidden())
             .children(|ui| {
-                self.draw_pages(ui);
+                self.draw_pages(ui, &pages);
                 ui.canvas(width, body)
                     .keys(&[
                         Key::Copy,
@@ -155,10 +159,13 @@ impl PdfView {
                 }
             });
         }
-        self.request_pages();
         if affected {
+            if let Some(layout) = &self.layout {
+                pages = self.view.page_requests(layout, ui.scale_factor());
+            }
             ui.request_repaint();
         }
+        self.request_pages(pages);
     }
 
     fn zoom(&self) -> f64 {
@@ -325,7 +332,7 @@ impl PdfView {
         }
     }
 
-    fn draw_pages(&self, ui: &mut Ui<'_>) {
+    fn draw_pages(&self, ui: &mut Ui<'_>, pages: &[PageRequest]) {
         let Some(layout) = &self.layout else {
             return;
         };
@@ -340,10 +347,17 @@ impl PdfView {
                 let rect = self.view.rect(layout, index);
                 if let Some(drawable) = clip(rect, self.view.width as f32, self.view.height as f32)
                 {
-                    let bitmap = self.bitmaps.iter().find(|page| page.request.index == index);
+                    let bitmap = self
+                        .bitmaps
+                        .iter()
+                        .find(|page| page.request.index == index && page.request.raster.is_full());
+                    let scale = ui.scale_factor();
+                    // Round once for the page, then share physical edges between tiles.
+                    let width = (rect.w * scale).round() / scale;
+                    let height = (rect.h * scale).round() / scale;
                     if let Some(Ok(bitmap)) = bitmap.map(|page| &page.pixels) {
                         ui.image(bitmap)
-                            .size(rect.w, rect.h)
+                            .size(width, height)
                             .offset(rect.x, rect.y)
                             .alt(format_args!("PDF 第 {} 页", index + 1));
                     } else {
@@ -363,6 +377,25 @@ impl PdfView {
                                     );
                                 }
                             });
+                    }
+                    for request in pages
+                        .iter()
+                        .filter(|r| r.index == index && !r.raster.is_full())
+                    {
+                        let Some(Ok(tile)) = self
+                            .bitmaps
+                            .iter()
+                            .find(|b| b.request == *request)
+                            .map(|b| &b.pixels)
+                        else {
+                            continue;
+                        };
+                        let r = request.raster;
+                        let sx = width / r.page_width as f32;
+                        let sy = height / r.page_height as f32;
+                        ui.image(tile)
+                            .size(r.width as f32 * sx, r.height as f32 * sy)
+                            .offset(rect.x + r.x as f32 * sx, rect.y + r.y as f32 * sy);
                     }
                 }
             }
@@ -411,6 +444,7 @@ impl PdfView {
             return false;
         };
         let mut refresh = false;
+        let pinch = ui.pinch_on(&response);
         let input = ui.input();
         let command = input.command;
         let pointer = input.pointer.map(|(x, y)| {
@@ -419,27 +453,33 @@ impl PdfView {
                 f64::from(y - response.rect().y),
             )
         });
-        if response.hovered() {
-            if command && input.scroll != 0.0 {
-                let point = pointer.unwrap_or((self.view.width / 2.0, self.view.height / 2.0));
-                let zoom =
-                    (self.zoom() * (-f64::from(input.scroll) * 0.0035).exp()).clamp(0.125, 8.0);
-                let anchor = self.view.anchor(layout, point);
-                self.view.scale = layout.scale(self.view.width, zoom);
-                self.view.restore(layout, anchor, point);
-                self.zoom = Some(zoom);
-                refresh = true;
-            } else if input.scroll != 0.0 || input.scroll_x != 0.0 {
-                self.view.x += f64::from(input.scroll_x);
-                if input.shift {
-                    self.view.x += f64::from(input.scroll);
-                } else {
-                    self.view.y += f64::from(input.scroll);
-                }
-                self.view.clamp(layout);
-                self.page = layout.page_at(self.view.y + PAGE_GAP, self.view.scale);
-                refresh = true;
+        if let Some(pinch) = pinch {
+            let point = (f64::from(pinch.center.0), f64::from(pinch.center.1));
+            // Windows wheel deltas include the user's lines-per-notch preference.
+            // Keep a discrete step consistent with the buttons, without quantizing
+            // precision touchpad input or true two-finger pinch factors.
+            let factor = f64::from(pinch.factor);
+            let factor = if input.scroll_notches {
+                factor.clamp(1.0 / 1.2, 1.2)
+            } else {
+                factor
+            };
+            let zoom = (self.zoom() * factor).clamp(0.125, 8.0);
+            let anchor = self.view.anchor(layout, point);
+            self.view.scale = layout.scale(self.view.width, zoom);
+            self.view.restore(layout, anchor, point);
+            self.zoom = Some(zoom);
+            refresh = true;
+        } else if response.hovered() && (input.scroll != 0.0 || input.scroll_x != 0.0) {
+            self.view.x += f64::from(input.scroll_x);
+            if input.shift {
+                self.view.x += f64::from(input.scroll);
+            } else {
+                self.view.y += f64::from(input.scroll);
             }
+            self.view.clamp(layout);
+            self.page = layout.page_at(self.view.y + PAGE_GAP, self.view.scale);
+            refresh = true;
         }
 
         let hit = pointer.and_then(|point| self.text_position(point));
@@ -537,6 +577,22 @@ impl PdfView {
             self.page = layout.page_at(self.view.y + PAGE_GAP, self.view.scale);
             refresh = true;
         }
+        if response.focused() || response.hovered() {
+            if ui.shortcut_pressed(Shortcut::command('='))
+                || ui.shortcut_pressed(Shortcut::command('+'))
+                || ui.shortcut_pressed(Shortcut::command('=').shift())
+                || ui.shortcut_pressed(Shortcut::command('+').shift())
+            {
+                self.zoom_by(1.2);
+                refresh = true;
+            } else if ui.shortcut_pressed(Shortcut::command('-')) {
+                self.zoom_by(1.0 / 1.2);
+                refresh = true;
+            } else if ui.shortcut_pressed(Shortcut::command('0')) {
+                self.reset_zoom();
+                refresh = true;
+            }
+        }
         refresh
     }
 
@@ -569,27 +625,26 @@ impl PdfView {
         }
     }
 
-    fn request_pages(&mut self) {
-        let (Some(layout), Some(reader)) = (&self.layout, &self.reader) else {
+    fn request_pages(&mut self, pages: Vec<PageRequest>) {
+        let Some(reader) = &self.reader else {
             return;
         };
-        let mut render = Vec::new();
-        let mut text = Vec::new();
-        for (priority, index) in self.view.visible(layout).take(CACHE_PAGES).enumerate() {
-            let rect = self.view.rect(layout, index);
-            let width = rect.w.round().clamp(24.0, 4096.0) as u32;
-            let request = PageRequest { index, width };
-            if !self.bitmaps.iter().any(|page| page.request == request) {
-                render.push(request);
-            }
-            if priority < IMMEDIATE_TEXT_PAGES
-                && self.selection_allowed
-                && self.text_at(index).is_none()
-            {
-                text.push(index);
-            }
-        }
-        if self.last_requests != (render.clone(), text.clone()) {
+        self.visible_bitmaps = pages;
+        let render: Vec<_> = self
+            .visible_bitmaps
+            .iter()
+            .copied()
+            .filter(|request| !self.bitmaps.iter().any(|page| page.request == *request))
+            .collect();
+        let text: Vec<_> = self
+            .visible_bitmaps
+            .iter()
+            .filter(|request| request.raster.is_full())
+            .take(IMMEDIATE_TEXT_PAGES)
+            .map(|request| request.index)
+            .filter(|&index| self.selection_allowed && self.text_at(index).is_none())
+            .collect();
+        if self.last_requests.0 != render || self.last_requests.1 != text {
             reader.request(&render, &text);
             self.last_requests = (render, text);
         }
@@ -600,11 +655,16 @@ impl PdfView {
         request: PageRequest,
         result: Result<noteboard_preview::Pixels, String>,
     ) {
-        if let Some(old) = self
-            .bitmaps
-            .iter()
-            .position(|page| page.request.index == request.index)
-        {
+        // An in-flight render can finish after a zoom or monitor change.
+        if !self.last_requests.0.contains(&request) {
+            return;
+        }
+        if let Some(old) = self.bitmaps.iter().position(|page| {
+            page.request == request
+                || (page.request.index == request.index
+                    && page.request.raster.is_full()
+                    && request.raster.is_full())
+        }) {
             self.bitmap_bytes -= self.bitmaps.remove(old).expect("PDF bitmap index").bytes;
         }
         let bytes = result.as_ref().map_or(0, |pixels| pixels.bytes());
@@ -617,10 +677,17 @@ impl PdfView {
             pixels,
             bytes,
         });
-        while self.bitmap_bytes > PIXEL_BUDGET || self.bitmaps.len() > CACHE_PAGES {
-            if let Some(page) = self.bitmaps.pop_front() {
-                self.bitmap_bytes -= page.bytes;
-            }
+        while self.bitmap_bytes > PIXEL_BUDGET || self.bitmaps.len() > CACHE_BITMAPS {
+            let victim = self
+                .bitmaps
+                .iter()
+                .position(|page| !self.visible_bitmaps.contains(&page.request))
+                .unwrap_or(0);
+            self.bitmap_bytes -= self
+                .bitmaps
+                .remove(victim)
+                .expect("PDF bitmap victim")
+                .bytes;
         }
     }
 

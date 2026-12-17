@@ -2,7 +2,7 @@
 
 use noteboard_preview::{
     pages::{PageEvent, PageReader, PageRequest, TextPosition},
-    pdf::PdfFile,
+    pdf::{PageRaster, PdfFile},
 };
 use std::{
     io::Write,
@@ -94,6 +94,46 @@ fn cropped_rotated_page_text_aligns_to_the_rendered_ink() {
 
 #[test]
 #[ignore = "requires the packaged PDFium DLL next to the test executable"]
+fn zoomed_tile_renders_document_ink_at_a_nonzero_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("局部放大.pdf");
+    fixture(&path, 1);
+    let reader = PageReader::start(path, || {}).unwrap();
+    wait_for(&reader, |event| matches!(event, PageEvent::Opened { .. }));
+    // At 51.2 pixels per point, the first glyph starts at (3072, 14336).
+    let request = PageRequest {
+        index: 0,
+        raster: PageRaster {
+            page_width: 15360,
+            page_height: 20480,
+            x: 3072,
+            y: 13568,
+            width: 768,
+            height: 768,
+        },
+    };
+    reader.request(&[request], &[]);
+    let event = wait_for(&reader, |event| matches!(event, PageEvent::Page { .. }));
+    let PageEvent::Page {
+        bitmap: Ok(bitmap), ..
+    } = event
+    else {
+        panic!("tile failed")
+    };
+    assert_eq!((bitmap.width, bitmap.height), (768, 768));
+    let ink = bitmap
+        .rgba
+        .chunks_exact(4)
+        .filter(|p| p[0] > 150 && p[1] < 100)
+        .count();
+    assert!(
+        (10_000..400_000).contains(&ink),
+        "unexpected zoomed ink area {ink}"
+    );
+}
+
+#[test]
+#[ignore = "requires the packaged PDFium DLL next to the test executable"]
 fn rapid_requests_follow_the_viewport_and_copy_across_pages() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("快速翻页.pdf");
@@ -110,12 +150,15 @@ fn rapid_requests_follow_the_viewport_and_copy_across_pages() {
     ));
 
     let old: Vec<_> = (0..30)
-        .map(|index| PageRequest { index, width: 300 })
+        .map(|index| PageRequest {
+            index,
+            raster: PageRaster::full(300, 400),
+        })
         .collect();
     reader.request(&old, &[0, 1]);
     let target = PageRequest {
         index: 62,
-        width: 180,
+        raster: PageRaster::full(180, 240),
     };
     reader.request(&[target], &[62]);
     let mut obsolete = 0;
