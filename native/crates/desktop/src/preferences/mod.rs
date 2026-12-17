@@ -474,7 +474,7 @@ fn font_names(primary: &str, fallback: &str) -> Vec<FontSpec> {
         .collect()
 }
 
-fn version() -> &'static str {
+pub(crate) fn version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
         let manifest: Value = serde_json::from_str(include_str!("../../../../../package.json"))

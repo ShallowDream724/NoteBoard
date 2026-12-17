@@ -174,6 +174,39 @@ fn close_fixture(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, Harness) {
 }
 
 #[test]
+fn release_page_preserves_documents_and_returns_to_the_previous_selection() {
+    let (_temp, paths, mut harness) = close_fixture(2);
+    let previous = harness.app.active;
+    harness.app.open_release();
+    harness.frame();
+    harness.frame();
+    harness.snapshot("release-page.png");
+    let tab = harness.app.active_tab().unwrap();
+    assert_eq!(tab.title, "NoteBoard 1.1.0");
+    assert!(tab.saved_tab().is_none() && !tab.dirty() && tab.ready().is_none());
+    assert_eq!(harness.app.session_active_tab().unwrap().path.as_ref(), Some(&paths[0]));
+    harness.context.input.push_shortcut(Shortcut::command('s'));
+    assert!(harness.frame().file_dialog.is_none());
+    harness.click(560., 260.);
+    harness.snapshot("release-page-zoom.png");
+    harness.context.input.pointer = Some((570., 350.));
+    harness.context.input.scroll = 10_000.;
+    harness.frame();
+    harness.frame();
+    harness.snapshot("release-page-bottom.png");
+    harness.shortcut('w');
+    assert_eq!(harness.app.active, previous);
+    assert_eq!(harness.app.tabs.len(), 2);
+    assert!(harness.app.tabs.iter().all(Tab::dirty));
+    harness.app.show_home();
+    harness.app.open_release();
+    harness.frame();
+    harness.shortcut('w');
+    assert!(harness.app.active.is_none());
+    assert_eq!(harness.app.tabs.len(), 2);
+}
+
+#[test]
 fn arrows_follow_each_stop_while_the_insertion_position_updates_immediately() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("笔记.md");

@@ -147,7 +147,9 @@ impl App for Desktop {
             let active = self.active.filter(|_| !self.quitting && self.pending_close.is_none());
             self.specialties.sync_presentation(active, ui)
         };
-        let body_height = (height - HEADER - statusbar::height(ui) - 1.0).max(1.0);
+        let release = self.active_tab().is_some_and(Tab::is_release);
+        let footer_height = if release { 0.0 } else { statusbar::height(ui) + 1.0 };
+        let body_height = (height - HEADER - footer_height).max(1.0);
         let mut drop_layout = DropLayout {
             titlebar: Some(Rect::new(0.0, 0.0, width, HEADER)),
             ..Default::default()
@@ -305,8 +307,10 @@ impl App for Desktop {
                     }
                     titlebar::workspace_frame(ui, width, body_height, palette);
                 });
-            ui.separator();
-            menu_open |= self.footer(ui, width, palette);
+            if !release {
+                ui.separator();
+                menu_open |= self.footer(ui, width, palette);
+            }
         });
 
         self.observe_editor_history(ui);

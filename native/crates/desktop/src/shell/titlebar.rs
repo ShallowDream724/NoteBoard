@@ -609,6 +609,8 @@ fn document_tab(
                         (IconName::Warning, palette.save_pending)
                     };
                     ui.icon(icon).size(TAB_ICON).text_color(color);
+                } else if tab.is_release() {
+                    ui.icon(IconName::Star).size(TAB_ICON).text_color(palette.accent);
                 } else if matches!(tab.content, TabContent::Comparison(_)) {
                     ui.icon(IconName::Compare)
                         .size(TAB_ICON)

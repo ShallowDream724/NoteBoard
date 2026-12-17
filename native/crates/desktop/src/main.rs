@@ -23,6 +23,7 @@ mod platform;
 mod preferences;
 mod recovery;
 mod reference;
+mod release;
 mod rich;
 mod session;
 mod session_legacy;

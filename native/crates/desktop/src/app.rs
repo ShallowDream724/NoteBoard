@@ -291,6 +291,7 @@ impl Work {
 
 impl Desktop {
     pub fn new(paths: Vec<PathBuf>, restore: bool) -> Self {
+        let release = crate::release::startup(restore, paths.is_empty());
         let mut preferences = crate::preferences::Preferences::load();
         preferences.configure_updates(restore);
         let should_restore = restore && preferences.values().file.restore_session;
@@ -356,9 +357,10 @@ impl Desktop {
             }
         });
         let startup_showcase = !cfg!(test) && restore && paths.is_empty() && tabs.is_empty()
+            && !release.upgraded()
             && session.root.is_none() && preferences.values().revision == 0
             && crate::rich::first_run_showcase();
-        Self {
+        let mut desktop = Self {
             startup_paths: Some(paths),
             startup_showcase,
             #[cfg(all(test, windows))]
@@ -417,6 +419,24 @@ impl Desktop {
             web_menu_open: false,
             #[cfg(windows)]
             specialties: crate::specialty::SpecialtyViews::default(),
+        };
+        if release.show() {
+            desktop.open_release();
+        }
+        desktop
+    }
+
+    pub(crate) fn open_release(&mut self) {
+        let id = self.next_tab_id();
+        self.tabs.push(Tab::release(id, crate::release::Page::new(self.active)));
+        self.active = Some(id);
+    }
+
+    pub(crate) fn session_active_tab(&self) -> Option<&Tab> {
+        let tab = self.active_tab()?;
+        match &tab.content {
+            TabContent::Release(page) => self.tab(page.previous?),
+            _ => Some(tab),
         }
     }
 
@@ -819,6 +839,10 @@ impl Desktop {
         if self.active != Some(id) {
             if let Some(previous) = self.active && !self.commit_editor_input(previous) {
                 return;
+            }
+            let previous = self.active;
+            if let Some(TabContent::Release(page)) = self.tab_mut(id).map(|tab| &mut tab.content) {
+                page.previous = previous;
             }
             self.suspend_active_preview();
             self.search.found = None;
@@ -1500,7 +1524,11 @@ impl Desktop {
                     self.preferences.forget_autosave(id);
                     if self.active == Some(id) {
                         self.active = None;
-                        if let Some(next) = self.tabs.get(index).or_else(|| self.tabs.last()) {
+                        let next = match tab.content {
+                            TabContent::Release(page) => page.previous.and_then(|id| self.tab(id)),
+                            _ => self.tabs.get(index).or_else(|| self.tabs.last()),
+                        };
+                        if let Some(next) = next {
                             self.activate(next.id, ui);
                         }
                     }
@@ -1534,7 +1562,7 @@ impl Desktop {
             expanded: self.tree.paths(),
             tabs: self.tabs.iter().filter_map(Tab::saved_tab).collect(),
             active: self
-                .active_tab()
+                .session_active_tab()
                 .filter(|tab| !tab.parked)
                 .and_then(Tab::session_path),
             theme: self.theme,

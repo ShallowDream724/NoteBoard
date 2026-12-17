@@ -41,7 +41,7 @@ impl Default for ReferencePane {
 
 impl ReferencePane {
     pub(crate) fn supports(tab: &Tab) -> bool {
-        if tab.parked {
+        if tab.parked || tab.is_release() {
             return false;
         }
         match tab.format.kind {
@@ -203,6 +203,7 @@ impl ReferencePane {
 
     fn show_text(&mut self, ui: &mut Ui<'_>, tab: &Tab, height: f32, palette: Palette) {
         match &tab.content {
+            TabContent::Release(_) => {}
             TabContent::Comparison(_) => {
                 ui.text("请在文本对比标签中查看。").muted();
             }

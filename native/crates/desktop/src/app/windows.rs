@@ -520,6 +520,7 @@ impl Desktop {
             && self.tab(id).is_some_and(|tab| {
                 !tab.parked
                     && tab.format.kind != FileKind::Specialty
+                    && !tab.is_release()
                     && !matches!(tab.content, TabContent::Loading)
                     && tab.ready().is_none_or(|loaded| {
                         loaded.block.is_none()

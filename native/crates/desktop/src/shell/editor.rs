@@ -178,6 +178,7 @@ impl Desktop {
                 let title = tab.title.clone();
                 let delimited = tab.delimited.as_mut();
                 match &mut tab.content {
+                    TabContent::Release(page) => page.show(ui, width, height),
                     TabContent::Comparison(comparison) => {
                         comparison.show(ui, palette, width, height, source_presentation, &bindings, focus);
                     }

@@ -373,7 +373,7 @@ impl Desktop {
             .filter(|tab| tab.restored_draft.is_none() && tab.path.starts_with(&root))
             .collect();
         let active = self
-            .active_tab()
+            .session_active_tab()
             .and_then(Tab::session_path)
             .or_else(|| previous.and_then(|session| session.active.clone()))
             .filter(|path| tabs.iter().any(|tab| &tab.path == path))

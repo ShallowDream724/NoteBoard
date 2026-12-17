@@ -50,6 +50,7 @@ pub(crate) enum TabContent {
     Failed(String),
     Ready(Box<LoadedTab>),
     Comparison(Box<crate::text_diff::Comparison>),
+    Release(Box<crate::release::Page>),
 }
 
 pub(crate) struct LoadedTab {
@@ -86,6 +87,17 @@ pub(crate) struct BlockDraft {
 }
 
 impl Tab {
+    pub(crate) fn release(id: TabId, page: crate::release::Page) -> Self {
+        let mut tab = Self::draft(id, FileFormat::draft(FileKind::Source));
+        tab.title = "NoteBoard 1.1.0".into();
+        tab.content = TabContent::Release(Box::new(page));
+        tab
+    }
+
+    pub(crate) fn is_release(&self) -> bool {
+        matches!(self.content, TabContent::Release(_))
+    }
+
     pub(crate) fn comparison(id: TabId, title: String, comparison: crate::text_diff::Comparison) -> Self {
         let mut tab = Self::draft(id, FileFormat::draft(FileKind::Source));
         tab.title = title;
