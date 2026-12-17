@@ -65,7 +65,7 @@ export function createPdfPageLayout(pages: number, sizes: ReadonlyMap<number, Pd
     return low;
   }
 
-  return { width, height: pageTop(pages + 1) - PAGE_GAP + PAGE_MARGIN, pageAt, pageRect };
+  return { width, columnWidth, height: pageTop(pages + 1) - PAGE_GAP + PAGE_MARGIN, pageAt, pageRect };
 }
 
 export type PdfPageLayout = ReturnType<typeof createPdfPageLayout>;

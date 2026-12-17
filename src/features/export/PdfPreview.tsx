@@ -1,38 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { Minus, Plus } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { PDFDocumentProxy, PDFDocumentLoadingTask } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist';
 import { getDocument } from '../../core/pdf/pdfRuntime';
+import { usePdfDeviceRatio } from '../../core/pdf/pdfRaster';
+import { PdfDrawQueue, PdfSurface } from '../../core/pdf/PdfSurface';
+import { MAX_PREVIEW_ZOOM, MIN_PREVIEW_ZOOM, usePreviewZoom } from './usePreviewZoom';
 import type { ItemLocation, PdfReceipt } from './model';
 import { NativePdfRange } from './nativePdfRange';
 
-function Page({ pdf, index, width, locations, selected, onSelect, issues }: {
-  pdf: PDFDocumentProxy; index: number; width: number; locations: ItemLocation[]; selected?: string; onSelect?: (id: string) => void; issues?: ReadonlySet<string>;
+function Page({ pdf, index, width, ratio, locations, selected, onSelect, issues, queue, scroll }: {
+  queue: PdfDrawQueue; scroll: RefObject<HTMLDivElement | null>;
+  pdf: PDFDocumentProxy; index: number; width: number; ratio: number; locations: ItemLocation[]; selected?: string; onSelect?: (id: string) => void; issues?: ReadonlySet<string>;
 }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const [regions, setRegions] = useState<Array<{ id: string; left: number; top: number; width: number; height: number }>>([]);
+  const [page, setPage] = useState<PDFPageProxy | null>(null);
   useEffect(() => {
-    let disposed = false; let cancel: (() => void) | undefined;
-    void pdf.getPage(index + 1).then(page => {
-      if (disposed || !canvas.current) return;
-      const target = canvas.current, original = page.getViewport({ scale: 1 });
-      const ratio = Math.min(window.devicePixelRatio || 1, 1.5);
-      const view = page.getViewport({ scale: width / original.width });
-      const viewport = page.getViewport({ scale: width / original.width * ratio });
-      target.width = Math.ceil(viewport.width); target.height = Math.ceil(viewport.height);
-      target.style.width = `${width}px`; target.style.height = `${view.height}px`;
-      setRegions(locations.map(location => {
-        const [x1, y1] = view.convertToViewportPoint(location.rect[0], location.rect[1]);
-        const [x2, y2] = view.convertToViewportPoint(location.rect[2], location.rect[3]);
-        return { id: location.id, left: Math.min(x1, x2), top: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1) };
-      }).sort((a, b) => b.width * b.height - a.width * a.height));
-      const task = page.render({ canvas: target, viewport });
-      cancel = () => { task.cancel(); void task.promise.catch(() => {}).then(() => page.cleanup()); };
-      void task.promise.catch(() => {}).finally(() => { if (disposed) page.cleanup(); });
-    }).catch(() => {});
-    return () => { disposed = true; cancel?.(); };
-  }, [pdf, index, width, locations]);
-  return <div style={{ position: 'relative' }}>
-    <canvas ref={canvas} aria-label={`第 ${index + 1} 页`} style={{ display: 'block', background: 'white', boxShadow: '0 2px 12px #0002' }}/>
+    let disposed = false, current: PDFPageProxy | undefined;
+    void pdf.getPage(index + 1).then(value => {
+      if (!disposed) { current = value; setPage(value); }
+    }).catch(() => { if (!disposed) setPage(null); });
+    return () => { disposed = true; current?.cleanup(); };
+  }, [pdf, index]);
+  if (!page) return null;
+  const scale = width / page.getViewport({ scale: 1 }).width;
+  const view = page.getViewport({ scale });
+  const regions = locations.map(location => {
+    const [x1, y1] = view.convertToViewportPoint(location.rect[0], location.rect[1]);
+    const [x2, y2] = view.convertToViewportPoint(location.rect[2], location.rect[3]);
+    return { id: location.id, left: Math.min(x1, x2), top: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1) };
+  }).sort((a, b) => b.width * b.height - a.width * a.height);
+  return <div style={{ position: 'relative', width: Math.round(width * ratio) / ratio, height: Math.round(view.height * ratio) / ratio, background: 'white', boxShadow: '0 2px 12px #0002' }}>
+    <PdfSurface page={page} scale={scale} number={index + 1} pixelRatioLimit={ratio} queue={queue} scroller={scroll} />
     {regions.map((region, index) => <button key={`${region.id}:${index}`} className={'export-item-region' + (selected === region.id ? ' selected' : '') + (issues?.has(region.id) ? ' has-error' : '')}
       aria-label={region.id.startsWith('table') ? '调整此表格' : '调整此公式'} title="点击调整" onClick={() => onSelect?.(region.id)}
       style={{ position: 'absolute', left: region.left, top: region.top, width: region.width, height: Math.max(18, region.height) }}/>) }
@@ -40,14 +39,16 @@ function Page({ pdf, index, width, locations, selected, onSelect, issues }: {
 }
 const EMPTY_LOCATIONS: ItemLocation[] = [];
 
-export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, onSelect, issues }: {
+export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, onSelect, issues, tools }: {
+  tools?: HTMLElement | null;
   bytes?: Uint8Array; receipt?: PdfReceipt; onSettled?: (receipt: PdfReceipt, error?: string) => void; selected?: string; navigation?: { id: string; serial: number }; onSelect?: (id: string) => void; issues?: ReadonlySet<string>;
 }) {
   const [loaded, setLoaded] = useState<{ pdf: PDFDocumentProxy; width: number; height: number; key: string; receipt?: PdfReceipt; task: PDFDocumentLoadingTask } | null>(null);
   const tasks = useRef(new Set<PDFDocumentLoadingTask>());
   const displayed = useRef<PDFDocumentLoadingTask | null>(null);
-  const [width, setWidth] = useState(600), [error, setError] = useState('');
+  const [error, setError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
+  const ratio = usePdfDeviceRatio();
   const documentKey = receipt ? `${receipt.id}:${receipt.revision}` : 'bytes';
   useEffect(() => {
     const fail = (error: unknown) => { if (!disposed) { setError(String(error)); if (receipt) onSettled?.(receipt, String(error)); } };
@@ -71,28 +72,28 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
     return () => { disposed = true; if (!published && tasks.current.delete(task)) { range?.abort(); void task.destroy(); } };
   }, [bytes, receipt, documentKey, onSettled]);
   useEffect(() => { const live = tasks.current; return () => { live.forEach(task => { void task.destroy(); }); live.clear(); }; }, []);
-  useEffect(() => {
-    const root = scroll.current!;
-    const update = () => setWidth(Math.max(180, Math.min(1000, root.clientWidth - 48)));
-    update(); const observer = new ResizeObserver(update); observer.observe(root); return () => observer.disconnect();
-  }, []);
   const locations = useMemo(() => {
     const pages = new Map<number, ItemLocation[]>();
     for (const location of loaded?.receipt?.locations ?? []) { const page = pages.get(location.page) ?? []; page.push(location); pages.set(location.page, page); }
     return pages;
   }, [loaded]);
-  const pageHeight = width * (loaded ? loaded.height / loaded.width : 297 / 210);
   // The previous document stays visible while an updated PDF is loading.
   const outsideNumbers = loaded?.receipt?.pageNumbers === false;
-  const pageStride = pageHeight + (outsideNumbers ? 36 : 20);
+  const { width, stride: pageStride, zoom, scaleAt } = usePreviewZoom(scroll,
+    loaded ? loaded.height / loaded.width : 297 / 210, outsideNumbers ? 36 : 20, loaded?.pdf.numPages ?? 0);
+  const currentPage = useRef(1);
+  const queue = useMemo(() => new PdfDrawQueue(() => currentPage.current), []);
   const virtual = useVirtualizer({ count: loaded?.pdf.numPages ?? 0, getScrollElement: () => scroll.current, estimateSize: () => pageStride, overscan: 1 });
-  useEffect(() => { virtual.measure(); }, [pageStride, virtual]);
+  useLayoutEffect(() => { virtual.measure(); }, [pageStride, virtual]);
+  const navigated = useRef<typeof navigation>(undefined);
   useEffect(() => {
-    if (!navigation?.id || !loaded || loaded.key !== documentKey) return;
+    if (!navigation?.id || !loaded || loaded.key !== documentKey || navigation === navigated.current) return;
+    navigated.current = navigation;
     const location = receipt?.locations.find(location => location.id === navigation.id);
     if (location) virtual.scrollToOffset(Math.max(0, (location.page - 1) * pageStride + (loaded.height - location.rect[3]) * width / loaded.width - 50));
   }, [navigation, receipt, loaded, documentKey, virtual, pageStride, width]);
   return <div ref={scroll} className="export-preview" role="region" tabIndex={0} aria-label="PDF 预览"
+    onScroll={event => { currentPage.current = 1 + Math.floor(event.currentTarget.scrollTop / pageStride); }}
     onPointerDown={event => {
       if (!(event.target instanceof Element && event.target.closest('button'))) event.currentTarget.focus({ preventScroll: true });
     }}
@@ -101,10 +102,15 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
       // focused settings field. Preserve browser pixel/line deltas and momentum.
       if (!event.ctrlKey && !event.metaKey && !event.currentTarget.contains(document.activeElement)) event.currentTarget.focus({ preventScroll: true });
     }}>
+    {tools && loaded && createPortal(<div className="export-zoom" role="group" aria-label="预览缩放">
+      <button className="export-icon" aria-label="缩小预览" title="缩小预览" disabled={zoom <= MIN_PREVIEW_ZOOM} onClick={() => scaleAt(zoom / 1.2)}><Minus size={15} /></button>
+      <button className="export-icon" aria-label="恢复预览宽度" title="恢复预览宽度 (Ctrl+0)" onClick={() => scaleAt(1)}>{Math.round(zoom * 100)}%</button>
+      <button className="export-icon" aria-label="放大预览" title="放大预览" disabled={zoom >= MAX_PREVIEW_ZOOM} onClick={() => scaleAt(zoom * 1.2)}><Plus size={15} /></button>
+    </div>, tools)}
     {error && <p role="alert">{error}</p>}
-    <div style={{ height: virtual.getTotalSize(), position: 'relative', width, margin: '20px auto' }}>
+    <div style={{ height: pageStride * (loaded?.pdf.numPages ?? 0), position: 'relative', width, margin: '20px auto' }}>
       {loaded && virtual.getVirtualItems().map(item => <div key={item.key} style={{ position: 'absolute', top: item.start, left: 0 }}>
-        <Page pdf={loaded.pdf} index={item.index} width={width} locations={locations.get(item.index + 1) ?? EMPTY_LOCATIONS} selected={selected} onSelect={onSelect} issues={loaded.key === documentKey ? issues : undefined}/>
+        <Page pdf={loaded.pdf} index={item.index} width={width} ratio={ratio} queue={queue} scroll={scroll} locations={locations.get(item.index + 1) ?? EMPTY_LOCATIONS} selected={selected} onSelect={onSelect} issues={loaded.key === documentKey ? issues : undefined}/>
         {outsideNumbers && <div className="export-page-number" aria-hidden="true">{item.index + 1}</div>}
       </div>)}
     </div>

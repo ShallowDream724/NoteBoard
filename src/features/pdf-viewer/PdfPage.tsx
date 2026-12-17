@@ -1,71 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
-import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
+import type { CSSProperties, RefObject } from 'react';
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { TextLayer } from '../../core/pdf/pdfRuntime';
+import { PdfSurface, type PdfDrawQueue } from '../../core/pdf/PdfSurface';
 import { validPageSize, type PdfPageLayout, type PdfPageSize } from './pdfPageLayout';
 
-const MAX_CANVAS_AREA = 6 * 1024 * 1024;
-const MAX_CANVAS_SIDE = 8192;
-const MAX_PARALLEL_DRAWS = 2;
-const RERENDER_DELAY = 90;
-
-type Draw = { page: number; run: () => Promise<void> };
-type PageRect = ReturnType<PdfPageLayout['pageRect']>;
-
-export class PdfDrawQueue {
-  private pending = new Set<Draw>();
-  private running = 0;
-  private scheduled = false;
-
-  constructor(private readonly currentPage: () => number) {}
-
-  enqueue(page: number, run: Draw['run']) {
-    const draw = { page, run };
-    this.pending.add(draw);
-    this.schedule();
-    return () => { this.pending.delete(draw); };
-  }
-
-  private schedule() {
-    if (this.scheduled || this.running >= MAX_PARALLEL_DRAWS || !this.pending.size) return;
-    this.scheduled = true;
-    queueMicrotask(() => {
-      this.scheduled = false;
-      const currentPage = this.currentPage();
-      while (this.running < MAX_PARALLEL_DRAWS && this.pending.size) {
-        let next: Draw | undefined;
-        for (const draw of this.pending) {
-          if (!next || Math.abs(draw.page - currentPage) < Math.abs(next.page - currentPage)) next = draw;
-        }
-        this.pending.delete(next!);
-        this.running += 1;
-        const settled = () => { this.running -= 1; this.schedule(); };
-        void next!.run().then(settled, settled);
-      }
-    });
-  }
-}
-
-function releaseCanvas(canvas: HTMLCanvasElement) {
-  canvas.remove();
-  canvas.width = canvas.height = 0;
-}
-
-function PageSurface({ page, number, scale, pixelRatioLimit, queue }: {
-  page: PDFPageProxy;
-  number: number;
-  scale: number;
-  pixelRatioLimit: number;
-  queue: PdfDrawQueue;
-}) {
-  const pixels = useRef<HTMLDivElement>(null);
+function PageText({ page }: { page: PDFPageProxy }) {
   const text = useRef<HTMLDivElement>(null);
-  const shown = useRef<HTMLCanvasElement | null>(null);
-  const [drawError, setDrawError] = useState(false);
-
   useEffect(() => {
-    // The text layer uses percentage positions and inherits the current PDF scale.
-    // Its DOM survives zoom, including native selections.
+    // Percentages inherit the PDF scale. Keep the DOM and selection across zooms.
     const host = text.current!;
     let layer: TextLayer | undefined;
     try {
@@ -74,73 +17,17 @@ function PageSurface({ page, number, scale, pixelRatioLimit, queue }: {
     } catch { /* The rendered page is still readable. */ }
     return () => { layer?.cancel(); host.replaceChildren(); };
   }, [page]);
-
-  useEffect(() => () => {
-    if (shown.current) releaseCanvas(shown.current);
-    shown.current = null;
-  }, []);
-
-  useEffect(() => {
-    const host = pixels.current!;
-    let disposed = false;
-    let task: RenderTask | undefined;
-    let dequeue: (() => void) | undefined;
-
-    async function render() {
-      const target = document.createElement('canvas');
-      target.setAttribute('role', 'img');
-      target.setAttribute('aria-label', `第 ${number} 页`);
-      try {
-        const { width, height } = page.getViewport({ scale });
-        const ratio = Math.min(window.devicePixelRatio || 1, pixelRatioLimit,
-          Math.sqrt(MAX_CANVAS_AREA / (width * height)), MAX_CANVAS_SIDE / Math.max(width, height));
-        const viewport = page.getViewport({ scale: scale * ratio });
-        const rasterWidth = Math.max(1, Math.floor(viewport.width));
-        const rasterHeight = Math.max(1, Math.floor(viewport.height));
-        if (shown.current?.width === rasterWidth && shown.current.height === rasterHeight) return;
-        target.width = rasterWidth;
-        target.height = rasterHeight;
-        task = page.render({ canvas: target, viewport });
-        await task.promise;
-        if (disposed) return;
-        const previous = shown.current;
-        host.replaceChildren(target);
-        shown.current = target;
-        if (previous) releaseCanvas(previous);
-        setDrawError(false);
-      } catch {
-        if (!disposed && !shown.current) setDrawError(true);
-      } finally {
-        if (target !== shown.current) releaseCanvas(target);
-      }
-    }
-
-    const request = () => { dequeue = queue.enqueue(number, render); };
-    // Keep the existing surface visible at its CSS size until the next raster completes.
-    const timer = shown.current ? window.setTimeout(request, RERENDER_DELAY) : undefined;
-    if (timer === undefined) request();
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      dequeue?.();
-      task?.cancel();
-    };
-  }, [number, page, pixelRatioLimit, queue, scale]);
-
-  return <>
-    <div ref={pixels} />
-    <div className="nb-pdf-text-layer" ref={text} />
-    {drawError && <div className="nb-pdf-page-error" role="alert">无法显示此页面。</div>}
-  </>;
+  return <div className="nb-pdf-text-layer" ref={text} />;
 }
 
-export function PdfPage({ pdf, number, rect, pixelRatioLimit, queue, measured }: {
+export function PdfPage({ pdf, number, rect, pixelRatioLimit, queue, measured, scroller }: {
   pdf: PDFDocumentProxy;
   number: number;
-  rect: PageRect;
+  rect: ReturnType<PdfPageLayout['pageRect']>;
   pixelRatioLimit: number;
   queue: PdfDrawQueue;
   measured: (page: number, size: PdfPageSize) => void;
+  scroller: RefObject<HTMLDivElement | null>;
 }) {
   const [page, setPage] = useState<PDFPageProxy | null>(null);
   const [failed, setFailed] = useState(false);
@@ -166,7 +53,10 @@ export function PdfPage({ pdf, number, rect, pixelRatioLimit, queue, measured }:
     '--total-scale-factor': rect.scale * (page?.userUnit ?? 1) } as CSSProperties;
 
   return <div className="nb-pdf-sheet" style={style} data-page-number={number}>
-    {page && <PageSurface page={page} number={number} scale={rect.scale} pixelRatioLimit={pixelRatioLimit} queue={queue} />}
+    {page && <>
+      <PdfSurface page={page} number={number} scale={rect.scale} pixelRatioLimit={pixelRatioLimit} queue={queue} scroller={scroller} />
+      <PageText page={page} />
+    </>}
     {failed && <div className="nb-pdf-page-error" role="alert">无法读取此页面。</div>}
   </div>;
 }

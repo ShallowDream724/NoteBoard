@@ -2,8 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { RefObject } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { ReadingState } from '../../core/ipc/types';
+import { usePdfDeviceRatio } from '../../core/pdf/pdfRaster';
 import { PdfDocumentControls } from './PdfDocumentControls';
-import { PdfDrawQueue, PdfPage } from './PdfPage';
+import { PdfDrawQueue } from '../../core/pdf/PdfSurface';
+import { PdfPage } from './PdfPage';
 import type { PdfPane } from './PdfStatusSlot';
 import { clamp, createPdfPageLayout, MAX_ZOOM, MIN_ZOOM, PAGE_MARGIN, validPageSize } from './pdfPageLayout';
 import type { PdfPageSize } from './pdfPageLayout';
@@ -172,7 +174,7 @@ export function PdfDocumentView({ pdf, viewport, position, pane, documentKey, fi
     element.focus({ preventScroll: true });
   }
 
-  const pixelRatioLimit = Math.min(2, Math.sqrt(VIEWPORT_PIXEL_BUDGET / (layout.width * Math.max(1, box.height + overscan * 2))));
+  const pixelRatioLimit = Math.min(usePdfDeviceRatio(), Math.sqrt(VIEWPORT_PIXEL_BUDGET / (layout.columnWidth * Math.max(1, box.height + overscan * 2))));
   const pageNumbers = [];
   if (visible) for (let number = visible.first; number <= visible.last; number++) pageNumbers.push(number);
 
@@ -189,7 +191,7 @@ export function PdfDocumentView({ pdf, viewport, position, pane, documentKey, fi
           const rect = layout.pageRect(number);
           rect.top += visible?.offset ?? 0;
           return <PdfPage key={number} pdf={pdf} number={number} rect={rect}
-            pixelRatioLimit={pixelRatioLimit} queue={queue} measured={measured} />;
+            pixelRatioLimit={pixelRatioLimit} queue={queue} measured={measured} scroller={viewport} />;
         })}
       </div>}
     </div>

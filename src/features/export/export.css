@@ -30,6 +30,12 @@
 .export-sidebar-section { margin-top:20px;border-top:1px solid var(--editor-border);padding-top:18px; }.export-sidebar-section h4 { margin:0 0 12px;font-size:12px;font-weight:600;line-height:1.4;color:var(--editor-text-secondary); }.export-sidebar-section > :last-child { margin-bottom:0; }
 .export-preview { flex:1;overflow:auto;min-width:0;min-height:0;overscroll-behavior:contain;cursor:default;user-select:none;caret-color:transparent;outline:none; }.export-page-number { text-align:center;font-size:11px;padding:6px;color:var(--editor-text-muted); }
 .export-preview:focus-visible { outline:1px solid var(--editor-accent);outline-offset:-2px; }
+.export-preview { overflow-anchor:none;scrollbar-gutter:stable; }
+.export-header-actions { flex:none; }
+.export-zoom { display:flex;align-items:center;gap:2px;padding-right:10px;border-right:1px solid var(--editor-border);color:var(--editor-text-secondary); }
+.export-zoom .export-icon { align-items:center;justify-content:center;min-width:28px;height:28px;font-size:12px;font-variant-numeric:tabular-nums; }
+.export-zoom .export-icon:nth-child(2) { min-width:52px; }
+.export-zoom .export-icon:disabled { opacity:.4;cursor:default;background:transparent; }
 .export-dialog:focus { outline:none; }
 .export-updating { position:absolute;right:16px;top:12px;display:flex;align-items:center;gap:6px;background:var(--editor-bg);border:1px solid var(--editor-border);border-radius:16px;padding:6px 10px;box-shadow:var(--shadow-sm); }
 .export-progress { margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;color:var(--editor-text); }

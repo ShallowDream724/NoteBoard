@@ -31,6 +31,7 @@ type Props = {
 
 export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onActivity }: Props) {
   const dialog = useRef<HTMLDivElement>(null);
+  const [previewTools, setPreviewTools] = useState<HTMLDivElement | null>(null);
   const [snapshot, setSnapshot] = useState<ExportSnapshot | null>(null);
   const [captureError, setCaptureError] = useState('');
   const [captureStartedAt, setCaptureStartedAt] = useState(() => performance.now());
@@ -181,7 +182,10 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
       onCommit={value => updatePage(key, value)}/>;
   return <div className="export-backdrop"><div ref={dialog} tabIndex={-1} data-shortcuts-suspended role="dialog" aria-modal="true" aria-label="导出文档" className="export-dialog">
     <header><div><FileOutput size={18}/><strong>导出</strong><span className="export-title">{snapshot?.title}</span></div>
-      <button className="export-icon" aria-label="关闭导出" onClick={onClose}><X size={18}/></button></header>
+      <div className="export-header-actions">
+        <div ref={setPreviewTools} />
+        <button className="export-icon" aria-label="关闭导出" onClick={onClose}><X size={18}/></button>
+      </div></header>
     <div className="export-body"><aside aria-label="导出设置">
       <section className="export-settings-section">
         <label className="export-field export-format">文件格式<select value={format} disabled={saving || printing} onChange={e => {
@@ -252,7 +256,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
         : format === 'latex' ? '使用本机 Pandoc 生成 LaTeX 源文件。' : '使用本机 Pandoc 转换。Word 的分页会随打开它的软件变化。'}</p>}
       <ExportSidebarFeedback issues={format === 'pdf' ? pdf.receipt?.issues : undefined} items={itemIndex} notes={richDiagnostics} accepted={accepted} onNavigate={navigateToItem} onAccept={value => setAcceptedReceipt(value ? receiptKey : undefined)}/>
     </aside><main>{format === 'pdf' ? <>
-      {pdf.receipt && PdfPreview ? <PdfPreview receipt={pdf.receipt} onSettled={pdf.previewSettled} selected={item} navigation={navigation} onSelect={id => { setItem(id); setNavigation(undefined); }} issues={issueIds}/>
+      {pdf.receipt && PdfPreview ? <PdfPreview receipt={pdf.receipt} tools={previewTools} onSettled={pdf.previewSettled} selected={item} navigation={navigation} onSelect={id => { setItem(id); setNavigation(undefined); }} issues={issueIds}/>
         : pdf.error || captureError || preparationError ? <div className="export-empty">暂时无法生成预览</div>
         : <ExportProgress progress={pdf.progress ?? { phase: document ? 'starting' : 'preparing', startedAt: captureStartedAt }}/>}
       {pdf.receipt && pdf.busy && <div className="export-updating"><ExportProgress compact progress={pdf.progress ?? { phase: 'starting', startedAt: captureStartedAt }}/></div>}
