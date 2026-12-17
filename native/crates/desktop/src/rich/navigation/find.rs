@@ -126,48 +126,25 @@ impl Navigation {
         };
         ui.text(status).text_sm().text_color(palette.muted);
         let height = (count as f32 * RESULT_HEIGHT).min(max_height);
-        let mut scroll = ui.scroll().w_fill().h(height);
-        if count as f32 * RESULT_HEIGHT > height {
-            scroll = scroll.scrollbar_gutter();
-        }
-        let previous = scroll.scroll_offset().unwrap_or_default();
-        let offset = if let Some(index) = chosen {
-            let top = index as f32 * RESULT_HEIGHT;
-            previous.min(top).max(top + RESULT_HEIGHT - height)
-        } else if revised {
-            0.
-        } else {
-            previous
-        };
-        if offset != previous {
-            scroll = scroll.scroll_to_offset(offset);
-        }
         let selected = chosen.or(self.selected_match);
-        scroll.children(|ui| {
-            for (index, hit) in self.matches.iter().enumerate() {
-                let row = ui
-                    .button(&hit.label)
-                    .small()
-                    .ghost()
-                    .metrics(RESULT_HEIGHT, 6., 4., 12., 14.)
-                    .w_fill()
-                    .tooltip(&hit.label);
-                let row = if selected == Some(index) {
-                    row.colors(
-                        palette.active,
-                        palette.hover,
-                        palette.active,
-                        palette.accent,
-                        palette.ink,
-                    )
-                } else {
-                    row
-                };
-                if row.clicked() {
+        let list = ui
+            .list(count)
+            .row_height(RESULT_HEIGHT)
+            .h(height)
+            .show(|ui, index| {
+                if result(
+                    ui,
+                    &self.matches[index],
+                    index,
+                    selected == Some(index),
+                    palette,
+                ) {
                     chosen = Some(index);
                 }
-            }
-        });
+            });
+        if revised || chosen.is_some() {
+            ui.scroll_to_row(&list, chosen.unwrap_or_default());
+        }
         if let Some(index) = chosen {
             self.selected_match = Some(index);
             self.center_match = true;
@@ -176,6 +153,62 @@ impl Navigation {
         }
         false
     }
+}
+
+fn result(ui: &mut Ui<'_>, hit: &super::FindHit, index: usize, selected: bool, p: Palette) -> bool {
+    ui.stack().w_fill().h(RESULT_HEIGHT).children(|ui| {
+        let row = ui
+            .button("")
+            .aria_label(&hit.label)
+            .ghost()
+            .metrics(RESULT_HEIGHT, 0., 4., 12., 14.)
+            .colors(
+                if selected { p.active } else { p.paper },
+                p.hover,
+                p.active,
+                p.ink,
+                p.ink,
+            )
+            .w_fill()
+            .response();
+        ui.row()
+            .w_fill()
+            .h(RESULT_HEIGHT)
+            .items_center()
+            .px(5)
+            .gap(0)
+            .overflow_hidden()
+            .children(|ui| {
+                ui.text((index + 1).to_string())
+                    .text_size(11)
+                    .text_color(p.muted)
+                    .w(26);
+                let label = &hit.label;
+                let tail = if let Some(range) = &hit.emphasis {
+                    if range.start > 0 {
+                        ui.text(&label[..range.start])
+                            .text_size(12)
+                            .text_color(p.ink);
+                    }
+                    ui.text(&label[range.clone()])
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(p.accent);
+                    &label[range.end..]
+                } else {
+                    label.as_str()
+                };
+                ui.text(tail)
+                    .text_size(12)
+                    .text_color(p.ink)
+                    .w_fill()
+                    .truncate();
+            });
+        if row.hovered() && ui.measure_text(cpui::Font::ui(12.), &hit.label) > row.rect().w - 36. {
+            ui.tooltip(&row, &hit.label);
+        }
+        row.clicked()
+    })
 }
 
 fn find_button(

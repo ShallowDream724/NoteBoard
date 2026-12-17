@@ -474,6 +474,9 @@ fn headings(
 
 struct FindHit {
     label: String,
+    // Only unmasked snippets carry offsets. Never style a result by looking
+    // back into the source text after its context has been concealed.
+    emphasis: Option<std::ops::Range<usize>>,
     selection: (SemanticAnchor, SemanticAnchor),
 }
 
@@ -549,6 +552,7 @@ fn search_node(
         };
         for hit in pattern.find_iter(&text).take(250 - entries.len()) {
             let start = hit.start();
+            let mut emphasis = None;
             let label = if let Some(prefix) = &visible_prefix {
                 if prefix.is_empty() {
                     format!("第 {} 块  ·  •••", block + 1)
@@ -557,10 +561,14 @@ fn search_node(
                 }
             } else {
                 let prefix = text[..start].char_indices().rev().nth(11).map_or(0, |(n, _)| n);
-                text[prefix..].trim_start().chars().take(44).collect()
+                let context = text[prefix..start].trim_start();
+                let label: String = context.chars().chain(text[start..].chars()).take(44).collect();
+                emphasis = Some(context.len()..(context.len() + hit.len()).min(label.len()));
+                label
             };
             entries.push(FindHit {
                 label,
+                emphasis,
                 selection: (anchor(start, false), anchor(hit.end(), true)),
             });
         }

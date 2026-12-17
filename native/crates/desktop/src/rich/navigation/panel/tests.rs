@@ -175,6 +175,7 @@ fn find_across_blurred_runs_and_blocks_restores_the_mask_without_editing() {
     let nav = &note.0.navigation;
     assert_eq!(nav.matches.len(), 2);
     assert!(nav.matches.iter().all(|hit| !hit.label.contains("答案")));
+    assert!(nav.matches.iter().all(|hit| hit.emphasis.is_none()));
     assert!(note.0.editor.find_hit.is_none());
     // Sample well past the filter radius. A whole-block reveal would turn
     // the blurred answer back into high-contrast text next to the match.
