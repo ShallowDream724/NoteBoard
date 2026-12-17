@@ -90,6 +90,7 @@ enum TreeAction {
     Browse,
     Navigate(PathBuf),
     Refresh,
+    ResetSize,
     Locate,
     Create(PathBuf, bool),
     Focus(PathBuf),
@@ -278,6 +279,11 @@ impl App for Desktop {
                                     self.browse_explorer_directory(path, ui)
                                 }
                                 TreeAction::Refresh => self.refresh_tree(ui),
+                                TreeAction::ResetSize => self.set_explorer_size(
+                                    ui,
+                                    noteboard_settings::TypographySettings::DEFAULT_EXPLORER_SIZE,
+                                    0.0,
+                                ),
                                 TreeAction::Locate => self.locate_active_file(ui),
                                 TreeAction::Create(directory, folder) => {
                                     self.start_create_entry(directory, folder);

@@ -173,6 +173,22 @@ pub struct TypographySettings {
     pub ui_font_size: u32,
 }
 
+impl TypographySettings {
+    // The 1.0.5 file tree could save sizes beyond the old settings sliders.
+    pub const EXPLORER_FONT_RANGE: std::ops::RangeInclusive<u32> = 10..=22;
+    pub const EXPLORER_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 18..=42;
+    pub const DEFAULT_EXPLORER_SIZE: (u32, u32) = (13, 24);
+
+    pub fn explorer_size(&self) -> (u32, u32) {
+        let font = Self::EXPLORER_FONT_RANGE;
+        let height = Self::EXPLORER_HEIGHT_RANGE;
+        (
+            self.explorer_font_size.clamp(*font.start(), *font.end()),
+            self.explorer_line_height.clamp(*height.start(), *height.end()),
+        )
+    }
+}
+
 impl Default for TypographySettings {
     fn default() -> Self {
         Self {
@@ -192,8 +208,8 @@ impl Default for TypographySettings {
             mono_content_width: "full".to_string(),
             explorer_font_family: String::new(),
             explorer_font_family_zh: String::new(),
-            explorer_font_size: 13,
-            explorer_line_height: 24,
+            explorer_font_size: default_explorer_font_size(),
+            explorer_line_height: default_explorer_line_height(),
             ui_font_family: String::new(),
             ui_font_family_zh: String::new(),
             ui_font_size: 13,
@@ -358,8 +374,8 @@ fn default_content_font_size() -> u32 { 16 }
 fn default_mono_font_size() -> u32 { 14 }
 fn default_line_height() -> f64 { 1.7 }
 fn default_mono_line_height() -> f64 { 1.5 }
-fn default_explorer_font_size() -> u32 { 13 }
-fn default_explorer_line_height() -> u32 { 24 }
+fn default_explorer_font_size() -> u32 { TypographySettings::DEFAULT_EXPLORER_SIZE.0 }
+fn default_explorer_line_height() -> u32 { TypographySettings::DEFAULT_EXPLORER_SIZE.1 }
 fn default_ui_font_size() -> u32 { 13 }
 // 默认 Markdown 内容宽度：wide (92%)
 fn default_content_width() -> String { "wide".to_string() }

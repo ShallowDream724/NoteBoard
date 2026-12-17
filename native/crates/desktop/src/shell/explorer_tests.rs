@@ -472,19 +472,16 @@ fn empty_explorer_uses_the_legacy_width_and_the_divider_grabs_inside_the_panel()
     assert_eq!(harness.app.sidebar_width, 310.0);
 }
 
-#[test]
-fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header() {
+fn isolated_explorer_settings(test: &str) -> bool {
     const ISOLATED: &str = "NOTEBOARD_ISOLATED_EXPLORER_ZOOM_TEST";
     if std::env::var_os(ISOLATED).is_none() {
         let settings = tempfile::tempdir().unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "explorer_control_wheel_updates_persisted_row_size",
-                "--nocapture",
-            ])
+            .args([test, "--nocapture"])
             .env(ISOLATED, "1")
             .env("APPDATA", settings.path())
             .env("LOCALAPPDATA", settings.path())
+            .env("XDG_CONFIG_HOME", settings.path())
             .output()
             .unwrap();
         assert!(
@@ -492,9 +489,16 @@ fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header()
             "{}",
             String::from_utf8_lossy(&[result.stdout, result.stderr].concat())
         );
+        return false;
+    }
+    true
+}
+
+#[test]
+fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header() {
+    if !isolated_explorer_settings("explorer_control_wheel_updates_persisted_row_size") {
         return;
     }
-
     let root = tempfile::tempdir().unwrap();
     for index in 0..40 {
         fs::write(root.path().join(format!("{index:02}.txt")), "").unwrap();
@@ -520,6 +524,7 @@ fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header()
     harness.context.input.pointer = Some((100.0, HEADER + 115.0));
     let wheel = |harness: &mut Harness, command, delta| {
         harness.context.input.command = command;
+        harness.context.input.scroll_notches = true;
         harness.context.input.scroll = delta;
         harness.frame();
         harness.frame();
@@ -534,6 +539,11 @@ fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header()
     assert_eq!(bounds(&harness, "刷新目录"), toolbar);
     let row = bounds(&harness, "00.txt");
     assert_eq!(row.y1 - row.y0, 25.0);
+    wheel(&mut harness, true, 60.);
+    assert_eq!(
+        harness.app.preferences.values().typography.explorer_size(),
+        (13, 24)
+    );
 
     for _ in 0..10 {
         wheel(&mut harness, true, -60.0);
@@ -547,4 +557,102 @@ fn explorer_control_wheel_updates_persisted_row_size_without_moving_the_header()
     assert_eq!(harness.app.tree.scroll, 0.0);
     wheel(&mut harness, false, 60.0);
     assert_eq!(harness.app.tree.scroll, 60.0);
+
+    // A precision touchpad can report tiny changes in finger spacing with a pan.
+    let revision = harness.app.preferences.values().revision;
+    harness.context.input.pinch = Some(cpui::Pinch {
+        center: (100., HEADER + 115.),
+        factor: 0.985,
+    });
+    harness.context.input.scroll = 13.;
+    harness.frame();
+    assert_eq!(harness.app.tree.scroll, 73.);
+    assert_eq!(harness.app.preferences.values().revision, revision);
+}
+
+#[test]
+fn explorer_legacy_zoom_recovers_via_pinch_wheel_and_menu() {
+    if !isolated_explorer_settings("explorer_legacy_zoom_recovers") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    for index in 0..80 {
+        fs::write(root.path().join(format!("{index:02}.txt")), "").unwrap();
+    }
+    let dimensions = |h: &Harness| {
+        let t = &h.app.preferences.values().typography;
+        (t.explorer_font_size, t.explorer_line_height)
+    };
+    // The default test harness deliberately avoids loading the user's preferences.
+    let reopen = || {
+        let mut h = fixture(vec![root.path().to_owned()]);
+        h.app.preferences =
+            crate::preferences::Preferences::with_values(noteboard_settings::load());
+        h.frame();
+        h
+    };
+    let at = (100.0, HEADER + 54.0 + 100.0);
+    for (size, height, direction) in [(22, 40, -1), (10, 18, 1)] {
+        noteboard_settings::patch(serde_json::json!({"typography":{
+            "explorerFontSize": size, "explorerLineHeight": height, "contentFontSize": 19
+        }}))
+        .unwrap();
+        let mut h = reopen();
+        h.wait_until(|app| app.tree.rows.len() == 80);
+        h.app.tree.scroll = 20.0 * height as f32;
+        h.frame();
+        assert_eq!(dimensions(&h), (size, height));
+        let anchor = (h.app.tree.scroll + 100.) / height as f32;
+        h.context.input.pointer = None;
+        h.context.input.pinch = Some(cpui::Pinch {
+            center: (650., at.1),
+            factor: 1.4,
+        });
+        h.frame();
+        assert_eq!(dimensions(&h), (size, height));
+        let factor = 1.0 + 0.01 * direction as f32;
+        let revision = h.app.preferences.values().revision;
+        for i in 0..7 {
+            h.context.input.pinch = Some(cpui::Pinch { center: at, factor });
+            h.frame();
+            if i < 4 {
+                assert_eq!(h.app.preferences.values().revision, revision);
+            }
+        }
+        h.frame();
+        let (after, row) = dimensions(&h);
+        assert!(if direction < 0 {
+            after < size
+        } else {
+            after > size
+        });
+        assert!(((h.app.tree.scroll + 100.) / row as f32 - anchor).abs() < 0.01);
+        h.context.input.command = true;
+        h.context.input.pointer = Some(at);
+        h.context.input.scroll_notches = true;
+        h.context.input.scroll = -60. * direction as f32;
+        h.frame();
+        h.context.input.command = false;
+        h.frame();
+        assert_eq!(dimensions(&h).0, after.saturating_add_signed(direction));
+        let visible = h.app.tree.rows
+            [(h.app.tree.scroll / dimensions(&h).1 as f32).ceil() as usize]
+            .name
+            .clone();
+        context_menu(&mut h, Some(&visible));
+        choose(&mut h, "恢复文件树默认大小");
+        assert_eq!(dimensions(&h), (13, 24));
+        drop(h);
+        let restored = reopen();
+        assert_eq!(dimensions(&restored), (13, 24));
+        assert_eq!(
+            restored
+                .app
+                .preferences
+                .values()
+                .typography
+                .content_font_size,
+            19
+        );
+    }
 }

@@ -37,11 +37,9 @@ impl Desktop {
         let mut focused = false;
         let mut menu_open = false;
         let typography = &self.preferences.values().typography;
-        let row_height = typography.explorer_line_height.clamp(18, 42) as f32;
-        let row_font = Font::new(
-            FontKind::Custom(1),
-            typography.explorer_font_size.clamp(10, 22) as f32,
-        );
+        let (font_size, row_height) = typography.explorer_size();
+        let row_height = row_height as f32;
+        let row_font = Font::new(FontKind::Custom(1), font_size as f32);
         let ui_font_size = typography.ui_font_size.clamp(12, 18) as f32;
         let drop_hover = self.drops.folder_hover();
         let suppress_click = self.drops.dragging(ui.pointer());
@@ -104,6 +102,7 @@ impl Desktop {
                 viewport.show(
                     ui,
                     width,
+                    font_size,
                     show_guides || self.tree.keyboard_focus,
                     palette,
                     |ui, index| {
@@ -208,7 +207,17 @@ impl Desktop {
                         self.tree.scroll = scroll;
                         ui.request_repaint();
                     }
-                    Some(ExplorerGesture::Zoom(step)) => self.zoom_explorer(ui, step),
+                    Some(ExplorerGesture::Zoom { size, anchor }) => {
+                        let default = noteboard_settings::TypographySettings::DEFAULT_EXPLORER_SIZE;
+                        // 1.0.5 rounded 13 × 1.8 to 23. Returning to 13 should
+                        // restore the actual 24 px default, including row spacing.
+                        let height = if size == default.0 {
+                            default.1
+                        } else {
+                            (18 * size + 5) / 10
+                        };
+                        self.set_explorer_size(ui, (size, height), anchor);
+                    }
                     None => {}
                 }
             }
@@ -327,13 +336,16 @@ impl Desktop {
         action
     }
 
-    fn zoom_explorer(&mut self, ui: &mut Ui<'_>, step: i32) {
-        let previous = self.preferences.values().typography.explorer_font_size;
-        let size = previous.saturating_add_signed(step).clamp(10, 22);
-        if size == previous {
+    pub(super) fn set_explorer_size(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (size, row_height): (u32, u32),
+        anchor: f32,
+    ) {
+        let previous = self.preferences.values().typography.explorer_size();
+        if (size, row_height) == previous {
             return;
         }
-        let row_height = (18 * size + 5) / 10;
         let patch = serde_json::json!({
             "typography": {
                 "explorerFontSize": size,
@@ -342,6 +354,11 @@ impl Desktop {
         });
         match noteboard_settings::patch(patch) {
             Ok(values) => {
+                // Keep the top pinned, otherwise preserve the row beneath the gesture.
+                if self.tree.scroll > 0.0 {
+                    let row = (self.tree.scroll + anchor) / previous.1 as f32;
+                    self.tree.scroll = (row * row_height as f32 - anchor).max(0.0);
+                }
                 self.preferences.accept_window_settings(values, ui);
                 ui.request_repaint();
             }

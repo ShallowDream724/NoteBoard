@@ -1,5 +1,6 @@
 use cpui::{FontKind, Rect, Response, Style, Ui};
-use std::ops::Range;
+use noteboard_settings::TypographySettings;
+use std::{ops::Range, time::Duration};
 
 use crate::{Palette, tree::Tree};
 
@@ -7,7 +8,50 @@ const SCROLLBAR_WIDTH: f32 = 12.0;
 
 pub(super) enum ExplorerGesture {
     Scroll(f32),
-    Zoom(i32),
+    Zoom { size: u32, anchor: f32 },
+}
+
+// Precision gestures arrive as many factors close to one. Carry the fractional
+// size across frames, but never across a new gesture or an external size change.
+#[derive(Default)]
+struct PinchSize {
+    size: f32,
+    applied: u32,
+    active: bool,
+    last: Duration,
+}
+
+impl PinchSize {
+    fn apply(&mut self, current: u32, factor: f32, discrete: bool, now: Duration) -> u32 {
+        let range = TypographySettings::EXPLORER_FONT_RANGE;
+        if discrete {
+            *self = Self::default();
+            let step = if factor > 1.0 { 1 } else { -1 };
+            return current
+                .saturating_add_signed(step)
+                .clamp(*range.start(), *range.end());
+        }
+        if self.applied != current || now.saturating_sub(self.last) >= Duration::from_millis(300) {
+            self.size = current as f32;
+            self.applied = current;
+            self.active = false;
+        }
+        self.last = now;
+        self.size = (self.size * factor).clamp(*range.start() as f32, *range.end() as f32);
+        // Ignore slight changes in finger spacing during a pan. A small dead
+        // band at each half-pixel also prevents toggling between adjacent rows.
+        let delta = (self.size - current as f32).abs();
+        let threshold = if self.active {
+            0.6
+        } else {
+            (current as f32 * 0.05).clamp(0.6, 1.0)
+        };
+        if delta >= threshold {
+            self.active = true;
+            self.applied = self.size.round() as u32;
+        }
+        self.applied
+    }
 }
 
 /// Window the file tree by row index so locating a file can scroll to an unloaded UI row.
@@ -59,6 +103,7 @@ impl ExplorerScroll {
         &self,
         ui: &mut Ui<'_>,
         width: f32,
+        font_size: u32,
         show_bar: bool,
         palette: Palette,
         mut row: impl FnMut(&mut Ui<'_>, usize),
@@ -119,10 +164,32 @@ impl ExplorerScroll {
                 }
                 background
             });
-        let wheel = ui.input().scroll;
-        if drag.is_none() && viewport.hovered() && ui.input().command && wheel != 0.0 {
-            let step = if wheel < 0.0 { 1 } else { -1 };
-            return (Some(ExplorerGesture::Zoom(step)), background);
+        // CPUI also routes Windows MK_CONTROL wheel messages here, even when
+        // the physical Ctrl key is up. Only the topmost pinch target receives it.
+        let pinch = ui.pinch_on(&viewport);
+        let input = ui.input();
+        let wheel = input.scroll;
+        let discrete = input.scroll_notches;
+        let interrupted =
+            drag.is_some() || input.pressed || input.secondary || (pinch.is_none() && wheel != 0.);
+        let now = ui.elapsed();
+        let began = input.scroll_began;
+        let (zoom, zooming) = ui.local_mut("tree-pinch", PinchSize::default, |state| {
+            if interrupted || began {
+                *state = PinchSize::default();
+            }
+            let Some(pinch) = pinch.filter(|p| !interrupted && p.factor != 1.) else {
+                return (None, false);
+            };
+            let size = state.apply(font_size, pinch.factor, discrete, now);
+            let zoom = (size != font_size).then_some(ExplorerGesture::Zoom {
+                size,
+                anchor: pinch.center.1,
+            });
+            (zoom, discrete || state.active)
+        });
+        if zooming {
+            return (zoom, background);
         }
         let next = drag
             .or_else(|| viewport.hovered().then(|| self.scroll + wheel))

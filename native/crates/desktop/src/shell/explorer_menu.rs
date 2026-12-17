@@ -211,6 +211,18 @@ impl Desktop {
                 *action = Some(TreeAction::History(redo));
             }
         }
+        if self.preferences.values().typography.explorer_size()
+            != noteboard_settings::TypographySettings::DEFAULT_EXPLORER_SIZE
+        {
+            ui.menu_separator();
+            if ui
+                .menu_item("恢复文件树默认大小")
+                .icon(IconName::Type)
+                .clicked()
+            {
+                *action = Some(TreeAction::ResetSize);
+            }
+        }
     }
 }
 

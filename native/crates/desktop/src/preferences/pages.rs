@@ -33,8 +33,35 @@ pub(super) fn typography(
     let width = control_width(ui);
     section(ui, "界面与文件树", |ui| {
         number(ui, "界面字号", &mut t.ui_font_size, 12..=18, "px");
-        number(ui, "文件树字号", &mut t.explorer_font_size, 11..=18, "px");
-        number(ui, "文件树行高", &mut t.explorer_line_height, 20..=36, "px");
+        number(
+            ui,
+            "文件树字号",
+            &mut t.explorer_font_size,
+            TypographySettings::EXPLORER_FONT_RANGE,
+            "px",
+        );
+        number(
+            ui,
+            "文件树行高",
+            &mut t.explorer_line_height,
+            TypographySettings::EXPLORER_HEIGHT_RANGE,
+            "px",
+        );
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.column().w_fill().children(|ui| {
+                hint(ui, "双指捏合或 Ctrl + 滚轮缩放文件名");
+            });
+            if ui
+                .button("恢复文件树默认大小")
+                .small()
+                .ghost()
+                .disabled(t.explorer_size() == TypographySettings::DEFAULT_EXPLORER_SIZE)
+                .clicked()
+            {
+                (t.explorer_font_size, t.explorer_line_height) =
+                    TypographySettings::DEFAULT_EXPLORER_SIZE;
+            }
+        });
     });
     section(ui, "正文", |ui| {
         number(ui, "正文字号", &mut t.content_font_size, 12..=26, "px");

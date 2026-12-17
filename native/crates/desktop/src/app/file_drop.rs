@@ -449,12 +449,7 @@ impl Desktop {
         } else {
             return;
         };
-        let row = self
-            .preferences
-            .values()
-            .typography
-            .explorer_line_height
-            .clamp(18, 42) as f32;
+        let row = self.preferences.values().typography.explorer_size().1 as f32;
         let maximum = (self.tree.rows.len() as f32 * row - view.h).max(0.0);
         let next = (self.tree.scroll + delta).clamp(0.0, maximum);
         if self.tree.scroll != next {
