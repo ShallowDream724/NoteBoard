@@ -81,6 +81,9 @@ struct EmbeddedPane {
 
 enum TreeAction {
     Open(PathBuf),
+    OpenSelected,
+    Pick(PathBuf),
+    Trash(PathBuf),
     OpenExternal(PathBuf),
     Reveal(PathBuf),
     Expand(PathBuf),
@@ -243,6 +246,17 @@ impl App for Desktop {
                                     self.open_file(&path, ui);
                                     self.focus_editor = false;
                                 }
+                                TreeAction::OpenSelected => {
+                                    let paths = self.selected_rows().filter(|row| !row.is_dir)
+                                        .map(|row| row.path.clone()).collect();
+                                    self.open_paths(paths, ui);
+                                    self.focus_editor = false;
+                                }
+                                TreeAction::Pick(path) => {
+                                    self.pick_tree_row(path, ui.input().shift, ui.input().command);
+                                    ui.request_repaint();
+                                }
+                                TreeAction::Trash(path) => self.review_trash(&path, ui),
                                 TreeAction::OpenExternal(path) => {
                                     if let Err(error) = crate::platform::open_external(&path) {
                                         self.report(error, true);
@@ -268,15 +282,19 @@ impl App for Desktop {
                                     ui.request_repaint();
                                 }
                                 TreeAction::Focus(path) => {
-                                    self.select_file(path.clone());
+                                    if ui.input().shift {
+                                        self.pick_tree_row(path.clone(), true, ui.input().command);
+                                    } else {
+                                        self.select_file(path.clone());
+                                    }
                                     self.tree.locate = Some(path.clone());
                                     self.tree.focus_request = Some(path);
                                     ui.request_repaint();
                                 }
                                 TreeAction::Select(path) => self.select_file(path),
                                 TreeAction::Rename(path) => self.start_rename(path),
-                                TreeAction::Move(path) => self.prompt_move(path, ui),
-                                TreeAction::Clipboard(path, cut) => self.file_clipboard(path, cut),
+                                TreeAction::Move(path) => self.prompt_move(self.file_targets(&path), ui),
+                                TreeAction::Clipboard(path, cut) => self.file_clipboard(self.file_targets(&path), cut),
                                 TreeAction::CopyText(text, notice) => {
                                     self.copy_explorer_text(text, notice, ui);
                                 }
@@ -306,6 +324,7 @@ impl App for Desktop {
             || self.close_dialog(ui)
             || self.line_dialog(ui)
             || self.rename_dialog(ui)
+            || self.trash_dialog(ui)
             || self.home_dialog(ui)
             || self.source_status_dialogs(ui)
             || self.preferences.is_open(ui)
@@ -957,7 +976,14 @@ impl Desktop {
                 note.view.toggle_outline(&note.document);
                 ui.request_repaint();
             }
-        } else if self.files.focused && pressed("explorer.rename") {
+        } else if self.files.focused && (command('a') || ui.key_pressed(Key::SelectAll)) {
+            self.select_all_rows();
+            ui.request_repaint();
+        } else if self.files.focused && ui.key_pressed(Key::Delete) {
+            if let Some(path) = self.files.selected.clone() {
+                self.review_trash(&path, ui);
+            }
+        } else if self.files.focused && !self.files.multiple() && pressed("explorer.rename") {
             if let Some(path) = self.files.selected.clone() {
                 self.start_rename(path);
             }
@@ -968,7 +994,7 @@ impl Desktop {
             if pressed("explorer.pasteFiles") {
                 self.paste_files(Some(&path), ui);
             } else {
-                self.file_clipboard(path, pressed("explorer.cutFiles"));
+                self.file_clipboard(self.file_targets(&path), pressed("explorer.cutFiles"));
             }
         } else if (!self.search.open || !self.search.focused) && pressed("edit.redo") {
             self.history(true, ui);

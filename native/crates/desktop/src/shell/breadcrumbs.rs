@@ -280,7 +280,7 @@ impl Desktop {
             Some(Action::Open(path)) if !same_path(active, &path) => self.open_file(&path, ui),
             Some(Action::Reveal(path)) => {
                 self.tree.reveal(&path);
-                self.files.selected = Some(path);
+                self.files.replace_selection(Some(path));
                 self.sidebar_hidden = false;
                 self.refresh_tree(ui);
             }

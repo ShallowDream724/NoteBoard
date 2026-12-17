@@ -110,6 +110,216 @@ fn explorer_menu_copies_the_clicked_entry_and_replaces_file_clipboard() {
 }
 
 #[test]
+fn tree_selection_respects_ctrl_shift_context_targets_and_select_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let mut h = fixture(vec![root.clone()]);
+    h.wait_until(|app| app.tree.rows.len() == 4);
+    h.frame();
+    h.context.input.command = true;
+    h.click_tree_row(2);
+    h.click_tree_row(0);
+    assert_eq!(h.app.files.selection_count(), 2);
+    h.context.input.command = false;
+    context_menu(&mut h, Some("c.txt"));
+    assert_eq!(h.app.files.selection_count(), 2);
+    assert!(
+        !h.context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("重命名…"))
+    );
+    h.snapshot("multi-file-menu.png");
+    assert_eq!(
+        choose(&mut h, "复制相对路径").as_deref(),
+        Some("a.txt\nc.txt")
+    );
+    h.context.input.shift = true;
+    h.click_tree_row(3);
+    assert_eq!(h.app.files.selection_count(), 4);
+    h.click_tree_row(1);
+    h.context.input.shift = false;
+    assert_eq!(h.app.files.selection_count(), 2);
+    assert!(h.app.files.contains(&root.join("a.txt")));
+    h.context.input.command = true;
+    h.click_label("a.txt");
+    h.context.input.command = false;
+    assert_eq!(h.app.files.selection_count(), 1);
+    assert!(h.app.files.contains(&root.join("b.txt")));
+    assert!(h.app.tabs.is_empty());
+    h.shortcut('a');
+    assert_eq!(h.app.files.selection_count(), 4);
+    context_menu(&mut h, Some("c.txt"));
+    assert_eq!(
+        choose(&mut h, "复制名称").as_deref(),
+        Some("a.txt\nb.txt\nc.txt\nd.txt")
+    );
+    h.context.input.command = true;
+    h.click_label("a.txt");
+    h.context.input.command = false;
+    context_menu(&mut h, Some("a.txt"));
+    assert_eq!(h.app.files.selection_count(), 1);
+    assert_eq!(choose(&mut h, "复制文件名").as_deref(), Some("a.txt"));
+}
+
+#[test]
+fn multi_open_and_shift_navigation_keep_the_workspace_and_skip_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    fs::create_dir(root.join("子目录")).unwrap();
+    for name in ["a.md", "b.md"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let mut h = fixture(vec![root.clone()]);
+    h.wait_until(|app| app.tree.rows.len() == 3);
+    h.frame();
+    h.context.input.command = true;
+    h.click_tree_row(0);
+    h.context.input.command = false;
+    h.context.input.shift = true;
+    h.key(Key::Down);
+    h.key(Key::Down);
+    assert_eq!(h.app.files.selection_count(), 3);
+    h.key(Key::Up);
+    assert_eq!(h.app.files.selection_count(), 2);
+    h.context.input.shift = false;
+    assert!(h.app.tabs.is_empty());
+    h.shortcut('a');
+    context_menu(&mut h, Some("子目录"));
+    choose(&mut h, "打开选中的文件");
+    assert_eq!(h.app.tree.root.as_ref(), Some(&root));
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(
+        h.app
+            .tabs
+            .iter()
+            .all(|t| t.path.as_ref().unwrap().is_file())
+    );
+}
+
+#[test]
+fn tree_batch_cut_paste_undo_and_redo_use_one_file_history_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    let folder = root.join("资料");
+    fs::create_dir(&folder).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let mut h = fixture(vec![root.clone()]);
+    h.wait_until(|app| app.tree.rows.len() == 3);
+    h.frame();
+    #[cfg(windows)]
+    assert!(crate::platform::window_handle().is_none());
+    h.context.input.command = true;
+    h.click_tree_row(1);
+    h.click_tree_row(2);
+    h.context.input.command = false;
+    h.shortcut('x');
+    assert!(h.app.can_paste_files());
+    context_menu(&mut h, Some("资料"));
+    choose(&mut h, "粘贴");
+    h.wait_until(|app| !app.files.busy);
+    assert!(!h.app.can_paste_files());
+    for (key, expected) in [('z', &root), ('y', &folder)] {
+        h.shortcut(key);
+        h.wait_until(|app| !app.files.busy);
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(fs::read_to_string(expected.join(name)).unwrap(), name);
+        }
+    }
+}
+
+#[test]
+fn tree_delete_respects_the_editor_and_refuses_to_park_dirty_tabs() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("草稿.txt");
+    fs::write(&file, "保存的原文").unwrap();
+    let mut h = fixture(vec![file.clone()]);
+    h.wait_until(|app| {
+        !app.tree.rows.is_empty() && app.active_tab().and_then(Tab::ready).is_some()
+    });
+    h.frame();
+    h.click(350., 125.);
+    h.context.input.text = "待保存的内容".into();
+    h.frame();
+    assert!(h.app.active_tab().unwrap().dirty());
+    h.key(Key::Delete);
+    assert!(h.app.files.trash_review.is_none());
+    context_menu(&mut h, Some("草稿.txt"));
+    choose(&mut h, "移到回收站");
+    h.frame();
+    assert!(h.app.files.trash_review.is_none());
+    assert!(!h.app.files.busy);
+    assert!(!h.app.active_tab().unwrap().parked);
+    assert!(h.app.active_tab().unwrap().dirty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "保存的原文");
+    assert!(
+        h.app
+            .status
+            .as_ref()
+            .is_some_and(|(s, error)| *error && s.contains("先保存"))
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "uses the Windows recycle bin for two isolated temporary documents"]
+fn tree_delete_confirms_and_round_trips_open_files_as_a_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    let first = root.join("回收测试甲.txt");
+    let second = root.join("回收测试乙.txt");
+    fs::write(&first, "甲").unwrap();
+    fs::write(&second, "乙").unwrap();
+    let mut h = fixture(vec![first.clone()]);
+    h.wait_until(|app| app.tree.rows.len() == 2 && app.active_tab().and_then(Tab::ready).is_some());
+    h.frame();
+    h.click_tree_row(
+        h.app
+            .tree
+            .rows
+            .iter()
+            .position(|row| row.path == first)
+            .unwrap(),
+    );
+    h.shortcut('a');
+    assert_eq!(h.app.files.selection_count(), 2);
+    assert!(h.app.files.focused);
+    h.key(Key::Delete);
+    assert_eq!(h.app.files.trash_review.as_ref().unwrap().len(), 2);
+    h.click_label("取消");
+    assert!(h.app.files.trash_review.is_none() && first.exists() && second.exists());
+    context_menu(&mut h, Some("回收测试乙.txt"));
+    choose(&mut h, "移到回收站");
+    h.frame();
+    assert_eq!(h.app.files.trash_review.as_ref().unwrap().len(), 2);
+    h.snapshot("trash-review.png");
+    h.click_label("移到回收站");
+    h.wait_until(|app| !app.files.busy);
+    for key in ['z', 'y', 'z'] {
+        let deleted = key == 'z';
+        assert_eq!(
+            h.app.active_tab().unwrap().parked,
+            deleted,
+            "{:?}",
+            h.app.status
+        );
+        assert_eq!(first.exists(), !deleted);
+        assert_eq!(second.exists(), !deleted);
+        h.shortcut(key);
+        h.wait_until(|app| !app.files.busy);
+    }
+    assert_eq!(fs::read_to_string(&first).unwrap(), "甲");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "乙");
+    assert!(!h.app.active_tab().unwrap().parked);
+}
+
+#[test]
 fn explorer_menu_scrolls_with_large_text_in_the_smallest_window() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("第 1 章")).unwrap();

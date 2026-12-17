@@ -432,7 +432,7 @@ impl Desktop {
         if let Some(width) = session.sidebar_width {
             self.sidebar_width = width.clamp(super::MIN_SIDEBAR_WIDTH, super::MAX_SIDEBAR_WIDTH);
         }
-        self.files.selected = None;
+        self.files.replace_selection(None);
         self.refresh_tree(ui);
         let mut first = None;
         let mut active = None;

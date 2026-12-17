@@ -169,6 +169,67 @@ fn explorer_drag_rejects_own_subtree_and_clears_feedback_on_cancel() {
 }
 
 #[test]
+fn explorer_drag_moves_the_selection_in_one_history_step() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let folder = root.join("A");
+    let child = folder.join("child");
+    let target = root.join("B");
+    let existing = target.join("existing.txt");
+    let source = root.join("source.txt");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(&existing, "stay here").unwrap();
+    fs::write(&source, "move me").unwrap();
+
+    let mut harness = open_fixture(vec![root.to_owned()]);
+    harness.wait_until(|app| app.tree.rows.len() == 3);
+    for (label, expected_rows) in [("A", 4), ("B", 5)] {
+        harness.frame();
+        let (x, y) = pointer_target(&harness, label);
+        harness.click(x, y);
+        harness.wait_until(|app| app.tree.rows.len() == expected_rows);
+    }
+    harness.frame();
+    harness.context.input.command = true;
+    for label in ["B", "A", "child", "existing.txt", "source.txt"] {
+        let (x, y) = pointer_target(&harness, label);
+        harness.click(x, y);
+    }
+    harness.context.input.command = false;
+
+    harness.context.input.pointer = Some(pointer_target(&harness, "source.txt"));
+    harness.context.input.pressed = true;
+    harness.context.input.down = true;
+    harness.frame();
+    for label in ["A", "child"] {
+        harness.context.input.pointer = Some(pointer_target(&harness, label));
+        assert_eq!(harness.frame().cursor, CursorIcon::NotAllowed);
+        assert!(harness.app.drops.folder_hover().is_none());
+    }
+    harness.context.input.pointer = Some(pointer_target(&harness, "B"));
+    assert_eq!(harness.frame().cursor, CursorIcon::Move);
+    harness.context.input.down = false;
+    harness.context.input.released = true;
+    harness.frame();
+
+    let moved_child = target.join("A").join("child");
+    let moved_source = target.join("source.txt");
+    harness.wait_until(|app| !app.files.busy && moved_child.is_dir() && moved_source.is_file());
+    assert!(!folder.exists() && !source.exists());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "stay here");
+    assert_eq!(harness.app.status, Some(("已移动 2 项".to_owned(), false)));
+    assert!(harness.app.tabs.is_empty());
+
+    harness.shortcut('z');
+    harness.wait_until(|app| !app.files.busy && child.is_dir() && source.is_file());
+    assert!(!moved_child.exists() && !moved_source.exists());
+    harness.shortcut('y');
+    harness.wait_until(|app| !app.files.busy && moved_child.is_dir() && moved_source.is_file());
+    assert!(!folder.exists() && !source.exists());
+}
+
+#[test]
 fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
     let temporary = tempfile::tempdir().unwrap();
     let body = "可以插入图片的正文";

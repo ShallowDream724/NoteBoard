@@ -705,7 +705,7 @@ impl Desktop {
             return;
         }
         self.tree.reset(path);
-        self.files.selected = None;
+        self.files.replace_selection(None);
         self.files.rename = None;
         self.refresh_tree(ui);
     }
@@ -722,7 +722,7 @@ impl Desktop {
                 }
                 self.home.opened_workspace(&canonical);
                 self.tree.reset(canonical);
-                self.files.selected = None;
+                self.files.replace_selection(None);
                 self.sidebar_hidden = false;
                 self.refresh_tree(ui);
             }
@@ -824,10 +824,10 @@ impl Desktop {
             self.search.found = None;
             self.status = None;
             let path = self.tab(id).and_then(|tab| tab.path.clone());
-            if path != self.files.selected {
-                self.files.selected = path.filter(|path| {
+            if path != self.files.selected || self.files.multiple() {
+                self.files.replace_selection(path.filter(|path| {
                     self.tree.root.as_ref().is_some_and(|root| path.starts_with(root))
-                });
+                }));
                 if let Some(path) = &self.files.selected {
                     if !self.tree.rows.iter().any(|row| &row.path == path) {
                         self.tree.reveal(path);

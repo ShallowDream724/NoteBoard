@@ -125,7 +125,7 @@ pub(crate) struct Drops {
 
 struct Gesture {
     root: PathBuf,
-    source: PathBuf,
+    sources: Vec<PathBuf>,
     start: Point,
     moved: bool,
 }
@@ -142,8 +142,14 @@ impl Gesture {
         };
         (root == self.root
             && current_root == Some(root.as_path())
-            && self.source.parent() != Some(directory.as_path())
-            && !directory.starts_with(&self.source))
+            && !self
+                .sources
+                .iter()
+                .any(|source| directory.starts_with(source))
+            && self
+                .sources
+                .iter()
+                .any(|source| source.parent() != Some(directory.as_path())))
         .then_some(directory)
     }
 }
@@ -166,10 +172,10 @@ impl Drops {
             .map_err(|error| error.to_string())
     }
 
-    pub fn start_move(&mut self, root: &Path, source: &Path, at: Point) {
-        self.gesture = Some(Gesture {
+    pub fn start_move(&mut self, root: &Path, sources: Vec<PathBuf>, at: Point) {
+        self.gesture = (!sources.is_empty()).then(|| Gesture {
             root: root.to_owned(),
-            source: source.to_owned(),
+            sources,
             start: at,
             moved: false,
         });
@@ -306,7 +312,7 @@ impl Desktop {
             if ui.input().released
                 && let Some(directory) = destination
             {
-                if let Err(error) = self.move_files(vec![drag.source], &directory, None, ui) {
+                if let Err(error) = self.move_files(drag.sources, &directory, None, ui) {
                     self.report(error, true);
                 } else {
                     self.drops.pending_folder = Some(directory);

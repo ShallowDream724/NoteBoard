@@ -1,4 +1,6 @@
-use super::{Desktop, Work};
+mod selection;
+
+use super::{Desktop, Work, display_path};
 use crate::{
     file_actions::{self, Action, Batch, Changes, Effect, FileHistory, Plan, Receipt},
     format::{FileFormat, FileKind},
@@ -13,9 +15,11 @@ pub(crate) const MOVE_FOLDER: &str = "move-file-folder";
 #[derive(Default)]
 pub(crate) struct Files {
     history: FileHistory,
-    clipboard: Option<(PathBuf, bool)>,
-    move_from: Option<PathBuf>,
+    clipboard: Option<(Vec<PathBuf>, bool)>,
+    move_from: Option<Vec<PathBuf>>,
+    pub trash_review: Option<Vec<PathBuf>>,
     pub selected: Option<PathBuf>,
+    selection: selection::Selection,
     pub focused: bool,
     pub rename: Option<RenameInput>,
     pub busy: bool,
@@ -164,7 +168,7 @@ impl Desktop {
     }
 
     pub fn select_file(&mut self, path: PathBuf) {
-        self.files.selected = Some(path);
+        self.files.replace_selection(Some(path));
         self.files.focused = true;
     }
 
@@ -200,15 +204,15 @@ impl Desktop {
         Ok(())
     }
 
-    pub fn prompt_move(&mut self, path: PathBuf, ui: &mut Ui<'_>) {
+    pub fn prompt_move(&mut self, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
         if self.files.busy || self.files.move_from.is_some() {
             return;
         }
         let Some(root) = &self.tree.root else { return };
-        if &path == root {
+        if paths.is_empty() || paths.contains(root) {
             return;
         }
-        self.files.move_from = Some(path);
+        self.files.move_from = Some(paths);
         ui.show_file_dialog(
             MOVE_FOLDER,
             FileDialog::open_folder()
@@ -224,7 +228,7 @@ impl Desktop {
     pub(super) fn finish_move_prompt(&mut self, directory: Option<PathBuf>, ui: &Ui<'_>) {
         let path = self.files.move_from.take();
         if let (Some(from), Some(directory)) = (path, directory)
-            && let Err(error) = self.move_files(vec![from], &directory, None, ui)
+            && let Err(error) = self.move_files(from, &directory, None, ui)
         {
             self.report(error, true);
         }
@@ -236,39 +240,33 @@ impl Desktop {
         self.report(notice, false);
     }
 
-    pub fn file_clipboard(&mut self, path: PathBuf, cut: bool) {
-        if self.files.busy || Some(&path) == self.tree.root.as_ref() {
+    pub fn file_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        if self.files.busy
+            || paths.is_empty()
+            || self
+                .tree
+                .root
+                .as_ref()
+                .is_none_or(|root| paths.contains(root))
+        {
             return;
         }
+        let verb = if cut { "剪切" } else { "复制" };
+        let notice = format!("已{verb} {} 项", paths.len());
         #[cfg(windows)]
         if let Some(owner) = crate::platform::window_handle() {
             use noteboard_workspace::file_clipboard;
-            if let Err(error) =
-                file_clipboard::write(owner as usize, &[path.to_string_lossy().into_owned()], cut)
-            {
+            let names: Vec<_> = paths.iter().map(|p| display_path(p)).collect();
+            if let Err(error) = file_clipboard::write(owner as usize, &names, cut) {
                 self.report(error, true);
                 return;
             }
             self.files.clipboard = None;
-            self.report(
-                if cut {
-                    "已剪切项目"
-                } else {
-                    "已复制项目"
-                },
-                false,
-            );
+            self.report(notice, false);
             return;
         }
-        self.files.clipboard = Some((path, cut));
-        self.report(
-            if cut {
-                "已剪切项目"
-            } else {
-                "已复制项目"
-            },
-            false,
-        );
+        self.files.clipboard = Some((paths, cut));
+        self.report(notice, false);
     }
 
     pub fn can_paste_files(&self) -> bool {
@@ -326,11 +324,11 @@ impl Desktop {
             }
             return self.copy_files(paths, directory, ui);
         }
-        let (path, cut) = self.files.clipboard.clone().ok_or("剪贴板中没有文件。")?;
+        let (paths, cut) = self.files.clipboard.clone().ok_or("剪贴板中没有文件。")?;
         if cut {
-            self.move_files(vec![path], directory, Some(Cut::Local), ui)
+            self.move_files(paths, directory, Some(Cut::Local), ui)
         } else {
-            self.copy_files(vec![path], directory, ui)
+            self.copy_files(paths, directory, ui)
         }
     }
 
@@ -342,14 +340,18 @@ impl Desktop {
         ui: &Ui<'_>,
     ) -> Result<(), String> {
         let directory = file_key(directory).map_err(|e| e.to_string())?;
-        let plans = paths
+        let plans: Vec<_> = paths
             .into_iter()
+            .filter(|from| from.parent() != Some(directory.as_path()))
             .map(|from| {
                 let name = from.file_name().ok_or("无效的文件名。")?;
                 let to = directory.join(name);
                 Ok(Plan::Move { from, to })
             })
             .collect::<Result<_, String>>()?;
+        if plans.is_empty() {
+            return Ok(());
+        }
         self.submit_file_task(Action::Move, plans, cut, ui)
     }
 
@@ -383,6 +385,41 @@ impl Desktop {
             .ok_or_else(|| "请先打开工作区文件夹。".into())
     }
 
+    pub fn trash_files(&mut self, paths: Vec<PathBuf>, ui: &Ui<'_>) -> Result<(), String> {
+        let plans = paths.into_iter().map(|path| Plan::Trash { path }).collect();
+        self.submit_file_task(Action::Trash, plans, None, ui)
+    }
+
+    pub(crate) fn check_trash(&self, path: &Path) -> Result<(), String> {
+        if self
+            .tree
+            .root
+            .as_deref()
+            .is_none_or(|root| path == root || !path.starts_with(root))
+        {
+            return Err("只能移除当前工作区内的项目。".into());
+        }
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.owned_elsewhere(path, true))
+        {
+            return Err("请先关闭其他窗口中涉及的文件。".into());
+        }
+        for tab in &self.tabs {
+            if tab.path.as_deref().is_none_or(|p| !p.starts_with(path)) {
+                continue;
+            }
+            if tab.dirty() || tab.pending_annotation() {
+                return Err(format!("请先保存「{}」的修改。", tab.title));
+            }
+            if tab.parked || tab.format.kind == FileKind::Specialty {
+                return Err(format!("请先关闭「{}」。", tab.title));
+            }
+        }
+        Ok(())
+    }
+
     fn submit_file_task(
         &mut self,
         action: Action,
@@ -395,6 +432,8 @@ impl Desktop {
             if let Plan::Move { from, to } = plan {
                 let from = file_key(from).map_err(|error| error.to_string())?;
                 self.check_file_move(&from, to)?;
+            } else if let Plan::Trash { path } = plan {
+                self.check_trash(path)?;
             }
         }
         self.files.busy = true;
@@ -452,6 +491,13 @@ impl Desktop {
             .root
             .as_ref()
             .is_some_and(|root| self.files.history.can_restore(root, path))
+    }
+
+    pub fn can_restore_trash(&self, path: &Path) -> bool {
+        self.tree
+            .root
+            .as_ref()
+            .is_some_and(|root| self.files.history.can_restore_trash(root, path))
     }
 
     pub fn observe_editor_history(&mut self, ui: &Ui<'_>) {
@@ -545,6 +591,8 @@ impl Desktop {
         for entry in &latest.entries {
             if let Some((from, to)) = entry.move_paths(redo) {
                 self.check_file_move(from, to)?;
+            } else if redo && let Some(path) = entry.trash_path() {
+                self.check_trash(path)?;
             } else if !redo && let Some(path) = entry.import_path() {
                 for tab in &self.tabs {
                     if tab.path.as_ref().is_some_and(|tab| tab.starts_with(path))
@@ -591,6 +639,9 @@ impl Desktop {
         );
         let mut moved = Vec::new();
         let mut removed = Vec::new();
+        if total > 0 {
+            self.files.replace_selection(None);
+        }
         for change in &changes.done {
             match &change.effect {
                 Effect::Move { from, to } => {

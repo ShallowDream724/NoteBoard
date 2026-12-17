@@ -42,11 +42,18 @@ impl Desktop {
                     .tab(id)
                     .and_then(|tab| tab.path.as_deref())
                     .is_some_and(|path| self.can_restore_import(path));
+                let can_undo = self.tab(id).and_then(|tab| tab.path.as_deref())
+                    .is_some_and(|path| self.can_restore_trash(path));
                 ui.container(Style::column().size(width, height).center().gap(8))
                     .children(|ui| {
-                        ui.heading("已撤销粘贴");
-                        if can_redo {
+                        if can_undo {
+                            ui.heading("文件已移到回收站");
+                            ui.text("撤销删除可恢复此文件。").muted();
+                        } else if can_redo {
+                            ui.heading("已撤销粘贴");
                             ui.text("重做粘贴可恢复此文件。").muted();
+                        } else {
+                            ui.heading("文件已移出工作区");
                         }
                     });
                 return None;

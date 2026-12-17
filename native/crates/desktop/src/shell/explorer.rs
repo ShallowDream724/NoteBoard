@@ -120,7 +120,8 @@ impl Desktop {
                             row_font,
                             palette,
                             RowState {
-                                selected: selected == Some(&row.path),
+                                selected: selected == Some(&row.path)
+                                    || self.files.contains(&row.path),
                                 drop_hover: drop_hover.as_ref() == Some(&row.path),
                                 show_guides: show_guides || self.tree.keyboard_focus,
                                 active_guide,
@@ -140,13 +141,23 @@ impl Desktop {
                         if !self.files.busy
                             && response.pressed()
                             && ui.input().pressed
+                            && !ui.input().command
+                            && !ui.input().shift
                             && let Some(point) = ui.pointer()
                         {
                             move_start = Some((row.path.clone(), point));
                         }
                         keyboard_focus |= response.focus_ring() > 0.0;
                         focused |= response.focused();
-                        if !suppress_click && activated(ui, &response) {
+                        if !suppress_click
+                            && response.clicked()
+                            && (ui.input().command || ui.input().shift)
+                        {
+                            action = Some(TreeAction::Pick(row.path.clone()));
+                        } else if self.files.multiple() && ui.key_pressed_on(&response, Key::Enter)
+                        {
+                            action = Some(TreeAction::OpenSelected);
+                        } else if !suppress_click && activated(ui, &response) {
                             action = Some(if row.is_dir {
                                 TreeAction::Expand(row.path.clone())
                             } else {
@@ -156,8 +167,11 @@ impl Desktop {
                             tree_key_action(ui, &response, &self.tree.rows, index)
                         {
                             action = Some(next);
-                        } else if response.secondary_clicked()
-                            || action.is_none() && response.focused() && selected != Some(&row.path)
+                        } else if response.secondary_clicked() && !self.files.contains(&row.path)
+                            || action.is_none()
+                                && response.focused()
+                                && ui.key_pressed(Key::Tab)
+                                && selected != Some(&row.path)
                         {
                             action = Some(TreeAction::Select(row.path.clone()));
                         }
@@ -168,7 +182,7 @@ impl Desktop {
             if background.secondary_clicked() {
                 ui.focus(&background);
             }
-            if (background.secondary_clicked() || background.focused())
+            if (background.secondary_clicked() || background.clicked())
                 && selected != Some(root.as_path())
                 && action.is_none()
             {
@@ -184,7 +198,8 @@ impl Desktop {
                 ui.request_repaint();
             }
             if let Some((path, point)) = move_start {
-                self.drops.start_move(&root, &path, point);
+                self.drops
+                    .start_move(&root, self.file_targets(&path), point);
             }
             drop_layout.explorer = Some(explorer);
             if !menu_open {

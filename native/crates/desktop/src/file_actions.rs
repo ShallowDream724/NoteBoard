@@ -4,6 +4,7 @@ use noteboard_workspace::{
         copy_entry::{contains_directory, copy_entry_with_proof, ordinary},
         guarded_rename::{identity, rename_document},
         import::ImportRecord,
+        recycle::TrashRecord,
     },
 };
 use std::{
@@ -28,6 +29,7 @@ pub(crate) struct Batch {
 pub(crate) enum Receipt {
     Move(Moved),
     Copy(ImportRecord),
+    Trash(TrashRecord),
 }
 
 pub(crate) struct Moved {
@@ -39,6 +41,9 @@ pub(crate) struct Moved {
 }
 
 pub(crate) enum Plan {
+    Trash {
+        path: PathBuf,
+    },
     Move {
         from: PathBuf,
         to: PathBuf,
@@ -68,6 +73,7 @@ pub(crate) enum Action {
     Move,
     Copy,
     Create,
+    Trash,
 }
 
 pub(crate) struct Change {
@@ -103,6 +109,19 @@ impl FileHistory {
                     entry
                         .import_path()
                         .is_some_and(|import| path.starts_with(import))
+                })
+            })
+    }
+
+    pub fn can_restore_trash(&self, root: &Path, path: &Path) -> bool {
+        self.undo
+            .iter()
+            .filter(|batch| batch.root == root)
+            .any(|batch| {
+                batch.entries.iter().any(|entry| {
+                    entry
+                        .trash_path()
+                        .is_some_and(|deleted| path.starts_with(deleted))
                 })
             })
     }
@@ -152,6 +171,7 @@ impl Action {
             Self::Move => "移动",
             Self::Copy => "粘贴",
             Self::Create => "新建",
+            Self::Trash => "删除",
         }
     }
 }
@@ -159,6 +179,13 @@ impl Action {
 impl Plan {
     pub fn execute(self, root: &Path) -> Result<Change, String> {
         match self {
+            Self::Trash { path } => {
+                let record = TrashRecord::delete(root, &path)?;
+                Ok(Change {
+                    effect: Effect::Park(record.path().to_path_buf()),
+                    receipt: Some(Receipt::Trash(record)),
+                })
+            }
             Self::Move { from, to } => {
                 let (from, to, source_parent, target_parent) = prepare_move(root, &from, &to)?;
                 let id = rename_document(&from, &to, None)?;
@@ -214,18 +241,34 @@ impl Receipt {
         match self {
             Self::Move(move_) if redo => Some((&move_.from, &move_.to)),
             Self::Move(move_) => Some((&move_.to, &move_.from)),
-            Self::Copy(_) => None,
+            Self::Copy(_) | Self::Trash(_) => None,
         }
     }
 
     pub fn import_path(&self) -> Option<&Path> {
         match self {
             Self::Copy(record) => Some(record.path()),
-            Self::Move(_) => None,
+            Self::Move(_) | Self::Trash(_) => None,
+        }
+    }
+
+    pub fn trash_path(&self) -> Option<&Path> {
+        match self {
+            Self::Trash(record) => Some(record.path()),
+            _ => None,
         }
     }
 
     pub fn replay(&mut self, redo: bool) -> Result<Effect, String> {
+        if let Self::Trash(record) = self {
+            return if redo {
+                record.redo()?;
+                Ok(Effect::Park(record.path().to_path_buf()))
+            } else {
+                record.undo()?;
+                Ok(Effect::Restore(record.path().to_path_buf()))
+            };
+        }
         if let Self::Move(move_) = self {
             let (from, to) = if redo {
                 (&move_.from, &move_.to)
@@ -264,9 +307,16 @@ impl Receipt {
 
 pub(crate) fn execute(root: &Path, plans: Vec<Plan>) -> Changes {
     let mut changes = Changes::default();
+    let deleting = plans.iter().all(|plan| matches!(plan, Plan::Trash { .. }));
     for plan in plans {
         match plan.execute(root) {
             Ok(change) => changes.done.push(change),
+            Err(error) if deleting => {
+                changes.failures.push(error);
+                changes.rollback_trash(false);
+                changes.pending.clear();
+                break;
+            }
             Err(error) => changes.failures.push(error),
         }
     }
@@ -275,18 +325,28 @@ pub(crate) fn execute(root: &Path, plans: Vec<Plan>) -> Changes {
 
 pub(crate) fn replay(mut entries: Vec<Receipt>, redo: bool) -> Changes {
     let mut changes = Changes::default();
+    let deleting = entries
+        .iter()
+        .all(|entry| matches!(entry, Receipt::Trash(_)));
     if !redo {
         entries.reverse();
     }
-    for mut receipt in entries {
+    let mut entries = entries.into_iter();
+    while let Some(mut receipt) = entries.next() {
         match receipt.replay(redo) {
             Ok(effect) => changes.done.push(Change {
                 effect,
                 receipt: Some(receipt),
             }),
             Err(error) => {
-                changes.pending.push(receipt);
                 changes.failures.push(error);
+                if deleting {
+                    changes.rollback_trash(!redo);
+                    changes.pending.push(receipt);
+                    changes.pending.extend(entries);
+                    break;
+                }
+                changes.pending.push(receipt);
             }
         }
     }
@@ -294,6 +354,26 @@ pub(crate) fn replay(mut entries: Vec<Receipt>, redo: bool) -> Changes {
         changes.pending.reverse();
     }
     changes
+}
+
+impl Changes {
+    // Keep history aligned with disk even if a second error prevents rollback.
+    fn rollback_trash(&mut self, redo: bool) {
+        let mut restored = Vec::new();
+        for mut change in std::mem::take(&mut self.done).into_iter().rev() {
+            let mut receipt = change.receipt.take().expect("tracked trash operation");
+            match receipt.replay(redo) {
+                Ok(_) => restored.push(receipt),
+                Err(error) => {
+                    self.failures.push(error);
+                    change.receipt = Some(receipt);
+                    self.done.push(change);
+                }
+            }
+        }
+        self.done.reverse();
+        self.pending.extend(restored.into_iter().rev());
+    }
 }
 
 pub(crate) fn rename_target(from: &Path, name: &str) -> Result<PathBuf, String> {
@@ -333,6 +413,49 @@ fn parent_identity(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn trash_batch_rolls_back_and_preserves_the_retry_order() {
+        use std::fs;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = file_key(temporary.path()).unwrap();
+        let a = root.join("甲.md");
+        let b = root.join("乙.md");
+        fs::write(&a, "甲").unwrap();
+        let plans = || {
+            vec![
+                Plan::Trash { path: a.clone() },
+                Plan::Trash { path: b.clone() },
+            ]
+        };
+        let failed = execute(&root, plans());
+        assert!(failed.done.is_empty() && !failed.failures.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "甲");
+
+        fs::write(&b, "乙").unwrap();
+        let deleted = execute(&root, plans());
+        assert!(deleted.failures.is_empty(), "{:?}", deleted.failures);
+        assert!(!a.exists() && !b.exists());
+        let entries = deleted
+            .done
+            .into_iter()
+            .map(|change| change.receipt.unwrap())
+            .collect();
+        fs::write(&a, "同名文件").unwrap();
+        let failed = replay(entries, false);
+        assert!(failed.done.is_empty() && !failed.failures.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "同名文件");
+        assert!(!b.exists());
+        assert_eq!(failed.pending.len(), 2);
+        assert_eq!(failed.pending[0].trash_path(), Some(a.as_path()));
+        assert_eq!(failed.pending[1].trash_path(), Some(b.as_path()));
+        fs::rename(&a, root.join("保留.md")).unwrap();
+        let restored = replay(failed.pending, false);
+        assert!(restored.failures.is_empty(), "{:?}", restored.failures);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "甲");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "乙");
+    }
 
     #[test]
     fn creates_workspace_entries_and_keeps_existing_content() {
