@@ -128,11 +128,10 @@ impl Desktop {
         self.refresh_tree(ui);
     }
 
-    pub fn start_create_entry(&mut self, folder: bool) {
-        let Some(root) = &self.tree.root else { return };
+    pub fn start_create_entry(&mut self, directory: PathBuf, folder: bool) {
         if !self.files.busy {
             self.files.rename = Some(RenameInput {
-                from: root.clone(),
+                from: directory,
                 intent: if folder {
                     EntryNameIntent::CreateFolder
                 } else {
@@ -231,6 +230,12 @@ impl Desktop {
         }
     }
 
+    pub fn copy_explorer_text(&mut self, text: String, notice: &str, ui: &mut Ui<'_>) {
+        self.files.clipboard = None;
+        ui.copy_text(text);
+        self.report(notice, false);
+    }
+
     pub fn file_clipboard(&mut self, path: PathBuf, cut: bool) {
         if self.files.busy || Some(&path) == self.tree.root.as_ref() {
             return;
@@ -264,6 +269,14 @@ impl Desktop {
             },
             false,
         );
+    }
+
+    pub fn can_paste_files(&self) -> bool {
+        #[cfg(windows)]
+        if crate::platform::window_handle().is_some() {
+            return noteboard_workspace::file_clipboard::has_files();
+        }
+        self.files.clipboard.is_some()
     }
 
     pub fn paste_files(&mut self, selected: Option<&Path>, ui: &Ui<'_>) {
@@ -624,6 +637,8 @@ impl Desktop {
                 Effect::Copy(path) => self.files.selected = Some(path.clone()),
                 Effect::Create { path, folder } => {
                     self.files.selected = Some(path.clone());
+                    self.tree.reveal(path);
+                    self.tree.locate = Some(path.clone());
                     if !folder {
                         self.open_file(path, ui);
                     }

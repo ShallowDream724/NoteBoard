@@ -59,7 +59,7 @@ impl Desktop {
                 }
                 return;
             };
-            action = self.explorer_header(ui, width, palette);
+            action = self.explorer_header(ui, &root, width, palette);
             if let Some(next) = self.explorer_breadcrumb(
                 ui,
                 &root,
@@ -131,7 +131,9 @@ impl Desktop {
                             folder: row.is_dir,
                             rect: viewport.row_rect(index, width, list_y),
                         });
-                        if self.tree.focus_request.as_ref() == Some(&row.path) {
+                        if response.secondary_clicked()
+                            || self.tree.focus_request.as_ref() == Some(&row.path)
+                        {
                             ui.focus(&response);
                             fulfilled_focus = true;
                         }
@@ -155,14 +157,17 @@ impl Desktop {
                         {
                             action = Some(next);
                         } else if response.secondary_clicked()
-                            || response.focused() && selected != Some(&row.path)
+                            || action.is_none() && response.focused() && selected != Some(&row.path)
                         {
                             action = Some(TreeAction::Select(row.path.clone()));
                         }
-                        menu_open |= self.tree_menu(ui, &response, &row.path, false, &mut action);
+                        menu_open |= self.tree_menu(ui, &response, Some(row), &mut action);
                     },
                 )
             });
+            if background.secondary_clicked() {
+                ui.focus(&background);
+            }
             if (background.secondary_clicked() || background.focused())
                 && selected != Some(root.as_path())
                 && action.is_none()
@@ -170,7 +175,7 @@ impl Desktop {
                 action = Some(TreeAction::Select(root.clone()));
             }
             focused |= background.focused();
-            menu_open |= self.tree_menu(ui, &background, &root, true, &mut action);
+            menu_open |= self.tree_menu(ui, &background, None, &mut action);
             if fulfilled_focus {
                 self.tree.focus_request = None;
             }
@@ -196,7 +201,13 @@ impl Desktop {
         (action, focused, menu_open)
     }
 
-    fn explorer_header(&self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> Option<TreeAction> {
+    fn explorer_header(
+        &self,
+        ui: &mut Ui<'_>,
+        root: &Path,
+        width: f32,
+        palette: Palette,
+    ) -> Option<TreeAction> {
         let actions = [
             (
                 "定位当前打开的文件与目录",
@@ -209,13 +220,13 @@ impl Desktop {
             (
                 "新建文件",
                 IconName::FilePlus,
-                TreeAction::Create(false),
+                TreeAction::Create(root.to_owned(), false),
                 true,
             ),
             (
                 "新建文件夹",
                 IconName::FolderPlus,
-                TreeAction::Create(true),
+                TreeAction::Create(root.to_owned(), true),
                 true,
             ),
             ("刷新目录", IconName::Refresh, TreeAction::Refresh, true),
@@ -453,8 +464,11 @@ impl Desktop {
                                 });
                             }
                             if index == last {
-                                *menu_open |=
-                                    self.tree_menu(ui, &response, root, true, &mut action);
+                                if response.secondary_clicked() {
+                                    ui.focus(&response);
+                                    action = Some(TreeAction::Select(root.to_owned()));
+                                }
+                                *menu_open |= self.tree_menu(ui, &response, None, &mut action);
                             }
                         }
                     });
@@ -486,6 +500,11 @@ impl Desktop {
             EntryNameIntent::CreateFile => "文件名 (例如: note.md)",
             EntryNameIntent::CreateFolder => "文件夹名",
         };
+        let nested = input
+            .from
+            .file_name()
+            .filter(|_| self.tree.root.as_ref() != Some(&input.from))
+            .map(|name| format!("在「{}」中{}", name.to_string_lossy(), input.intent.title()));
         let mut commit = false;
         let mut cancel = false;
         ui.container(
@@ -499,8 +518,11 @@ impl Desktop {
                 .text_input(&mut input.name)
                 .w_fill()
                 .small()
-                .placeholder(placeholder)
+                .placeholder(nested.as_deref().unwrap_or(placeholder))
                 .response();
+            if response.hovered() {
+                ui.tooltip(&response, display_path(&input.from));
+            }
             if std::mem::take(&mut input.focus) {
                 ui.focus(&response);
             } else {
@@ -520,55 +542,6 @@ impl Desktop {
             ui.request_repaint();
         }
         true
-    }
-
-    fn tree_menu(
-        &self,
-        ui: &mut Ui<'_>,
-        response: &Response,
-        path: &Path,
-        is_root: bool,
-        action: &mut Option<TreeAction>,
-    ) -> bool {
-        ui.context_menu(response)
-            .children(|ui| {
-                if !is_root {
-                    if ui
-                        .menu_item("重命名…    F2")
-                        .disabled(self.files.busy)
-                        .clicked()
-                    {
-                        *action = Some(TreeAction::Rename(path.to_path_buf()));
-                    }
-                    if ui.menu_item("移动到…").disabled(self.files.busy).clicked() {
-                        *action = Some(TreeAction::Move(path.to_path_buf()));
-                    }
-                    ui.menu_separator();
-                    for (label, cut) in [("剪切    Ctrl+X", true), ("复制    Ctrl+C", false)] {
-                        if ui.menu_item(label).disabled(self.files.busy).clicked() {
-                            *action = Some(TreeAction::Clipboard(path.to_path_buf(), cut));
-                        }
-                    }
-                }
-                if ui
-                    .menu_item("粘贴    Ctrl+V")
-                    .disabled(self.files.busy)
-                    .clicked()
-                {
-                    *action = Some(TreeAction::Paste(path.to_path_buf()));
-                }
-                ui.menu_separator();
-                for (label, redo) in [("撤销文件操作", false), ("重做文件操作", true)] {
-                    if ui
-                        .menu_item(label)
-                        .disabled(self.files.busy || !self.has_file_history(redo))
-                        .clicked()
-                    {
-                        *action = Some(TreeAction::History(redo));
-                    }
-                }
-            })
-            .is_some()
     }
 }
 

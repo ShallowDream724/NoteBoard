@@ -97,9 +97,15 @@ pub fn write(owner: usize, paths: &[String], cut: bool) -> Result<u32, String> {
     Ok(unsafe { GetClipboardSequenceNumber() })
 }
 
+/// Probe only the format for menu availability. Opening the clipboard or
+/// resolving shell paths here would block every frame while the menu is open.
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
+}
+
 pub fn read(owner: usize) -> Result<Option<FileClipboard>, String> {
     let _clipboard = Clipboard::open(owner)?;
-    if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_err() {
+    if !has_files() {
         return Ok(None);
     }
     let handle = unsafe { GetClipboardData(CF_HDROP) }.map_err(|error| error.to_string())?;
@@ -141,7 +147,7 @@ pub fn read(owner: usize) -> Result<Option<FileClipboard>, String> {
 pub fn consume_cut(owner: usize, sequence: u32) -> Result<(), String> {
     let _clipboard = Clipboard::open(owner)?;
     if sequence != 0
-        && unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
+        && has_files()
         && preferred_move()
         && unsafe { GetClipboardSequenceNumber() } == sequence
     {

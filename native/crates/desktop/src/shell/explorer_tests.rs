@@ -11,6 +11,158 @@ fn fixture(paths: Vec<PathBuf>) -> Harness {
     harness
 }
 
+fn context_menu(h: &mut Harness, entry: Option<&str>) {
+    use cpui::accesskit::Role;
+    h.frame();
+    let (role, label) = entry.map_or((Role::Tree, "文件列表"), |name| (Role::TreeItem, name));
+    let bounds = h
+        .context
+        .accessibility()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == role && node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("visible explorer target");
+    let y = if entry.is_some() {
+        (bounds.y0 + bounds.y1) / 2.
+    } else {
+        bounds.y1 - 12.
+    };
+    h.context.input.pointer = Some((bounds.x0 as f32 + 80., y as f32));
+    h.context.input.secondary = true;
+    h.frame();
+    h.frame();
+}
+
+fn choose(h: &mut Harness, label: &str) -> Option<String> {
+    h.context.input.pointer = Some(h.menu_entry(label));
+    h.context.input.pressed = true;
+    h.context.input.down = true;
+    h.frame();
+    h.context.input.down = false;
+    h.context.input.released = true;
+    let clipboard = h.frame().clipboard;
+    h.frame();
+    clipboard
+}
+
+#[test]
+fn explorer_menu_copies_the_clicked_entry_and_replaces_file_clipboard() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    let folder = root.join("第 1 章");
+    let file = folder.join("示例.v1.md");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "正文").unwrap();
+    let mut h = fixture(vec![root.clone()]);
+    h.target = Offscreen::new(740., 520., 1.).unwrap();
+    h.wait_until(|app| app.tree.rows.len() == 1);
+    h.frame();
+    h.click_tree_row(0);
+    h.wait_until(|app| app.tree.rows.len() == 2);
+    #[cfg(windows)]
+    assert!(crate::platform::window_handle().is_none());
+    context_menu(&mut h, Some("示例.v1.md"));
+    assert_eq!(h.app.files.selected.as_ref(), Some(&file));
+    let (_, last) = h.menu_entry("重做文件操作");
+    assert!(last < 520.);
+    h.snapshot("explorer-file-menu.png");
+    choose(&mut h, "复制");
+    assert!(h.app.can_paste_files());
+    for (target, label, expected) in [
+        (
+            Some("示例.v1.md"),
+            "复制相对路径",
+            "第 1 章/示例.v1.md".to_owned(),
+        ),
+        (Some("示例.v1.md"), "复制绝对路径", display_path(&file)),
+        (Some("示例.v1.md"), "复制所在目录", display_path(&folder)),
+        (Some("示例.v1.md"), "复制文件名", "示例.v1.md".to_owned()),
+        (Some("第 1 章"), "复制文件夹名", "第 1 章".to_owned()),
+        (None, "复制绝对路径", display_path(&root)),
+    ] {
+        context_menu(&mut h, target);
+        assert_eq!(choose(&mut h, label), Some(expected), "{label}");
+    }
+    context_menu(&mut h, None);
+    assert_eq!(h.app.files.selected.as_ref(), Some(&root));
+    assert!(!h.context.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::MenuItem
+            && matches!(
+                node.label(),
+                Some("复制相对路径" | "剪切" | "重命名…" | "移动到…")
+            )
+    }));
+    assert!(!h.app.can_paste_files());
+    assert!(h.context.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::MenuItem
+            && node.label() == Some("粘贴")
+            && node.is_disabled()
+    }));
+    h.context.input.keys.push(cpui::Key::Escape);
+    h.frame();
+    context_menu(&mut h, Some("示例.v1.md"));
+    choose(&mut h, "打开");
+    assert_eq!(h.app.active_tab().unwrap().path.as_ref(), Some(&file));
+}
+
+#[test]
+fn explorer_menu_scrolls_with_large_text_in_the_smallest_window() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("第 1 章")).unwrap();
+    let mut h = fixture(vec![temp.path().to_owned()]);
+    h.target = Offscreen::new(740., 520., 1.).unwrap();
+    let mut settings = noteboard_settings::Settings::default();
+    settings.typography.ui_font_size = 18;
+    h.app.preferences = crate::preferences::Preferences::with_values(settings);
+    h.wait_until(|app| app.tree.rows.len() == 1);
+    context_menu(&mut h, Some("第 1 章"));
+    let (x, y) = h.menu_entry("复制绝对路径");
+    h.snapshot("explorer-folder-menu-large.png");
+    h.context.input.pointer = Some((x, y));
+    h.context.input.scroll = 200.;
+    h.frame();
+    h.frame();
+    let (_, bottom) = h.menu_entry("重做文件操作");
+    assert!(bottom < 520., "menu bottom {bottom}");
+    assert_eq!(h.app.tree.scroll, 0.);
+    h.snapshot("explorer-folder-menu-large-scrolled.png");
+    choose(&mut h, "重命名…");
+    assert_eq!(h.app.files.rename.as_ref().unwrap().name, "第 1 章");
+}
+
+#[test]
+fn explorer_menu_creates_and_reveals_entries_inside_collapsed_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = noteboard_workspace::file_key(temp.path()).unwrap();
+    let folder = root.join("讲义");
+    fs::create_dir(&folder).unwrap();
+    let mut h = fixture(vec![root]);
+    h.wait_until(|app| app.tree.rows.len() == 1);
+    for (target, label, name, expected) in [
+        ("讲义", "新建文件夹", "附录", folder.join("附录")),
+        (
+            "附录",
+            "新建文件",
+            "材料.md",
+            folder.join("附录").join("材料.md"),
+        ),
+    ] {
+        context_menu(&mut h, Some(target));
+        choose(&mut h, label);
+        h.context.input.text = name.into();
+        h.frame();
+        h.key(Key::Enter);
+        h.wait_until(|app| app.tree.rows.iter().any(|row| row.path == expected));
+        assert_eq!(h.app.files.selected.as_ref(), Some(&expected));
+        assert!(h.app.tree.is_expanded(expected.parent().unwrap()));
+    }
+    assert_eq!(h.app.active_tab().unwrap().title, "材料.md");
+}
+
 #[test]
 fn explorer_breadcrumb_navigation_inline_creation_and_keyboard_follow_visible_rows() {
     let temp = tempfile::tempdir().unwrap();

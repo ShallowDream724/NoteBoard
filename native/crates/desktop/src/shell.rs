@@ -15,6 +15,7 @@ mod close_dialog;
 pub(crate) mod disclosure;
 mod editor;
 mod explorer;
+mod explorer_menu;
 mod explorer_scroll;
 mod home;
 mod navigation;
@@ -80,17 +81,20 @@ struct EmbeddedPane {
 
 enum TreeAction {
     Open(PathBuf),
+    OpenExternal(PathBuf),
+    Reveal(PathBuf),
     Expand(PathBuf),
     Browse,
     Navigate(PathBuf),
     Refresh,
     Locate,
-    Create(bool),
+    Create(PathBuf, bool),
     Focus(PathBuf),
     Select(PathBuf),
     Rename(PathBuf),
     Move(PathBuf),
     Clipboard(PathBuf, bool),
+    CopyText(String, &'static str),
     Paste(PathBuf),
     History(bool),
 }
@@ -239,6 +243,16 @@ impl App for Desktop {
                                     self.open_file(&path, ui);
                                     self.focus_editor = false;
                                 }
+                                TreeAction::OpenExternal(path) => {
+                                    if let Err(error) = crate::platform::open_external(&path) {
+                                        self.report(error, true);
+                                    }
+                                }
+                                TreeAction::Reveal(path) => {
+                                    if let Err(error) = crate::platform::reveal_external(&path) {
+                                        self.report(error, true);
+                                    }
+                                }
                                 TreeAction::Expand(path) => {
                                     self.select_file(path.clone());
                                     self.toggle_folder(path, ui);
@@ -249,8 +263,8 @@ impl App for Desktop {
                                 }
                                 TreeAction::Refresh => self.refresh_tree(ui),
                                 TreeAction::Locate => self.locate_active_file(ui),
-                                TreeAction::Create(folder) => {
-                                    self.start_create_entry(folder);
+                                TreeAction::Create(directory, folder) => {
+                                    self.start_create_entry(directory, folder);
                                     ui.request_repaint();
                                 }
                                 TreeAction::Focus(path) => {
@@ -263,6 +277,9 @@ impl App for Desktop {
                                 TreeAction::Rename(path) => self.start_rename(path),
                                 TreeAction::Move(path) => self.prompt_move(path, ui),
                                 TreeAction::Clipboard(path, cut) => self.file_clipboard(path, cut),
+                                TreeAction::CopyText(text, notice) => {
+                                    self.copy_explorer_text(text, notice, ui);
+                                }
                                 TreeAction::Paste(path) => self.paste_files(Some(&path), ui),
                                 TreeAction::History(redo) => self.file_history(redo, ui),
                             }
