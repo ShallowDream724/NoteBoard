@@ -1,10 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Save } from 'lucide-react';
+import { FilePenLine, Save } from 'lucide-react';
 import { TooltipProvider } from '../../components/Tooltip';
 import { ToastContainer } from '../../components/Toast';
 import type { DocumentPayload } from '../../core/ipc/types';
+import { getEditorCapabilities } from '../../core/editor/editorRegistry';
 import { useDocumentStore } from '../../stores/documentStore';
 import { useLayoutStore } from '../../stores/layoutStore';
 import { useSettingsStore } from '../../stores/settingsStore';
@@ -17,8 +18,8 @@ import {
   drainDocumentWrites,
   endClosing,
   flushDocument,
-  writeDocumentWithBarrier,
 } from '../session/documentSession';
+import { commitFocusedInput, saveSpecialty, type SaveIntent } from './saveSpecialty';
 import { hasUnsavedWork } from '../staging/stagingPolicy';
 import type { ImageCanvasSource } from './imageStartup';
 import { updateCloseReply, useSpecialtyClose } from './updateClose';
@@ -54,7 +55,7 @@ export default function SpecialtyWindow() {
         useDocumentStore.getState().upsertFromPayload(doc);
         useWindowStore.getState().openTab({
           key: doc.key,
-          path: doc.key,
+          path: doc.dirPath ? doc.key : null,
           displayName: doc.displayName,
           kind: doc.kind,
           language: doc.language,
@@ -88,26 +89,19 @@ export default function SpecialtyWindow() {
 function FileEditor({ doc }: { doc: SpecialtyDocument }) {
   const Editor = editors[doc.kind];
   const presenting = useLayoutStore(state => doc.kind === 'board' && state.boardPresentationMode);
-  const dirty = useWindowStore(state => state.getTab(doc.key)?.isDirty ?? false);
+  const tab = useWindowStore(state => state.getTab(doc.key));
+  const displayName = tab?.displayName ?? doc.displayName;
+  const readonly = useDocumentStore(state => state.getDocument(doc.key)?.readonly ?? doc.readonly);
   const [saving, setSaving] = useState(false);
   const [closeState, setCloseState] = useState<'idle' | 'checking' | 'confirm' | 'approved'>('idle');
   const closePending = useRef<'normal' | number | null>(null);
   const approved = useRef<number | null>(null);
   const saveInFlight = useRef<Promise<boolean> | null>(null);
 
-  const save = useCallback(() => {
+  const save = useCallback((intent: SaveIntent = 'save') => {
     if (saveInFlight.current) return saveInFlight.current;
-    if (doc.readonly) return Promise.resolve(false);
     setSaving(true);
-    const write = async () => {
-      const captured = await flushDocument(doc.key, 'save');
-      if (captured?.content == null) {
-        showToast('暂时无法取得最新文档，请重试保存', 'warning');
-        return false;
-      }
-      return writeDocumentWithBarrier(doc.key, captured.content, { revision: captured.revision });
-    };
-    const task = write().catch((error: unknown) => {
+    const task = saveSpecialty(doc.key, intent).catch((error: unknown) => {
       showToast('保存失败：' + String(error), 'error');
       return false;
     }).finally(() => {
@@ -116,7 +110,7 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
     });
     saveInFlight.current = task;
     return task;
-  }, [doc.key, doc.readonly]);
+  }, [doc.key]);
 
   const destroy = useCallback(async () => {
     beginClosing(doc.key);
@@ -160,9 +154,17 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
     closePending.current = intent;
     setCloseState('checking');
     try {
+      await commitFocusedInput();
       await saveInFlight.current;
       await drainDocumentWrites(doc.key);
       if (closePending.current !== intent) return;
+      // A Draw.io iframe may still be editing a node before its first autosave.
+      if (doc.kind === 'drawio' && getEditorCapabilities(doc.key)?.hasUnconfirmedInput?.()
+        && !hasUnsavedWork(doc.key)) {
+        const captured = await flushDocument(doc.key, 'save');
+        if (closePending.current !== intent) return;
+        if (!captured) throw new Error('无法取得最新的 Draw.io 图表。');
+      }
       // Capturing an untouched scene can normalize its JSON. Use the editor's
       // live dirty and draft state for the close decision.
       if (hasUnsavedWork(doc.key)) {
@@ -175,7 +177,10 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
       setCloseState('confirm');
       showToast('无法检查最新文档：' + String(error), 'error');
     }
-  }, [approve, doc.key]);
+  }, [approve, doc.key, doc.kind]);
+
+  const editorSave = useCallback(() => closePending.current === null
+    ? save() : Promise.resolve(false), [save]);
 
   useSpecialtyClose(async command => {
     if (!command) await requestClose('normal');
@@ -193,9 +198,10 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 's') {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        if (closeState === 'idle') void save();
+        event.stopPropagation();
+        if (closeState === 'idle') void save(event.shiftKey ? 'saveAs' : 'save');
       }
     };
     window.addEventListener('keydown', keydown, true);
@@ -211,30 +217,34 @@ function FileEditor({ doc }: { doc: SpecialtyDocument }) {
       setCloseState('idle');
     }).catch((error: unknown) => showToast('无法取消关闭：' + String(error), 'error'));
   };
-  const saveAndClose = async () => {
+  const saveAndClose = async (mode: SaveIntent) => {
     const intent = closePending.current;
-    if (await save() && closePending.current === intent && !hasUnsavedWork(doc.key)) await approve();
+    if (await save(mode) && closePending.current === intent && !hasUnsavedWork(doc.key)) await approve();
   };
   return <div className="specialty-shell">
     {!presenting && <header className="specialty-toolbar">
-      <strong title={doc.key}>{doc.displayName}{dirty ? ' ●' : ''}</strong>
-      <button type="button" onClick={() => void save()} disabled={doc.readonly || saving || closeState !== 'idle'} title="保存 (Ctrl+S)">
+      <strong title={tab?.path ?? displayName}>{displayName}{tab?.isDirty ? ' ●' : ''}</strong>
+      <button type="button" onClick={() => void save('saveAs')} disabled={saving || closeState !== 'idle'} title="另存为 (Ctrl+Shift+S)">
+        <FilePenLine size={15} />另存为
+      </button>
+      <button type="button" onClick={() => void save()} disabled={readonly || saving || closeState !== 'idle'} title="保存 (Ctrl+S)">
         <Save size={15} />{saving ? '保存中…' : '保存'}
       </button>
     </header>}
     <main className="specialty-editor" inert={closeState !== 'idle'}>
       <Suspense fallback={<div className="specialty-status" role="status">正在加载编辑器…</div>}>
-        <Editor docKey={doc.key} />
+        <Editor docKey={doc.key} onSave={editorSave} />
       </Suspense>
     </main>
     {closeState === 'confirm' && <div className="specialty-close-backdrop">
       <section className="specialty-close-dialog" role="alertdialog" aria-modal="true" aria-labelledby="specialty-close-title"
         onKeyDown={event => { if (event.key === 'Escape' && !saving) resume(); }}>
-        <h2 id="specialty-close-title">保留对 {doc.displayName} 的修改？</h2>
+        <h2 id="specialty-close-title">保留对 {displayName} 的修改？</h2>
         <div className="specialty-close-actions">
           <button type="button" autoFocus onClick={resume} disabled={saving}>继续编辑</button>
           <button type="button" onClick={() => void approve()} disabled={saving}>放弃修改</button>
-          <button type="button" onClick={() => void saveAndClose()} disabled={saving || doc.readonly}>保存并关闭</button>
+          <button type="button" onClick={() => void saveAndClose('stage')} disabled={saving}>暂存</button>
+          <button type="button" onClick={() => void saveAndClose(readonly ? 'saveAs' : 'save')} disabled={saving}>{readonly ? '另存并关闭' : '保存并关闭'}</button>
         </div>
       </section>
     </div>}

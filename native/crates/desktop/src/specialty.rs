@@ -27,6 +27,7 @@ pub(crate) struct SpecialtyViews {
     pub document_images: HashMap<TabId, crate::app::image_edit::Pending>,
     pub closing_window: bool,
     pub waiting_for: Option<TabId>,
+    pub saved_paths: Vec<(TabId, PathBuf)>,
     update_close: Option<UpdateRound>,
     prepared_images: Vec<TabId>,
     presentation: Option<Presentation>,
@@ -348,7 +349,7 @@ impl SpecialtyViews {
                 SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
             }
         } else if let Some(path) = file_path {
-            SpecialtySurface::open_file(hwnd, bounds, companion.as_deref(), path, wake)?
+            SpecialtySurface::open_document(hwnd, bounds, companion.as_deref(), path, wake)?
         } else {
             return Err("无法定位独立编辑器的文件。".into());
         };
@@ -383,7 +384,13 @@ impl SpecialtyViews {
             if let Some(error) = entry.surface.take_error() {
                 self.errors.insert(id, error);
             }
-            if entry.surface.has_exited() {
+            let exited = entry.surface.has_exited();
+            match entry.surface.take_saved_path() {
+                Ok(Some(path)) => self.saved_paths.push((id, path)),
+                Ok(None) => {}
+                Err(error) => eprintln!("无法读取专用文档保存路径：{error}"),
+            }
+            if exited {
                 ended.push((id, entry.surface.take_export()));
                 return false;
             }

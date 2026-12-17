@@ -34,6 +34,7 @@ use windows::{
 use crate::PreviewBounds;
 
 const EXPORT_RESULT_NAME: &str = "result.json";
+const DOCUMENT_SAVED: PCWSTR = w!("NoteBoard.Specialty.DocumentSaved");
 const MAX_EXPORT_RESULT_BYTES: u64 = 8 * 1024 * 1024;
 const BOARD_PRESENTATION: PCWSTR = w!("NoteBoard.Specialty.BoardPresentation");
 const BOARD_SWITCH_TAB: PCWSTR = w!("NoteBoard.Specialty.BoardSwitchTab");
@@ -96,6 +97,7 @@ struct ChildState {
     standby_claimed: AtomicBool,
     error: Mutex<Option<String>>,
     export: Mutex<Option<ExportResult>>,
+    document_reply: Mutex<Option<tempfile::TempDir>>,
 }
 
 /// A WebView with no target or file access. Consuming it assigns it to one
@@ -156,6 +158,7 @@ impl ImageStandby {
 }
 
 enum Launch {
+    Document(PathBuf),
     Image(mpsc::Receiver<ImageAssignment>, StandbySlot),
     File {
         path: PathBuf,
@@ -170,6 +173,17 @@ enum Launch {
 }
 
 impl SpecialtySurface {
+    /// A bare name describes a new in-memory document. Existing files are absolute.
+    pub fn open_document(
+        hwnd: isize,
+        bounds: PreviewBounds,
+        companion: Option<&Path>,
+        document: &Path,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::open(hwnd, bounds, companion, Launch::Document(document.into()), wake)
+    }
+
     pub fn open_file(
         hwnd: isize,
         bounds: PreviewBounds,
@@ -476,6 +490,16 @@ impl SpecialtySurface {
         self.shared.export.lock().expect("child export lock").take()
     }
 
+    pub fn take_saved_path(&self) -> Result<Option<PathBuf>, String> {
+        // The host HWND may have gone away before the last frame on close.
+        if !self.has_exited() && unsafe { RemovePropW(self.host, DOCUMENT_SAVED) }.is_err() {
+            return Ok(None);
+        }
+        let dir = self.shared.document_reply.lock().expect("document reply lock");
+        let Some(dir) = dir.as_ref() else { return Ok(None) };
+        Ok(read_export_result(&dir.path().join("document.json"))?.map(|reply| reply.path))
+    }
+
     fn child_window(&self) -> Option<HWND> {
         child_window(self.host, self.shared.process_id.load(Ordering::Acquire))
     }
@@ -520,6 +544,16 @@ fn run_child(
     let parent = (host.0 as isize).to_string();
     let mut reply = None;
     match &launch {
+        Launch::Document(document) => {
+            let dir = tempfile::Builder::new().prefix("noteboard-editor-").tempdir()
+                .map_err(|error| error.to_string())?;
+            command.args(["--native-specialty-file", &parent])
+                .arg(document)
+                .arg("--document-reply")
+                .arg(dir.path().join("document.json"))
+                .stdin(Stdio::null());
+            *state.document_reply.lock().expect("document reply lock") = Some(dir);
+        }
         Launch::Image(..) => {
             command.args(["--native-specialty-file", &parent, "--standby-image"])
                 .stdin(Stdio::piped());

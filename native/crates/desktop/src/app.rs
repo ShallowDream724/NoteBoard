@@ -31,6 +31,7 @@ pub(crate) mod export;
 mod files;
 pub(crate) mod file_drop;
 pub(crate) mod home;
+pub(crate) mod path_picker;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
 mod instance_app_tests;
@@ -143,7 +144,6 @@ enum Work {
         String,
     ),
     Files(files::FileTask),
-    CreateSpecialty(PathBuf, home::NewDocument),
     ReadDropImages(file_drop::ImageDrop, Vec<PathBuf>, PathBuf),
 }
 
@@ -167,7 +167,6 @@ enum Completed {
     Save(TabId, TextFile, Option<Encoding>, io::Result<Option<LinkedSaved>>),
     SaveAs(TabId, Option<Encoding>, io::Result<(TextFile, Option<LinkedSaved>)>),
     Files(files::FileResult),
-    CreateSpecialty(io::Result<PathBuf>),
     DropImages(file_drop::ImageDrop, Result<Vec<serde_json::Value>, String>),
 }
 
@@ -279,7 +278,6 @@ impl Work {
                 };
                 Completed::Files(result)
             }
-            Self::CreateSpecialty(path, entry) => Completed::CreateSpecialty(home::create_specialty(path, entry)),
             Self::ReadDropImages(target, paths, directory) =>
                 Completed::DropImages(target, file_drop::read_images(paths, &directory)),
         };
@@ -426,7 +424,18 @@ impl Desktop {
         #[cfg(windows)]
         {
             let was_closing = self.specialties.closing_window;
-            for (id, export) in self.specialties.poll() {
+            let ended = self.specialties.poll();
+            for (id, path) in std::mem::take(&mut self.specialties.saved_paths) {
+                if FileFormat::for_path(&path).kind == FileKind::Specialty
+                    && let Some(tab) = self.tab_mut(id)
+                    && tab.path.as_ref() != Some(&path)
+                {
+                    tab.relocate(path.clone());
+                    self.navigation.remember(&path);
+                    self.refresh_tree(ui);
+                }
+            }
+            for (id, export) in ended {
                 let image = self.specialties.images.get(&id).cloned();
                 let document_image = self.specialties.document_images.remove(&id);
                 let expected = self.specialties.waiting_for == Some(id);
@@ -550,7 +559,6 @@ impl Desktop {
                     Err(error) => self.finish_save(id, Err(error), ui),
                 },
                 Completed::Files(result) => self.finish_file_task(result, ui),
-                Completed::CreateSpecialty(result) => self.finish_create_specialty(result, ui),
                 Completed::DropImages(target, images) => self.finish_image_drop(target, images, ui),
             }
         }
@@ -562,7 +570,6 @@ impl Desktop {
         }
 
         self.poll_external(ui);
-        self.home_picker_result(ui);
         if let Some(paths) = ui.file_dialog_result(OPEN_FILES) {
             self.open_paths(paths.to_vec(), ui);
         }
@@ -654,11 +661,8 @@ impl Desktop {
         }
     }
 
-    pub fn prompt_files(&self, ui: &mut Ui<'_>) {
-        let mut dialog = FileDialog::open_files().title("打开文件");
-        if let Some(root) = &self.tree.root {
-            dialog = dialog.directory(root);
-        }
+    pub fn prompt_files(&self, ui: &mut Ui<'_>, directory: &Path) {
+        let dialog = FileDialog::open_files().title("打开文件").directory(directory);
         ui.show_file_dialog(OPEN_FILES, dialog);
     }
 
@@ -670,7 +674,7 @@ impl Desktop {
         ui.show_file_dialog(OPEN_FOLDER, dialog);
     }
 
-    fn open_paths(&mut self, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
         let mut last = None;
         for path in paths {
             if path.is_dir() {

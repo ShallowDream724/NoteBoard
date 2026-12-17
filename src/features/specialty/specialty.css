@@ -17,6 +17,7 @@
 }
 
 .specialty-toolbar strong {
+  margin-right: auto;
   overflow: hidden;
   font-size: 13px;
   font-weight: 600;

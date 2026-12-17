@@ -305,7 +305,7 @@ impl App for Desktop {
             _ => {}
         }
         drop_layout.blocked = closing || menu_open || rich_dialog || self.quitting
-            || self.save_dialog.is_some() || self.move_dialog_open() || self.home.busy();
+            || self.save_dialog.is_some() || self.move_dialog_open();
         #[cfg(windows)]
         if presentation.is_some() {
             drop_layout.blocked = true;
@@ -1020,7 +1020,7 @@ impl Desktop {
             ui.request_repaint();
         }
         if let Some(pane) = pane {
-            let path = self.tab(pane.id).and_then(|tab| tab.path.clone());
+            let path = self.tab(pane.id).map(|tab| tab.path.clone().unwrap_or_else(|| tab.title.clone().into()));
             if let Err(error) =
                 self.specialties
                     .show(pane.id, path.as_deref(), pane.rect, visible, ui.waker())

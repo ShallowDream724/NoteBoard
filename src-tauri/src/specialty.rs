@@ -1,6 +1,7 @@
 //! The web editor is a separate child process with a single authorized document.
 
 mod image;
+mod document;
 mod window_host;
 
 use std::{
@@ -115,6 +116,17 @@ pub(super) fn request_from_cli() -> Option<Result<Request, String>> {
             Some(path)
         };
         let document_image = match args.next() {
+            Some(flag) if file_mode && flag == "--document-reply" => {
+                let reply = args.next().map(PathBuf::from).ok_or("缺少专用文档结果路径")?;
+                if args.next().is_some() || !reply.is_absolute()
+                    || reply.file_name().and_then(|name| name.to_str()) != Some("document.json")
+                {
+                    return Err("无效的专用文档结果路径".into());
+                }
+                let host = Host::authenticate(parent)?;
+                let name = document::authorize_launch(path.ok_or("缺少文档名称")?)?;
+                return Ok(Request { host, input: Input::File(name), export_reply: Some(reply) });
+            }
             Some(flag) if file_mode && flag == "--document-image" => Some((
                 args.next()
                     .map(PathBuf::from)
@@ -265,6 +277,7 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
         })
         .invoke_handler(tauri::generate_handler![
             native_specialty_payload,
+            document::native_specialty_save_as,
             native_specialty_cancel_close,
             native_specialty_update_close_ready,
             native_specialty_update_close_command,
@@ -334,7 +347,11 @@ async fn native_specialty_payload(
         Input::File(path) => {
             let mut baseline = session.baseline.lock().await;
             if baseline.is_none() {
-                *baseline = Some(fsio::commands::read_document(path.clone(), None, None).await?);
+                *baseline = Some(if Path::new(path).is_absolute() {
+                    fsio::commands::read_document(path.clone(), None, None).await?
+                } else {
+                    document::empty(path)
+                });
             }
             Ok(Payload::File {
                 document: baseline.as_ref().expect("loaded").clone(),
@@ -444,7 +461,7 @@ async fn write_document(
         if same_path(&path, original) {
             let mut state = session.baseline.lock().await;
             let baseline = state.as_mut().ok_or("原始文档仍在读取")?;
-            if baseline.readonly || create_only == Some(true) {
+            if !Path::new(&baseline.key).is_absolute() || baseline.readonly || create_only == Some(true) {
                 return Err("原始文档只读或需要重新打开".into());
             }
             let expected = ExpectedDisk {
@@ -455,7 +472,7 @@ async fn write_document(
             };
             let persisted = normalize_content(&content, eol);
             let result = fsio::commands::write_document(
-                original.clone(),
+                baseline.key.clone(),
                 content,
                 encoding,
                 eol,
@@ -578,6 +595,9 @@ async fn native_specialty_export_complete(
     path: String,
     warnings: Option<String>,
 ) -> Result<(), String> {
+    if !matches!(session.input, Input::Print(_)) {
+        return Err("导出预览未打开".into());
+    }
     let reply = session.export_reply.clone().ok_or("导出预览未打开")?;
     allow_export(&window, &session, &path)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -612,7 +632,13 @@ fn allow_export(
 ) -> Result<(), String> {
     require_editor(window)?;
     let original = match &session.input {
-        Input::File(path) => Some(path.as_str()),
+        Input::File(path) => {
+            let state = session.baseline.try_lock().map_err(|_| "正在保存文档，请稍后导出")?;
+            if state.as_ref().is_some_and(|doc| same_path(&doc.key, destination)) {
+                return Err("请选择其他位置，导出文件不能覆盖当前文档。".into());
+            }
+            Some(path.as_str())
+        }
         Input::Print(snapshot) => snapshot.path.as_deref(),
         Input::Image(image::Launch::Standby(ready)) if ready.borrow().is_none() => {
             return Err("图片编辑尚未打开".into());

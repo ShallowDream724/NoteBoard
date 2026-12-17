@@ -85,6 +85,10 @@ impl Host {
         self.signal(UPDATE_CLOSE_READY, Some(1))
     }
 
+    pub(super) fn document_saved(self) -> Result<(), String> {
+        self.signal(w!("NoteBoard.Specialty.DocumentSaved"), Some(1))
+    }
+
     pub(super) fn update_close_command(self) -> Result<Option<UpdateCloseCommand>, String> {
         self.client_size()?;
         let request = unsafe { GetPropW(HWND(self.hwnd as *mut _), UPDATE_CLOSE_REQUEST) }.0 as usize;

@@ -92,7 +92,7 @@ pub(super) fn formats(
         1
     };
     let gap = if single_column { 2. } else { 6. };
-    let row = if single_column { 38. } else { 36. };
+    let row = if single_column { 42. } else { 38. };
     let slot = (width - (columns - 1) as f32 * gap) / columns as f32;
     let mut selected = None;
     ui.grid_cols(columns).w(width).gap(gap).children(|ui| {
@@ -104,20 +104,20 @@ pub(super) fn formats(
                 let hit = button(ui, &label, (slot, row), colors, disabled, |ui| {
                     ui.row()
                         .size(slot, row)
-                        .px(9)
-                        .gap(10)
+                        .px(10)
+                        .gap(11)
                         .items_center()
                         .children(|ui| {
                             ui.image(file_icons::bitmap(&icon_file, false, false, colors.dark))
-                                .size(19, 19);
+                                .size(21, 21);
                             ui.text(title)
-                                .text_size(13)
+                                .text_size(14)
                                 .text_color(colors.ink)
                                 .w_fill()
                                 .truncate();
                             if slot >= 202. {
                                 ui.text(format!(".{}", entry.extension))
-                                    .text_size(11)
+                                    .text_size(12)
                                     .text_color(colors.secondary);
                             }
                         });
@@ -141,17 +141,28 @@ pub(super) fn tool(
     disabled: bool,
     colors: &Colors,
 ) -> bool {
-    let hit = button(ui, label, (width, 34.), colors, disabled, |ui| {
+    let compact = width < 130.;
+    let height = if compact { 34. } else { 38. };
+    let hit = button(ui, label, (width, height), colors, disabled, |ui| {
         ui.row()
-            .size(width, 34.)
-            .px(9)
-            .gap(9)
+            .size(width, height)
+            .px(if compact { 8 } else { 12 })
+            .gap(if compact { 7 } else { 13 })
             .items_center()
             .children(|ui| {
-                symbol.show(ui, 16., colors.secondary, colors.theme);
+                symbol.show(
+                    ui,
+                    if compact { 16. } else { 17. },
+                    colors.secondary,
+                    colors.theme,
+                );
                 ui.text(title)
                     .text_size(13)
-                    .text_color(colors.ink)
+                    .text_color(if compact {
+                        colors.secondary
+                    } else {
+                        colors.ink
+                    })
                     .w_fill()
                     .truncate();
             });

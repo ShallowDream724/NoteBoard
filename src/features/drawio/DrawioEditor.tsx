@@ -22,6 +22,7 @@ import { perfMarkEditorInstanceReady } from '../../core/perf/editorReadyMark';
 
 interface DrawioEditorProps {
   docKey: string;
+  onSave?: () => Promise<boolean>;
 }
 
 /** 🔴 S12：实例代际序号（同 docKey 重挂载递增；注册表删除保护） */
@@ -42,13 +43,13 @@ const DEFAULT_DRAWIO_XML = `<mxfile host="NoteBoard" modified="${new Date().toIS
   </diagram>
 </mxfile>`;
 
-export function DrawioEditor({ docKey }: DrawioEditorProps) {
+export function DrawioEditor({ docKey, onSave }: DrawioEditorProps) {
   // Consent, iframe identity and asynchronous requests belong to one document
   // view. A different key mounts a fresh session before any message is handled.
-  return <DrawioSession key={docKey} docKey={docKey} />;
+  return <DrawioSession key={docKey} docKey={docKey} onSave={onSave} />;
 }
 
-function DrawioSession({ docKey }: DrawioEditorProps) {
+function DrawioSession({ docKey, onSave }: DrawioEditorProps) {
   const setContent = useDocumentStore((s) => s.setContent);
   const setTabDirty = useWindowStore((s) => s.setTabDirty);
 
@@ -155,6 +156,7 @@ function DrawioSession({ docKey }: DrawioEditorProps) {
       // 🔴 S12：引擎加载成功且无错误时可回收（内容经 autosave 同步 store +
       //    flush 导出回包双重确认；挂载时从 store XML 重新 load 完整恢复）
       canSuspend: () => !onlineEnabledRef.current || (isLoadedRef.current && !loadErrorRef.current),
+      hasUnconfirmedInput: () => onlineEnabledRef.current && isLoadedRef.current,
     };
     return registerEditorCapabilities(capabilities);
   }, [docKey]);
@@ -244,7 +246,7 @@ function DrawioSession({ docKey }: DrawioEditorProps) {
             setTabDirty(docKey, useDocumentStore.getState().getDocument(docKey)?.isDirty ?? true);
           }
           if (msg.event === 'save') {
-            const saved = await saveDocument(docKey);
+            const saved = await (onSave ? onSave() : saveDocument(docKey));
             if (saved && isCurrent()) showToast('Draw.io 图表已保存');
           }
         }
@@ -324,7 +326,7 @@ function DrawioSession({ docKey }: DrawioEditorProps) {
     };
     // 🔴 R3-06：订阅稳定——doc.content/isLoaded 变化不重建消息监听
     //    （此前每次 autosave 都会 cleanup 终结在途导出请求；内容读取改经 getState）
-  }, [docKey, onlineEnabled, reloadAttempt, setContent, setTabDirty]);
+  }, [docKey, onlineEnabled, reloadAttempt, setContent, setTabDirty, onSave]);
 
   // 触发导出请求 (SVG 或 PNG)
   const handleRequestExport = (format: 'png' | 'svg') => {

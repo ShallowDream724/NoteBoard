@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cpui::{FileDialog, IconName, Ui};
-use noteboard_workspace::{TextFile, file_key, state_directory, write_state};
+use cpui::{IconName, Ui};
+use noteboard_workspace::{file_key, state_directory, write_state};
 
 use crate::{
     format::{FileFormat, FileKind},
@@ -15,9 +15,8 @@ use crate::{
     tree::Tree,
 };
 
-use super::{Desktop, Work};
+use super::Desktop;
 
-const SPECIALTY_PICKER: &str = "new-specialty-file";
 const WORKSPACE_LIMIT: usize = 24;
 
 #[derive(Clone, Copy)]
@@ -93,20 +92,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_specialty_adds_required_extension_and_refuses_to_overwrite() {
-        let directory = tempfile::tempdir().unwrap();
-        let board = PRIMARY
-            .iter()
-            .copied()
-            .find(|entry| entry.extension == "excalidraw")
-            .unwrap();
-        let path = create_specialty(directory.path().join("新的画板"), board).unwrap();
-        assert!(path.ends_with("新的画板.excalidraw"));
-        fs::write(&path, "原有内容").unwrap();
-        assert!(create_specialty(path.clone(), board).is_err());
-        assert!(create_specialty(directory.path().join("现有类型.nb"), board).is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), "原有内容");
-        assert!(!directory.path().join("现有类型.nb").exists());
+    #[cfg(windows)]
+    fn specialty_drafts_are_editable_without_a_file_or_saved_session_entry() {
+        let entries = PRIMARY.iter().chain(MORE).filter(|entry| entry.specialty);
+        assert_eq!(entries.clone().count(), 4);
+        for entry in entries {
+            let tab = Tab::specialty_tab(1, entry.draft_name());
+            assert!(tab.path.is_none() && tab.saved_tab().is_none());
+            assert_eq!(FileFormat::for_path(Path::new(&tab.title)).kind, FileKind::Specialty);
+        }
     }
 }
 
@@ -212,21 +206,15 @@ pub(crate) const MORE: &[NewDocument] = &[
 
 pub(crate) struct Home {
     pub workspaces: Vec<Session>,
-    pub path_input: String,
-    pub path_error: Option<&'static str>,
-    pub path_focus: bool,
+    pub picker: Option<super::path_picker::Picker>,
     dismissed: HashSet<PathBuf>,
     persist: bool,
-    selecting: Option<NewDocument>,
-    creating: bool,
 }
 
 impl Home {
     pub fn new(persist: bool) -> Self {
         Self {
-            path_input: String::new(),
-            path_error: None,
-            path_focus: false,
+            picker: None,
             workspaces: if persist {
                 read_workspaces()
             } else {
@@ -234,13 +222,7 @@ impl Home {
             },
             dismissed: HashSet::new(),
             persist,
-            selecting: None,
-            creating: false,
         }
-    }
-
-    pub fn busy(&self) -> bool {
-        self.selecting.is_some() || self.creating
     }
 
     pub fn opened_workspace(&mut self, path: &Path) {
@@ -287,58 +269,19 @@ fn read_workspaces() -> Vec<Session> {
     Vec::new()
 }
 
-pub(super) fn create_specialty(mut path: PathBuf, entry: NewDocument) -> io::Result<PathBuf> {
-    if path.extension().is_none() {
-        path.set_extension(entry.extension);
-    }
-    if !entry.specialty
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(entry.extension))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("请选择 .{} 文件。", entry.extension),
-        ));
-    }
-    TextFile::create_new(&path, entry.initial)?;
-    Ok(path)
-}
-
 impl Desktop {
-    pub fn open_home_path(&mut self, ui: &mut Ui<'_>) -> Result<(), &'static str> {
-        if self.files.busy || self.home.busy() {
-            return Err("正在处理文件操作，请稍后再试。");
-        }
-        let path = local_path(&self.home.path_input).ok_or("请输入完整的本地文件路径。")?;
-        if !path
-            .metadata()
-            .is_ok_and(|entry| entry.is_file() || entry.is_dir())
-        {
-            return Err("找不到此文件或文件夹，请检查路径。");
-        }
-        self.open_paths(vec![path], ui);
-        Ok(())
-    }
-
     pub fn create_document(&mut self, entry: NewDocument, ui: &mut Ui<'_>) {
-        if self.home.busy()
-            || self.files.busy
+        if self.files.busy
             || !entry.visible(self.preferences.values().editor.pure_markdown)
         {
             return;
         }
         let title = entry.draft_name();
+        #[cfg(windows)]
         if entry.specialty {
-            let mut dialog = FileDialog::save_file()
-                .title(entry.name)
-                .file_name(&title)
-                .filter(entry.name, &[entry.extension]);
-            if let Some(root) = &self.tree.root {
-                dialog = dialog.directory(root);
-            }
-            self.home.selecting = Some(entry);
-            ui.show_file_dialog(SPECIALTY_PICKER, dialog);
+            let id = self.next_tab_id();
+            self.tabs.push(Tab::specialty_tab(id, title));
+            self.activate(id, ui);
             return;
         }
         let format = FileFormat::for_path(Path::new(&title));
@@ -360,27 +303,6 @@ impl Desktop {
         }
         self.tabs.push(tab);
         self.activate(id, ui);
-    }
-
-    pub(super) fn home_picker_result(&mut self, ui: &Ui<'_>) {
-        if let Some(paths) = ui.file_dialog_result(SPECIALTY_PICKER)
-            && let Some(entry) = self.home.selecting.take()
-            && let Some(path) = paths.first()
-        {
-            self.home.creating = true;
-            self.queue(Work::CreateSpecialty(path.clone(), entry), ui);
-        }
-    }
-
-    pub(super) fn finish_create_specialty(&mut self, result: io::Result<PathBuf>, ui: &mut Ui<'_>) {
-        self.home.creating = false;
-        match result {
-            Ok(path) => {
-                self.open_file(&path, ui);
-                self.refresh_tree(ui);
-            }
-            Err(error) => self.report(format!("无法新建专用文档：{error}"), true),
-        }
     }
 
     pub fn open_staging_area(&mut self, ui: &Ui<'_>) {
@@ -479,7 +401,7 @@ impl Desktop {
     }
 
     pub fn resume_workspace(&mut self, root: &Path, ui: &mut Ui<'_>) {
-        if self.files.busy || self.pending_close.is_some() || self.home.busy() {
+        if self.files.busy || self.pending_close.is_some() {
             return;
         }
         let Some(session) = self
@@ -541,7 +463,7 @@ impl Desktop {
     }
 }
 
-fn local_path(value: &str) -> Option<PathBuf> {
+pub(crate) fn local_path(value: &str) -> Option<PathBuf> {
     let value = value.trim().trim_start_matches('\u{feff}');
     let value = value
         .strip_prefix('"')

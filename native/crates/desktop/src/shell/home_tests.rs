@@ -13,9 +13,17 @@ fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
             target: Offscreen::new(width, 800., 1.).unwrap(),
         };
         harness.app.sidebar_hidden = !sidebar;
-        harness.app.theme = theme;
+        let mut settings = noteboard_settings::Settings::default();
+        settings.appearance.theme_mode = match theme {
+            ThemeName::ChenGuang => "chen-guang",
+            ThemeName::MoYe => "mo-ye",
+            ThemeName::HuPo => "hu-po",
+        }
+        .into();
+        harness.app.preferences = crate::preferences::Preferences::with_values(settings);
         harness.frame();
         harness.frame();
+        assert_eq!(harness.app.theme, theme);
         if !sidebar {
             harness.snapshot("home-empty.png");
         }
@@ -31,10 +39,12 @@ fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
         .map(|file| PathBuf::from("D:/文档").join(file))
         .collect();
         if !sidebar {
-            harness.app.home.workspaces = ["设计", "项目", "研究"].map(|folder| crate::session::Session {
-                root: Some(PathBuf::from("D:/文档").join(folder)),
-                ..Default::default()
-            }).into();
+            harness.app.home.workspaces = ["设计", "项目", "研究"]
+                .map(|folder| crate::session::Session {
+                    root: Some(PathBuf::from("D:/文档").join(folder)),
+                    ..Default::default()
+                })
+                .into();
         }
         harness.frame();
         harness.frame();
@@ -62,12 +72,19 @@ fn home_keeps_recent_files_reachable_with_or_without_the_sidebar() {
             );
         }
         if !sidebar {
-            let shown = |app: &Harness, name: &str| app.context.accessibility().nodes.iter()
-                .any(|(_, node)| node.label() == Some(name));
+            let shown = |app: &Harness, name: &str| {
+                app.context
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(name))
+            };
             assert!(shown(&harness, "设计") && shown(&harness, "项目"));
             assert!(!shown(&harness, "研究") && !shown(&harness, "读书笔记.md"));
             harness.click_label("查看全部最近工作区");
             assert!(shown(&harness, "研究"));
+            harness.click_label("显示更少最近工作区");
+            assert!(!shown(&harness, "研究"));
             harness.click_label("最近工作区");
             assert!(!shown(&harness, "设计"));
             harness.click_label("查看全部最近文件");
@@ -192,6 +209,7 @@ fn home_keeps_open_visible_and_exposes_more_formats_by_keyboard() {
         .unwrap();
     assert!(bounds.y1 < 520.0);
     harness.key(Key::Space);
+    harness.snapshot("home-more-formats.png");
     assert!(
         harness
             .context
@@ -213,7 +231,7 @@ fn home_keeps_open_visible_and_exposes_more_formats_by_keyboard() {
 }
 
 #[test]
-fn home_open_path_accepts_a_pasted_file_and_retains_native_browsing() {
+fn home_open_path_accepts_paste_and_browses_the_workspace_without_switching_on_cancel() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("粘贴 路径.txt");
     fs::write(&path, "本地文档").unwrap();
@@ -242,12 +260,127 @@ fn home_open_path_accepts_a_pasted_file_and_retains_native_browsing() {
     );
 
     harness.shortcut('o');
-    harness.context.input.keys.push(Key::Enter);
-    let (_, picker) = harness
-        .frame()
-        .file_dialog
-        .expect("native open file picker");
-    assert_eq!(picker.kind, cpui::FileDialogKind::OpenFiles);
+    harness.key(Key::Enter);
+    harness.wait_until(|app| {
+        app.home
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.browser.is_some())
+    });
+    harness.frame();
+    let browser = harness
+        .app
+        .home
+        .picker
+        .as_ref()
+        .unwrap()
+        .browser
+        .as_ref()
+        .unwrap();
+    assert_eq!(browser.directory, directory.path());
+    harness.key(Key::Escape);
+    assert!(harness.app.home.picker.is_none());
+    assert_eq!(harness.app.tabs.len(), 1);
+    assert_eq!(harness.app.tree.root.as_deref(), Some(directory.path()));
+    harness
+        .context
+        .input
+        .push_shortcut(Shortcut::command('o').shift());
+    let (id, dialog) = harness.frame().file_dialog.expect("workspace picker");
+    assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFolder);
+    assert_eq!(dialog.directory.as_deref(), Some(directory.path()));
+    harness.context.input.file_dialog = Some((id, Vec::new()));
+    harness.frame();
+    assert_eq!(harness.app.tree.root.as_deref(), Some(directory.path()));
+    assert_eq!(harness.app.active_tab().unwrap().path.as_ref(), Some(&path));
+}
+
+#[test]
+fn home_open_path_browses_filters_and_opens_multiple_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("项目");
+    fs::create_dir(&folder).unwrap();
+    for name in ["项目笔记 1.md", "项目笔记 2.md", "其他文档.txt"] {
+        fs::write(directory.path().join(name), name).unwrap();
+    }
+    let mut harness = Harness {
+        app: Desktop::new(Vec::new(), false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1024., 720., 1.).unwrap(),
+    };
+    harness.frame();
+    harness.frame();
+    harness.shortcut('o');
+    harness.snapshot("path-input.png");
+    harness
+        .context
+        .input
+        .text
+        .push_str(&directory.path().to_string_lossy());
+    harness.frame();
+    harness.click_label("浏览");
+    harness.wait_until(|app| {
+        app.home
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.browser.is_some())
+    });
+    harness.frame();
+    harness.frame();
+    harness.snapshot("path-browser.png");
+    harness.key(Key::Down);
+    harness.key(Key::Right);
+    harness.wait_until(|app| {
+        app.home
+            .picker
+            .as_ref()
+            .and_then(|p| p.browser.as_ref())
+            .is_some_and(|browser| browser.directory == folder)
+    });
+    harness.frame();
+    harness.click_label("上一级文件夹");
+    harness.wait_until(|app| {
+        app.home
+            .picker
+            .as_ref()
+            .and_then(|p| p.browser.as_ref())
+            .is_some_and(|browser| browser.directory == directory.path())
+    });
+    harness.frame();
+    harness.context.input.text.push_str("笔记");
+    harness.frame();
+    let selection = |h: &Harness| {
+        let browser = h
+            .app
+            .home
+            .picker
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap();
+        (browser.visible.len(), browser.selected.len())
+    };
+    assert_eq!(selection(&harness), (2, 0));
+    harness.key(Key::Down);
+    assert_eq!(selection(&harness), (2, 1));
+    harness.context.input.shift = true;
+    harness.key(Key::Down);
+    harness.context.input.shift = false;
+    assert_eq!(selection(&harness), (2, 2));
+    harness.key(Key::Enter);
+    assert_eq!(harness.app.tabs.len(), 2);
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    assert!(
+        harness
+            .app
+            .tabs
+            .iter()
+            .all(|t| t.title.starts_with("项目笔记"))
+    );
+    harness.click_tab("项目笔记 1.md");
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    assert_eq!(harness.app.active_tab().unwrap().title, "项目笔记 1.md");
 }
 
 #[test]

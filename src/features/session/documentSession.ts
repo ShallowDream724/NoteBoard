@@ -543,6 +543,8 @@ export async function writeDocumentWithBarrier(
     revision?: number;
     overwriteExternal?: boolean;
     expectedDisk?: ExpectedDisk;
+    /** An embedded editor may bind a new destination without remounting its session. */
+    writeCopy?: (content: string, encoding: Document['encoding'], eol: Document['eol']) => Promise<WriteResult>;
   },
 ): Promise<boolean> {
   // 🔴 R3-05/C09：closing 状态的旧会话拒绝写盘（返回 false——调用方得到明确失败，
@@ -576,7 +578,9 @@ export async function writeDocumentWithBarrier(
       expectedDisk = diskBaseline(latest);
       if (!expectedDisk) return false;
     }
-    const written = await writeSnapshot(docKey, content, encoding, eol, options?.expectedNativeHash, options?.createOnly, expectedDisk);
+    const written = options?.writeCopy
+      ? { content, result: await options.writeCopy(content, encoding, eol), commit: async () => {} }
+      : await writeSnapshot(docKey, content, encoding, eol, options?.expectedNativeHash, options?.createOnly, expectedDisk);
     const result = written.result;
     // 🔴 N04：写盘 I/O 返回后再校验（等待磁盘期间换代则不推进基线）
     if (!isSessionCurrent(docKey, generation)) return false;
