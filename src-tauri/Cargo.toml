@@ -53,6 +53,8 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Storage_Fil
 webview2-com = "0.38.2"
 windows61 = { package = "windows", version = "0.61.3" }
 winreg = "0.55"
+dirs = "6"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [target."cfg(not(windows))".dependencies]
 tauri-plugin-window-state = "2"

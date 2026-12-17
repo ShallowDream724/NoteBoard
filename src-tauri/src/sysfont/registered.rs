@@ -1,4 +1,5 @@
-use super::{directwrite, FontFamily};
+use super::FontFamily;
+use crate::dto::UserFontFace;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -7,10 +8,10 @@ use winreg::types::FromRegValue;
 use winreg::RegKey;
 
 pub(super) fn complete_catalog(fonts: &mut Vec<FontFamily>) {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = dirs::data_local_dir() else {
         return;
     };
-    let directory = PathBuf::from(local_app_data).join(r"Microsoft\Windows\Fonts");
+    let directory = local_app_data.join(r"Microsoft\Windows\Fonts");
     let Ok(registry) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
         r"Software\Microsoft\Windows NT\CurrentVersion\Fonts",
         KEY_QUERY_VALUE,
@@ -25,11 +26,83 @@ pub(super) fn complete_catalog(fonts: &mut Vec<FontFamily>) {
         .filter_map(|value| OsString::from_reg_value(&value).ok())
         .map(PathBuf::from);
     let paths = missing_files(&directory, entries, fonts);
-    if let Ok(registered) = directwrite::read_files(&paths) {
-        for family in registered {
+    for path in paths {
+        if let Some(family) = file_family(&path) {
             merge_family(fonts, family);
         }
     }
+}
+
+// A second DirectWrite collection can see the same stale names as the first.
+// Inspect one missing face at a time and retain only the metadata used by CSS.
+fn file_family(path: &Path) -> Option<FontFamily> {
+    use std::io::Read;
+    use ttf_parser::{name_id, Face};
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > LIMIT {
+        return None;
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(size).read_to_end(&mut data).ok()?;
+    if data.starts_with(b"ttcf") {
+        return None;
+    }
+    let face = Face::parse(&data, 0).ok()?;
+    let mut names = Vec::new();
+    for entry in face.names() {
+        if !matches!(entry.name_id, name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY) {
+            continue;
+        }
+        let Some(raw) = entry.to_string() else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() || value.starts_with('@') || value.contains(char::is_control) {
+            continue;
+        }
+        let priority = match entry.language_id {
+            0x0804 => 0,
+            0x0404 => 1,
+            0x0409 => 2,
+            _ => 3,
+        };
+        names.push((
+            priority,
+            entry.name_id != name_id::TYPOGRAPHIC_FAMILY,
+            value.to_owned(),
+        ));
+    }
+    names.sort_unstable();
+    let family = names.first()?.2.clone();
+    let mut aliases: Vec<_> = names
+        .into_iter()
+        .map(|(_, _, name)| name)
+        .filter(|name| *name != family)
+        .collect();
+    aliases.sort_unstable();
+    aliases.dedup();
+    let style = if face.is_oblique() {
+        "oblique"
+    } else if face.is_italic() {
+        "italic"
+    } else {
+        "normal"
+    };
+    Some(FontFamily {
+        family,
+        aliases,
+        user_faces: vec![UserFontFace {
+            path: path.to_str()?.to_owned(),
+            weight: face.weight().to_number().clamp(1, 1000),
+            style: style.into(),
+        }],
+        is_monospace: face.is_monospaced(),
+        has_cjk: ['字', '文']
+            .into_iter()
+            .all(|c| face.glyph_index(c).is_some()),
+    })
 }
 
 fn missing_files(
@@ -113,7 +186,6 @@ fn merge_family(fonts: &mut Vec<FontFamily>, registered: FontFamily) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::UserFontFace;
 
     fn family(name: &str, path: &Path, weight: u16) -> FontFamily {
         FontFamily {

@@ -36,7 +36,7 @@ export function loadFontCatalog(refresh = true): Promise<void> {
   }
   if (!refresh && systemFonts) return Promise.resolve();
   refreshing = refresh;
-  publish({ loading: systemFonts === null, error: '' });
+  publish({ loading: true, error: '' });
   request = ipc.listSystemFonts(refresh).then(fonts => {
     syncUserFontFaces(fonts);
     systemFonts = fonts; publish({ fonts: mergeFonts(), loading: false });
@@ -57,8 +57,10 @@ function isCjk(font: FontFamily): boolean {
 function isMono(font: FontFamily): boolean {
   return font.isMonospace || /mono|code|consolas|courier|typewriter|terminal|fixed|fira|jetbrains|maple|cascadia/i.test(font.family);
 }
+// IME output can contain variation selectors, directional marks or other
+// invisible modifiers. Only normalize the search index, never the CSS family.
 export const fontSearchKey = (value: string) =>
-  value.normalize('NFKC').replace(/[\s\u200b-\u200f\u2060\ufeff]+/gu, '').toLowerCase();
+  value.normalize('NFKC').replace(/[\s\p{Default_Ignorable_Code_Point}\p{Cc}]+/gu, '').toLowerCase();
 
 export function filterFonts(fonts: FontFamily[], category: FontFilterCategory, query: string): FontFamily[] {
   const classified = fonts.filter(font => category === 'all' || (category === 'mono' ? isMono(font) : category === 'zh' ? isCjk(font) : !isCjk(font)));

@@ -75,7 +75,9 @@ function FontMenu({ value, label, defaultLabel, initialCategory, choose, install
           <Search size={14} />
           <input ref={search} role="combobox" aria-label="搜索或输入字体名称" aria-autocomplete="list" aria-expanded="true" aria-controls={id}
             aria-activedescendant={cursor >= 0 ? `${id}-${cursor}` : undefined}
-            placeholder={installedOnly ? '搜索字体' : '搜索或输入字体名称'} value={query} onChange={event => { setQuery(event.target.value); reset(); }}
+            placeholder={installedOnly ? '搜索字体' : '搜索或输入字体名称'} value={query}
+            onChange={event => { setQuery(event.currentTarget.value); reset(); }}
+            onCompositionEnd={event => { setQuery(event.currentTarget.value); reset(); }}
             onKeyDown={event => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); navigate(cursor < 0 ? 0 : cursor + (event.key === 'ArrowDown' ? 1 : -1)); }
@@ -89,7 +91,7 @@ function FontMenu({ value, label, defaultLabel, initialCategory, choose, install
           {([{ key: 'all', label: '全部' }, { key: 'zh', label: '中文' }, { key: 'en', label: '西文' }, { key: 'mono', label: '等宽' }] as const).map(item =>
             <button type="button" key={item.key} aria-pressed={category === item.key} onClick={() => { setCategory(item.key); reset(); search.current?.focus({ preventScroll: true }); }}>{item.label}</button>)}
         </div>
-        {catalog.loading && <div className="nb-font-status" role="status"><Loader2 size={14} className="animate-spin" />读取系统字体…</div>}
+        {catalog.loading && (!catalog.fonts.length || !options.length) && <div className="nb-font-status" role="status"><Loader2 size={14} className="animate-spin" />读取系统字体…</div>}
         {catalog.error && <div className="nb-font-status" role="status">{catalog.error}<button type="button" onClick={() => void loadFontCatalog()}>重试</button></div>}
         <div ref={list} className="nb-font-list" role="listbox" id={id} aria-label="字体列表">
           <div style={compact ? undefined : { height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>

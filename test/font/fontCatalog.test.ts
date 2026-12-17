@@ -25,6 +25,7 @@ describe('system font picker catalog', () => {
     const families = ['今朝', '朝时体', '专注体'].map(family => ({ family, isMonospace: false, hasCjk: true }));
     expect(filterFonts(families, 'zh', '朝').map(font => font.family)).toEqual(['朝时体', '今朝']);
     expect(filterFonts(families, 'all', '专\u200b 注')).toEqual([families[2]]);
+    expect(filterFonts(families, 'all', '\u202a朝\ufe0f\u202c时\u{e0100}')).toEqual([families[1]]);
     expect(filterFonts(families, 'all', '不匹配')).toEqual([]);
   });
 
