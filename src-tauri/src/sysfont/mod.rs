@@ -1,8 +1,10 @@
 //! 系统字体目录在工作线程中枚举。Windows 以 DirectWrite 为主，
-//! 同时保留旧版 GDI 可见的族名。
+//! 以当前用户字体注册表补全遗漏的文件，同时保留旧版 GDI 可见的族名。
 
 #[cfg(windows)]
 mod directwrite;
+#[cfg(windows)]
+mod registered;
 
 use crate::dto::FontFamily;
 use std::collections::BTreeSet;
@@ -22,19 +24,22 @@ pub mod commands {
     /// force_refresh 跳过进程缓存，供重新打开字体选择器时使用。
     #[tauri::command]
     pub async fn list_system_fonts(force_refresh: Option<bool>) -> Result<Vec<FontFamily>, String> {
-        let force = force_refresh.unwrap_or(false);
-        if !force {
-            let cached = system_fonts_cache().lock().unwrap().clone();
-            if let Some(fonts) = cached {
-                return Ok(fonts);
+        tauri::async_runtime::spawn_blocking(move || {
+            // A refresh holds the lock through enumeration, so overlapping requests
+            // cannot publish an older snapshot after a newer one.
+            let mut cache = system_fonts_cache().lock().unwrap();
+            if !force_refresh.unwrap_or(false) {
+                if let Some(fonts) = cache.as_ref() {
+                    return Ok(fonts.clone());
+                }
             }
-        }
-        let result = tauri::async_runtime::spawn_blocking(|| super::enumerate_and_classify())
-            .await
-            .map_err(|error| format!("system_font_error:{error}"))?
-            .map_err(|error| format!("system_font_error:{error}"))?;
-        *system_fonts_cache().lock().unwrap() = Some(result.clone());
-        Ok(result)
+            let fonts = super::enumerate_and_classify()
+                .map_err(|error| format!("system_font_error:{error}"))?;
+            *cache = Some(fonts.clone());
+            Ok(fonts)
+        })
+        .await
+        .map_err(|error| format!("system_font_error:{error}"))?
     }
 }
 
@@ -110,7 +115,8 @@ fn classify_names(raw_names: Vec<String>) -> Vec<FontFamily> {
 #[cfg(windows)]
 fn enumerate_system_fonts() -> Vec<FontFamily> {
     let mut fonts = directwrite::enumerate().unwrap_or_default();
-    let directwrite_names: BTreeSet<_> = fonts
+    registered::complete_catalog(&mut fonts);
+    let known_names: BTreeSet<_> = fonts
         .iter()
         .flat_map(|font| std::iter::once(&font.family).chain(&font.aliases))
         .map(|name| name.to_lowercase())
@@ -118,7 +124,7 @@ fn enumerate_system_fonts() -> Vec<FontFamily> {
     fonts.extend(
         classify_names(enumerate_system_fonts_gdi())
             .into_iter()
-            .filter(|font| !directwrite_names.contains(&font.family.to_lowercase())),
+            .filter(|font| !known_names.contains(&font.family.to_lowercase())),
     );
     fonts
 }

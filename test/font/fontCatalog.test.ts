@@ -21,6 +21,13 @@ describe('system font picker catalog', () => {
     expect(filterFonts([font], 'all', 'SOURCE HAN')).toEqual([font]);
   });
 
+  it('ranks Chinese family and localized prefixes before partial matches, including pasted spacing', () => {
+    const families = ['今朝', '朝时体', '专注体'].map(family => ({ family, isMonospace: false, hasCjk: true }));
+    expect(filterFonts(families, 'zh', '朝').map(font => font.family)).toEqual(['朝时体', '今朝']);
+    expect(filterFonts(families, 'all', '专\u200b 注')).toEqual([families[2]]);
+    expect(filterFonts(families, 'all', '不匹配')).toEqual([]);
+  });
+
   it('registers user faces lazily and removes stale files without disturbing other fonts', () => {
     const unrelated = {};
     const fonts = new Set<unknown>([unrelated]);

@@ -13,8 +13,12 @@
 .nb-font-categories button { flex:1; min-width:0; padding:3px 6px; border:0; border-radius:4px; font:inherit; background:transparent; color:var(--editor-text-secondary); cursor:pointer; }
 .nb-font-categories button[aria-pressed="true"] { background:var(--editor-selection); color:var(--accent-strong); }
 .nb-font-list { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
+.nb-font-menu[data-compact] { height:auto; max-height:min(22em,var(--radix-popover-content-available-height)); }
+.nb-font-menu[data-compact] .nb-font-list { flex:0 1 auto; }
+.nb-font-status button { margin-left:auto; color:var(--editor-accent); background:transparent; border:0; cursor:pointer; }
 .nb-font-option { display:flex; align-items:center; gap:8px; width:100%; box-sizing:border-box; min-height:2.6em; padding:6px 12px; border:0; background:transparent; color:inherit; text-align:left; font:inherit; cursor:pointer; }
-.nb-font-option:hover, .nb-font-option[data-active] { background:var(--toolbar-hover); }
+.nb-font-option:hover { background:var(--toolbar-hover); }
+.nb-font-option[data-active] { background:var(--editor-selection); }
 .nb-font-option[aria-selected="true"] { color:var(--accent-strong); }
 .nb-font-option small { flex-shrink:0; color:var(--editor-text-muted); }
 .nb-font-status { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:8px 12px; font-size:var(--settings-font-sm); }

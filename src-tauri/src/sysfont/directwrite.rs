@@ -1,12 +1,14 @@
 use super::FontFamily;
 use crate::dto::UserFontFace;
-use windows::core::{w, Interface, Result};
+use std::path::Path;
+use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFont, IDWriteFont1, IDWriteFont3,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFont, IDWriteFont1, IDWriteFont3,
     IDWriteFontFamily, IDWriteLocalFontFileLoader, IDWriteLocalizedStrings,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_OBLIQUE, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FILE_TYPE, DWRITE_FONT_SIMULATIONS_NONE,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_STYLE_OBLIQUE, DWRITE_FONT_WEIGHT_NORMAL,
 };
 
 pub(super) fn enumerate() -> Result<Vec<FontFamily>> {
@@ -20,12 +22,53 @@ pub(super) fn enumerate() -> Result<Vec<FontFamily>> {
         };
         Ok((0..collection.GetFontFamilyCount())
             .filter_map(|index| collection.GetFontFamily(index).ok())
-            .filter_map(|family| read_family(&family))
+            .filter_map(|family| read_family(&family, false))
             .collect())
     }
 }
 
-fn read_family(family: &IDWriteFontFamily) -> Option<FontFamily> {
+pub(super) fn read_files(paths: &[impl AsRef<Path>]) -> Result<Vec<FontFamily>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let factory3 = factory.cast::<IDWriteFactory3>()?;
+        let builder = factory3.CreateFontSetBuilder()?;
+        for path in paths {
+            let path = HSTRING::from(path.as_ref().as_os_str());
+            let Ok(file) = factory.CreateFontFileReference(&path, None) else {
+                continue;
+            };
+            let mut supported = BOOL(0);
+            let mut file_type = DWRITE_FONT_FILE_TYPE::default();
+            let mut count = 0;
+            if file
+                .Analyze(&mut supported, &mut file_type, None, &mut count)
+                .is_err()
+                || !supported.as_bool()
+                || count != 1
+            {
+                continue;
+            }
+            if let Ok(reference) =
+                factory3.CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE)
+            {
+                let _ = builder.AddFontFaceReference2(&reference);
+            }
+        }
+        let set = builder.CreateFontSet()?;
+        let collection = factory3.CreateFontCollectionFromFontSet(&set)?;
+        // IDWriteFontCollection1's GetFontFamily returns IDWriteFontFamily1.
+        let collection = &*collection;
+        Ok((0..collection.GetFontFamilyCount())
+            .filter_map(|index| collection.GetFontFamily(index).ok())
+            .filter_map(|family| read_family(&family, true))
+            .collect())
+    }
+}
+
+fn read_family(family: &IDWriteFontFamily, from_user_files: bool) -> Option<FontFamily> {
     unsafe {
         let face = family
             .GetFirstMatchingFont(
@@ -44,7 +87,7 @@ fn read_family(family: &IDWriteFontFamily) -> Option<FontFamily> {
             face
         };
         let names = family.GetFamilyNames().ok()?;
-        let user_faces = if user_face(&face).is_some() {
+        let user_faces = if from_user_files || user_face(&face).is_some() {
             (0..family.GetFontCount())
                 .filter_map(|index| family.GetFont(index).ok())
                 .filter_map(|font| user_face(&font))
@@ -133,7 +176,7 @@ fn is_user_font_file(path: &str) -> bool {
     // DirectWrite may uppercase the whole path. Leave collections to
     // Windows rather than mapping the first face to every family inside.
     let normalized = path.to_ascii_lowercase();
-    let source = std::path::Path::new(&normalized);
+    let source = Path::new(&normalized);
     source
         .parent()
         .is_some_and(|dir| dir.ends_with("microsoft/windows/fonts"))

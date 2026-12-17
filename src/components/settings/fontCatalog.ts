@@ -8,6 +8,7 @@ export type FontFilterCategory = 'all' | 'zh' | 'en' | 'mono';
 interface Catalog { fonts: FontFamily[]; applicationFonts: ReadonlySet<string>; loading: boolean; error: string }
 let systemFonts: FontFamily[] | null = null;
 let request: Promise<void> | null = null;
+let refreshing = false;
 const listeners = new Set<() => void>();
 
 function mergeFonts(): FontFamily[] {
@@ -28,8 +29,13 @@ const dormant = () => () => {};
 subscribeApplicationFontFamilies(() => publish({ fonts: mergeFonts(), applicationFonts: applicationFonts() }));
 
 export function loadFontCatalog(refresh = true): Promise<void> {
-  if (request) return request;
+  if (request) {
+    // A prefetch for the saved selection can return cached data. Opening the
+    // menu while it runs still needs one fresh enumeration.
+    return refresh && !refreshing ? request.then(() => loadFontCatalog(true)) : request;
+  }
   if (!refresh && systemFonts) return Promise.resolve();
+  refreshing = refresh;
   publish({ loading: systemFonts === null, error: '' });
   request = ipc.listSystemFonts(refresh).then(fonts => {
     syncUserFontFaces(fonts);
@@ -38,10 +44,10 @@ export function loadFontCatalog(refresh = true): Promise<void> {
   return request;
 }
 
-/** Only an open picker subscribes or requests the shared catalog. */
-export function useFontCatalog(open: boolean): Catalog {
-  const catalog = useSyncExternalStore(open ? subscribe : dormant, getSnapshot, getSnapshot);
-  useEffect(() => { if (open) void loadFontCatalog(); }, [open]);
+/** Saved selections may use the cache. Opening the menu refreshes it. */
+export function useFontCatalog(active: boolean, refresh = true): Catalog {
+  const catalog = useSyncExternalStore(active ? subscribe : dormant, getSnapshot, getSnapshot);
+  useEffect(() => { if (active) void loadFontCatalog(refresh); }, [active, refresh]);
   return catalog;
 }
 
@@ -51,12 +57,23 @@ function isCjk(font: FontFamily): boolean {
 function isMono(font: FontFamily): boolean {
   return font.isMonospace || /mono|code|consolas|courier|typewriter|terminal|fixed|fira|jetbrains|maple|cascadia/i.test(font.family);
 }
+export const fontSearchKey = (value: string) =>
+  value.normalize('NFKC').replace(/[\s\u200b-\u200f\u2060\ufeff]+/gu, '').toLowerCase();
+
 export function filterFonts(fonts: FontFamily[], category: FontFilterCategory, query: string): FontFamily[] {
   const classified = fonts.filter(font => category === 'all' || (category === 'mono' ? isMono(font) : category === 'zh' ? isCjk(font) : !isCjk(font)));
-  const term = query.trim().toLowerCase();
+  const term = fontSearchKey(query);
   if (!term) return classified;
-  const matchesQuery = (font: FontFamily) => font.family.toLowerCase().includes(term)
-    || font.aliases?.some(name => name.toLowerCase().includes(term));
-  const matches = classified.filter(matchesQuery);
-  return matches.length || category === 'all' ? matches : fonts.filter(matchesQuery);
+  const matches = (list: FontFamily[]) => {
+    const ranked: FontFamily[][] = [[], [], []];
+    for (const font of list) {
+      const names = [font.family, ...font.aliases ?? []].map(fontSearchKey);
+      if (names.includes(term)) ranked[0].push(font);
+      else if (names.some(name => name.startsWith(term))) ranked[1].push(font);
+      else if (names.some(name => name.includes(term))) ranked[2].push(font);
+    }
+    return ranked.flat();
+  };
+  const result = matches(classified);
+  return result.length || category === 'all' ? result : matches(fonts);
 }
