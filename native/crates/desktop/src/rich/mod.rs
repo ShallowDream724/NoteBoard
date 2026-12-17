@@ -61,6 +61,7 @@ pub(crate) struct RichView {
     #[cfg(test)]
     test_dpi: Option<u16>,
     version: Option<u64>,
+    history_revision: Option<u64>,
     visible_blocks: Vec<usize>,
     heading_folds: heading_fold::Folds,
     three_line_tables: bool,
@@ -167,6 +168,7 @@ impl RichView {
             #[cfg(test)]
             test_dpi: None,
             version: None,
+            history_revision: None,
             visible_blocks: Vec::new(),
             heading_folds: heading_fold::Folds::default(),
             three_line_tables: false,
@@ -421,19 +423,13 @@ impl RichView {
         self.block_controls.nested.clear();
         self.block_controls.blocked.clear();
         self.block_controls.visual_anchors.clear();
-        let keep_open = changed && self.editor.keyboard_block().is_some();
+        let replay = changed && self.history_revision.take() == Some(source_version);
+        let keep_open = changed && (replay || self.editor.keyboard_block().is_some());
         let previous_focus = if changed {
             None
         } else {
             self.editor.keyboard_block()
         };
-        self.editor.begin(
-            changed,
-            document,
-            source_version,
-            source_caret,
-            source_anchor,
-        );
         if let Some(caption) = &mut self.caption_draft {
             caption.mounted = false;
             if changed && !caption.sync(document) {
@@ -455,6 +451,14 @@ impl RichView {
                 ui.close_dialog(FORM_DIALOG);
             }
         }
+        self.editor.begin(
+            changed,
+            document,
+            source_version,
+            source_caret,
+            source_anchor,
+            replay && self.source_draft.is_none() && self.caption_draft.is_none(),
+        );
         if let Some((from, to)) = self.editor.selection()
             && self.heading_folds.reveal(from.block_index.min(to.block_index))
         {
@@ -1542,7 +1546,7 @@ impl Draw<'_, '_> {
                                     if let Some(checked) = markers.draw(ui, view, item, i) {
                                         let mut path = view.path.clone();
                                         path.push(i);
-                                        *view.action = editing::task(view.block, view.raw, &path, checked);
+                                        *view.action = editing::task(view.block, &path, checked);
                                     }
                                     ui.column().w_fill().children(|ui| {
                                         view.at_child(i, |view| {

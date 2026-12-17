@@ -18,6 +18,22 @@ mod tests;
 const MAX_COLUMNS: usize = 256;
 const RAIL: f32 = 22.0;
 
+/// Table operations use visual columns. Semantic paths count source children,
+/// so a merged cell can change both the row and the index of the target.
+pub(super) fn edit_cell(table: &Value, operation: &TableEdit) -> Option<[usize; 2]> {
+    let area = match operation {
+        TableEdit::FormatCells { area, .. } | TableEdit::SetAlignment { area, .. }
+        | TableEdit::SetVerticalAlignment { area, .. } | TableEdit::SetFill { area, .. }
+        | TableEdit::Paste { area, .. } | TableEdit::Clear(area) => area,
+        _ => return None,
+    };
+    let layout = Layout::read(children(table).get(..=area.rows.start)?);
+    let cell = layout.rows.get(area.rows.start)?.iter().find(|cell| {
+        (cell.col..cell.col + cell.span).contains(&area.columns.start)
+    })?;
+    Some([cell.row, cell.index])
+}
+
 pub(super) fn drag_scroll_distance(ui: &Ui<'_>, viewport: Rect) -> f32 {
     let input = ui.input();
     let Some((_, y)) = input
@@ -56,6 +72,12 @@ impl Draw<'_, '_> {
         }
 
         let mut state = ui.local("table-interaction", Interaction::default);
+        if state.selection.is_some() && self.editor.selection().is_some()
+            && !state.cell_drag && state.axis_drag.is_none() && !state.request_focus
+        {
+            // A newly restored text selection supersedes the old grid selection.
+            state.selection = None;
+        }
         let resize_key = ("table-column-drag", self.version);
         let mut resize: Option<ColumnDrag> = ui.local(resize_key, || None);
         let row_drag_key = ("table-row-drag", self.version);

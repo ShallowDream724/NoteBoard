@@ -1556,15 +1556,7 @@ impl Desktop {
             .filter(|tab| !tab.parked)
             .and_then(Tab::ready_mut)
         {
-            let editor = loaded
-                .block
-                .as_mut()
-                .map_or(&mut loaded.source, |block| &mut block.source);
-            if redo {
-                editor.redo();
-            } else {
-                editor.undo();
-            }
+            loaded.replay_editor_history(redo);
         }
     }
 

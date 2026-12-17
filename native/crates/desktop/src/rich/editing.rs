@@ -79,6 +79,7 @@ pub(crate) enum RichAction {
     },
     RewriteBlock {
         range: Range<usize>,
+        path: Vec<usize>,
         expected: Value,
         replacement: Option<Value>,
     },
@@ -481,10 +482,11 @@ impl Form {
             if matches!(
                 self.fields,
                 Fields::Image { .. } | Fields::ImageDescription(_)
-                    | Fields::Collection { .. }
+                    | Fields::Collection { .. } | Fields::Disclosure(_)
             ) {
                 RichAction::RewriteBlock {
                     range: self.range.clone(),
+                    path: self.path.clone(),
                     expected: self.tree.clone(),
                     replacement: Some(tree),
                 }
@@ -673,11 +675,8 @@ fn set_runs(nodes: &mut Vec<Value>, runs: &[Run]) {
     }
 }
 
-pub(super) fn task(block: &Block, raw: &str, path: &[usize], checked: bool) -> Option<RichAction> {
-    let mut node = block.node.clone()?;
-    let item = at_mut(&mut node, path)?;
-    item["attrs"]["checked"] = json!(checked);
-    Some(replacement(block.range.clone(), &node, newline(raw)))
+pub(super) fn task(block: &Block, path: &[usize], checked: bool) -> Option<RichAction> {
+    rewrite_node(block, path, |item| item["attrs"]["checked"] = json!(checked))
 }
 
 fn newline(raw: &str) -> &'static str {
@@ -702,6 +701,7 @@ pub(super) fn rewrite_node(
     change(at_mut(&mut tree, path)?);
     (tree != *original).then(|| RichAction::RewriteBlock {
         range: block.range.clone(),
+        path: path.to_vec(),
         expected: original.clone(),
         replacement: Some(tree),
     })
@@ -711,6 +711,7 @@ pub(super) fn remove_node(block: &Block, path: &[usize]) -> Option<RichAction> {
     let Some((&index, parent)) = path.split_last() else {
         return Some(RichAction::RewriteBlock {
             range: block.range.clone(),
+            path: Vec::new(),
             expected: block.node.clone()?,
             replacement: None,
         });
@@ -830,7 +831,7 @@ mod tests {
             Some(RichAction::Replace { range, replacement }) => {
                 doc.replace(range, &replacement).unwrap();
             }
-            Some(RichAction::RewriteBlock { range, expected, replacement }) => {
+            Some(RichAction::RewriteBlock { range, expected, replacement, .. }) => {
                 doc.rewrite_rich_block(range, &expected, replacement).unwrap();
             }
             _ => panic!("expected semantic replacement"),
@@ -938,10 +939,7 @@ mod tests {
         let mut wanted = original.node.clone().unwrap();
         let item = &mut wanted["content"][0];
         item["attrs"]["checked"] = json!(true);
-        apply(
-            &mut doc,
-            task(&original, &source[original.range.clone()], &[0], true),
-        );
+        apply(&mut doc, task(&original, &[0], true));
         let node = doc.block_slice()[0].node.as_ref().unwrap();
         assert_eq!(node, &wanted);
         assert!(doc.source().ends_with("\n\n下段"));

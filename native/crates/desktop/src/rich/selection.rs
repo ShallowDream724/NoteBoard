@@ -280,17 +280,23 @@ impl Editor {
         version: u64,
         source_head: usize,
         source_anchor: usize,
+        replay: bool,
     ) {
         if changed {
             self.boundary = None;
             self.boundary_node = None;
+            if replay {
+                self.pending_boundary = None;
+                self.completed_formula = None;
+                self.selection_changed = false;
+            }
             if let Some((_, selection)) =
                 self.restore.take().filter(|(target, _)| *target == version)
             {
                 self.selection = Some(selection);
                 self.focus = true;
                 self.selection_changed = true;
-            } else if self.selection.is_some() {
+            } else if replay || self.selection.is_some() {
                 self.pending_marks = None;
                 self.slash = None;
                 self.selection =
@@ -607,9 +613,13 @@ impl Editor {
                 return;
             }
             if pressed
-                && !command
                 && p.response().hovered()
                 && let Some((x, y)) = pointer
+                // Ctrl can still be down after undo. CPUI already focuses the
+                // pressed canvas, so its text selection must follow the press.
+                && !(command && region.child_at(x, y).is_some_and(|child| {
+                    style.base.with_marks(&nodes[child], palette).link.is_some()
+                }))
             {
                 self.press_text(&region, nodes, (x, y), presses, shift);
             }

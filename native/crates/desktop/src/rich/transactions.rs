@@ -1,5 +1,5 @@
 use super::{AnnotationTarget, RichAction};
-use crate::tab::LoadedTab;
+use crate::tab::{LoadedTab, Note};
 use noteboard_document::{Document, EditError, SemanticAnchor};
 use serde_json::Value;
 use std::ops::Range;
@@ -9,6 +9,16 @@ use std::ops::Range;
 mod list_keyboard_tests;
 
 impl LoadedTab {
+    pub(crate) fn replay_editor_history(&mut self, redo: bool) {
+        let source = self.block.as_mut().map_or(&mut self.source, |block| &mut block.source);
+        let changed = if redo { source.redo() } else { source.undo() };
+        if changed && self.block.is_none() && let Some(note) = &mut self.note {
+            // The rich document may be synchronized on the next frame. Tie the
+            // focus request to this snapshot, never to a later edit or click.
+            note.view.history_revision = Some(self.source.revision());
+        }
+    }
+
     pub(crate) fn pending_source_edit(&self) -> bool {
         self.note.as_ref().is_some_and(|note| {
             note.view.source_draft.as_ref().is_some_and(|draft| draft.changed(&note.document))
@@ -95,15 +105,7 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
         }
         RichAction::FinishSource => return loaded.finish_block_edit(),
         RichAction::History { redo } => {
-            let source = loaded
-                .block
-                .as_mut()
-                .map_or(&mut loaded.source, |block| &mut block.source);
-            if redo {
-                source.redo();
-            } else {
-                source.undo();
-            }
+            loaded.replay_editor_history(redo);
             return loaded.sync_note();
         }
         RichAction::Edit(range) => (range, None),
@@ -218,12 +220,79 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, mut action: RichAction) -> Result
     write_semantic_edit(loaded, action)
 }
 
+// A menu or a block handle can edit an entirely different part of the note
+// from the current selection. Resolve its scope before rewriting the tree.
+fn structural_target(document: &Document, action: &RichAction) -> Option<SemanticAnchor> {
+    match action {
+        RichAction::RewriteBlock { range, path, .. } => {
+            let index = document.anchor_at(range.start)?.block_index;
+            Some(SemanticAnchor { block_index: index, path: path.clone(), byte_in_value: 0 })
+        }
+        RichAction::DetachImage { at, .. } => Some(at.clone()),
+        RichAction::BlockEdit { range, .. } => Some(SemanticAnchor::block(range.start)),
+        RichAction::NestedBlockEdit { parent, range, .. } => {
+            let mut at = parent.clone();
+            at.path.push(range.start);
+            Some(at)
+        }
+        RichAction::Container { index, path, .. } | RichAction::Table { index, path, .. } => {
+            let mut at = SemanticAnchor { block_index: *index, path: path.clone(), byte_in_value: 0 };
+            if let RichAction::Table { operation, .. } = action
+                && let Some(cell) = super::table::edit_cell(document.rich_subtree_node(&at)?, operation)
+            {
+                at.path.extend(cell);
+            }
+            Some(at)
+        }
+        RichAction::InsertBelow(at) | RichAction::WrapBlockInCallout(at)
+        | RichAction::InsertContainer { anchor: at, .. }
+        | RichAction::CompleteCallout { anchor: at, .. }
+        | RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) => Some(at.clone()),
+        _ => None,
+    }
+}
+
+fn local_selection(note: &Note, target: &SemanticAnchor) -> Option<(SemanticAnchor, SemanticAnchor)> {
+    let doc = &note.document;
+    let block = doc.block_slice().get(target.block_index)?;
+    let node = doc.rich_subtree_node(target)?;
+    let folded = super::kind(node) == "disclosure"
+        && !note.view.scroll.disclosures.get(block.range.start, &target.path).expanded
+            .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
+    let inside = |at: &SemanticAnchor| at.block_index == target.block_index
+        && at.path.starts_with(&target.path) && doc.source_byte_at(at).is_some();
+    if !folded && let Some((a, b)) = note.view.editor.selection() && inside(a) && inside(b) {
+        return Some((a.clone(), b.clone()));
+    }
+    let first = doc.rich_subtree_text_range(target).map(|(at, _)| at);
+    let caret = if folded || first.is_none() {
+        // Keep a closed container closed when it has an adjacent writing
+        // position. With no such neighbor, reveal its own body on replay.
+        [-1, 1].into_iter().find_map(|step| {
+            let near = target.sibling(step)?;
+            if noteboard_document::Block::is_structural_node(doc.rich_subtree_node(&near)?) {
+                return None;
+            }
+            let (start, end) = doc.rich_subtree_text_range(&near)?;
+            Some(if step < 0 { end } else { start })
+        }).or(first)
+    } else {
+        first
+    }.or_else(|| doc.source_byte_at(target).map(|_| target.clone()))?;
+    Some((caret.clone(), caret))
+}
+
 fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
     let Some(note) = &mut loaded.note else {
         return Ok(());
     };
     let mut revision = note.document.revision();
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
+    let target = structural_target(&note.document, &action);
+    let table_cells = matches!(&action, RichAction::Table { path, .. }
+        if target.as_ref().is_some_and(|at| at.path.len() > path.len()));
+    let rewrite = matches!(action, RichAction::RewriteBlock { replacement: Some(_), .. });
+    let rebind = table_cells || rewrite || matches!(action, RichAction::Container { .. });
     let mut selected = match &action {
         RichAction::PreparedPaste(paste) => paste.selection,
         RichAction::MoveBlocks { plan, .. } => plan.before_selection().and_then(|(from, to)| {
@@ -245,9 +314,10 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .source_byte_at(from)
             .zip(note.document.source_byte_at(to)),
         RichAction::JoinPreviousList(at) => note.document.source_byte_at(at).map(|byte| (byte, byte)),
-        _ => None,
+        _ => target.as_ref().and_then(|at| local_selection(note, at))
+            .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b))),
     };
-    let caret = match action {
+    let mut caret = match action {
         RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
             note.document.remove_nested_boundary_child(&at).map(|(near, after)| {
                 for (address, end) in [(Some(near.clone()), after), (near.sibling(if after { 1 } else { -1 }), !after)] {
@@ -365,6 +435,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             range,
             expected,
             replacement,
+            ..
         } => note
             .document
             .rewrite_rich_block(range, &expected, replacement)
@@ -460,6 +531,9 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             loaded.source.select_range(from..to);
         }
         loaded.source.replace(range, &text);
+        if rebind && caret.is_none() && let Some(target) = &target {
+            caret = local_selection(note, target);
+        }
     }
     if let Some((anchor, head)) = caret {
         if let Some((anchor, head)) = note
@@ -469,8 +543,11 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         {
             loaded.source.select_range(anchor..head);
         }
-        note.view
-            .restore_selection(loaded.source.revision(), (anchor, head));
+        // A live formula, caption or code editor owns its own keyboard focus.
+        // Keep the document history local without taking focus from that editor.
+        if !rewrite && (!table_cells || note.view.editor.selection().is_some()) {
+            note.view.restore_selection(loaded.source.revision(), (anchor, head));
+        }
     }
     Ok(())
 }

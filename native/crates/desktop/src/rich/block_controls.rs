@@ -1933,6 +1933,7 @@ mod tests {
                 range,
                 expected,
                 replacement,
+                ..
             }) = app.action.take()
             else {
                 panic!("{name} caption menu must dispatch a semantic rewrite");

@@ -13,6 +13,8 @@ mod file_drop_tests;
 mod explorer_tests;
 #[path = "shell/navigation/document_tests.rs"]
 mod document_navigation_tests;
+#[path = "rich/history_tests.rs"]
+mod rich_history_tests;
 
 struct Harness {
     app: Desktop,

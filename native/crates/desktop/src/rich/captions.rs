@@ -270,7 +270,7 @@ impl Draw<'_, '_> {
         let presentation = self.content.presentation;
         let version = draft.paragraph.revision();
         draft.editor.bindings.clone_from(&self.editor.bindings);
-        draft.editor.begin(false, &draft.paragraph, version, 0, 0);
+        draft.editor.begin(false, &draft.paragraph, version, 0, 0, false);
         let runs: &[Value] = draft
             .paragraph
             .block_slice()

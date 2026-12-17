@@ -342,15 +342,6 @@ impl Draw<'_, '_> {
                         },
                     );
                     ui.row().gap(2).items_center().children(|ui| {
-                        let edit = !self.content.read_only
-                            && ui
-                                .button("编辑")
-                                .icon(IconName::Edit)
-                                .small()
-                                .ghost()
-                                .aria_label(kind.edit_label())
-                                .tooltip(kind.edit_label())
-                                .clicked();
                         if let Preview::Ready(bitmap) = &preview {
                             let stem = key.diagram_stem().unwrap_or(title);
                             self.media_actions
@@ -361,7 +352,17 @@ impl Draw<'_, '_> {
                                 ui.request_repaint();
                             }
                         }
-                        edit
+                        // Preview tools arrive asynchronously. Keep the edit
+                        // target at the right edge with the same input identity.
+                        !self.content.read_only && ui.key("diagram-edit", |ui| {
+                            ui.button("编辑")
+                                .icon(IconName::Edit)
+                                .small()
+                                .ghost()
+                                .aria_label(kind.edit_label())
+                                .tooltip(kind.edit_label())
+                                .clicked()
+                        })
                     })
                 });
             ui.column().w_fill().h(1).bg(palette.border);
@@ -852,6 +853,41 @@ mod tests {
         assert!(!loaded.pending_source_edit());
         assert!(loaded.source.undo());
         assert_eq!(loaded.source.text(), source);
+    }
+
+    #[test]
+    fn diagram_edit_target_stays_under_the_pointer_as_the_preview_arrives() {
+        let diagram = authored_block(&json!({
+            "type":"mermaidBlock", "attrs":{"code":"graph LR\nA[开始]-->B[结束]"}
+        }));
+        let mut app = Pane::new(&diagram);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let edit_center = |cx: &Context| {
+            let rect = cx.accessibility().nodes.iter().find_map(|(_, node)| {
+                (node.label() == Some("编辑 Mermaid 图表源码")).then(|| node.bounds()).flatten()
+            }).unwrap();
+            ((rect.x0 + rect.x1) as f32 / 2., (rect.y0 + rect.y1) as f32 / 2.)
+        };
+        cx.frame(&mut surface, &mut app);
+        let position = edit_center(&cx);
+        cx.input.pointer = Some(position);
+        cx.input.pressed = true;
+        cx.input.down = true;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            cx.frame(&mut surface, &mut app);
+            if has_control(&cx, "放大查看") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Mermaid 预览未就绪");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(edit_center(&cx), position);
+        cx.input.released = true;
+        cx.input.down = false;
+        cx.frame(&mut surface, &mut app);
+        assert!(app.note().view.source_draft.is_some());
     }
 
     #[test]

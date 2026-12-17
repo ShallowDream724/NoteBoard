@@ -196,6 +196,7 @@ fn rename(document: &Document, entry: &Entry, text: &str) -> Option<RichAction> 
     target["content"] = serde_json::json!([{"type":"text","text":text}]);
     Some(RichAction::RewriteBlock {
         range: block.range.clone(),
+        path: path.clone(),
         expected: expected.clone(),
         replacement: Some(replacement),
     })
