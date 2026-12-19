@@ -434,7 +434,7 @@ pub(super) fn show_drag(
     });
 }
 
-fn drop_indicator(ui: &mut Ui<'_>, palette: Palette, line: Rect, viewport: Rect) {
+pub(super) fn drop_indicator(ui: &mut Ui<'_>, palette: Palette, line: Rect, viewport: Rect) {
     let halo = Rect::new(line.x, line.y - 4.5, line.w, 11.0);
     let inset = 2.0_f32.min(viewport.w * 0.5);
     let visible = halo.intersect(Rect::new(

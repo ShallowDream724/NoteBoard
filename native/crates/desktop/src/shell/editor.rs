@@ -105,6 +105,7 @@ impl Desktop {
             let mut open_large = false;
             let mut cancel_large = false;
             let mut external = None;
+            let mut place_files = None;
             #[cfg(windows)]
             let mut edit_image = false;
             #[cfg(windows)]
@@ -358,6 +359,9 @@ impl Desktop {
                                             crate::rich::RichAction::EditImage(target) => {
                                                 edit_document_image = Some(target);
                                             }
+                                            crate::rich::RichAction::PlaceFiles { paths, target } => {
+                                                place_files = Some((paths, target));
+                                            }
                                             action => {
                                                 if let Err(error) = handle_rich_action(loaded, action) {
                                                     issue = Some(error);
@@ -382,6 +386,9 @@ impl Desktop {
             }
             if let Some(error) = issue {
                 self.report_edit_issue(id, format!("无法更新正文：{error}"));
+            }
+            if let Some((paths, target)) = place_files {
+                self.place_image_files(id, paths, target, ui);
             }
             if let Some(href) = rich_link {
                 self.follow_rich_link(id, &href, false, ui);

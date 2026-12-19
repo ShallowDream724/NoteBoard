@@ -25,6 +25,7 @@ mod media;
 mod markers;
 mod navigation;
 mod numbering;
+pub(crate) mod placement;
 mod presentation;
 mod rendered_blocks;
 mod scroll;
@@ -81,6 +82,7 @@ pub(crate) struct RichView {
     revealed_focus: Option<usize>,
     editor: selection::Editor,
     block_controls: block_controls::Controls,
+    placement: placement::State,
     numbering_preview: numbering::Preview,
     insert: Option<commands::InsertDraft>,
     navigation: navigation::Navigation,
@@ -112,6 +114,8 @@ struct Content<'a> {
     numbering_preview: &'a numbering::Preview,
     viewport: Rect,
     heading_folds: &'a heading_fold::Folds,
+    /// Media is being dragged over the note.
+    placing: bool,
 }
 
 struct Draw<'a, 'view> {
@@ -147,20 +151,10 @@ struct Draw<'a, 'view> {
     nested_regions: Option<&'view mut Vec<(SemanticAnchor, Rect)>>,
     blocked_handle_regions: Option<&'view mut Vec<Rect>>,
     handle_anchors: Option<&'view mut Vec<(SemanticAnchor, block_handle_view::Anchor)>>,
+    media_zones: Option<&'view mut placement::Zones>,
 }
 
 impl RichView {
-    pub(crate) fn image_drop_anchor(
-        &self,
-        point: (f32, f32),
-        ui: &Ui<'_>,
-    ) -> Option<SemanticAnchor> {
-        if self.read_only || self.dialog_open(ui) || self.viewer.is_some() {
-            return None;
-        }
-        self.editor.anchor_on_canvas(point)
-    }
-
     pub fn new() -> Self {
         Self {
             presentation: Presentation::default(),
@@ -189,6 +183,7 @@ impl RichView {
             revealed_focus: None,
             editor: selection::Editor::default(),
             block_controls: block_controls::Controls::default(),
+            placement: placement::State::default(),
             numbering_preview: numbering::Preview::default(),
             insert: None,
             navigation: navigation::Navigation::document(),
@@ -418,7 +413,9 @@ impl RichView {
         let blocks = document.block_slice();
         let changed = self.version != Some(source_version);
         self.numbering_preview.invalidate(document.revision());
-        let block_controls = !self.read_only && !self.annotation_body && self.presentation.block_handle;
+        // Block rectangles serve both handle drags and media drops.
+        let regions = !self.read_only && !self.annotation_body;
+        let block_controls = regions && self.presentation.block_handle;
         if changed || !block_controls || self.dialog_open(ui) || self.viewer.is_some() {
             self.block_controls.reset();
         }
@@ -426,6 +423,7 @@ impl RichView {
         self.block_controls.nested.clear();
         self.block_controls.blocked.clear();
         self.block_controls.visual_anchors.clear();
+        self.placement.zones.clear();
         let replay = changed && self.history_revision.take() == Some(source_version);
         let keep_open = changed && (replay || self.editor.keyboard_block().is_some());
         let previous_focus = if changed {
@@ -506,6 +504,7 @@ impl RichView {
             numbering_preview: &self.numbering_preview,
             viewport: self.scroll.viewport,
             heading_folds: &self.heading_folds,
+            placing: self.placement.active,
         };
         let shown = &self.visible_blocks;
         let retained = self
@@ -651,7 +650,7 @@ impl RichView {
                                             palette,
                                         );
                                     });
-                                    if block_controls && row.rect().h > 0.0 {
+                                    if regions && row.rect().h > 0.0 {
                                         self.block_controls.mounted.push((0, row.rect()));
                                     }
                                 } else if !self.read_only
@@ -727,9 +726,10 @@ impl RichView {
                                                     .as_ref()
                                                     .and_then(|center| center.caption_source),
                                                 caption_focus: None,
-                                                nested_regions: block_controls.then_some(&mut self.block_controls.nested),
+                                                nested_regions: regions.then_some(&mut self.block_controls.nested),
                                                 blocked_handle_regions: block_controls.then_some(&mut self.block_controls.blocked),
                                                 handle_anchors: block_controls.then_some(&mut self.block_controls.visual_anchors),
+                                                media_zones: regions.then_some(&mut self.placement.zones),
                                             };
                                             let gap = scroll::block_gap(block, shown.get(slot + 1).map(|&i| &blocks[i]), layout);
                                             let gap = if self.annotation_body && self.read_only {
@@ -753,7 +753,7 @@ impl RichView {
                                                     rect
                                                 });
                                             draw.editor.paint_boundary_selection(ui, &SemanticAnchor::block(index), rect, palette);
-                                            if block_controls && rect.h > 0.0
+                                            if regions && rect.h > 0.0
                                                 && block.node.as_ref().is_some_and(|node| kind(node) != "nativeError")
                                             {
                                                 self.block_controls.mounted.push((index, rect));
@@ -891,7 +891,9 @@ impl RichView {
                 self.annotation = None;
             }
         } else if !self.read_only && action.is_none() && self.viewer.is_none() && self.caption_draft.is_none() {
-            if block_controls {
+            if self.placement.active {
+                self.block_controls.reset();
+            } else if block_controls {
                 action = self.block_controls.show(ui, document, &self.editor, body.rect(), content);
             }
             if action.is_none() && self.form.is_none() {

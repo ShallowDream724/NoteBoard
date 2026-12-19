@@ -188,10 +188,6 @@ impl Editor {
         self.dragging.is_some()
     }
 
-    pub(super) fn anchor_on_canvas(&self, (x, y): (f32, f32)) -> Option<SemanticAnchor> {
-        self.regions.iter().find(|region| region.rect.contains(x, y)).map(|region| region.hit(x, y))
-    }
-
     pub(super) fn selection_at(&self, block: usize, (x, y): (f32, f32)) -> Option<&Selection> {
         let selection @ (a, b) = self.selection.as_ref().filter(|(a, b)| a != b)?;
         let region = self.regions.iter().rev().find(|region| {

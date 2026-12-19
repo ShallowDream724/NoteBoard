@@ -1156,7 +1156,7 @@ fn drop_target(
     if viewport.h < 2.0 || !viewport.contains(x, y) {
         return None;
     }
-    let mut entries: Vec<_> = top.iter()
+    let entries: Vec<_> = top.iter()
         .map(|&(index, rect)| (address(index, Vec::new()), rect))
         .chain(nested.iter().cloned())
         .filter_map(|(at, rect)| {
@@ -1169,9 +1169,6 @@ fn drop_target(
             Some((at, rect, matches!(name, "listItem" | "taskItem")))
         })
         .collect();
-    entries.sort_by(|(a, left, _), (b, right, _)| {
-        left.y.total_cmp(&right.y).then_with(|| a.path.len().cmp(&b.path.len()))
-    });
     let lane = if let Some(scope) = plan.scope() {
         let mut body = nested.iter().filter_map(|(at, rect)| {
             (at.block_index == scope.block_index && at.path.len() == scope.path.len() + 1
@@ -1188,25 +1185,7 @@ fn drop_target(
     } else {
         viewport
     };
-    entries.retain(|(_, rect, _)| viewport.intersect(*rect).h > 0.0);
-    let midpoint = |index: usize| {
-        let (at, rect, _) = &entries[index];
-        let bottom = entries.get(index + 1)
-            .filter(|(next, _, _)| next.block_index == at.block_index && next.path.starts_with(&at.path))
-            .map_or(rect.y + rect.h, |(_, next, _)| (rect.y + rect.h).min(next.y));
-        (rect.y + bottom) * 0.5
-    };
-    let next = (0..entries.len()).find(|&index| y < midpoint(index));
-    let (index, after) = match next {
-        Some(index) if index > 0 && entries[index - 1].2 && y < entries[index].1.y
-            && (entries[index].0.block_index != entries[index - 1].0.block_index
-                || !entries[index].0.path.starts_with(&entries[index - 1].0.path)) => (index - 1, true),
-        Some(index) => (index, false),
-        None => (entries.len().checked_sub(1)?, true),
-    };
-    let (at, bounds, _) = &entries[index];
-    let edge = (bounds.y + if after { bounds.h } else { 0.0 }).clamp(viewport.y, viewport.y + viewport.h - 2.0);
-    Some((at.clone(), after, Rect::new(lane.x, edge, lane.w, 2.0)))
+    super::placement::boundary(entries, lane, viewport, (x, y))
 }
 
 fn range_feedback(

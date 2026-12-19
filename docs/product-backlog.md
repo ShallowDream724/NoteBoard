@@ -11,29 +11,32 @@
 
 分阶段计划和各项难度见[前端打磨计划](reviews/2026-12-frontend-polish-plan.md)。到 `89ef821` 已完成：折叠块、底色块、Mermaid 外框与样式切换、图标线宽、圆角展开三角（`shell/disclosure.rs`）、设置页控件。下面只写文件名的代码位置在 `native/crates/desktop/src/rich/`；`app/`、`shell/` 开头的在 `native/crates/desktop/src/`，`render/` 开头的在 `native/crates/`，`src/`、`src-tauri/`、`docs/` 从仓库根目录算。
 
-### 用户 12-19 反馈：已定位根因，未修
+### 用户 12-19 反馈
 
-- [ ] **文档字体没用到的地方。** 折叠块标题只读时 `containers.rs:343-351` 没设 `FontKind::Custom(0)`；编辑时用 CPUI `text_input`，它只支持界面字体和等宽。提示块标题编辑时是 CPUI `button`，固定界面字体，所以编辑和只读之间字体会变。未知块兜底（`mod.rs:1237-1243, 1399-1402`）、块间输入法文字（`selection_boundary.rs:95`）、信息图（`assets.rs:383-388` 写死微软雅黑）也是界面字体。做法：只读标题补 `.font(Custom(0))`；给 CPUI `TextInput` 和 `Button` 加字体种类参数，取代 `mono: bool`，记入补丁账本。代码块语言标签、「添加图注」按钮、轮播页码等属于界面控件，保持界面字体。
-- [ ] **Mermaid 不用用户字体。** 原生 `render/src/mermaid.rs` 没设 `fontFamily`，merman 用默认的 trebuchet。渲染器按主题只缓存一次，`Key::Diagram` 不含字体，字体包文件也没载入 resvg 的字体库。做法：`Presentation` 和缓存键加字体族，渲染器按（主题，字体）缓存，`fontFamily` 设为「用户字体, sans-serif」，字体包载入 resvg。merman 用内置字宽表测量，遇到不认识的字体时框宽可能偏差，必要时接 `HostTextMeasurer`。网页打印端 `src/features/diagram-preview/mermaidTheme.ts` 同样补 `fontFamily`，取 `--content-font-family`。
-- [ ] **Mermaid 手绘看不出区别。** merman 和 mermaid.js 都把粗糙度写死为 0.7（连线 0.3），手绘时填充变成浅色排线，而我们的配色很浅（如 `#eff6ff`），白底上几乎看不见，只剩约 1px 的抖动。做法：手绘时换一套更深的填充色和手写字体（拉丁用 Segoe Print 或 Ink Free，中文回退楷体）。两端都设 `handDrawnSeed: 1`，否则网页端每次渲染的笔触都不同。两个库都不能调粗糙度。
-- [ ] **打印的折叠块还是尖三角。** 打印把折叠块输出为 `<details><summary>`（`src/features/export/renderDocument.ts:49`），显示浏览器默认标记。做法：`summary` 去掉默认标记，用 `::before` 画与 `shell/disclosure.rs` 相同的圆角路径，展开时转 90°；`src/components/DisclosureTriangle.tsx` 也换成这条路径。
-- [ ] **打印的底色块贴边。** `src/features/document-style/blockAppearance.css` 只有 4px 圆角、零内边距。先对齐原生：圆角 8，内边距同 `mod.rs:1306-1321`。宽度规则见下一条。
-- [ ] **底色宽度规则（待定）。** 单行段落整行涂色，打印时不好看。候选：单行贴合文字宽度、多行仍整行；或做成「整行 / 贴合文字 / 自动」属性，默认自动。屏幕和打印用同一规则。
-- [ ] **打印预览不能双指缩放。** 打印窗口（`src-tauri/src/specialty.rs:239-260`）没设 `.zoom_hotkeys_enabled(true)`，wry 用它控制 WebView2 的 `IsPinchZoomEnabled`，于是触控板捏合被丢掉。主窗口已设（`src-tauri/src/window/manager.rs:130-132`），`docs/architecture/media-view-gestures.md` 也写了每个窗口都要设。补这一行后要实机试触控板。
-- [ ] **拖拽把手压在底色块上。** 把手 x 按首行文字左缘算（`block_handle_view.rs:49`），而底色块左内边距约 13px（16px 字号），把手右缘伸进色块 5–8px。带底色的标题也因此没给折叠按钮让位（`block_controls.rs:507-509`）。做法：底色分支取色块矩形，锚点左缘取文字左缘与色块左缘的较小值。
-- [ ] **宽表的表注和横向滚动条叠在一起。** 宽表外包滚动区并留 `pb(10)`（`table.rs:443-450`），CPUI 滚动条展开后要 12px，盖住最后一行；表注按钮紧贴其下，悬停时和滚动条同时出现。做法：改用 CPUI 的 `.scrollbar_gutter()`（留 14px），有横向滚动时加大表注间距。
-- [ ] **点击图注时高度跳变。** 空图注按钮是 64×24（`captions.rs:213-248`），编辑器高度按字号 × 0.85 × 行高，两者不等；表格 `caption_gap` 占位时 4、编辑时 14（`table.rs:454-460`）；宫格格子的图注按钮只在悬停时才加入布局（`media.rs:463-474`），所以悬停时格子会长高。做法：占位和编辑态同高，格子图注位常驻，不显示时只是透明。
-- [ ] **宫格图注点击后很久没反应。** 用户遇到过一次，未复现。修图注时顺带查。
-- [ ] **新建空容器会锁住滚动。** `mod.rs:599-601` 每帧按 `editor.focus_block()` 把焦点块滚进视野。轮播新建空页或宫格加行后，光标落在集合节点上；`editor.focus` 只在画出光标的文字区域取得焦点时才关闭（`selection.rs:717-726`），空页没有文字，于是每帧都把视图拉回。做法：只在选区变化后滚动一次，或在光标落到无文字的节点时清掉焦点。所有新建容器都要测。
-- [ ] **空格子选图直接引用原路径。** `media.rs:942-967` 不把图片复制进笔记的资源目录，笔记或原图一移动就丢图。随媒体放置一起改。
+- [x] **文档字体没用到的地方。** 折叠块标题只读时 `containers.rs:343-351` 没设 `FontKind::Custom(0)`；编辑时用 CPUI `text_input`，它只支持界面字体和等宽。提示块标题编辑时是 CPUI `button`，固定界面字体，所以编辑和只读之间字体会变。未知块兜底（`mod.rs:1237-1243, 1399-1402`）、块间输入法文字（`selection_boundary.rs:95`）、信息图（`assets.rs:383-388` 写死微软雅黑）也是界面字体。做法：只读标题补 `.font(Custom(0))`；给 CPUI `TextInput` 和 `Button` 加字体种类参数，取代 `mono: bool`，记入补丁账本。代码块语言标签、「添加图注」按钮、轮播页码等属于界面控件，保持界面字体。（`5b56750`、`429c004`）
+- [x] **Mermaid 不用用户字体。** 原生 `render/src/mermaid.rs` 没设 `fontFamily`，merman 用默认的 trebuchet。渲染器按主题只缓存一次，`Key::Diagram` 不含字体，字体包文件也没载入 resvg 的字体库。做法：`Presentation` 和缓存键加字体族，渲染器按（主题，字体）缓存，`fontFamily` 设为「用户字体, sans-serif」，字体包载入 resvg。merman 用内置字宽表测量，遇到不认识的字体时框宽可能偏差，必要时接 `HostTextMeasurer`。网页打印端 `src/features/diagram-preview/mermaidTheme.ts` 同样补 `fontFamily`，取 `--content-font-family`。（原生 `429c004`，网页 `62ac338`、`ff1fdd8`）
+- [x] **Mermaid 手绘看不出区别。** merman 和 mermaid.js 都把粗糙度写死为 0.7（连线 0.3），手绘时填充变成浅色排线，而我们的配色很浅（如 `#eff6ff`），白底上几乎看不见，只剩约 1px 的抖动。做法：手绘时换一套更深的填充色和手写字体（拉丁用 Segoe Print 或 Ink Free，中文回退楷体）。两端都设 `handDrawnSeed: 1`，否则网页端每次渲染的笔触都不同。两个库都不能调粗糙度。（`429c004`、`62ac338`、`e29d103`）
+- [x] **打印的折叠块还是尖三角。** 打印把折叠块输出为 `<details><summary>`（`src/features/export/renderDocument.ts:49`），显示浏览器默认标记。做法：`summary` 去掉默认标记，用 `::before` 画与 `shell/disclosure.rs` 相同的圆角路径，展开时转 90°；`src/components/DisclosureTriangle.tsx` 也换成这条路径。（`62ac338`）
+- [x] **打印的底色块贴边。** `src/features/document-style/blockAppearance.css` 只有 4px 圆角、零内边距。先对齐原生：圆角 8，内边距同 `mod.rs:1306-1321`。宽度规则见下一条。（`62ac338`）
+- [x] **底色宽度规则（待定）。** 单行段落整行涂色，打印时不好看。候选：单行贴合文字宽度、多行仍整行；或做成「整行 / 贴合文字 / 自动」属性，默认自动。屏幕和打印用同一规则。（单行贴合文字、多行整行，屏幕 `835ba32`，打印 `62ac338`）
+- [x] **打印预览不能双指缩放。** 打印窗口（`src-tauri/src/specialty.rs:239-260`）没设 `.zoom_hotkeys_enabled(true)`，wry 用它控制 WebView2 的 `IsPinchZoomEnabled`，于是触控板捏合被丢掉。主窗口已设（`src-tauri/src/window/manager.rs:130-132`），`docs/architecture/media-view-gestures.md` 也写了每个窗口都要设。补这一行后要实机试触控板。（`62ac338`，待实机试触控板）
+- [x] **拖拽把手压在底色块上。** 把手 x 按首行文字左缘算（`block_handle_view.rs:49`），而底色块左内边距约 13px（16px 字号），把手右缘伸进色块 5–8px。带底色的标题也因此没给折叠按钮让位（`block_controls.rs:507-509`）。做法：底色分支取色块矩形，锚点左缘取文字左缘与色块左缘的较小值。（`b63bf06`）
+- [x] **宽表的表注和横向滚动条叠在一起。** 宽表外包滚动区并留 `pb(10)`（`table.rs:443-450`），CPUI 滚动条展开后要 12px，盖住最后一行；表注按钮紧贴其下，悬停时和滚动条同时出现。做法：改用 CPUI 的 `.scrollbar_gutter()`（留 14px），有横向滚动时加大表注间距。（`b63bf06`）
+- [x] **点击图注时高度跳变。** 空图注按钮是 64×24（`captions.rs:213-248`），编辑器高度按字号 × 0.85 × 行高，两者不等；表格 `caption_gap` 占位时 4、编辑时 14（`table.rs:454-460`）；宫格格子的图注按钮只在悬停时才加入布局（`media.rs:463-474`），所以悬停时格子会长高。做法：占位和编辑态同高，格子图注位常驻，不显示时只是透明。（`b63bf06`）
+- [x] **宫格图注点击后很久没反应。** 用户遇到过一次，未复现。修图注时顺带查。（随 `b63bf06` 的图注修复处理，原问题未复现，待实测）
+- [x] **新建空容器会锁住滚动。** `mod.rs:599-601` 每帧按 `editor.focus_block()` 把焦点块滚进视野。轮播新建空页或宫格加行后，光标落在集合节点上；`editor.focus` 只在画出光标的文字区域取得焦点时才关闭（`selection.rs:717-726`），空页没有文字，于是每帧都把视图拉回。做法：只在选区变化后滚动一次，或在光标落到无文字的节点时清掉焦点。所有新建容器都要测。（`b63bf06`）
+- [x] **空格子选图直接引用原路径。** `media.rs:942-967` 不把图片复制进笔记的资源目录，笔记或原图一移动就丢图。随媒体放置一起改。（改为经媒体放置复制进笔记）
 
-### 媒体放置：拖放、粘贴、移动（方案讨论中）
+### 媒体放置：拖放、粘贴、移动
 
-方案见[前端打磨计划](reviews/2026-12-frontend-polish-plan.md)第九节。
+方案见[前端打磨计划](reviews/2026-12-frontend-polish-plan.md)第九节，代码在 `rich/placement/`，文档层的执行在 `native/crates/document/src/rich_place.rs`。
 
-- [ ] 扩展正文的外部拖放和悬停粘贴。Windows 已由 CPUI 统一接收拖放，正文目前只接受落在可编辑文字段落上的磁盘图片。还需接入虚拟文件、HTML、URL 和位图，恢复悬停在「添加图片」上按 Ctrl+V 贴入。
-- [ ] 一直没有：从侧栏拖到正文、剪贴板里的文件列表、粘贴覆盖确认（带前后预览）、格子之间互换或移动、跨容器移动、拖到图旁边并排、宫格满或轮播无空页时询问追加。
-- [ ] 推广到其他块：非图片文件插为链接；块把手拖动并入同一套落点解析。
+- [x] 骨架和决策表：落点登记与迟滞（`placement/zones.rs`）、纯函数决策表（`placement/plan.rs`）、一次提交一次撤销的结构编辑（`Document::place_rich_media`）。
+- [x] 磁盘图片拖进正文：空格子、有图格子、格子之间的缝、宫格或轮播末尾、单图中央和四条边、块之间；多张落在块之间默认排成宫格。拖动时显示落点高亮和动作标签，悬停控件让开。
+- [x] 侧栏的图片拖进正文（复制，不移动原文件）；空格子点选图片也复制进笔记。
+- [ ] 外部来源：虚拟文件、HTML 图片、URL 下载、位图（CPUI 已能接收，应用未接入）；剪贴板文件列表；悬停在格子或图片上按 Ctrl+V 贴入，覆盖前弹确认卡片。
+- [ ] 文档内拖动已有图片：互换、移动、跨容器、并排（决策表和文档层已支持，缺拖动源）；放置选项浮标；视口边缘自动滚动；悬停展开折叠块、翻轮播页；并排时原图收窄让位的预览。
+- [ ] 推广到其他块：非图片文件插为链接；块把手拖动并入同一套落点解析（块之间的几何已共用 `placement::boundary`）。
 
 ### 计划里尚未开始的
 

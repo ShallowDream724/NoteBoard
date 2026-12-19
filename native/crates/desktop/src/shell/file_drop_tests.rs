@@ -266,3 +266,135 @@ fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
         body
     );
 }
+
+fn rich_blocks(harness: &Harness) -> Vec<serde_json::Value> {
+    let loaded = harness.app.active_tab().and_then(Tab::ready).unwrap();
+    let note = loaded.note.as_ref().unwrap();
+    note.document.block_slice().iter().filter_map(|block| block.node.clone()).collect()
+}
+
+fn label_bounds(harness: &Harness, label: &str) -> Vec<cpui::Rect> {
+    harness
+        .context
+        .accessibility()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(label))
+        .filter_map(|(_, node)| node.bounds())
+        .map(|b| cpui::Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, b.height() as f32))
+        .collect()
+}
+
+fn staged(node: &serde_json::Value) -> bool {
+    node["attrs"]["src"].as_str().is_some_and(|src| src.contains(".noteboard-assets"))
+}
+
+/// A note with an opening paragraph, a 2-cell grid whose second cell is
+/// empty, a standalone image and a closing paragraph.
+fn media_note(folder: &std::path::Path) -> (std::path::PathBuf, String) {
+    use serde_json::json;
+    fs::write(folder.join("cover.png"), test_image_png()).unwrap();
+    let photo = json!({"type":"image","attrs":{"src":"cover.png","alt":"封面"}});
+    let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},"content":[
+        {"type":"imageSlot","content":[photo]}, {"type":"imageSlot"}]});
+    let single = json!({"type":"image","attrs":{"src":"cover.png","alt":"单图","width":"50%"}});
+    let body = format!(
+        "开头段落\n\n{}\n\n{}\n\n结尾段落\n",
+        noteboard_document::authored_block(&grid),
+        noteboard_document::authored_block(&single),
+    );
+    let path = folder.join("note.md");
+    fs::write(&path, &body).unwrap();
+    (path, body)
+}
+
+fn settle(harness: &mut Harness) {
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    for _ in 0..6 {
+        harness.frame();
+    }
+}
+
+#[test]
+fn dropped_images_fill_a_cell_pair_up_beside_a_photo_and_group_between_blocks() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (note, body) = media_note(temporary.path());
+    let picture = temporary.path().join("新图.png");
+    fs::write(&picture, test_image_png()).unwrap();
+    let mut harness = open_fixture(vec![note]);
+    harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
+    settle(&mut harness);
+    let source = |harness: &Harness| harness.app.active_tab().and_then(Tab::ready).unwrap().source.text().to_owned();
+
+    // An empty cell takes the image; the rest of the grid stays put.
+    let cell = pointer_target(&harness, "添加图片");
+    drop_files(&mut harness, cell, vec![picture.clone()]);
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some_and(|l| l.source.text().contains(".noteboard-assets")));
+    let grid = rich_blocks(&harness)[1].clone();
+    assert_eq!(grid["type"], "imageCollection");
+    assert_eq!(grid["content"][0]["content"][0]["attrs"]["src"], "cover.png");
+    assert!(staged(&grid["content"][1]["content"][0]), "{grid}");
+    harness.shortcut('z');
+    assert_eq!(source(&harness), body);
+    settle(&mut harness);
+
+    // The right edge of a standalone image pairs the new one beside it.
+    let photo = label_bounds(&harness, "单图")[0];
+    // The photo runs past the window bottom; aim near its top, still on the right edge.
+    drop_files(&mut harness, (photo.right() - 4., photo.y + 40.), vec![picture.clone()]);
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some_and(|l| l.source.text().contains(".noteboard-assets")));
+    let pair = rich_blocks(&harness)[2].clone();
+    assert_eq!(pair["type"], "imageCollection", "{pair}");
+    assert_eq!(pair["attrs"]["columns"], 2);
+    assert_eq!(pair["attrs"]["width"], "50%");
+    assert_eq!(pair["content"][0]["content"][0]["attrs"]["src"], "cover.png");
+    assert!(staged(&pair["content"][1]["content"][0]), "{pair}");
+    harness.shortcut('z');
+    assert_eq!(source(&harness), body);
+    settle(&mut harness);
+
+    // Two images above the opening paragraph become one grid.
+    let opening = label_bounds(&harness, "正文段落")[0];
+    drop_files(&mut harness, (opening.x + 20., opening.y + 2.), vec![picture.clone(), picture]);
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some_and(|l| l.source.text().contains(".noteboard-assets")));
+    let blocks = rich_blocks(&harness);
+    let group = &blocks[0];
+    assert_eq!(blocks.len(), 5, "{blocks:?}");
+    assert_eq!(group["type"], "imageCollection", "{group}");
+    assert_eq!(group["attrs"]["layout"], "grid");
+    assert!(staged(&group["content"][0]["content"][0]) && staged(&group["content"][1]["content"][0]));
+    harness.shortcut('z');
+    assert_eq!(source(&harness), body);
+}
+
+#[test]
+fn an_image_dragged_from_the_sidebar_is_copied_into_an_empty_cell() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("Workspace");
+    fs::create_dir(&workspace).unwrap();
+    let (note, body) = media_note(&workspace);
+    fs::write(workspace.join("侧栏图.png"), test_image_png()).unwrap();
+    let mut harness = open_fixture(vec![workspace.clone(), note]);
+    harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
+    harness.wait_until(|app| app.tree.rows.iter().any(|row| row.path.ends_with("侧栏图.png")));
+    settle(&mut harness);
+    let from = pointer_target(&harness, "侧栏图.png");
+    let cell = pointer_target(&harness, "添加图片");
+    harness.context.input.pointer = Some(from);
+    harness.context.input.pressed = true;
+    harness.context.input.down = true;
+    harness.frame();
+    harness.context.input.pointer = Some((from.0 + 12., from.1));
+    harness.frame();
+    harness.context.input.pointer = Some(cell);
+    assert_eq!(harness.frame().cursor, CursorIcon::Copy);
+    harness.context.input.down = false;
+    harness.context.input.released = true;
+    harness.frame();
+    harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some_and(|l| l.source.text().contains(".noteboard-assets")));
+    assert!(staged(&rich_blocks(&harness)[1]["content"][1]["content"][0]));
+    assert!(workspace.join("侧栏图.png").exists(), "the sidebar file is copied, not moved");
+    harness.shortcut('z');
+    let loaded = harness.app.active_tab().and_then(Tab::ready).unwrap();
+    assert_eq!(loaded.source.text(), body);
+}

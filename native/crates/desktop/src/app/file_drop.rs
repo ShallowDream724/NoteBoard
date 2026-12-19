@@ -9,7 +9,8 @@ use cpui::{CursorIcon, DropEffect, Rect, Ui};
 use serde_json::{Value, json};
 
 use crate::{session::View, tab::TabId};
-use noteboard_document::SemanticAnchor;
+use crate::rich::placement::{Origin, Via};
+use noteboard_document::{PlaceSource, PlaceTarget};
 
 use super::{Desktop, Work};
 
@@ -132,6 +133,8 @@ fn contains(rect: Rect, (x, y): Point) -> bool {
 #[derive(Default)]
 pub(crate) struct Drops {
     external_hover: Option<PathBuf>,
+    /// The note showing where dragged images would land.
+    placing: Option<TabId>,
     gesture: Option<Gesture>,
     internal_hover: Option<PathBuf>,
     spring: Option<(PathBuf, Instant)>,
@@ -230,7 +233,7 @@ fn distant(a: Point, b: Point) -> bool {
 pub(super) struct ImageDrop {
     id: TabId,
     revision: u64,
-    anchor: SemanticAnchor,
+    target: PlaceTarget,
 }
 
 impl Desktop {
@@ -258,6 +261,7 @@ impl Desktop {
 
     fn route_external_hover(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
         let mut folder = None;
+        let mut placing = None;
         if let Some(hover) = ui.drop_hover() {
             let destination = layout.hover_destination(hover.at, ui.drop_hover_paths());
             let accepted = match destination {
@@ -270,7 +274,11 @@ impl Desktop {
                     folder = Some(directory);
                     true
                 }
-                Destination::Note(id) => self.image_drop_target(id, hover.at, ui).is_some(),
+                Destination::Note(id) => {
+                    placing = Some(id);
+                    let count = ui.drop_hover_paths().len();
+                    self.note_placement(id, hover.at, count, ui).is_some()
+                }
                 _ => false,
             };
             ui.set_drop_effect(if accepted {
@@ -278,6 +286,9 @@ impl Desktop {
             } else {
                 DropEffect::None
             });
+        }
+        if self.drops.gesture.is_none() {
+            self.end_placement(placing);
         }
         // The tree and status bar were already painted when the layout became available.
         if self.drops.external_hover != folder {
@@ -308,9 +319,24 @@ impl Desktop {
         let destination = pointer
             .filter(|_| drag.moved)
             .and_then(|at| drag.move_target(layout, at, self.tree.root.as_deref()));
+        // Images dragged from the sidebar onto the note are copied into it.
+        let note = pointer
+            .filter(|_| drag.moved && all_images(&drag.sources))
+            .and_then(|at| match layout.destination(at) {
+                Destination::Note(id) => Some((id, at)),
+                _ => None,
+            });
+        let count = drag.sources.len();
+        let placement = note.and_then(|(id, at)| self.note_placement(id, at, count, ui));
+        self.end_placement(note.map(|(id, _)| id));
         let hover = if ui.input().released || !ui.input().down {
-            let drag = self.drops.gesture.take().unwrap();
+            let Some(drag) = self.drops.gesture.take() else { return };
+            self.end_placement(None);
             if ui.input().released
+                && let (Some((id, at)), Some(_)) = (note, &placement)
+            {
+                self.begin_image_drop(id, at, drag.sources, ui);
+            } else if ui.input().released
                 && let Some(directory) = destination
             {
                 if let Err(error) = self.move_files(drag.sources, &directory, None, ui) {
@@ -321,8 +347,10 @@ impl Desktop {
             }
             None
         } else {
-            if drag.moved {
-                ui.set_drag_cursor(if destination.is_some() {
+            if self.drops.gesture.as_ref().is_some_and(|drag| drag.moved) {
+                ui.set_drag_cursor(if placement.is_some() {
+                    CursorIcon::Copy
+                } else if destination.is_some() {
                     CursorIcon::Move
                 } else {
                     CursorIcon::NotAllowed
@@ -454,35 +482,82 @@ impl Desktop {
         }
     }
 
-    fn image_drop_target(&self, id: TabId, at: Point, ui: &Ui<'_>) -> Option<ImageDrop> {
-        self.active_tab()
-            .filter(|tab| {
-                tab.id == id && tab.view == View::Note && !tab.parked && !self.saving.contains(&id)
-            })
-            .and_then(|tab| tab.ready())
-            .filter(|loaded| loaded.block.is_none())
-            .and_then(|loaded| {
-                let anchor = loaded.note.as_ref()?.view.image_drop_anchor(at, ui)?;
-                Some(ImageDrop {
-                    id,
-                    revision: loaded.source.revision(),
-                    anchor,
-                })
-            })
+    /// Where `count` new images released at `at` would land in note `id`,
+    /// with the preview drawn. Ends with `end_placement`.
+    fn note_placement(
+        &mut self,
+        id: TabId,
+        at: Point,
+        count: usize,
+        ui: &mut Ui<'_>,
+    ) -> Option<ImageDrop> {
+        let palette = self.theme.palette();
+        let editable = self.active == Some(id) && !self.saving.contains(&id);
+        let loaded = self
+            .tab_mut(id)
+            .filter(|tab| editable && tab.view == View::Note && !tab.parked)
+            .and_then(|tab| tab.ready_mut())
+            .filter(|loaded| loaded.block.is_none())?;
+        let revision = loaded.source.revision();
+        let note = loaded.note.as_mut()?;
+        let origin = Origin::New { count };
+        let plan = note.view.placement(&note.document, at, &origin, Via::Drop, palette, ui)?;
+        self.drops.placing = Some(id);
+        Some(ImageDrop { id, revision, target: plan.target })
     }
 
-    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &Ui<'_>) {
+    /// Clear the preview unless note `keep` still shows it this frame.
+    fn end_placement(&mut self, keep: Option<TabId>) {
+        if let Some(id) = self.drops.placing.take_if(|id| Some(*id) != keep)
+            && let Some(note) = self
+                .tab_mut(id)
+                .and_then(|tab| tab.ready_mut())
+                .and_then(|loaded| loaded.note.as_mut())
+        {
+            note.view.end_placement();
+        }
+    }
+
+    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
         if !all_images(&paths) {
             self.report("正文支持拖入图片，其他文件请拖到顶部标签栏打开。", false);
             return;
         }
-        if let Some(target) = self.image_drop_target(id, at, ui) {
-            match self.drops.image_staging() {
-                Ok(directory) => self.queue(Work::ReadDropImages(target, paths, directory), ui),
-                Err(error) => self.report(format!("无法暂存图片：{error}"), true),
-            }
+        let target = self.note_placement(id, at, paths.len(), ui);
+        self.end_placement(None);
+        if let Some(target) = target {
+            self.read_placed_images(target, paths, ui);
         } else {
             self.report("请把图片拖到当前可编辑的正文中。", false);
+        }
+    }
+
+    /// Images chosen for a known target, such as an empty cell's picker.
+    pub(crate) fn place_image_files(
+        &mut self,
+        id: TabId,
+        paths: Vec<PathBuf>,
+        target: PlaceTarget,
+        ui: &mut Ui<'_>,
+    ) {
+        let Some(revision) = self
+            .tab(id)
+            .and_then(|tab| tab.ready())
+            .map(|loaded| loaded.source.revision())
+        else {
+            return;
+        };
+        if all_images(&paths) {
+            self.read_placed_images(ImageDrop { id, revision, target }, paths, ui);
+        } else {
+            self.report("不支持的图片格式。", false);
+        }
+    }
+
+    fn read_placed_images(&mut self, target: ImageDrop, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
+        match self.drops.image_staging() {
+            Ok(directory) => self.queue(Work::ReadDropImages(target, paths, directory), ui),
+            Err(error) => self.report(format!("无法暂存图片：{error}"), true),
         }
     }
 
@@ -524,11 +599,9 @@ impl Desktop {
             self.report("图片插入已取消，目标文档发生变化。", false);
             return;
         };
-        let action = crate::rich::RichAction::PasteSelection {
-            from: target.anchor.clone(),
-            to: target.anchor,
-            nodes,
-            fallback: String::new(),
+        let action = crate::rich::RichAction::Place {
+            source: PlaceSource::New(nodes),
+            target: target.target,
         };
         if let Err(error) = crate::rich::handle_rich_action(loaded, action) {
             self.report(format!("无法插入图片：{error}"), true);

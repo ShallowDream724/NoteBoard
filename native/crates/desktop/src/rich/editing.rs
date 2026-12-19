@@ -46,6 +46,16 @@ pub(crate) enum RichAction {
         at: SemanticAnchor,
         after: bool,
     },
+    /// Media already in hand, placed as one edit (see `rich::placement`).
+    Place {
+        source: noteboard_document::PlaceSource,
+        target: noteboard_document::PlaceTarget,
+    },
+    /// Image files the app reads and stages before placing them.
+    PlaceFiles {
+        paths: Vec<std::path::PathBuf>,
+        target: noteboard_document::PlaceTarget,
+    },
     Navigate(super::navigation::NavigationAction),
     BookmarkBlock(SemanticAnchor),
     ToggleSelectionBookmark(Range<usize>),

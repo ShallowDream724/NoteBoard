@@ -57,6 +57,9 @@ impl Draw<'_, '_> {
         let handle = aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
             let (frame, handle) =
                 self.photo_frame(ui, node, width, None, true, resizing.is_some(), None);
+            if let Some(zones) = &mut self.media_zones {
+                zones.photo(here(self.index, &self.path), frame.rect());
+            }
             self.mount_handle_anchor(super::block_handle_view::Anchor::block(frame.rect()));
             self.caption_or_add(ui, node, frame.rect());
             handle
@@ -139,13 +142,13 @@ impl Draw<'_, '_> {
                         ui.request_repaint();
                     }
                     if !self.content.read_only {
-                        ui.row()
+                        let (_, controls) = ui.row()
                             .w_fill()
                             .h(32)
                             .justify_center()
                             .items_center()
                             .gap(10)
-                            .children(|ui| {
+                            .children_with_response(|ui| {
                                 if open
                                     && ui
                                         .button("+ 加列")
@@ -172,15 +175,19 @@ impl Draw<'_, '_> {
                                     self.resize_grid(columns, rows + 1);
                                 }
                             });
+                        if let Some(zones) = &mut self.media_zones {
+                            zones.append(here(self.index, &self.path), false, controls.rect());
+                        }
                     }
                 }
                 self.caption(ui, node);
             });
         self.mount_handle_anchor(super::block_handle_view::Anchor::block(surface.rect()));
-        let hovered = ui
-            .input()
-            .pointer
-            .is_some_and(|(x, y)| surface.rect().contains(x, y));
+        let hovered = !self.content.placing
+            && ui
+                .input()
+                .pointer
+                .is_some_and(|(x, y)| surface.rect().contains(x, y));
         if hovered != open {
             ui.local_mut(
                 "image-collection-controls",
@@ -286,7 +293,7 @@ impl Draw<'_, '_> {
             }
         }
         let palette = self.content.palette;
-        ui.stack().w_fill().h(32).children(|ui| {
+        let (_, footer) = ui.stack().w_fill().h(32).children_with_response(|ui| {
             let compact = width < 310.;
             let capacity = if compact {
                 ((width - 125.) / 24.).floor().max(1.) as usize
@@ -345,6 +352,11 @@ impl Draw<'_, '_> {
                 });
             }
         });
+        if !self.content.read_only
+            && let Some(zones) = &mut self.media_zones
+        {
+            zones.append(here(self.index, &self.path), true, footer.rect());
+        }
         let refocus = ui.local("carousel-refocus", || false);
         if next != track.target {
             if focused.is_some() {
@@ -491,13 +503,19 @@ impl Draw<'_, '_> {
                 });
             }
         });
-        let hovered = ui
-            .input()
-            .pointer
-            .is_some_and(|(x, y)| surface.rect().contains(x, y));
+        let hovered = !self.content.placing
+            && ui
+                .input()
+                .pointer
+                .is_some_and(|(x, y)| surface.rect().contains(x, y));
         if was_hovered != hovered {
             ui.local_mut("slot-hover", || false, |value| *value = hovered);
             ui.request_repaint();
+        }
+        if let (Some(zones), Some(target)) = (&mut self.media_zones, &response) {
+            // Carousel pages sliding past stay inside the carousel.
+            let rect = target.rect().intersect(collection.bounds);
+            zones.cell(here(self.index, &self.path), has_image, slide.is_none(), rect);
         }
         if focus_caption || added_caption.is_some() {
             ui.local_mut(
@@ -642,6 +660,7 @@ impl Draw<'_, '_> {
             });
         let bounds = frame.rect();
         let hovered = menu_open || !moving
+            && !self.content.placing
             && ui
                 .input()
                 .pointer
@@ -968,18 +987,14 @@ impl Draw<'_, '_> {
         if response.clicked() || ui.key_pressed_on(response, Key::Enter) {
             ui.show_file_dialog(picker, editing::photo_picker());
         }
-        let source = ui
-            .file_dialog_result(picker)
-            .and_then(|paths| paths.first())
-            .map(|path| editing::photo_source(path, self.content.path));
-        if let Some(source) = source {
-            self.change_media(|slot| {
-                if !slot["content"].is_array() {
-                    slot["content"] = json!([]);
-                }
-                if let Some(content) = slot["content"].as_array_mut() {
-                    content.insert(0, json!({"type": "image", "attrs": {"src": source}}));
-                }
+        // Copied into the note like any other placed image.
+        if let Some(path) = ui.file_dialog_result(picker).and_then(|paths| paths.first()) {
+            *self.action = Some(RichAction::PlaceFiles {
+                paths: vec![path.clone()],
+                target: noteboard_document::PlaceTarget::Cell {
+                    slot: here(self.index, &self.path),
+                    filled: noteboard_document::OnFilled::Replace,
+                },
             });
         }
     }
@@ -1243,6 +1258,10 @@ fn preset_button<'u, 'a>(
         if selected { palette.active } else { palette.hover },
         palette.active, ink, ink,
     )
+}
+
+fn here(block_index: usize, path: &[usize]) -> SemanticAnchor {
+    SemanticAnchor { block_index, path: path.to_vec(), byte_in_value: 0 }
 }
 
 fn empty_image_slot() -> Value {
