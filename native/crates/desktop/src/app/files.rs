@@ -371,7 +371,7 @@ impl Desktop {
         self.submit_file_task(Action::Copy, plans, None, ui)
     }
 
-    fn can_change_files(&self, ui: &Ui<'_>) -> Result<PathBuf, String> {
+    pub(super) fn can_change_files(&self, ui: &Ui<'_>) -> Result<PathBuf, String> {
         if self.files.busy || !self.saving.is_empty() || self.save_dialog.is_some() || self.quitting
         {
             return Err("请等待当前文件操作完成。".into());

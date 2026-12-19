@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{CursorIcon, Rect, Ui};
+use cpui::{CursorIcon, DropEffect, Rect, Ui};
 use serde_json::{Value, json};
 
 use crate::{session::View, tab::TabId};
@@ -13,13 +13,13 @@ use noteboard_document::SemanticAnchor;
 
 use super::{Desktop, Work};
 
-#[cfg(windows)]
-mod windows;
-
 const MAX_PATHS: usize = 256;
 const FOLDER_HOVER_DELAY: Duration = Duration::from_millis(650);
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) type Point = (f32, f32);
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -52,6 +52,16 @@ pub(crate) enum Destination {
 }
 
 impl Layout {
+    fn hover_destination(&self, at: Point, paths: &[PathBuf]) -> Destination {
+        if paths.is_empty() || paths.len() > MAX_PATHS {
+            return Destination::Unavailable;
+        }
+        match self.destination(at) {
+            Destination::Note(_) if !all_images(paths) => Destination::Unavailable,
+            destination => destination,
+        }
+    }
+
     pub fn destination(&self, at: Point) -> Destination {
         if self.blocked {
             return Destination::Unavailable;
@@ -98,22 +108,30 @@ impl Layout {
     }
 }
 
+impl Explorer {
+    fn edge_scroll(&self, at: Point, scroll: f32, content_height: f32) -> Option<f32> {
+        let view = self.scrollbar?;
+        if !contains(self.rect, at) || at.1 < view.y || at.1 > view.bottom() {
+            return None;
+        }
+        let delta = if at.1 < view.y + 22.0 {
+            -7.0
+        } else if at.1 > view.bottom() - 22.0 {
+            7.0
+        } else {
+            return None;
+        };
+        Some((scroll + delta).clamp(0.0, (content_height - view.h).max(0.0)))
+    }
+}
+
 fn contains(rect: Rect, (x, y): Point) -> bool {
     rect.x <= x && x < rect.right() && rect.y <= y && y < rect.bottom()
 }
 
-pub(crate) struct Event {
-    pub at: Point,
-    pub paths: Vec<PathBuf>,
-    pub destination: Destination,
-}
-
 #[derive(Default)]
 pub(crate) struct Drops {
-    #[cfg(windows)]
-    native: Option<windows::Registration>,
-    #[cfg(windows)]
-    attempted: Option<isize>,
+    external_hover: Option<PathBuf>,
     gesture: Option<Gesture>,
     internal_hover: Option<PathBuf>,
     spring: Option<(PathBuf, Instant)>,
@@ -155,13 +173,6 @@ impl Gesture {
 }
 
 impl Drops {
-    fn use_framework_fallback(&self) -> bool {
-        #[cfg(windows)]
-        return self.native.is_none();
-        #[cfg(not(windows))]
-        true
-    }
-
     fn image_staging(&self) -> Result<PathBuf, String> {
         #[cfg(test)]
         if let Some(directory) = &self.image_staging {
@@ -188,18 +199,15 @@ impl Drops {
     }
 
     pub fn folder_hover(&self) -> Option<PathBuf> {
-        #[cfg(windows)]
-        if let Some(native) = &self.native
-            && let Some(path) = native.folder_hover()
-        {
-            return Some(path);
-        }
-        self.internal_hover.clone()
+        self.external_hover
+            .as_ref()
+            .or(self.internal_hover.as_ref())
+            .cloned()
     }
 
     pub fn hover_path_hint(&self) -> Option<(String, bool)> {
         let path = self.folder_hover()?;
-        let verb = if self.internal_hover.is_some() {
+        let verb = if self.external_hover.is_none() {
             "移动到"
         } else {
             "复制到"
@@ -207,34 +215,11 @@ impl Drops {
         Some((format!("{verb} {}", super::display_path(&path)), false))
     }
 
-    fn hover_point(&self, pointer: Option<Point>) -> Option<Point> {
-        #[cfg(windows)]
-        if let Some(native) = &self.native
-            && let Some(at) = native.hover_point()
-        {
-            return Some(at);
+    fn hover_point(&self, external: Option<Point>, pointer: Option<Point>) -> Option<Point> {
+        if let Some(at) = external {
+            return self.external_hover.is_some().then_some(at);
         }
-        if self.dragging(pointer) {
-            pointer
-        } else {
-            None
-        }
-    }
-
-    #[cfg(windows)]
-    fn attach(&mut self, ui: &Ui<'_>) {
-        let Some(hwnd) = crate::platform::window_handle() else {
-            return;
-        };
-        if self.attempted == Some(hwnd) {
-            return;
-        }
-        self.native = None;
-        self.attempted = Some(hwnd);
-        match windows::Registration::open(hwnd, ui.waker()) {
-            Ok(native) => self.native = Some(native),
-            Err(error) => eprintln!("无法登记 Windows 文件拖放：{error}"),
-        }
+        pointer.filter(|_| self.dragging(pointer))
     }
 }
 
@@ -250,39 +235,55 @@ pub(super) struct ImageDrop {
 
 impl Desktop {
     pub(crate) fn route_file_drops(&mut self, ui: &mut Ui<'_>, layout: Layout) {
-        #[cfg(windows)]
-        self.drops.attach(ui);
-        let mut pending = Vec::new();
-        #[cfg(windows)]
-        if let Some(native) = &self.drops.native {
-            pending = native.take();
-        }
-        let dropped = ui.dropped_files();
-        if self.drops.use_framework_fallback() && !dropped.is_empty() {
-            if let Some(at) = ui.pointer() {
-                pending.push(Event {
-                    at,
-                    paths: dropped.to_vec(),
-                    destination: layout.destination(at),
-                });
-            } else {
-                self.report("请将文件拖到顶部标签栏或主页打开。", false);
-            }
-        }
-
-        let blocked = layout.blocked;
+        self.route_external_hover(ui, &layout);
         self.route_internal_move(ui, &layout);
         self.scroll_drop_tree(ui, &layout);
-        #[cfg(windows)]
-        if let Some(native) = &self.drops.native {
-            native.set_layout(layout);
-        }
-        if !blocked {
-            for event in pending {
-                self.finish_file_drop(event, ui);
+        if !layout.blocked {
+            // Native drops have their own release point. Winit and offscreen input only
+            // provide the legacy paths and pointer. Never consume both representations.
+            let (at, paths) = match (ui.dropped_info(), ui.dropped_data()) {
+                (Some(info), Some(data)) => (Some(info.at), data.files.as_slice()),
+                _ => (ui.pointer(), ui.dropped_files()),
+            };
+            if !paths.is_empty() {
+                if let Some(at) = at {
+                    self.finish_file_drop(at, paths.to_vec(), layout.destination(at), ui);
+                } else {
+                    self.report("请将文件拖到顶部标签栏或主页打开。", false);
+                }
             }
         }
-        self.advance_drop_folders(ui, blocked);
+        self.advance_drop_folders(ui, layout.blocked);
+    }
+
+    fn route_external_hover(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
+        let mut folder = None;
+        if let Some(hover) = ui.drop_hover() {
+            let destination = layout.hover_destination(hover.at, ui.drop_hover_paths());
+            let accepted = match destination {
+                Destination::Open => !self.files.busy,
+                Destination::Folder { root, directory }
+                    if self
+                        .can_change_files(ui)
+                        .is_ok_and(|current| current == root) =>
+                {
+                    folder = Some(directory);
+                    true
+                }
+                Destination::Note(id) => self.image_drop_target(id, hover.at, ui).is_some(),
+                _ => false,
+            };
+            ui.set_drop_effect(if accepted {
+                DropEffect::Copy
+            } else {
+                DropEffect::None
+            });
+        }
+        // The tree and status bar were already painted when the layout became available.
+        if self.drops.external_hover != folder {
+            self.drops.external_hover = folder;
+            ui.request_repaint();
+        }
     }
 
     fn route_internal_move(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
@@ -335,24 +336,27 @@ impl Desktop {
         }
     }
 
-    fn finish_file_drop(&mut self, event: Event, ui: &mut Ui<'_>) {
-        if event.paths.is_empty() {
-            return;
-        }
-        if event.paths.len() > MAX_PATHS {
+    fn finish_file_drop(
+        &mut self,
+        at: Point,
+        paths: Vec<PathBuf>,
+        destination: Destination,
+        ui: &mut Ui<'_>,
+    ) {
+        if paths.len() > MAX_PATHS {
             self.report("一次最多拖入 256 项，请分批拖入。", true);
             return;
         }
-        match event.destination {
-            Destination::Open => self.open_paths(event.paths, ui),
+        match destination {
+            Destination::Open => self.open_paths(paths, ui),
             Destination::Folder { root, directory } if self.tree.root.as_ref() == Some(&root) => {
-                if let Err(error) = self.copy_files(event.paths, &directory, ui) {
+                if let Err(error) = self.copy_files(paths, &directory, ui) {
                     self.report(error, true);
                 } else {
                     self.drops.pending_folder = Some(directory);
                 }
             }
-            Destination::Note(id) => self.begin_image_drop(id, event.at, event.paths, ui),
+            Destination::Note(id) => self.begin_image_drop(id, at, paths, ui),
             _ => self.report("请将文件拖到顶部标签栏或主页打开。", false),
         }
     }
@@ -384,7 +388,10 @@ impl Desktop {
             return;
         }
         let now = ui.input().time.unwrap_or_else(Instant::now);
-        let (tracked, since) = self.drops.spring.get_or_insert_with(|| (folder.clone(), now));
+        let (tracked, since) = self
+            .drops
+            .spring
+            .get_or_insert_with(|| (folder.clone(), now));
         if tracked != &folder {
             *tracked = folder.clone();
             *since = now;
@@ -431,40 +438,24 @@ impl Desktop {
             return;
         }
         let Some(tree) = &layout.explorer else { return };
-        let Some(view) = tree.scrollbar else { return };
         let Some(at) = self
             .drops
-            .hover_point(ui.pointer())
-            .filter(|&at| contains(tree.rect, at))
+            .hover_point(ui.drop_hover().map(|hover| hover.at), ui.pointer())
         else {
             return;
         };
-        if at.1 < view.y || at.1 > view.bottom() {
-            return;
-        }
-        let delta = if at.1 < view.y + 22.0 {
-            -7.0
-        } else if at.1 > view.bottom() - 22.0 {
-            7.0
-        } else {
-            return;
-        };
         let row = self.preferences.values().typography.explorer_size().1 as f32;
-        let maximum = (self.tree.rows.len() as f32 * row - view.h).max(0.0);
-        let next = (self.tree.scroll + delta).clamp(0.0, maximum);
-        if self.tree.scroll != next {
+        let height = self.tree.rows.len() as f32 * row;
+        if let Some(next) = tree.edge_scroll(at, self.tree.scroll, height)
+            && self.tree.scroll != next
+        {
             self.tree.scroll = next;
             ui.request_repaint();
         }
     }
 
-    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &Ui<'_>) {
-        if paths.iter().any(|path| image_extension(path).is_none()) {
-            self.report("正文支持拖入图片，其他文件请拖到顶部标签栏打开。", false);
-            return;
-        }
-        let target = self
-            .active_tab()
+    fn image_drop_target(&self, id: TabId, at: Point, ui: &Ui<'_>) -> Option<ImageDrop> {
+        self.active_tab()
             .filter(|tab| {
                 tab.id == id && tab.view == View::Note && !tab.parked && !self.saving.contains(&id)
             })
@@ -477,8 +468,15 @@ impl Desktop {
                     revision: loaded.source.revision(),
                     anchor,
                 })
-            });
-        if let Some(target) = target {
+            })
+    }
+
+    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &Ui<'_>) {
+        if !all_images(&paths) {
+            self.report("正文支持拖入图片，其他文件请拖到顶部标签栏打开。", false);
+            return;
+        }
+        if let Some(target) = self.image_drop_target(id, at, ui) {
             match self.drops.image_staging() {
                 Ok(directory) => self.queue(Work::ReadDropImages(target, paths, directory), ui),
                 Err(error) => self.report(format!("无法暂存图片：{error}"), true),
@@ -537,6 +535,10 @@ impl Desktop {
         }
         ui.request_repaint();
     }
+}
+
+fn all_images(paths: &[PathBuf]) -> bool {
+    paths.iter().all(|path| image_extension(path).is_some())
 }
 
 fn image_extension(path: &Path) -> Option<String> {
