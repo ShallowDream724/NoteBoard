@@ -149,6 +149,11 @@ pub(crate) struct Drops {
     pending_folder: Option<PathBuf>,
     #[cfg(test)]
     pub image_staging: Option<PathBuf>,
+    // CPUI's offscreen input exposes legacy releases but no OLE hover event.
+    #[cfg(test)]
+    pub image_hover: Option<(Point, usize)>,
+    #[cfg(test)]
+    pub stop_asking_requested: bool,
 }
 
 struct Gesture {
@@ -263,10 +268,14 @@ impl Desktop {
         let mut folder = None;
         let mut placing = None;
         self.drops.hover_count = 0;
-        if let Some(hover) = ui.drop_hover() {
-            let paths = ui.drop_hover_paths();
-            let count = hover_count(hover.kinds, paths, ui.drop_hover_names());
-            let destination = layout.hover_destination(hover.at, paths, count);
+        let paths = ui.drop_hover_paths();
+        let hover = ui.drop_hover().map(|hover| {
+            (hover.at, hover_count(hover.kinds, paths, ui.drop_hover_names()))
+        });
+        #[cfg(test)]
+        let hover = hover.or(self.drops.image_hover);
+        if let Some((at, count)) = hover {
+            let destination = layout.hover_destination(at, paths, count);
             let accepted = match destination {
                 Destination::Open => !self.files.busy,
                 Destination::Folder { root, directory }
@@ -280,7 +289,7 @@ impl Desktop {
                 Destination::Note(id) => {
                     placing = Some(id);
                     self.drops.hover_count = count;
-                    self.note_placement(id, hover.at, count, ui).is_some()
+                    self.note_placement(id, at, count, ui).is_some()
                 }
                 _ => false,
             };
@@ -330,14 +339,18 @@ impl Desktop {
                 _ => None,
             });
         let count = drag.sources.len();
-        let placement = note.and_then(|(id, at)| self.note_placement(id, at, count, ui));
+        let placement = note
+            .filter(|_| count <= MAX_PATHS)
+            .and_then(|(id, at)| self.note_placement(id, at, count, ui));
         self.end_placement(note.map(|(id, _)| id));
         let hover = if ui.input().released || !ui.input().down {
             let Some(drag) = self.drops.gesture.take() else {
                 return;
             };
             self.end_placement(None);
-            if ui.input().released
+            if ui.input().released && note.is_some() && count > MAX_PATHS {
+                self.report("一次最多拖入 256 项，请分批拖入。", true);
+            } else if ui.input().released
                 && let Some(target) = placement
             {
                 // The target previewed this frame, with the zone still held.
@@ -399,12 +412,9 @@ impl Desktop {
         match layout.destination(at) {
             Destination::Note(id) => {
                 let items = image_items(data);
-                // Resolve as previewed: fewer readable images than the hover
-                // announced must not turn "beside" into "replace".
-                let count = match self.drops.hover_count {
-                    0 => items.len(),
-                    announced => announced,
-                };
+                // A multi-image offer must never replace one photo, whether
+                // the extra images were announced or discovered on release.
+                let count = self.drops.hover_count.max(items.len());
                 if items.is_empty() {
                     self.report("未找到可插入的图片，请拖入图片文件或图片直链。", false);
                 } else {
@@ -587,12 +597,19 @@ impl Desktop {
     }
 
     /// "Don't ask again" on the note's overwrite card.
+    #[cfg(not(test))]
     pub(crate) fn stop_asking_before_replacing_images(&mut self, ui: &mut Ui<'_>) {
         let patch = serde_json::json!({ "editor": { "confirmImageReplace": false } });
         match noteboard_settings::patch(patch) {
             Ok(values) => self.preferences.accept_window_settings(values, ui),
             Err(error) => self.report(format!("无法保存设置：{error}"), true),
         }
+    }
+
+    // Capture the shell's ConfirmPlace request without patching APPDATA.
+    #[cfg(test)]
+    pub(crate) fn stop_asking_before_replacing_images(&mut self, _ui: &mut Ui<'_>) {
+        self.drops.stop_asking_requested = true;
     }
 
     /// Paste or pick images at a target already resolved by the editor.

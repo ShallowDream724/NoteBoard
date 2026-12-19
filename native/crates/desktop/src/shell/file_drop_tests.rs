@@ -356,6 +356,318 @@ fn clipboard_images_use_the_placement_worker_and_undo_as_one_edit() {
     assert_eq!(loaded.source.text(), body);
 }
 
+fn paste_fixture(folder: &std::path::Path) -> (Harness, String) {
+    let (note, body) = media_note(folder);
+    let mut h = open_fixture(vec![note]);
+    h.app.drops.image_staging = Some(folder.join("drafts"));
+    settle(&mut h);
+    focus_opening(&mut h);
+    (h, body)
+}
+
+fn focus_opening(h: &mut Harness) {
+    let p = label_bounds(h, "正文段落")[0];
+    h.click(p.x + 2., p.y + p.h * 0.5);
+    h.key(Key::End);
+}
+
+fn single_photo(h: &Harness) -> (f32, f32) {
+    let r = label_bounds(h, "单图")[0];
+    (r.x + r.w * 0.5, r.y + 72.)
+}
+
+fn note_source(h: &Harness) -> String {
+    h.app.active_tab().and_then(Tab::ready).unwrap().source.text()
+}
+
+fn wait_for_image(h: &mut Harness) {
+    h.wait_until(|app| app.active_tab().and_then(Tab::ready)
+        .is_some_and(|tab| tab.source.text().contains(".noteboard-assets")));
+}
+
+// Drive the real Ctrl+V path. The rich-text fallback also needs an in-memory
+// equivalent of the host clipboard's decoded selection for this one frame.
+fn paste_at(mut h: Harness, point: (f32, f32), text: Option<&'static str>, confirm: bool) -> Harness {
+    struct Paste {
+        app: Desktop,
+        clipboard: Option<cpui::TransferData>,
+        dialog: bool,
+    }
+
+    impl cpui::App for Paste {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(data) = self.clipboard.take() {
+                if let Some(image) = data.image {
+                    ui.copy_image(image);
+                } else {
+                    ui.copy_text(data.text.unwrap());
+                }
+                let data = ui.clipboard_data().unwrap();
+                let nodes = data.image.map(|image| {
+                    let root = self.app.drops.image_staging.as_ref().unwrap();
+                    let src = noteboard_workspace::image_assets::stage_bytes(root, "png", image.png()).unwrap();
+                    vec![serde_json::json!({"type":"image", "attrs":{"src":src,"alt":"图片"}})]
+                });
+                crate::rich::OFFSCREEN_PASTE.set(Some(noteboard_clipboard::DecodedPaste {
+                    plain: data.text.unwrap_or_default(),
+                    structured: nodes.is_some(),
+                    nodes,
+                }));
+            }
+            self.app.ui(ui);
+            self.dialog = ui.is_dialog_open("noteboard-place-confirm");
+        }
+    }
+
+    h.context.input.pointer = Some(point);
+    h.frame();
+    h.context.input.text = text.unwrap_or_default().to_owned();
+    h.context.input.push_shortcut(Shortcut::command('v'));
+    let mut paste = Paste {
+        app: h.app,
+        clipboard: Some(cpui::TransferData {
+            text: text.map(str::to_owned),
+            image: text.is_none().then(|| cpui::ClipboardImage::from_png(test_image_png()).unwrap()),
+            ..Default::default()
+        }),
+        dialog: false,
+    };
+    h.context.frame(&mut h.target, &mut paste);
+    let intercepted = crate::rich::OFFSCREEN_PASTE.take().is_some();
+    if confirm {
+        assert!(intercepted, "the caret handled a paste over the photo");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !paste.dialog {
+            assert!(Instant::now() < deadline, "confirmation did not open: {:?}", paste.app.status);
+            h.context.frame(&mut h.target, &mut paste);
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+    assert_eq!(paste.dialog, confirm);
+    h.app = paste.app;
+    h.frame();
+    h
+}
+
+#[test]
+fn hover_paste_fills_an_empty_cell_once_without_confirming() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (h, body) = paste_fixture(tmp.path());
+    let point = pointer_target(&h, "添加图片");
+    let mut h = paste_at(h, point, None, false);
+    wait_for_image(&mut h);
+    let blocks = rich_blocks(&h);
+    assert_eq!(blocks.len(), 4);
+    assert!(staged(&blocks[1]["content"][1]["content"][0]));
+    assert_eq!(blocks[0]["content"][0]["text"], "开头段落");
+    h.shortcut('z');
+    assert_eq!(note_source(&h), body);
+}
+
+#[test]
+fn hover_paste_confirms_replacement_and_escape_keeps_the_original() {
+    for key in [Key::Escape, Key::Enter] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, body) = paste_fixture(tmp.path());
+        let photo = single_photo(&h);
+        let mut h = paste_at(h, photo, None, true);
+        assert_eq!(note_source(&h), body);
+        assert!(!label_bounds(&h, "以后不再询问").is_empty());
+        h.key(key);
+        assert!(label_bounds(&h, "以后不再询问").is_empty());
+        if key == Key::Enter {
+            let blocks = rich_blocks(&h);
+            assert_eq!(blocks.len(), 4);
+            assert!(staged(&blocks[2]));
+            assert_eq!(blocks[2]["attrs"]["width"], "50%");
+            h.shortcut('z');
+        }
+        assert_eq!(note_source(&h), body);
+        assert!(!h.app.active_tab().unwrap().dirty());
+    }
+}
+
+#[test]
+fn text_over_a_photo_and_images_over_whitespace_paste_at_the_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (h, body) = paste_fixture(tmp.path());
+    let photo = single_photo(&h);
+    let mut h = paste_at(h, photo, Some("文字"), false);
+    assert_eq!(note_source(&h), body.replacen("开头段落", "开头段落文字", 1));
+    h.shortcut('z');
+    assert_eq!(note_source(&h), body);
+    settle(&mut h);
+    focus_opening(&mut h);
+    let first = label_bounds(&h, "正文段落")[0];
+    let mut h = paste_at(h, (first.x - 20., first.y + 5.), None, false);
+    let blocks = rich_blocks(&h);
+    assert_eq!(blocks[0]["content"][0]["text"], "开头段落");
+    assert!(staged(&blocks[1]), "{blocks:?}");
+    assert_eq!(blocks[blocks.len() - 3]["type"], "imageCollection");
+    assert_eq!(blocks[blocks.len() - 2]["attrs"]["alt"], "单图");
+    h.shortcut('z');
+    assert_eq!(note_source(&h), body);
+}
+
+#[test]
+fn hover_paste_confirmation_uses_the_source_revision_after_batched_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, _) = paste_fixture(tmp.path());
+    let id = h.app.active_tab().unwrap().id;
+    let loaded = h.app.tab_mut(id).unwrap().ready_mut().unwrap();
+    loaded.source.replace(0..0, "a");
+    loaded.source.replace(0..0, "b");
+    settle(&mut h);
+    focus_opening(&mut h);
+    let body = note_source(&h);
+    let photo = single_photo(&h);
+    let mut h = paste_at(h, photo, None, true);
+    h.key(Key::Enter);
+    assert!(staged(&rich_blocks(&h)[2]));
+    h.shortcut('z');
+    assert_eq!(note_source(&h), body);
+}
+
+#[test]
+fn confirming_with_dont_ask_again_emits_the_choice_without_saving_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (h, _) = paste_fixture(tmp.path());
+    let point = single_photo(&h);
+    let mut h = paste_at(h, point, None, true);
+    h.click_label("以后不再询问");
+    assert!(!h.app.drops.stop_asking_requested);
+    h.key(Key::Enter);
+    assert!(staged(&rich_blocks(&h)[2]), "Enter must accept the card even with checkbox focus");
+    assert!(h.app.drops.stop_asking_requested, "Enter must keep the checkbox choice");
+}
+
+#[test]
+fn an_external_drop_keeps_the_held_edge_and_the_announced_image_count() {
+    for (count, actual, edge) in [(1, 1, true), (2, 1, false), (1, 2, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, body) = paste_fixture(tmp.path());
+        let bounds = label_bounds(&h, "单图")[0];
+        let (mut x, y) = single_photo(&h);
+        if edge {
+            // Move four pixels past the nominal band, still inside hysteresis.
+            h.app.drops.image_hover = Some(((bounds.x + 3., y), count));
+            h.frame();
+            x = bounds.x + (bounds.w * 0.2).clamp(16., 72.) + 4.;
+        }
+        h.app.drops.image_hover = Some(((x, y), count));
+        h.frame();
+        h.app.drops.image_hover = None;
+        // Virtual names and readable images can disagree in either direction.
+        let picture = tmp.path().join("incoming.png");
+        fs::write(&picture, test_image_png()).unwrap();
+        drop_files(&mut h, (x, y), vec![picture; actual]);
+        wait_for_image(&mut h);
+        let blocks = rich_blocks(&h);
+        let pair = &blocks[2];
+        assert_eq!(pair["type"], "imageCollection", "hover count {count}: {pair}");
+        let original = usize::from(edge);
+        let cells = pair["content"].as_array().unwrap();
+        assert_eq!(cells.len(), actual + 1);
+        assert_eq!(cells[original]["content"][0]["attrs"]["alt"], "单图");
+        assert_eq!(cells.iter().filter(|cell| staged(&cell["content"][0])).count(), actual);
+        h.shortcut('z');
+        assert_eq!(note_source(&h), body);
+    }
+}
+
+#[test]
+fn leaving_an_invalid_hover_restores_hover_paste() {
+    // The shell editor rectangle includes a docked outline outside the note
+    // viewport. Simulate that extra area without changing navigation settings.
+    struct Miss(Desktop);
+    impl cpui::App for Miss {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let id = self.0.active_tab().unwrap().id;
+            self.0.route_file_drops(ui, crate::app::file_drop::Layout {
+                note: Some((id, cpui::Rect::new(0., 0., 1500., 800.))),
+                ..Default::default()
+            });
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, _) = paste_fixture(tmp.path());
+    let mut miss = Miss(h.app);
+    miss.0.drops.image_hover = Some(((1300., 240.), 1));
+    h.context.frame(&mut h.target, &mut miss);
+    h.app = miss.0;
+    h.app.drops.image_hover = None;
+    settle(&mut h);
+    focus_opening(&mut h);
+    let point = pointer_target(&h, "添加图片");
+    let mut h = paste_at(h, point, None, false);
+    wait_for_image(&mut h);
+    assert!(staged(&rich_blocks(&h)[1]["content"][1]["content"][0]));
+}
+
+#[cfg(windows)]
+#[test]
+fn escape_during_a_drag_suppresses_only_the_release_click() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, body) = paste_fixture(tmp.path());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.context.accessibility().nodes.iter().any(|(_, node)| {
+        node.label() == Some("单图") && node.role() == cpui::accesskit::Role::Button
+    }) {
+        assert!(Instant::now() < deadline, "the photo did not finish loading");
+        h.frame();
+        thread::sleep(Duration::from_millis(3));
+    }
+    let viewing = |h: &Harness| h.app.active_tab().and_then(Tab::ready).unwrap()
+        .note.as_ref().unwrap().view.viewing_editable_photo();
+    let from = single_photo(&h);
+    h.context.input.pointer = Some(from);
+    h.context.input.pressed = true;
+    h.context.input.down = true;
+    h.frame();
+    h.context.input.pointer = Some(pointer_target(&h, "添加图片"));
+    assert_eq!(h.frame().cursor, CursorIcon::Move);
+    h.key(Key::Escape);
+    h.context.input.pointer = Some(from);
+    h.context.input.down = false;
+    h.context.input.released = true;
+    h.frame();
+    assert!(!viewing(&h));
+    assert_eq!(note_source(&h), body);
+    h.click(from.0, from.1);
+    assert!(viewing(&h), "an ordinary click should still open the viewer");
+}
+
+#[test]
+fn a_source_edit_invalidates_an_open_confirmation_even_on_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (h, body) = paste_fixture(tmp.path());
+    let photo = single_photo(&h);
+    let mut h = paste_at(h, photo, None, true);
+    let id = h.app.active_tab().unwrap().id;
+    h.app.tab_mut(id).unwrap().ready_mut().unwrap().source.replace(0..0, "编辑");
+    h.key(Key::Enter);
+    assert_eq!(note_source(&h), format!("编辑{body}"));
+    assert!(label_bounds(&h, "以后不再询问").is_empty());
+}
+
+#[test]
+fn a_sidebar_image_batch_over_the_limit_is_refused_before_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, body) = paste_fixture(tmp.path());
+    let paths = (0..=crate::image_sources::MAX_ITEMS)
+        .map(|i| tmp.path().join(format!("{i}.png"))).collect();
+    h.app.drops.start_move(tmp.path(), paths, (0., 0.));
+    h.context.input.down = true;
+    h.context.input.pointer = Some(pointer_target(&h, "添加图片"));
+    assert_eq!(h.frame().cursor, CursorIcon::NotAllowed);
+    h.context.input.down = false;
+    h.context.input.released = true;
+    h.frame();
+    assert!(h.app.status.as_ref().is_some_and(|(message, _)| message.contains("256")));
+    assert_eq!(note_source(&h), body);
+    assert!(!tmp.path().join("drafts").exists());
+}
+
 #[test]
 fn dropped_images_fill_a_cell_pair_up_beside_a_photo_and_group_between_blocks() {
     let temporary = tempfile::tempdir().unwrap();

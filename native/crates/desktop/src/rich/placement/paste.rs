@@ -73,7 +73,9 @@ impl RichView {
         path: Option<&Path>,
     ) -> Option<RichAction> {
         let confirm = self.placement.confirm.as_mut()?;
-        if document.revision() != confirm.revision || !ui.is_dialog_open(DIALOG) {
+        // The placement lease belongs to the source buffer. A single rich
+        // document sync can include several edits to that buffer.
+        if self.version != Some(confirm.revision) || !ui.is_dialog_open(DIALOG) {
             self.placement.confirm = None;
             ui.close_dialog(DIALOG);
             return None;
@@ -150,11 +152,18 @@ impl<'a> Card<'a> {
                             thumbnail(ui, p, after, path, &label);
                         }
                     });
-                    ui.checkbox(stop_asking, "以后不再询问");
+                    // CPUI activates a focused checkbox on Enter as well as
+                    // Space. Enter accepts the card with its existing choice.
+                    let mut checked = *stop_asking;
+                    let checkbox = ui.checkbox(&mut checked, "以后不再询问").response();
+                    let confirm_key = ui.key_pressed_on(&checkbox, Key::Enter);
+                    if !confirm_key {
+                        *stop_asking = checked;
+                    }
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         let cancel = ui.button("取消").outline().metrics(35., 15., 6., font, 14.).clicked();
                         let accept = ui.button(self.action).primary().metrics(35., 15., 6., font, 14.).clicked()
-                            || ui.key_pressed(Key::Enter);
+                            || confirm_key || ui.key_pressed(Key::Enter);
                         if cancel { Some(false) } else if accept { Some(true) } else { None }
                     })
                 })

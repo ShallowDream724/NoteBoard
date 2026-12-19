@@ -30,6 +30,8 @@ mod presentation;
 mod rendered_blocks;
 mod scroll;
 mod selection;
+#[cfg(test)]
+pub(crate) use selection::clipboard::OFFSCREEN_PASTE;
 mod table;
 pub(crate) mod toolbar;
 mod transactions;

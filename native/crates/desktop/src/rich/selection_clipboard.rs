@@ -14,6 +14,13 @@ use super::RichAction;
 #[cfg(test)]
 thread_local! {pub(in crate::rich) static FORBID_HOST_CLIPBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
 
+// Offscreen CPUI writes stay in the frame. Snapshot::capture would instead
+// read the user's Windows clipboard, including rich formats from other apps.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OFFSCREEN_PASTE: std::cell::Cell<Option<DecodedPaste>> = const { std::cell::Cell::new(None) };
+}
+
 pub(in crate::rich) fn copy(
     ui: &mut Ui<'_>,
     document: &Document,
@@ -210,6 +217,10 @@ fn capture(
     }
     #[cfg(test)]
     FORBID_HOST_CLIPBOARD.with(|flag| assert!(!flag.get(), "unexpected system clipboard read"));
+    #[cfg(test)]
+    if let Some(decoded) = OFFSCREEN_PASTE.take() {
+        return target.action(from, to, Ok(decoded), None);
+    }
     let snapshot = match Snapshot::capture(plain) {
         Ok(snapshot) => snapshot,
         Err(error) => return Some(RichAction::Rejected(format!("无法读取剪贴板：{error}"))),
