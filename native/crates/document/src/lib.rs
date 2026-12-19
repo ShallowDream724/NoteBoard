@@ -23,6 +23,7 @@ pub use numbering::{NumberingContext, NumberingEdit, NumberingPreview, Numbering
 pub use positions::SemanticAnchor;
 pub use references::{document_directory, has_relative_references, rebase_references};
 pub use rich_edit::{BlockEdit, RichBlockMove, RichBlockMoveResult, RichFormat, TextAlignment, TextMark};
+pub use rich_edit::{Arrange, OnFilled, PlaceSource, PlaceTarget};
 pub use table::{TableArea, TableEdit, TableScope, TableVerticalAlignment};
 
 use serde_json::Value;

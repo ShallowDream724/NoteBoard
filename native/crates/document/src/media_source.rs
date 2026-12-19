@@ -68,17 +68,21 @@ fn slot_source(slot: &Value) -> Option<String> {
     Some(item)
 }
 
-pub(super) fn project(n: &Value) -> Option<String> {
-    let attrs = &n["attrs"];
-    let default_width = matches!(attr(n, "width"), "" | "100%");
-    let default_align = matches!(attr(n, "align"), "" | "center");
-    let caption = match attrs["captionContent"].as_array() {
+pub(crate) fn caption_paragraph(n: &Value) -> Option<Value> {
+    match n["attrs"]["captionContent"].as_array() {
         Some(runs) if !runs.is_empty() => Some(node("paragraph", runs.clone())),
         _ if !attr(n, "caption").is_empty() => {
             Some(node("paragraph", vec![text(attr(n, "caption"))]))
         }
         _ => None,
-    };
+    }
+}
+
+pub(super) fn project(n: &Value) -> Option<String> {
+    let attrs = &n["attrs"];
+    let default_width = matches!(attr(n, "width"), "" | "100%");
+    let default_align = matches!(attr(n, "align"), "" | "center");
+    let caption = caption_paragraph(n);
     let (mut label, mut body) = if ty(n) == "image" {
         let image = image_link(n);
         if caption.is_none()

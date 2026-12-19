@@ -22,6 +22,9 @@ mod rich_restore;
 mod rich_list;
 #[path = "rich_image.rs"]
 mod rich_image;
+#[path = "rich_place.rs"]
+mod rich_place;
+pub use rich_place::{Arrange, OnFilled, PlaceSource, PlaceTarget};
 
 #[path = "rich_copy.rs"]
 pub(crate) mod rich_copy;

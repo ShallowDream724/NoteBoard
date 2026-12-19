@@ -378,16 +378,20 @@ fn captioned(mut c: Vec<Value>, kind: &str) -> Option<Value> {
         if c.iter().any(|n| !matches!(ty(n), "text" | "hardBreak")) {
             return None;
         }
-        let mut plain = String::new();
-        crate::visible(&caption, &mut plain);
-        n["attrs"]["caption"] = plain.into();
-        let mut caption_nodes = c.to_vec();
-        for node in &mut caption_nodes {
-            crate::positions::untrack(node);
-        }
-        n["attrs"]["captionContent"] = caption_nodes.into();
+        set_caption(&mut n, &caption);
     }
     Some(n)
+}
+
+pub(crate) fn set_caption(n: &mut Value, paragraph: &Value) {
+    let mut plain = String::new();
+    crate::visible(paragraph, &mut plain);
+    n["attrs"]["caption"] = plain.into();
+    let mut runs = children(paragraph).to_vec();
+    for node in &mut runs {
+        crate::positions::untrack(node);
+    }
+    n["attrs"]["captionContent"] = runs.into();
 }
 
 fn slot(item: &Value) -> Option<Value> {

@@ -280,11 +280,7 @@ impl Document {
                 moved.push(node.clone());
             }
         }
-        let mut edit = Roots {
-            document: self,
-            changes: BTreeMap::new(),
-            insertion: None,
-        };
+        let mut edit = Roots::new(self);
         for run in plan.runs.iter().rev() {
             let (from, end) = run.removal();
             let source_list = run.first.parent.as_ref().filter(|parent| {
@@ -446,13 +442,17 @@ impl RichBlockMove {
     }
 }
 
-struct Roots<'a> {
+pub(super) struct Roots<'a> {
     document: &'a Document,
     changes: BTreeMap<usize, Vec<Value>>,
     insertion: Option<(usize, Vec<Value>)>,
 }
 
-impl Roots<'_> {
+impl<'a> Roots<'a> {
+    pub(super) fn new(document: &'a Document) -> Self {
+        Self { document, changes: BTreeMap::new(), insertion: None }
+    }
+
     fn current(&self, at: &SemanticAnchor) -> Option<&Value> {
         let root = match self.changes.get(&at.block_index) {
             Some(nodes) => nodes.first()?,
@@ -477,12 +477,44 @@ impl Roots<'_> {
         Ok(self.changes.get_mut(&index).unwrap())
     }
 
-    fn node(&mut self, at: &SemanticAnchor) -> Result<&mut Value, EditError> {
+    pub(super) fn node(&mut self, at: &SemanticAnchor) -> Result<&mut Value, EditError> {
         let root = self
             .root(at.block_index)?
             .first_mut()
             .ok_or_else(selection_error)?;
         node_at_mut(root, &at.path).ok_or_else(selection_error)
+    }
+
+    /// Top-level keys stay in original coordinates until projection. Only
+    /// paths inside a modified root need to follow a removed sibling.
+    pub(super) fn remove(
+        &mut self,
+        at: &SemanticAnchor,
+        target: &mut SemanticAnchor,
+    ) -> Result<(), EditError> {
+        let from = Location::at(at);
+        let mut destination = Location::at(target);
+        self.splice(&from, from.slot + 1, Vec::new())?;
+        map_boundary(&mut destination, &from, from.slot + 1);
+        *target = destination.address();
+        Ok(())
+    }
+
+    pub(super) fn insert_blocks(
+        &mut self,
+        at: &SemanticAnchor,
+        after: bool,
+        nodes: Vec<Value>,
+    ) -> Result<(ProjectedEdit, SemanticAnchor), EditError> {
+        let target = Location::at(at);
+        let boundary = if after { target.next() } else { target.clone() };
+        let (root, slot, parent) = self.insert(&boundary, &target, false, nodes)?;
+        let (edit, offset) = self.project(root)?;
+        let address = match parent {
+            Some(path) => child(&address_for(edit.indices[offset], path), slot),
+            None => address_for(edit.indices[offset + slot], Vec::new()),
+        };
+        Ok((edit, address))
     }
 
     fn splice(&mut self, at: &Location, end: usize, nodes: Vec<Value>) -> Result<(), EditError> {
@@ -626,14 +658,7 @@ impl Roots<'_> {
         boundaries
     }
 
-    fn project_positions(
-        self,
-        root: usize,
-        start: usize,
-        path: Option<Vec<usize>>,
-        count: usize,
-        mut headings: Vec<(usize, usize)>,
-    ) -> Result<(ProjectedEdit, Selection, Vec<(usize, usize)>), EditError> {
+    pub(super) fn project(&self, root: usize) -> Result<(ProjectedEdit, usize), EditError> {
         let edit = {
             let blocks = self.document.block_slice();
             let mut changes: Vec<_> = self
@@ -652,6 +677,18 @@ impl Roots<'_> {
             .range(..root)
             .map(|(_, nodes)| nodes.len())
             .sum::<usize>();
+        Ok((edit, offset))
+    }
+
+    fn project_positions(
+        self,
+        root: usize,
+        start: usize,
+        path: Option<Vec<usize>>,
+        count: usize,
+        mut headings: Vec<(usize, usize)>,
+    ) -> Result<(ProjectedEdit, Selection, Vec<(usize, usize)>), EditError> {
+        let (edit, offset) = self.project(root)?;
         let address = |slot| match &path {
             Some(path) => child(&address_for(edit.indices[offset], path.clone()), slot),
             None => address_for(edit.indices[offset + slot], Vec::new()),
