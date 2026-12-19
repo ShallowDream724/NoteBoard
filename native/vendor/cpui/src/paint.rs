@@ -379,15 +379,11 @@ fn paint_node<A: App>(
             focused,
             caret,
             size,
-            mono,
+            font,
             weight,
         } => {
             let area = clip.intersect(inner);
-            let face = if *mono {
-                Font::mono(*size)
-            } else {
-                Font::ui(*size)
-            }.weight(*weight);
+            let face = Font::new(*font, *size).weight(*weight);
             let m = frame.metrics(face);
             let line = (m.ascent + m.descent).ceil();
             let color = if *placeholder {

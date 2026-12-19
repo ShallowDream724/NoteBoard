@@ -67,8 +67,8 @@ pub(super) struct Layout<'r> {
     pub(super) area_width: f32,
     /// Measured as dots; positions remain byte positions in the real text.
     pub(super) password: bool,
-    /// In the monospace font.
-    pub(super) mono: bool,
+    /// The font kind: interface, monospace or an app's own stack.
+    pub(super) font: cpui_render::FontKind,
     pub(super) weight: crate::FontWeight,
 }
 
@@ -83,10 +83,7 @@ impl Layout<'_> {
     }
 
     pub(super) fn face(&self) -> Font {
-        match self.mono {
-            true => Font::mono(self.size),
-            false => Font::ui(self.size),
-        }.weight(self.weight)
+        Font::new(self.font, self.size).weight(self.weight)
     }
 
     pub(super) fn shown_width(&self, text: &str) -> f32 {
@@ -468,10 +465,18 @@ impl<'v> Editor<'v, '_> {
             return;
         };
         let layout = &self.layout;
-        // The size, which is positive, with the font in its sign.
-        let face = layout.size.to_bits() | u32::from(layout.mono) << 31;
+        // The size; the font kind goes between the weight (under 4096) and
+        // the font revision.
+        let face = layout.size.to_bits();
+        let kind = match layout.font {
+            cpui_render::FontKind::Ui => 0,
+            cpui_render::FontKind::Mono => 1,
+            cpui_render::FontKind::Math => 2,
+            cpui_render::FontKind::Custom(index) => 3 + u64::from(index),
+            _ => 0xff,
+        };
         let revision = layout.renderer.font_system().revision();
-        let measure = (face, (revision << 16) | u64::from(layout.weight.0));
+        let measure = (face, (revision << 24) | kind << 12 | u64::from(layout.weight.0));
         let width_of = |s: &str| layout.width(s);
         self.wrapped.measured = self.across;
         (self.wrapped).rewrap(self.value, width, measure, width_of, &mut self.lines);
@@ -955,7 +960,7 @@ impl<'v> Editor<'v, '_> {
             focused,
             caret,
             size: self.layout.size,
-            mono: self.layout.mono,
+            font: self.layout.font,
             weight: self.layout.weight,
         };
         (element, text, placeholder_shown, caret_rect)

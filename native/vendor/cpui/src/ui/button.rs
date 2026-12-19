@@ -69,6 +69,7 @@ pub struct Button {
     focusable_when_disabled: bool,
     metrics: Option<ButtonMetrics>,
     weight: crate::FontWeight,
+    font: crate::FontKind,
     colors: Option<ButtonColors>,
     /// The action triggered on click and its first key.
     action: Option<(ActionKey, Option<Shortcut>)>,
@@ -126,6 +127,7 @@ impl<'a> Ui<'a> {
             focusable_when_disabled: false,
             metrics: None,
             weight: crate::FontWeight::NORMAL,
+            font: crate::FontKind::Ui,
             colors: None,
             action: None,
         };
@@ -137,6 +139,12 @@ impl Element<'_, '_, Button> {
     /// Chooses the font weight of the button label.
     pub fn font_weight(self, weight: crate::FontWeight) -> Self {
         self.with(|b| b.weight = weight)
+    }
+
+    /// Chooses the font of the button label: the interface font unless a label shows the
+    /// user's own text in another, as a title written in a document's font does.
+    pub fn font(self, kind: crate::FontKind) -> Self {
+        self.with(|b| b.font = kind)
     }
 
     /// Sets the control's logical-pixel height, horizontal padding, radius and glyph sizes.
@@ -592,7 +600,7 @@ impl Widget for Button {
         if !icon_only {
             ui.text_node(super::TextSpec {
                 text: self.text.clone(),
-                font: crate::Font::ui(metrics.text_size).weight(self.weight),
+                font: crate::Font::new(self.font, metrics.text_size).weight(self.weight),
                 color: text,
                 wrap: false,
                 line_clamp: None,

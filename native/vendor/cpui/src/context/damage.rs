@@ -565,10 +565,10 @@ impl Context {
                 focused,
                 caret,
                 size,
-                mono,
+                font,
                 weight,
             } => {
-                (2u8, mono, weight.0, caret).hash(&mut h);
+                (2u8, font, weight.0, caret).hash(&mut h);
                 (
                     text(t),
                     preedit.clone(),

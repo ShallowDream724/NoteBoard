@@ -37,7 +37,7 @@ pub struct TextInput<'v> {
     height: Option<Sizing>,
     rows: Option<u32>,
     max_rows: Option<u32>,
-    mono: bool,
+    font: cpui_render::FontKind,
     weight: crate::FontWeight,
     no_wrap: bool,
     auto_height: Option<(f32, f32)>,
@@ -251,7 +251,7 @@ impl<'a> Ui<'a> {
             height: None,
             rows: None,
             max_rows: None,
-            mono: false,
+            font: cpui_render::FontKind::Ui,
             weight: crate::FontWeight::NORMAL,
             no_wrap: false,
             auto_height: None,
@@ -445,7 +445,23 @@ impl Element<'_, '_, TextInput<'_>> {
     /// # });
     /// ```
     pub fn mono(self) -> Self {
-        self.with(|i| i.mono = true)
+        self.font(cpui_render::FontKind::Mono)
+    }
+
+    /// The font to edit in: a built-in kind, or a stack registered with
+    /// [`Options::fonts`](crate::Options::fonts), as a document's own font is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::FontKind;
+    /// # let mut title = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.text_input(&mut title).font(FontKind::Custom(0)).placeholder("Title");
+    /// # });
+    /// ```
+    pub fn font(self, kind: cpui_render::FontKind) -> Self {
+        self.with(|i| i.font = kind)
     }
 
     /// Keeps each line of a [multiline](Self::multiline) input whole and scrolls across to the
@@ -671,7 +687,7 @@ impl Widget for TextInput<'_> {
             height: tall,
             rows,
             max_rows,
-            mono,
+            font,
             weight,
             no_wrap,
             auto_height,
@@ -700,11 +716,7 @@ impl Widget for TextInput<'_> {
         let mut response = ui.respond(id);
         let theme = ui.ctx.theme;
         let size = control.font(&theme);
-        let face = if mono {
-            Font::mono(size)
-        } else {
-            Font::ui(size)
-        }.weight(weight);
+        let face = Font::new(font, size).weight(weight);
         let metrics = ui.renderer.font_system().metrics(face);
         let line = (metrics.ascent + metrics.descent).ceil();
         let pad = (
@@ -790,7 +802,7 @@ impl Widget for TextInput<'_> {
                 // Where a right-to-left line is placed within the text area.
                 area_width: view.0,
                 password: password && !revealed,
-                mono,
+                font,
                 weight,
             },
             // Before the width is known, only paragraphs break: a pixel would put every

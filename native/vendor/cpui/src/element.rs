@@ -79,8 +79,8 @@ pub(crate) enum Content {
         /// Whether the caret shows in this frame: it blinks while the input keeps focus.
         caret: bool,
         size: f32,
-        /// In the monospace font.
-        mono: bool,
+        /// The font: the interface font unless the input asks for another.
+        font: cpui_render::FontKind,
         weight: cpui_render::FontWeight,
     },
     /// `checked` is the fill progress, `mixed` the check-to-dash progress and `hover` the
