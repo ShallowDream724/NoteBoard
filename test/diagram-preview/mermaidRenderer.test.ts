@@ -18,7 +18,8 @@ it('serializes editor/export renders, drops canceled queued work, and releases a
   fail(new Error('Broken syntax')); await failure;
   expect(await third).toBe('<svg>Final result</svg>');
   expect(engine.render.mock.calls.map(call => call[1])).toEqual(['broken', 'final']);
-  expect(engine.initialize.mock.calls.map(call => call[0].theme)).toEqual(['base', 'default']);
+  // Both NoteBoard palettes: dark for the editor, its own light one for export.
+  expect(engine.initialize.mock.calls.map(call => call[0].themeVariables.primaryColor)).toEqual(['#25364c', '#eff6ff']);
   expect(engine.initialize.mock.calls[0][0].themeVariables.lineColor).toBe('#a4b3c9');
   expect(document.body.children).toHaveLength(0);
 });

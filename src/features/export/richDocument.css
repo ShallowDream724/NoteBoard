@@ -8,6 +8,14 @@
 .export-disclosure { border: 1px solid var(--editor-border, #d8dee7); border-radius: 8px; margin: .8em 0; overflow: clip; }
 .export-disclosure > summary { padding: .65em .9em; background: #f8f9fb; font-weight: 600; cursor: pointer; break-after: avoid; }
 .export-disclosure[open] > summary { border-bottom: 1px solid #e5e9ef; }
+/* The rounded triangle the editor draws (native/crates/desktop/src/shell/disclosure.rs). */
+.export-disclosure > summary { display: flex; align-items: center; gap: .4em; list-style: none; }
+.export-disclosure > summary::-webkit-details-marker { display: none; }
+.export-disclosure > summary::before {
+  content: ''; flex: none; width: .9em; height: .9em; background: currentColor; opacity: .6;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.24C3 3.15 4.19 2.47 5.13 3.04L8.03 4.8C8.93 5.35 8.93 6.65 8.03 7.2L5.13 8.96C4.19 9.53 3 8.85 3 7.76Z'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.24C3 3.15 4.19 2.47 5.13 3.04L8.03 4.8C8.93 5.35 8.93 6.65 8.03 7.2L5.13 8.96C4.19 9.53 3 8.85 3 7.76Z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.export-disclosure[open] > summary::before { transform: rotate(90deg); }
 .export-disclosure > div { padding: .7em 1em; background: #fdfdfe; }
 .export-disclosure > div > :first-child { margin-top: 0; }
 .export-disclosure > div > :last-child { margin-bottom: 0; }
@@ -28,4 +36,5 @@ a[href^="#export-note-"] { font-size: .8em; vertical-align: super; margin-inline
   .export-image-carousel[data-enhanced] > .export-image-slot { display: block; }
   .export-carousel-controls { display: none; }
   .export-disclosure > div { display: block !important; }
+  .export-disclosure > summary::before { transform: rotate(90deg); }
 }

@@ -30,9 +30,55 @@ const NOTEBOARD_LIGHT: MermaidConfig['themeVariables'] = {
   noteBkgColor: '#fefce8', noteBorderColor: '#e6d37a', noteTextColor: '#3f3a1e',
 };
 
-/** Rounded by default, as on screen; a diagram's own front matter may choose `classic` or `handDrawn`. */
-export function mermaidThemeConfig(theme: MermaidTheme): Pick<MermaidConfig, 'theme' | 'themeVariables' | 'look'> {
-  return { look: 'neo', ...mermaidColors(theme) };
+/** Sketched shapes fill with hatching in the fill color, which vanishes in the plain pale fills,
+ * and label in handwriting. Kept in step with `sketch` in native/crates/render/src/mermaid.rs. */
+const HAND_DRAWN: Record<'light' | 'sepia' | 'dark', MermaidConfig['themeVariables']> = {
+  light: {
+    primaryColor: '#bfdbfe', secondaryColor: '#bbf7d0', tertiaryColor: '#e9d5ff',
+    primaryBorderColor: '#5b7fb8', secondaryBorderColor: '#4f9a6c', tertiaryBorderColor: '#8b6bbf',
+    lineColor: '#5f6f86', defaultLinkColor: '#5f6f86', clusterBkg: '#eef2f7', actorBkg: '#bfdbfe',
+    actorBorder: '#5b7fb8', noteBkgColor: '#fde68a', noteBorderColor: '#c9a93a',
+  },
+  sepia: {
+    primaryColor: '#e2d3b4', secondaryColor: '#d3ddbd', tertiaryColor: '#e6cfc4',
+    primaryBorderColor: '#7a705f', secondaryBorderColor: '#6f7a5c', tertiaryBorderColor: '#8a6e62',
+    actorBkg: '#e2d3b4', actorBorder: '#7a705f',
+  },
+  dark: {
+    primaryColor: '#3a5a86', secondaryColor: '#2f6052', tertiaryColor: '#54467a',
+    primaryBorderColor: '#9bb3d4', secondaryBorderColor: '#8cc2b0', tertiaryBorderColor: '#b8a8d8',
+    actorBkg: '#3a5a86', actorBorder: '#9bb3d4',
+  },
+};
+/** Latin handwriting faces that ship with Windows, then KaiTi for Chinese. */
+const HAND_FONT = '"Segoe Print", "Ink Free", KaiTi, STKaiti, sans-serif';
+
+/** Whether front matter or an init directive asks for the hand-drawn look, as native detects it. */
+export function asksHandDrawn(code: string): boolean {
+  const asks = (text: string) => /look["']?\s*:\s*["']?handDrawn/.test(text);
+  const lines = code.split(/\r?\n/);
+  if (lines[0]?.trimEnd() === '---') {
+    for (const line of lines.slice(1)) {
+      if (line.trimEnd() === '---') break;
+      if (asks(line)) return true;
+    }
+  }
+  return lines.some(line => line.trimStart().startsWith('%%{') && asks(line));
+}
+
+/** Rounded by default, as on screen; a diagram's own front matter may choose `classic` or `handDrawn`.
+ * Labels use the document's font, or handwriting in a sketch. */
+export function mermaidThemeConfig(theme: MermaidTheme, code = '', font = ''): MermaidConfig {
+  const colors = mermaidColors(theme);
+  if (!asksHandDrawn(code)) {
+    if (!font) return { look: 'neo', ...colors };
+    return { look: 'neo', ...colors, fontFamily: font, themeVariables: { ...colors.themeVariables, fontFamily: font } };
+  }
+  const tone = theme === 'mo-ye' || theme === 'dark' ? 'dark' : theme === 'hu-po' ? 'sepia' : 'light';
+  return {
+    look: 'neo', theme: colors.theme, handDrawnSeed: 1, fontFamily: HAND_FONT,
+    themeVariables: { ...colors.themeVariables, ...HAND_DRAWN[tone], fontFamily: HAND_FONT },
+  };
 }
 
 function mermaidColors(theme: MermaidTheme): Pick<MermaidConfig, 'theme' | 'themeVariables'> {

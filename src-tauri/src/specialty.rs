@@ -262,7 +262,11 @@ pub(super) fn run(mut context: Context<Wry>, request: Request) -> Result<(), Str
             let window = if image_canvas {
                 builder.initialization_script("window.__NB_IMAGE_CANVAS__ = true;")
             } else if print_preview {
-                builder.initialization_script("window.__NB_PRINT_PREVIEW__ = true;")
+                // WebView2 only delivers touchpad pinches (as Ctrl+wheel) with zoom enabled.
+                // The preview scales its pages itself and blocks page zoom elsewhere.
+                builder
+                    .zoom_hotkeys_enabled(true)
+                    .initialization_script("window.__NB_PRINT_PREVIEW__ = true;")
             } else {
                 builder
             }

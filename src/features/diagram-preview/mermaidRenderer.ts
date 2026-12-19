@@ -16,7 +16,8 @@ async function processQueue(): Promise<void> {
     loading ??= import('mermaid').catch(error => { loading = undefined; throw error; });
     const mermaid = await loading;
     if (task.signal.aborted) { task.resolve(''); return; }
-    mermaid.default.initialize({ startOnLoad: false, securityLevel: 'strict', ...mermaidThemeConfig(task.theme) });
+    const font = getComputedStyle(document.documentElement).getPropertyValue('--content-font-family').trim();
+    mermaid.default.initialize({ startOnLoad: false, securityLevel: 'strict', ...mermaidThemeConfig(task.theme, task.code, font) });
     // A measurable, hidden host prevents Mermaid's temporary/error SVGs from
     // flashing in the editor. Every success, failure and cancellation releases it.
     host = document.createElement('div');

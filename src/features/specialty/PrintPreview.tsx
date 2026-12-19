@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TooltipProvider } from '../../components/Tooltip';
@@ -15,6 +15,20 @@ export default function PrintPreview({ snapshot }: { snapshot: PrintSource }) {
   const [phase, setPhase] = useState<'idle' | 'waiting' | 'approved'>('idle');
   const review = useRef<{ token: number; decided: boolean; approved: boolean } | null>(null);
   const busy = useRef(true);
+  // This window enables WebView2 zoom so touchpad pinches reach the page preview, which scales
+  // the pages itself. Anywhere else a pinch or zoom key would scale the whole interface.
+  useEffect(() => {
+    const wheel = (event: WheelEvent) => { if (event.ctrlKey || event.metaKey) event.preventDefault(); };
+    const key = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && ['+', '=', '-', '0'].includes(event.key)) event.preventDefault();
+    };
+    window.addEventListener('wheel', wheel, { passive: false });
+    window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('wheel', wheel);
+      window.removeEventListener('keydown', key);
+    };
+  }, []);
   const close = useCallback(() => {
     if (!review.current) void getCurrentWindow().destroy();
   }, []);

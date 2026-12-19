@@ -8,6 +8,14 @@
 :is(.ProseMirror, article[data-export-mode]) li[data-block-background]:not([data-type="taskItem"]) {
   box-shadow: -1.5em 0 var(--nb-block-background);
 }
+/* Printed fills match the editor's: rounded, padded, and a paragraph or heading that fits on one
+ * line is only as wide as its text (native/crates/desktop/src/rich/mod.rs, `styled_node`). */
+article[data-export-mode] [data-block-background] { border-radius: 8px; }
+article[data-export-mode] :is(p,h1,h2,h3,h4,h5,h6)[data-block-background] {
+  width: fit-content; max-width: 100%; box-sizing: border-box; padding: .45em .75em;
+}
+article[data-export-mode] :is(p,h1,h2,h3,h4,h5,h6)[data-block-background][style*="text-align:center"] { margin-inline: auto; }
+article[data-export-mode] :is(p,h1,h2,h3,h4,h5,h6)[data-block-background][style*="text-align:right"] { margin-inline-start: auto; }
 :is(.ProseMirror, article[data-export-mode]) :is([data-block-text-color],[data-block-auto-text]) :where(p,h1,h2,h3,h4,h5,h6,li,blockquote):not([data-block-text-color]):not([data-block-auto-text]) {
   color: inherit;
 }
