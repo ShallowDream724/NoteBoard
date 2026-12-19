@@ -89,6 +89,7 @@ pub enum DropEffect {
 #[cfg(windows)]
 #[derive(Debug, Default)]
 pub(crate) struct DragFeedback {
+    pub(crate) paths: std::sync::Arc<Vec<PathBuf>>,
     pub(crate) names: Vec<String>,
     pub(crate) effect: std::sync::Mutex<DropEffect>,
 }

@@ -976,6 +976,16 @@ impl<'a> Ui<'a> {
         self.ctx.input.drop_hover
     }
 
+    /// File paths offered through Windows CF_HDROP, excluding virtual files even when their
+    /// suggested names look like paths. Empty elsewhere or outside an external drag.
+    pub fn drop_hover_paths(&self) -> &[std::path::PathBuf] {
+        #[cfg(windows)]
+        if let Some(drag) = &self.ctx.input.drag_feedback {
+            return &drag.paths;
+        }
+        &[]
+    }
+
     /// Full paths followed by virtual file names, read once on entering a Windows window.
     /// Empty outside a drag or when names are unavailable.
     pub fn drop_hover_names(&self) -> &[String] {

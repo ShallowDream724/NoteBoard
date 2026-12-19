@@ -233,7 +233,9 @@ fn drop_target_tracks_pointer_button_modifiers_and_each_drags_effect() {
         let hover = drops.hover.unwrap();
         assert!(hover.kinds.files && !hover.kinds.text && !hover.right_button);
         let names = [r"C:\Temp\a.txt", r"C:\Temp\b.txt"];
-        assert_eq!(drops.feedback.unwrap().names, names);
+        let feedback = drops.feedback.unwrap();
+        assert_eq!(feedback.names, names);
+        assert_eq!(*feedback.paths, names.map(PathBuf::from));
         target.Drop(&files, keys, at, &mut effect).unwrap();
         assert_eq!(
             window.take().unwrap().event.unwrap().1.files,
@@ -285,6 +287,7 @@ fn original_file_and_png_are_both_available_along_with_markup_and_url() {
     let offer = Offer::new(&data);
     assert!(offer.kinds.files && offer.kinds.images && offer.kinds.url && offer.kinds.html);
     assert_eq!(offer.names(), ["original.jpg"]);
+    assert!(offer.paths.is_empty());
     put(&data, f.contents, 0, b"abc\0padding");
     let payload = offer.read(&data).unwrap();
     assert_eq!(payload.virtual_files[0].bytes, b"abc");

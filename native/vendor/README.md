@@ -36,7 +36,7 @@ Windows 在最后一次布局后、绘制前调用 `App::sync_native_overlays`�
 
 文本输入和按钮通过 `.font(FontKind)` 选择字体族，默认 `Ui`，`TextInput::mono()` 等同于 `.font(FontKind::Mono)`。笔记里的折叠块和提示块标题用 `FontKind::Custom(0)` 跟随正文字体。输入框的换行缓存以字体族、字重和文本修订号为键。
 
-Windows 窗口由框架统一登记 OLE 拖放。`Ui::drop_hover` 和 `Ui::drop_hover_names` 提供格式、落点、修饰键、右键拖动状态和文件名。每帧用 `Ui::set_drop_effect` 选择复制、移动、链接或拒绝，默认复制，受拖动源允许的操作限制。松手时从 `Ui::dropped_info` 读取最终落点和按键。`Ui::dropped_data` 与 `Ui::clipboard_data` 可同时取得文件路径、虚拟文件、PNG 图片、HTML 片段及来源网址、链接和纯文本。位图转换为 PNG，单个虚拟文件或图片限 32 MiB，一次合计最多 64 MiB。
+Windows 窗口由框架统一登记 OLE 拖放。`Ui::drop_hover` 提供格式、落点、修饰键和右键拖动状态。`Ui::drop_hover_names` 列出路径和虚拟文件名，`Ui::drop_hover_paths` 只提供来自 CF_HDROP 的磁盘路径。每帧用 `Ui::set_drop_effect` 选择复制、移动、链接或拒绝，默认复制，受拖动源允许的操作限制。松手时从 `Ui::dropped_info` 读取最终落点和按键。`Ui::dropped_data` 与 `Ui::clipboard_data` 可同时取得文件路径、虚拟文件、PNG 图片、HTML 片段及来源网址、链接和纯文本。位图转换为 PNG，单个虚拟文件或图片限 32 MiB，一次合计最多 64 MiB。
 
 框架、渲染器与图标使用 [CPUI 0.3.0 之后的同一份快照](https://github.com/DEEIX-AI/cpui/commit/39fdfe8ddd05b12c5b149a082a6388a0e3002e99)，通过工作区路径依赖锁定。
 

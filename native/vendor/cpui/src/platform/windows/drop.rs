@@ -179,6 +179,7 @@ impl IDropTarget_Impl for Target_Impl {
         let offer = data.as_ref().map(Offer::new).filter(|o| o.kinds.any());
         self.0.drag.replace(offer.map(|offer| Drag {
             feedback: Arc::new(DragFeedback {
+                paths: offer.paths.clone(),
                 names: offer.names(),
                 ..Default::default()
             }),

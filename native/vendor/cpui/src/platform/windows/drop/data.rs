@@ -1,7 +1,7 @@
 //! One IDataObject reader for both OLE drops and clipboard snapshots.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STGMEDIUM, STREAM_SEEK_SET, TYMED_HGLOBAL,
@@ -164,7 +164,7 @@ pub(in crate::platform::windows) fn kinds_of(data: &IDataObject) -> Kinds {
 /// Cache only names and sizes at drag entry. No FileContents, image or text request until Drop.
 pub(super) struct Offer {
     pub kinds: Kinds,
-    files: Vec<PathBuf>,
+    pub paths: Arc<Vec<PathBuf>>,
     descriptors: Vec<Descriptor>,
 }
 
@@ -183,13 +183,13 @@ impl Offer {
         }
         Self {
             kinds,
-            files,
+            paths: Arc::new(files),
             descriptors,
         }
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.files
+        self.paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .chain(self.descriptors.iter().map(|d| d.name.clone()))
@@ -198,11 +198,11 @@ impl Offer {
 
     pub fn read(self, data: &IDataObject) -> Option<TransferData> {
         let mut remaining = MAX_TOTAL;
-        for path in &self.files {
+        for path in self.paths.iter() {
             remaining = remaining.checked_sub(path.as_os_str().len())?;
         }
         let mut result = TransferData {
-            files: self.files,
+            files: Arc::unwrap_or_clone(self.paths),
             ..Default::default()
         };
         // Bound discarded reads too, including oversized streams without a declared size.
