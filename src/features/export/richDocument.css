@@ -5,7 +5,7 @@
 .export-image-slot img { display: block; width:100%; max-width: 100%; height: auto; margin: 0 auto; }
 .export-image-slot > p { margin: .45em 0; }
 .export-image-slot[data-empty] { min-height: 4em; }
-.export-disclosure { border: 1px solid var(--editor-border, #d8dee7); border-radius: 8px; margin: .8em 0; overflow: clip; }
+.export-disclosure { --disclosure-radius: 8px; --disclosure-border-width: 1px; border: var(--disclosure-border-width) solid var(--editor-border, #d8dee7); border-radius: var(--disclosure-radius); margin: .8em 0; overflow: clip; }
 .export-disclosure > summary { padding: .65em .9em; background: #f8f9fb; font-weight: 600; cursor: pointer; break-after: avoid; }
 .export-disclosure[open] > summary { border-bottom: 1px solid #e5e9ef; }
 /* The rounded triangle the editor draws (native/crates/desktop/src/shell/disclosure.rs). */
@@ -35,6 +35,13 @@ a[href^="#export-note-"] { font-size: .8em; vertical-align: super; margin-inline
   .export-image-carousel[data-enhanced] { display: grid; }
   .export-image-carousel[data-enhanced] > .export-image-slot { display: block; }
   .export-carousel-controls { display: none; }
-  .export-disclosure > div { display: block !important; }
+  /* Keep the fill on the fragmented border box so continuation pages can
+   * paint their own rounded corners without clipping any of the body. */
+  .export-disclosure { overflow: visible; background-color: #fdfdfe; }
+  .export-disclosure > summary {
+    --disclosure-inner-radius: calc(var(--disclosure-radius) - var(--disclosure-border-width));
+    border-radius: var(--disclosure-inner-radius) var(--disclosure-inner-radius) 0 0;
+  }
+  .export-disclosure > div { display: block !important; background-color: transparent; }
   .export-disclosure > summary::before { transform: rotate(90deg); }
 }

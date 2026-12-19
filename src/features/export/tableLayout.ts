@@ -1,5 +1,6 @@
 export interface TableWidths { natural: number[]; minimum: number[] }
 import { renderedScale } from './layoutMetrics';
+import { buildLogicalTableGrid } from '../editor-md/tableGrid';
 
 export interface TablePresentation { style: string; columns: Element[]; rows: Array<{ height: string; minimum: string }> }
 /** Keep column metadata and row heights, not another copy of every cell. */
@@ -101,30 +102,37 @@ export function setAutomaticTableWidths(table: HTMLTableElement, widths: readonl
 }
 
 /** Cell-owned outer rules stop at real row boundaries when a table fragments.
- * Only the first logical column needs occupancy tracking; a spanning left cell
- * already owns that edge on the following rows. Rowspans stop at their section. */
+ * Track both outer columns through rowspans. Rowspans stop at their section. */
 export function markTableEdges(table: HTMLTableElement) {
   // Worker DOMs expose the serialized tree but may omit browser-only table APIs.
   const rows = table.rows ? Array.from(table.rows) : Array.from(table.querySelectorAll<HTMLTableRowElement>(':scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr, :scope > tr'));
+  const sections = [];
+  let width = 0;
   let start = 0;
   while (start < rows.length) {
     let end = start + 1;
     while (end < rows.length && rows[end].parentElement === rows[start].parentElement) end++;
-    let leftSpan = 0;
-    for (let index = start; index < end; index++) {
-      const row = rows[index];
-      const cells = row.cells ? Array.from(row.cells) : Array.from(row.children).filter(child => ['TD', 'TH'].includes(child.tagName)) as HTMLTableCellElement[];
-      for (const [column, cell] of cells.entries()) {
-        const rowspan = cell.rowSpan ?? Number(cell.getAttribute('rowspan') ?? 1);
-        const span = rowspan === 0 ? end - index : Math.min(rowspan, end - index);
-        const edges: string[] = [];
-        if (column === 0 && leftSpan === 0) { edges.push('left'); leftSpan = span; }
-        if (index === 0) edges.push('top');
-        if (end === rows.length && index + span === end) edges.push('bottom');
-        if (edges.length) cell.dataset.exportEdge = edges.join(' '); else delete cell.dataset.exportEdge;
-      }
-      leftSpan = Math.max(0, leftSpan - 1);
-    }
+    const cells = rows.slice(start, end).map(row => row.cells ? Array.from(row.cells)
+      : Array.from(row.children).filter(child => ['TD', 'TH'].includes(child.tagName)) as HTMLTableCellElement[]);
+    const grid = buildLogicalTableGrid(cells, cell => {
+      const rowspan = cell.rowSpan ?? Number(cell.getAttribute('rowspan') ?? 1);
+      const colspan = cell.colSpan ?? Number(cell.getAttribute('colspan') ?? 1);
+      return { colspan, rowspan: rowspan === 0 ? cells.length : rowspan };
+    });
+    width = Math.max(width, grid.width);
+    sections.push(grid.rows);
     start = end;
   }
+  sections.forEach((section, index) => {
+    for (const cells of section) {
+      for (const { cell, row, column, colspan, rowspan } of cells) {
+        const edges: string[] = [];
+        if (column === 0) edges.push('left');
+        if (column + colspan === width) edges.push('right');
+        if (index === 0 && row === 0) edges.push('top');
+        if (index === sections.length - 1 && row + rowspan >= section.length) edges.push('bottom');
+        if (edges.length) cell.dataset.exportEdge = edges.join(' '); else delete cell.dataset.exportEdge;
+      }
+    }
+  });
 }

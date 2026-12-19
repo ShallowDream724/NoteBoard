@@ -36,7 +36,16 @@ Object.assign(window, { containerPaginationQA: {
       if (kind === 'nestedImage') node = { type: 'githubAlert', content: [node] };
     }
     else if (kind === 'grid') node = { type: 'imageCollection', attrs: { columns: 2 }, content: Array.from({ length: 8 }, (_, index) => ({ type: 'imageSlot', content: [{ type: 'image', attrs: { src: picture() } }, paragraph(`GridCaption${index}End`)] })) };
-    else node = { type: 'table', content: [{ type: 'tableRow', content: [{ type: 'tableHeader', content: [paragraph('TableStart')] }] }, ...lines.map(line => ({ type: 'tableRow', content: [{ type: 'tableCell', content: [paragraph(line)] }] }))] };
+    else node = { type: 'table', content: [
+      { type: 'tableRow', content: [
+        { type: 'tableHeader', content: [paragraph('TableStart')] },
+        { type: 'tableHeader', content: [paragraph('Status')] },
+      ] },
+      ...lines.map((line, index) => ({ type: 'tableRow', content: [
+        { type: 'tableCell', attrs: { background: index === lines.length - 1 ? '#fee2e2' : null }, content: [paragraph(line)] },
+        { type: 'tableCell', content: [paragraph('Recorded')] },
+      ] })),
+    ] };
     const doc = documentParser().schema.nodeFromJSON({ type: 'doc', content: [node, paragraph('DocumentEnd')] });
     const rendered = await renderDocument('', 'Container Pagination', '', undefined, doc);
     root.innerHTML = rendered.html;

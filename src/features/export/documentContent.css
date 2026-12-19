@@ -154,6 +154,11 @@ th,td { border: 0 solid #dce3ec; border-width: 0 1px 1px 0; padding: .45em .8em;
 th { color: var(--editor-heading); background: #edf3fa; font-weight: 650; }
 [data-table-style="standard"] thead th { border-bottom-color: #b0c2d9; }
 [data-table-style="standard"] tbody > tr:nth-child(even) > td:not([data-cell-background]) { background: var(--editor-code-bg); }
+[data-table-style="standard"] table { --export-table-radius: 8px; }
+[data-table-style="standard"] :is(th,td)[data-export-edge~="top"][data-export-edge~="left"] { border-top-left-radius: var(--export-table-radius); }
+[data-table-style="standard"] :is(th,td)[data-export-edge~="top"][data-export-edge~="right"] { border-top-right-radius: var(--export-table-radius); }
+[data-table-style="standard"] :is(th,td)[data-export-edge~="bottom"][data-export-edge~="left"] { border-bottom-left-radius: var(--export-table-radius); }
+[data-table-style="standard"] :is(th,td)[data-export-edge~="bottom"][data-export-edge~="right"] { border-bottom-right-radius: var(--export-table-radius); }
 td p,th p { margin: 0; }
 td p + p,th p + p { margin-top: .35em; }
 thead { display: table-header-group; break-after: avoid; } tfoot { display: table-footer-group; }
@@ -192,6 +197,5 @@ tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 #document [data-export-pagination="keep"] { break-inside: avoid; }
 #document [data-export-pagination="split"] { break-inside: auto; }
 @media print {
-  .export-disclosure { overflow: visible; }
   :is(.github-alert,.export-disclosure,blockquote,.export-code-block,pre) { box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 }

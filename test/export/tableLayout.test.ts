@@ -32,16 +32,25 @@ it('temporary wrapping restores original manual widths after repeated mode chang
   expect(table.style.getPropertyValue('--export-table-width')).toBe('');
 });
 
-it('assigns outer rules to logical edges without adding a left border inside rowspans', () => {
+it('assigns outer rules and corners to the cells that reach the logical edges', () => {
   const table = document.createElement('table');
   table.innerHTML = '<thead><tr><th rowspan="2">A</th><th colspan="2">B</th></tr><tr><th>C</th><th>D</th></tr></thead><tbody><tr><td rowspan="0">E</td><td>F</td><td>G</td></tr><tr><td colspan="2">H</td></tr></tbody>';
   markTableEdges(table);
   expect(Array.from(table.querySelectorAll('[data-export-edge~="left"]'), cell => cell.textContent)).toEqual(['A', 'E']);
+  expect(Array.from(table.querySelectorAll('[data-export-edge~="right"]'), cell => cell.textContent)).toEqual(['B', 'D', 'G', 'H']);
   expect(Array.from(table.querySelectorAll('[data-export-edge~="top"]'), cell => cell.textContent)).toEqual(['A', 'B']);
   expect(Array.from(table.querySelectorAll('[data-export-edge~="bottom"]'), cell => cell.textContent)).toEqual(['E', 'H']);
   // Recomputing after a structural change clears stale outer-edge markers.
   table.rows[0].cells[0].rowSpan = 1; markTableEdges(table);
   expect(table.rows[1].cells[0].dataset.exportEdge).toBe('left');
+  expect(table.rows[1].cells[1].dataset.exportEdge).toBeUndefined();
+});
+
+it('assigns the bottom-right corner to a cell spanning the final row', () => {
+  const table = document.createElement('table');
+  table.innerHTML = '<tbody><tr><td>A</td><td rowspan="2">B</td></tr><tr><td>C</td></tr></tbody>';
+  markTableEdges(table);
+  expect(table.querySelector('[data-export-edge~="right"][data-export-edge~="bottom"]')?.textContent).toBe('B');
 });
 
 function tallRow() {
