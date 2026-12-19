@@ -44,6 +44,37 @@ struct Collection<'a> {
     bounds: Rect,
 }
 
+/// Resolve each image once so row sizing and painting use the same rendition.
+struct Photo {
+    key: Option<assets::Key>,
+    preview: assets::Preview,
+}
+
+impl Photo {
+    fn load(ui: &Ui<'_>, node: &Value, path: Option<&std::path::Path>) -> Self {
+        match assets::Key::photo(attr(node, "src"), path) {
+            Ok(key) => Self { preview: assets::request(ui, key.clone(), true), key: Some(key) },
+            Err(message) => Self { preview: assets::Preview::Error(message.into()), key: None },
+        }
+    }
+
+    fn height(&self, width: f32) -> f32 {
+        match &self.preview {
+            assets::Preview::Ready(image) => width / (image.logical_size.0 / image.logical_size.1),
+            _ => 104.,
+        }
+    }
+
+    fn grid_height(&self, width: f32) -> f32 {
+        self.height(width).min(MAX_SLIDE_HEIGHT)
+    }
+}
+
+enum SlotFrame {
+    Grid { photo: Option<Photo>, empty_height: f32 },
+    Carousel(Slide),
+}
+
 impl Draw<'_, '_> {
     pub(super) fn photo(&mut self, ui: &mut Ui<'_>, node: &Value) {
         let available = ui.available_width().max(1.0);
@@ -56,8 +87,9 @@ impl Draw<'_, '_> {
             available * f32::from(width.percent) / 100.
         });
         let handle = aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
+            let photo = Photo::load(ui, node, self.content.path);
             let (frame, handle) =
-                self.photo_frame(ui, node, width, None, true, resizing.is_some(), None);
+                self.photo_frame(ui, node, width, None, photo, resizing.is_some(), None);
             if let Some(placement) = &mut self.placement {
                 placement.zones.photo(here(self.index, &self.path), frame.rect());
             }
@@ -109,29 +141,7 @@ impl Draw<'_, '_> {
                         .w_fill()
                         .gap(gap)
                         .children(|ui| {
-                            for (i, slot) in slots.iter().enumerate() {
-                                ui.key(i, |ui| {
-                                    self.at_child(i, |draw| {
-                                        let response = draw.image_slot(
-                                            ui,
-                                            slot,
-                                            cell_width,
-                                            None,
-                                            depth,
-                                            collection,
-                                        );
-                                        if focus == Some(i) {
-                                            ui.focus(&response);
-                                            focus = None;
-                                        }
-                                        if response.focused() {
-                                            focus =
-                                                grid_move(ui, &response, i, columns, slots.len())
-                                                    .or(focus);
-                                        }
-                                    })
-                                });
-                            }
+                            self.grid_cells(ui, collection, columns, cell_width, depth, &mut focus);
                         });
                     let previous = ui.local("grid-pending-focus", || None::<usize>);
                     if previous != focus {
@@ -204,6 +214,46 @@ impl Draw<'_, '_> {
         }
     }
 
+    fn grid_cells(
+        &mut self,
+        ui: &mut Ui<'_>,
+        collection: Collection<'_>,
+        columns: usize,
+        width: f32,
+        depth: usize,
+        focus: &mut Option<usize>,
+    ) {
+        let slots = children(collection.node);
+        let mut photos = Vec::with_capacity(columns);
+        for (row_index, row) in slots.chunks(columns).enumerate() {
+            photos.extend(row.iter().map(|slot| {
+                children(slot).iter().find(|n| kind(n) == "image")
+                    .map(|n| Photo::load(ui, n, self.content.path))
+            }));
+            // Only picture frames contribute. Captions belong below this line.
+            let empty_height = photos.iter().flatten()
+                .map(|photo| photo.grid_height(width))
+                .reduce(f32::max)
+                .unwrap_or_else(|| (width * 0.75).max(140.));
+            for (column, (slot, photo)) in row.iter().zip(photos.drain(..)).enumerate() {
+                let i = row_index * columns + column;
+                ui.key(i, |ui| {
+                    self.at_child(i, |draw| {
+                        let frame = SlotFrame::Grid { photo, empty_height };
+                        let response = draw.image_slot(ui, slot, width, frame, depth, collection);
+                        if *focus == Some(i) {
+                            ui.focus(&response);
+                            *focus = None;
+                        }
+                        if response.focused() {
+                            *focus = grid_move(ui, &response, i, columns, slots.len()).or(*focus);
+                        }
+                    })
+                });
+            }
+        }
+    }
+
     fn carousel(
         &mut self,
         ui: &mut Ui<'_>,
@@ -250,7 +300,7 @@ impl Draw<'_, '_> {
                                     ui,
                                     &slots[index],
                                     width,
-                                    Some(slide),
+                                    SlotFrame::Carousel(slide),
                                     depth,
                                     collection,
                                 );
@@ -406,11 +456,14 @@ impl Draw<'_, '_> {
         ui: &mut Ui<'_>,
         slot: &Value,
         width: f32,
-        slide: Option<Slide>,
+        frame: SlotFrame,
         depth: usize,
         collection: Collection<'_>,
     ) -> Response {
-        let slide_height = slide.map(|slide| slide.height);
+        let (slide, mut photo, empty_height) = match frame {
+            SlotFrame::Grid { photo, empty_height } => (None, photo, empty_height),
+            SlotFrame::Carousel(slide) => (Some(slide), None, slide.height),
+        };
         let nodes = children(slot);
         let has_image = nodes.iter().any(|node| kind(node) == "image");
         let was_hovered = ui.local("slot-hover", || false);
@@ -418,7 +471,7 @@ impl Draw<'_, '_> {
         let mut focus_caption = false;
         let mut added_caption = None;
         let mut response = None;
-        let caption_bottom = if slide_height.is_some()
+        let caption_bottom = if slide.is_some()
             && nodes.last().is_some_and(|node| kind(node) == "paragraph")
         {
             6
@@ -431,7 +484,7 @@ impl Draw<'_, '_> {
                 let empty = empty_slot(
                     ui,
                     width,
-                    slide_height.unwrap_or_else(|| (width * 0.75).max(140.)),
+                    empty_height,
                     self.content.palette,
                     self.content.read_only,
                 );
@@ -460,13 +513,14 @@ impl Draw<'_, '_> {
                 ui.key(i, |ui| {
                     self.at_child(i, |draw| match kind(node) {
                         "image" => {
+                            let photo = photo.take().unwrap_or_else(|| Photo::load(ui, node, draw.content.path));
                             response = Some(
                                 draw.photo_frame(
                                     ui,
                                     node,
                                     width,
                                     slide,
-                                    false,
+                                    photo,
                                     false,
                                     Some(collection),
                                 )
@@ -554,31 +608,24 @@ impl Draw<'_, '_> {
         node: &Value,
         width: f32,
         slide: Option<Slide>,
-        single: bool,
+        photo: Photo,
         resizing: bool,
         collection: Option<Collection<'_>>,
     ) -> (Response, Option<Response>) {
         let palette = self.content.palette;
-        let src = attr(node, "src");
+        let single = collection.is_none();
         let alt = attr(node, "alt");
         let label = if alt.is_empty() { "图片" } else { alt };
-        let key = assets::Key::photo(src, self.content.path);
-        let result = key
-            .as_ref()
-            .map(|key| assets::request(ui, key.clone(), true));
-        let ready = match &result {
-            Ok(assets::Preview::Ready(image)) => Some(image),
+        let height = match slide {
+            Some(slide) => slide.height,
+            None if single => photo.height(width),
+            None => photo.grid_height(width),
+        };
+        let Photo { key, preview } = photo;
+        let ready = match &preview {
+            assets::Preview::Ready(image) => Some(image),
             _ => None,
         };
-        let aspect = ready.map(|image| image.logical_size.0 / image.logical_size.1);
-        let maximum = if single {
-            f32::INFINITY
-        } else {
-            MAX_SLIDE_HEIGHT
-        };
-        let height = slide
-            .map(|slide| slide.height)
-            .unwrap_or_else(|| aspect.map_or(104., |aspect| width / aspect).min(maximum));
         let moving = slide.is_some_and(|slide| slide.moving);
         let lifted = self
             .placement
@@ -637,11 +684,7 @@ impl Draw<'_, '_> {
                 if !moving && ready.is_some() && target.hovered() {
                     ui.set_cursor(CursorIcon::ZoomIn);
                 }
-                if let Some(message) = match &result {
-                    Err(message) => Some(**message),
-                    Ok(assets::Preview::Error(message)) => Some(message.as_ref()),
-                    _ => None,
-                } {
+                if let assets::Preview::Error(message) = &preview {
                     ui.column()
                         .size(width, height)
                         .center()
@@ -653,8 +696,8 @@ impl Draw<'_, '_> {
                             ui.text("图片加载失败")
                                 .text_size(13)
                                 .text_color(palette.ink);
-                            ui.text(message).text_size(11).text_color(palette.muted);
-                            if let Ok(key) = &key
+                            ui.text(message.as_ref()).text_size(11).text_color(palette.muted);
+                            if let Some(key) = &key
                                 && ui.button("重新加载").small().outline().clicked()
                             {
                                 assets::retry(key);
@@ -704,7 +747,7 @@ impl Draw<'_, '_> {
                 || ui.key_pressed_on(&target, Key::Enter))
         {
             let local = match key {
-                Ok(assets::Key::File(path)) => Some(path),
+                Some(assets::Key::File(path)) => Some(path),
                 _ => None,
             };
             let mut viewer = viewer::Viewer::new(bitmap.clone(), label, "图片");
@@ -1399,14 +1442,12 @@ fn empty_slot(
                 palette.ink.alpha(0.02)
             })
             .children(|ui| {
-                ui.icon(IconName::Image).size(22).text_color(palette.muted);
-                ui.text(if read_only {
-                    "空白图片槽"
-                } else {
-                    "添加图片"
-                })
-                .text_size(12)
-                .text_color(palette.muted);
+                ui.icon(IconName::Image).size(22_f32.min(height).min(width)).text_color(palette.muted);
+                if height >= 54. && width >= 72. {
+                    ui.text(if read_only { "空白图片槽" } else { "添加图片" })
+                        .text_size(12)
+                        .text_color(palette.muted);
+                }
             });
         let canvas = ui.canvas(width, height).aria_label("添加图片").rounded(8);
         let canvas = if read_only {
@@ -2192,14 +2233,15 @@ mod tests {
         let src = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg));
         let image = json!({"type":"image","attrs":{"src":src,"alt":"山景","width":"50%"}});
         let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},"content":[
-            {"type":"imageSlot","content":[image.clone()]}, {"type":"imageSlot","content":[image.clone()]}
+            {"type":"imageSlot","content":[image.clone()]}, {"type":"imageSlot"}
         ]});
         let table = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |".to_owned();
         let key = assets::Key::photo(&src, None).unwrap();
+        // A placeholder and its centered text can share the same label.
         let bounds = |cx: &Context, name: &str| {
             cx.accessibility().nodes.iter().filter_map(|(_, item)| {
                 (item.label() == Some(name) || item.value() == Some(name)).then(|| item.bounds()).flatten()
-            }).max_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap_or_else(|| panic!("missing {name}"))
+            }).max_by(|a, b| a.height().total_cmp(&b.height())).unwrap_or_else(|| panic!("missing {name}"))
         };
         for (block, label) in [(authored_block(&image), "添加图注"), (table, "添加表注"), (authored_block(&grid), "")] {
             let mut note = Note {
@@ -2220,6 +2262,9 @@ mod tests {
             for _ in 0..4 { context.frame(&mut target, &mut note); }
             let before = bounds(&context, "正文段落");
             if label.is_empty() {
+                let photo = bounds(&context, "山景");
+                let empty = bounds(&context, "添加图片");
+                assert_eq!((empty.y0, empty.y1), (photo.y0, photo.y1));
                 context.input.pointer = Some(button(&context, "山景"));
                 for _ in 0..4 { context.frame(&mut target, &mut note); }
                 assert_eq!(before, bounds(&context, "正文段落"), "hovering a grid cell resized its row");
