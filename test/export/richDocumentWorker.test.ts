@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { parseHTML } from 'linkedom';
 import { afterEach, expect, it, vi } from 'vitest';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
@@ -46,9 +47,11 @@ it('exports standalone rich HTML from a native snapshot without Pandoc or deskto
   expect(message.result).toContain('data-export-annotation="a"');
   expect(message.result).toContain('data-annotation-body="a"');
   expect(message.result).not.toContain('export-note-1');
-  expect(message.result).toContain('data-export-edge="left top"');
-  expect(message.result).toContain('data-export-edge="left bottom"');
-  expect(message.result).toContain('class="export-table-scroll"');
+  const table = parseHTML(message.result!).document.querySelector('.export-table-scroll table');
+  // In a one-column table each cell owns both outside edges.
+  const sides = '[data-export-edge~="left"][data-export-edge~="right"]';
+  expect(table?.querySelector(`th${sides}[data-export-edge~="top"]`)?.textContent).toBe('Header');
+  expect(table?.querySelector(`td${sides}[data-export-edge~="bottom"]`)?.textContent).toBe('Cell');
   expect(message.result).toMatch(/<math[^>]+display="block"/);
   expect(message.result).toContain('data:font/woff2;base64,');
   expect(message.result).toContain('data-math-align="left"');
