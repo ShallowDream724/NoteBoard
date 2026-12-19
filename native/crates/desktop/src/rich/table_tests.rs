@@ -242,6 +242,9 @@ fn table_controls_select_rows_and_apply_document_style_in_a_narrow_pane() {
         for _ in 0..3 {
             context.frame(&mut target, &mut pane);
         }
+        // The floating text toolbar covers the row handle in a narrow pane.
+        context.input.keys.push(cpui::Key::Escape);
+        context.frame(&mut target, &mut pane);
         assert!(pane.view.statistics_selection().is_some());
         let row = rail(&mut context, &mut target, &mut pane, 1, 0, "选择整行");
         click(&mut context, &mut target, &mut pane, row);

@@ -488,7 +488,11 @@ impl Draw<'_, '_> {
                 first_line_height: None,
             });
         }
+        // Geometry alone also hits the cells underneath an open menu. Only
+        // start a gesture on the table's layer; an existing drag may leave it.
+        let table_press = pressed && response.pressed();
         let point = pointer
+            .filter(|_| !pressed || table_press)
             .map(|(x, y)| {
                 let visible = clip.intersect(geometry.grid);
                 if state.cell_drag && !pressed && visible.h > 2.0 && visible.w > 2.0 {
@@ -519,7 +523,7 @@ impl Draw<'_, '_> {
                 rail_viewport,
                 palette,
                 self.version,
-                self.editor.pointer_on_boundary(),
+                table_press && !self.editor.pointer_on_boundary(),
             )
         } else {
             handles::Outcome::default()

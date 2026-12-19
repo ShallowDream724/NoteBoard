@@ -31,7 +31,7 @@ struct Rail {
 }
 
 impl Rail {
-    fn paint(&self, ui: &mut Ui<'_>, palette: Palette, movable: bool) -> bool {
+    fn paint(&self, ui: &mut Ui<'_>, palette: Palette, movable: bool) -> (bool, bool) {
         let r = self.target;
         let label = if self.axis == Selection::Row {
             "选择整行"
@@ -65,8 +65,9 @@ impl Rail {
                         });
                         ui.tooltip(&response, label);
                     }
-                    ui.key_pressed_on(&response, Key::Space)
-                        || ui.key_pressed_on(&response, Key::Enter)
+                    let activated = ui.key_pressed_on(&response, Key::Space)
+                        || ui.key_pressed_on(&response, Key::Enter);
+                    (response.pressed(), activated)
                 })
         })
     }
@@ -163,7 +164,7 @@ pub(super) fn show(
     outer: Rect,
     palette: Palette,
     version: u64,
-    boundary_hit: bool,
+    table_press: bool,
 ) -> Outcome {
     let mut result = Outcome::default();
     let input = ui.input();
@@ -267,12 +268,12 @@ pub(super) fn show(
             for rail in rails {
                 let bounds = ranges(rail.axis);
                 let span = complete_axis(bounds, rail.index);
-                let activated = rail.paint(ui, palette, span.len() + 1 < bounds.len());
+                let (rail_pressed, activated) = rail.paint(ui, palette, span.len() + 1 < bounds.len());
                 if lingering {
                     continue;
                 }
                 result.owns_pointer |= rail.target.contains(x, y);
-                if pressed && rail.target.contains(x, y) {
+                if pressed && (rail_pressed || table_press) && rail.target.contains(x, y) {
                     start = Some((rail.axis, rail.index, false));
                 } else if activated {
                     state.select(
@@ -283,7 +284,7 @@ pub(super) fn show(
                 }
             }
         }
-        if pressed && !lingering && !boundary_hit && start.is_none() {
+        if table_press && !lingering && start.is_none() {
             if row_margin {
                 start = Some((Selection::Row, row_index, true));
             } else if near && x >= grid.x && x < grid.right() && (y < grid.y || y >= grid.bottom())

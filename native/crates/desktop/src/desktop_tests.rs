@@ -17,6 +17,8 @@ mod document_navigation_tests;
 mod rich_history_tests;
 #[path = "ui_capture_tests.rs"]
 mod ui_capture_tests;
+#[path = "caret_workflow_tests.rs"]
+mod caret_workflow_tests;
 
 struct Harness {
     app: Desktop,

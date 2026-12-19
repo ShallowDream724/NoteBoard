@@ -10,7 +10,7 @@ use super::{
 use cpui::{Color, Key, Rect, Shortcut, Ui};
 use noteboard_document::{Document, EditError, RichFormat, SemanticAnchor, authored_block};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::{borrow::Cow, cell::Cell};
 
 pub(super) struct Draft {
     at: SemanticAnchor,
@@ -44,7 +44,7 @@ fn text_runs(text: &str) -> Vec<Value> {
     runs
 }
 
-fn caption_runs(node: &Value) -> Option<Vec<Value>> {
+fn caption_runs(node: &Value) -> Option<Cow<'_, [Value]>> {
     match node["attrs"]["captionContent"]
         .as_array()
         .filter(|runs| !runs.is_empty())
@@ -52,9 +52,21 @@ fn caption_runs(node: &Value) -> Option<Vec<Value>> {
         Some(runs) => runs
             .iter()
             .all(|run| matches!(kind(run), "text" | "hardBreak"))
-            .then(|| runs.clone()),
-        None => Some(text_runs(attr(node, "caption"))),
+            .then(|| Cow::Borrowed(runs.as_slice())),
+        None => Some(Cow::Owned(text_runs(attr(node, "caption")))),
     }
+}
+
+fn caption_text(runs: &[Value]) -> String {
+    runs.iter()
+        .map(|leaf| {
+            if kind(leaf) == "hardBreak" {
+                "\n"
+            } else {
+                leaf["text"].as_str().unwrap_or_default()
+            }
+        })
+        .collect()
 }
 
 fn paragraph(runs: &[Value]) -> Document {
@@ -118,7 +130,7 @@ impl Draft {
         let Some(runs) = caption_runs(node) else {
             return false;
         };
-        if runs != self.runs() {
+        if runs.as_ref() != self.runs() {
             // Undo and redo replace the parent's attributes without running
             // the caption editor. Rebuild only the one editable paragraph.
             self.paragraph = paragraph(&runs);
@@ -177,23 +189,13 @@ impl Draft {
 
     fn publish(&self, target: &mut Value) {
         let runs = self.runs();
-        let plain: String = runs
-            .iter()
-            .map(|leaf| {
-                if kind(leaf) == "hardBreak" {
-                    "\n"
-                } else {
-                    leaf["text"].as_str().unwrap_or_default()
-                }
-            })
-            .collect();
         if runs.is_empty() {
             if let Some(attrs) = target["attrs"].as_object_mut() {
                 attrs.remove("caption");
                 attrs.remove("captionContent");
             }
         } else {
-            target["attrs"]["caption"] = json!(plain.trim());
+            target["attrs"]["caption"] = json!(caption_text(runs).trim());
             target["attrs"]["captionContent"] = json!(runs);
         }
     }
@@ -214,6 +216,38 @@ impl Draw<'_, '_> {
     pub(super) fn caption_line(&self) -> f32 {
         let presentation = self.content.presentation;
         presentation.caption_size() * presentation.line_height
+    }
+
+    fn caption_style(&self) -> selection::TextStyle<'static> {
+        let presentation = self.content.presentation;
+        selection::TextStyle {
+            base: Style::base(presentation.caption_size(), false, self.content.palette.muted),
+            alignment: "center",
+            line_spacing: presentation.line_height,
+            render_math: false,
+            font_revision: presentation.font_revision,
+        }
+    }
+
+    pub(super) fn draw_caption_preview(&mut self, ui: &mut Ui<'_>, node: &Value) -> bool {
+        if self.content.read_only {
+            return false;
+        }
+        let Some(runs) = caption_runs(node) else {
+            return false;
+        };
+        let link = selection::caption_preview(
+            ui,
+            self.version,
+            &runs,
+            &caption_text(&runs),
+            self.caption_style(),
+            self.content.palette,
+        );
+        if let Some(href) = link {
+            *self.action = Some(RichAction::FollowLink(href));
+        }
+        true
     }
 
     /// The table uses the actual button bounds to keep selection handles clear.
@@ -270,12 +304,12 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn draw_caption_editor(&mut self, ui: &mut Ui<'_>) {
+        let style = self.caption_style();
         let Some(draft) = self.caption_draft.as_mut() else {
             return;
         };
         draft.mounted = true;
         let palette = self.content.palette;
-        let presentation = self.content.presentation;
         let version = draft.paragraph.revision();
         draft.editor.bindings.clone_from(&self.editor.bindings);
         draft.editor.begin(false, &draft.paragraph, version, 0, 0, false);
@@ -293,13 +327,7 @@ impl Draw<'_, '_> {
                 &[],
                 runs,
                 self.content.dpi,
-                selection::TextStyle {
-                    base: Style::base(presentation.caption_size(), false, palette.muted),
-                    alignment: "center",
-                    line_spacing: presentation.line_height,
-                    render_math: false,
-                    font_revision: presentation.font_revision,
-                },
+                style,
                 palette,
             )
         });
@@ -462,6 +490,18 @@ mod tests {
         }
     }
 
+    fn bounds_for(cx: &Context, label: &str) -> cpui::accesskit::Rect {
+        cx.accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, item)| {
+                (item.value() == Some(label) || item.label() == Some(label))
+                    .then(|| item.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
     #[test]
     fn caption_toolbar_and_link_dialog_never_edit_the_body() {
         let image = json!({"type":"image","attrs":{"src":"missing.png","caption":"图注"}});
@@ -569,16 +609,7 @@ mod tests {
             for _ in 0..4 {
                 cx.frame(&mut surface, &mut pane);
             }
-            let bounds = cx
-                .accessibility()
-                .nodes
-                .iter()
-                .find_map(|(_, item)| {
-                    (item.value() == Some("初始题注") || item.label() == Some("初始题注"))
-                        .then(|| item.bounds())
-                        .flatten()
-                })
-                .unwrap_or_else(|| panic!("missing caption for {node}"));
+            let bounds = bounds_for(&cx, "初始题注");
             cx.input.pointer = Some((
                 (bounds.x0 + bounds.x1) as f32 * 0.5,
                 (bounds.y0 + bounds.y1) as f32 * 0.5,
@@ -590,6 +621,18 @@ mod tests {
             cx.input.down = false;
             for _ in 0..3 {
                 cx.frame(&mut surface, &mut pane);
+            }
+            if kind(&node) == "table" {
+                let output = cx.frame(&mut surface, &mut pane);
+                let editor = bounds_for(&cx, "表注");
+                assert!((editor.y0 - bounds.y0).abs() < 1.0, "{bounds:?} {editor:?}");
+                assert!((editor.y1 - bounds.y1).abs() < 1.0, "{bounds:?} {editor:?}");
+                let caret = output.ime_area.expect("focused caption caret");
+                assert!(
+                    (editor.y0..editor.y1).contains(&(caret.y as f64)),
+                    "{caret:?}"
+                );
+                assert!(caret.h < (editor.y1 - editor.y0) as f32, "{caret:?}");
             }
             cx.input.text = "追加".into();
             cx.frame(&mut surface, &mut pane);
@@ -604,6 +647,26 @@ mod tests {
             assert_eq!(edited["content"], node["content"]);
             handle_rich_action(tab, RichAction::History { redo: false }).unwrap();
             cx.frame(&mut surface, &mut pane);
+            if kind(&node) == "table" {
+                let note = pane.0.ready().unwrap().note.as_ref().unwrap();
+                assert_eq!(note.document.source(), original);
+                cx.input.keys.push(Key::Enter);
+                cx.frame(&mut surface, &mut pane);
+                cx.input.text = "第二行".into();
+                for _ in 0..3 {
+                    cx.frame(&mut surface, &mut pane);
+                }
+                let editor = bounds_for(&cx, "表注");
+                assert!((editor.y0 - bounds.y0).abs() < 1.0, "{bounds:?} {editor:?}");
+                assert!(editor.y1 > bounds.y1 + 1.0, "{bounds:?} {editor:?}");
+                cx.input.keys.push(Key::Escape);
+                for _ in 0..3 {
+                    cx.frame(&mut surface, &mut pane);
+                }
+                let preview = bounds_for(&cx, "初始题注\n第二行");
+                assert!((preview.y1 - editor.y1).abs() < 1.0, "{preview:?} {editor:?}");
+                continue;
+            }
             if kind(&node) == "image" {
                 cx.input.keys.push(Key::Enter);
                 cx.frame(&mut surface, &mut pane);

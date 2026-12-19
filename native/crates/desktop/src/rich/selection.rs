@@ -486,7 +486,6 @@ impl Editor {
         mut draft: Option<(&mut super::rendered_blocks::Draft, Rect)>,
     ) -> Option<InlineClick> {
         style.base.concealed |= self.mask_search_context;
-        let width = ui.available_width().max(1.0);
         let mut displayed = Cow::Borrowed(nodes);
         let source = draft.as_mut().and_then(|(draft, _)| {
             let child = *draft.path.last()?;
@@ -515,48 +514,11 @@ impl Editor {
                 }
             })
             .collect::<Vec<_>>();
-        let key = LayoutKey {
-            gaps: self.markers.gaps(block, path),
-            document: document_version,
-            width: width.to_bits(),
-            size: style.base.size.to_bits(),
-            colors: [style.base.color, palette.link, palette.inline_code_ink],
-            line_height: style.line_height().to_bits(),
-            font_revision: style.font_revision,
-            formulas: formulas
-                .iter()
-                .map(|formula| {
-                    let (w, h) = formula.bitmap.logical_size;
-                    (formula.child, w.to_bits(), h.to_bits())
-                })
-                .collect(),
-            formula_source: source
-                .as_ref()
-                .map(|source| (source.child, source.text.clone())),
-        };
-        // Declare the canvas at its measured height even on the first pass of a
-        // revision. A one-line placeholder would clamp the enclosing scroll area.
-        let cached = ui.local_mut(
-            "rich-text-layout",
-            || None::<(LayoutKey, Arc<Layout>)>,
-            |slot| {
-                slot.as_ref()
-                    .filter(|(previous, _)| *previous == key)
-                    .map(|(_, layout)| Arc::clone(layout))
-            },
+        let layout = Layout::for_canvas(
+            ui, document_version, nodes, style, palette, &formulas,
+            self.markers.gaps(block, path),
+            source.as_ref().map(|source| (source.child, source.text.clone())),
         );
-        let layout = cached.unwrap_or_else(|| {
-            let layout = Arc::new(Layout::measure(
-                ui, nodes, style, palette, width, &formulas, &key.gaps, true,
-            ));
-            ui.local_mut(
-                "rich-text-layout",
-                || None,
-                |slot| *slot = Some((key, Arc::clone(&layout))),
-            );
-            ui.request_repaint();
-            layout
-        });
         let height = layout.lines.len() as f32 * layout.line_height;
         let (pointer, pressed, down, shift, command) = {
             let input = ui.input();
@@ -1698,8 +1660,67 @@ impl Region {
     }
 }
 
-/// Captions and read-only text still use selectable CPUI labels. Compute their
-/// visual rows here so a link or a change in weight can't strand punctuation.
+/// Match the editable canvas's wrapping and baseline before opening a caption.
+pub(super) fn caption_preview(
+    ui: &mut Ui<'_>,
+    version: u64,
+    nodes: &[Value],
+    label: &str,
+    style: TextStyle<'_>,
+    palette: Palette,
+) -> Option<String> {
+    let layout = Layout::for_canvas(ui, version, nodes, style, palette, &[], Vec::new(), None);
+    let height = layout.lines.len() as f32 * layout.line_height;
+    let pointer = ui.input().pointer;
+    let mut span = None;
+    let response = ui
+        .canvas(Sizing::FILL, height)
+        .aria_role(cpui::accesskit::Role::Label)
+        .aria_label(label)
+        .paint(|p| {
+            let region = Region {
+                block: 0,
+                band: 0,
+                path: Vec::new(),
+                rect: p.response().rect(),
+                layout,
+            };
+            if let Some((x, y)) = pointer.filter(|_| p.response().hovered()) {
+                span = region.span_at(x, y);
+            }
+            region.paint(
+                p,
+                nodes,
+                style,
+                palette,
+                &[],
+                None,
+                pointer,
+                false,
+                false,
+                None,
+                &mut crate::caret::Motion::default(),
+            );
+        });
+    if response.hovered() {
+        ui.hover_region(&response, span.map_or_else(Rect::default, |(_, rect)| rect));
+        if let Some(link) =
+            span.and_then(|(child, _)| style.base.with_marks(&nodes[child], palette).link)
+        {
+            ui.tooltip(&response, link);
+            if ui.input().command {
+                ui.set_cursor(CursorIcon::Pointer);
+                if response.clicked() {
+                    return Some(link.into());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compute rows for selectable read-only labels so a change in weight or a
+/// link can't strand punctuation.
 pub(super) fn text_rows<'a>(
     ui: &mut Ui<'_>,
     nodes: &'a [Value],
@@ -1737,6 +1758,49 @@ pub(super) fn text_rows<'a>(
 }
 
 impl Layout {
+    /// Editors and their previews share line breaks, baselines and measured
+    /// heights, including the first layout pass after the document changes.
+    fn for_canvas(
+        ui: &mut Ui<'_>,
+        document: u64,
+        nodes: &[Value],
+        style: TextStyle<'_>,
+        palette: Palette,
+        formulas: &[Formula],
+        gaps: Vec<super::markers::Gap>,
+        formula_source: Option<(usize, String)>,
+    ) -> Arc<Self> {
+        let width = ui.available_width().max(1.0);
+        let key = LayoutKey {
+            document, gaps, formula_source,
+            width: width.to_bits(),
+            size: style.base.size.to_bits(),
+            colors: [style.base.color, palette.link, palette.inline_code_ink],
+            line_height: style.line_height().to_bits(),
+            font_revision: style.font_revision,
+            formulas: formulas.iter().map(|formula| {
+                let (w, h) = formula.bitmap.logical_size;
+                (formula.child, w.to_bits(), h.to_bits())
+            }).collect(),
+        };
+        let cached = ui.local_mut(
+            "rich-text-layout",
+            || None::<(LayoutKey, Arc<Layout>)>,
+            |slot| slot.as_ref().filter(|(prior, _)| *prior == key)
+                .map(|(_, layout)| Arc::clone(layout)),
+        );
+        cached.unwrap_or_else(|| {
+            let layout = Arc::new(Self::measure(
+                ui, nodes, style, palette, width, formulas, &key.gaps, true,
+            ));
+            ui.local_mut("rich-text-layout", || None, |slot| {
+                *slot = Some((key, Arc::clone(&layout)));
+            });
+            ui.request_repaint();
+            layout
+        })
+    }
+
     fn measure(
         ui: &Ui<'_>,
         nodes: &[Value],

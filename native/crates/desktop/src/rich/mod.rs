@@ -1694,6 +1694,9 @@ impl Draw<'_, '_> {
             return;
         }
         let (_, response) = ui.column().w_fill().children_with_response(|ui| {
+            if self.draw_caption_preview(ui, node) {
+                return;
+            }
             if let Some(runs) = runs {
                 self.inlines(ui, runs, size, false, "center", palette.muted);
             } else if let Some(text) = text {
