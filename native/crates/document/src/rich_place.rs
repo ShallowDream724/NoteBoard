@@ -100,20 +100,53 @@ impl Document {
                     return Ok(image);
                 }
                 if !copy {
+                    if let PlaceTarget::Boundary { at, after, .. } = &target
+                        && at.sibling(if *after { 1 } else { -1 }).as_ref() == Some(&image)
+                    {
+                        return Ok(image);
+                    }
                     if let Some(other) = target.swap_photo(self)? {
                         if origin == image {
                             *roots.node(&origin)? = other.into_image();
                         } else {
                             other.fill(roots.node(&origin)?, false);
                         }
+                    } else if let PlaceTarget::Cell { slot, .. } = &target
+                        && photo.has_caption()
+                        && let Some(caption) = lone_caption(get(self, slot)?)
+                    {
+                        // Older notes can retain a caption after detaching a photo.
+                        // A move must return that paragraph to the source, even if
+                        // the caller classified this cell as empty.
+                        if origin == image {
+                            *roots.node(&origin)? = caption.clone();
+                        } else {
+                            set_children(roots.node(&origin)?, vec![caption.clone()]);
+                        }
+                        set_children(roots.node(slot)?, vec![]);
                     } else if origin == image {
-                        roots.remove(&origin, target.anchor())?;
+                        if let Ok((container, _)) = parent(&origin)
+                            && children(get(self, &container)?).len() == 1
+                        {
+                            *roots.node(&origin)? = markdown::node("paragraph", vec![]);
+                        } else {
+                            roots.remove(&origin, target.anchor())?;
+                        }
                     } else {
                         let (group, from) = parent(&origin)?;
-                        if let PlaceTarget::Gap { collection, index } = &target
-                            && *collection == group
-                        {
-                            let to = index - usize::from(*index > from);
+                        let collection = get(self, &group)?;
+                        let reorder = match &target {
+                            PlaceTarget::Gap { collection, index } if *collection == group => {
+                                Some(index - usize::from(*index > from))
+                            }
+                            PlaceTarget::Append { collection: at }
+                                if *at == group && carousel(collection) =>
+                            {
+                                Some(children(collection).len() - 1)
+                            }
+                            _ => None,
+                        };
+                        if let Some(to) = reorder {
                             if from == to {
                                 return Ok(image);
                             }
@@ -126,7 +159,6 @@ impl Document {
                                 in_slot(group, to),
                             );
                         }
-                        let collection = get(self, &group)?;
                         if carousel(collection) && children(collection).len() > 1 {
                             roots.remove(&origin, target.anchor())?;
                         } else {
@@ -424,13 +456,25 @@ impl Photo {
         self.image
     }
 
+    fn has_caption(&self) -> bool {
+        self.paragraph
+            .as_ref()
+            .is_some_and(|p| !children(p).is_empty())
+            || !attr(&self.image, "caption").is_empty()
+            || self.image["attrs"]["captionContent"]
+                .as_array()
+                .is_some_and(|runs| !runs.is_empty())
+    }
+
     fn fill(mut self, slot: &mut Value, keep_caption: bool) {
         let retained = children(slot).iter().find(|n| ty(n) == "paragraph");
         let mut caption = self
             .paragraph
             .or_else(|| markdown::media_source::caption_paragraph(&self.image));
         if let Some(previous) = retained
-            && (keep_caption || !occupied(slot) && caption.is_none())
+            && (keep_caption
+                || lone_caption(slot).is_some()
+                || !occupied(slot) && caption.is_none())
         {
             caption = Some(previous.clone());
         }
@@ -456,6 +500,13 @@ fn valid_image(n: &Value) -> bool {
 
 fn occupied(slot: &Value) -> bool {
     children(slot).first().is_some_and(|n| ty(n) == "image")
+}
+
+fn lone_caption(slot: &Value) -> Option<&Value> {
+    match children(slot) {
+        [p] if ty(p) == "paragraph" && !children(p).is_empty() => Some(p),
+        _ => None,
+    }
 }
 
 fn empty_slot() -> Value {
@@ -1047,6 +1098,122 @@ mod tests {
                 assert_eq!(before, d.source());
                 assert!(!d.undo());
             }
+        }
+    }
+
+    #[test]
+    fn a_lone_caption_survives_filling_copying_and_swapping() {
+        let caption = json!({"type":"paragraph","content":[
+            {"type":"text","text":"old","marks":[{"type":"italic"}]}
+        ]});
+        let mut grid = collection("grid", "a-");
+        grid["content"][1]["content"] = json!([caption]);
+        for (source, copy) in [(image("b"), false), (rich("b"), true), (rich("b"), false)] {
+            let mut d = doc(&[grid.clone(), source.clone()]);
+            once(
+                &mut d,
+                PlaceSource::Existing {
+                    image: at(1, &[]),
+                    copy,
+                },
+                cell(1, if copy { Replace } else { Swap }),
+                at(0, &[1, 0]),
+            );
+            let slot = get(&d, &at(0, &[1])).unwrap();
+            assert_eq!(attr(&children(slot)[0], "src"), "b");
+            if copy || attr(&source, "caption").is_empty() {
+                assert_eq!(children(slot)[1], caption);
+                if copy {
+                    assert_eq!(get(&d, &at(1, &[])).unwrap(), &source);
+                } else {
+                    assert_eq!(d.block_slice().len(), 1);
+                }
+            } else {
+                assert_caption(slot, "b");
+                assert_eq!(get(&d, &at(1, &[])).unwrap(), &caption);
+            }
+        }
+        for filled in [Swap, Replace] {
+            let mut d = doc(&[grid.clone()]);
+            once(
+                &mut d,
+                existing(at(0, &[0, 0])),
+                cell(1, filled),
+                at(0, &[1, 0]),
+            );
+            assert_eq!(
+                children(get(&d, &at(0, &[0])).unwrap()),
+                std::slice::from_ref(&caption)
+            );
+            assert_caption(get(&d, &at(0, &[1])).unwrap(), "a");
+        }
+    }
+
+    #[test]
+    fn moving_the_only_photo_out_leaves_a_writable_container() {
+        for kind in ["blockquote", "githubAlert", "disclosure"] {
+            let container = json!({"type":kind,"content":[image("a")]});
+            let mut d = doc(&[collection("grid", "--"), container]);
+            once(
+                &mut d,
+                existing(at(1, &[0])),
+                cell(0, Replace),
+                at(0, &[0, 0]),
+            );
+            let root = get(&d, &at(1, &[])).unwrap();
+            assert_eq!(ty(root), kind);
+            assert_eq!(children(root), &[json!({"type":"paragraph"})]);
+            assert_eq!(attr(get(&d, &at(0, &[0, 0])).unwrap(), "src"), "a");
+        }
+    }
+
+    #[test]
+    fn moving_to_an_adjacent_boundary_or_the_end_of_a_carousel_is_a_no_op() {
+        let mut markdown = Document::open(Format::Markdown, "![a](a.png)\n\n![b](b.png)");
+        let mut nested = doc(&[json!({"type":"blockquote","content":[image("a"), image("b")]})]);
+        let unchanged = |d: &mut Document, from: SemanticAnchor, target| {
+            let before = d.source().to_owned();
+            let revision = d.revision();
+            assert_eq!(
+                d.place_rich_media(existing(from.clone()), target).unwrap(),
+                from
+            );
+            assert_eq!(d.source(), before);
+            assert_eq!(d.revision(), revision);
+            assert!(!d.undo());
+        };
+        for (from, to, after) in [(0, 1, false), (1, 0, true)] {
+            unchanged(
+                &mut markdown,
+                at(from, &[]),
+                boundary(at(to, &[]), after, Arrange::Separate),
+            );
+            unchanged(
+                &mut nested,
+                at(0, &[from]),
+                boundary(at(0, &[to]), after, Arrange::Separate),
+            );
+        }
+        for pages in ["a", "abc"] {
+            let mut d = doc(&[collection("carousel", pages)]);
+            let last = at(0, &[pages.len() - 1, 0]);
+            let append = Append {
+                collection: at(0, &[]),
+            };
+            unchanged(&mut d, last.clone(), append.clone());
+            once(
+                &mut d,
+                PlaceSource::Existing {
+                    image: last,
+                    copy: true,
+                },
+                append,
+                at(0, &[pages.len(), 0]),
+            );
+            assert_eq!(
+                order(get(&d, &at(0, &[])).unwrap()),
+                format!("{pages}{}", &pages[pages.len() - 1..])
+            );
         }
     }
 
