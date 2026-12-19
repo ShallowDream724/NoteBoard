@@ -315,6 +315,7 @@ pub(super) fn button(
                             Rect::new(4., (height - 14.) * 0.5, 14., 14.),
                             palette.muted.alpha(alpha),
                             turn,
+                            disclosure::ROUND,
                         );
                     });
                 }

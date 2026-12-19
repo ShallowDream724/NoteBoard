@@ -336,3 +336,27 @@ fn svg_preview_caps_pixel_dimensions_and_keeps_original_vector() {
     assert_eq!(preview.svg, svg);
     assert!(has_ink(&preview));
 }
+
+#[test]
+fn mermaid_is_rounded_by_default_and_front_matter_chooses_another_look() {
+    let renderer = Renderer::new();
+    let graph = "flowchart LR\n  A[收集] --> B[整理]\n";
+    let node = |svg: &str| {
+        let at = svg.find(r#"class="basic label-container""#).expect("a node box");
+        svg[at..at + svg[at..].find('>').unwrap()].to_owned()
+    };
+    let rounded = renderer.render_mermaid(graph, Theme::Light).unwrap().svg;
+    assert!(node(&rounded).contains(" rx="), "{}", node(&rounded));
+    assert!(rounded.contains("#eff6ff"), "NoteBoard's light node fill");
+    let classic = format!("---\nconfig:\n  look: classic\n---\n{graph}");
+    let classic = renderer.render_mermaid(&classic, Theme::Light).unwrap().svg;
+    assert!(!node(&classic).contains(" rx="), "{}", node(&classic));
+    let sketch = format!("---\nconfig:\n  look: handDrawn\n---\n{graph}");
+    let sketch = renderer.render_mermaid(&sketch, Theme::Light).unwrap().svg;
+    assert!(sketch.contains(r#"fill="none" stroke-dasharray="0 0""#), "{}", node(&sketch));
+    assert_ne!(sketch, classic);
+    for theme in [Theme::Sepia, Theme::Dark] {
+        let svg = renderer.render_mermaid(graph, theme).unwrap().svg;
+        assert!(node(&svg).contains(" rx="));
+    }
+}

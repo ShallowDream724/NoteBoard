@@ -1,6 +1,6 @@
 use super::{Draw, RichAction, attr, parse_color, toolbar::{FILLS, INKS, style_swatches}};
 use crate::{glyphs::Glyph, palette::Palette};
-use cpui::{Color, Painter, Rect, Response, Ui};
+use cpui::{Color, CursorIcon, Painter, Rect, Response, Style, Ui};
 use noteboard_document::{
     CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
 };
@@ -272,77 +272,98 @@ impl Draw<'_, '_> {
             .expanded
             .unwrap_or_else(|| node["attrs"]["open"].as_bool().unwrap_or(true));
         let size = self.content.presentation.size;
+        // One value drives the chevron and the body's height, so both move together.
+        let turn = crate::shell::disclosure::turn(ui, open);
+        let measured = ui.local("fold-body-height", || 0f32);
+        let mut toggle = false;
         let (_, region) = ui
             .column()
             .w_fill()
             .border(1, palette.border)
-            .rounded(8)
-            .bg(palette.code)
+            .rounded(FOLD_RADIUS)
+            .bg(palette.paper)
             .p(1)
             .children_with_response(|ui| {
-                let gutter = self.container_corner_inset(ui.container_rect().unwrap_or_default());
-                if self.path.is_empty() && let Some(frame) = ui.container_rect() {
+                let frame = ui.container_rect().unwrap_or_default();
+                let gutter = self.container_corner_inset(frame);
+                if self.path.is_empty() && frame.w > 0. {
                     self.block_markers.align(frame.right(), frame.y + 21.);
                 }
-                ui.row()
+                let toggle_label = if open { "收起内容" } else { "展开内容" };
+                let header = Style::row()
                     .w_fill()
                     .items_center()
-                    .gap(5)
-                    .pl(12)
-                    .pr(12. + gutter)
-                    .py(7)
-                    .min_h(40)
+                    .gap(6)
+                    .pl(FOLD_INSET)
+                    .pr(FOLD_INSET + gutter)
+                    .py(6)
+                    .min_h(40);
+                let header = if turn > 0. {
+                    header.rounded_t(FOLD_RADIUS - 1.)
+                } else {
+                    header.rounded(FOLD_RADIUS - 1.)
+                };
+                ui.container(header)
+                    .hover(|style| style.bg(palette.hover.alpha(0.6)))
                     .children(|ui| {
-                        let toggle_label = if open { "收起内容" } else { "展开内容" };
                         let hovered = ui
                             .container_rect()
                             .zip(ui.input().pointer)
                             .is_some_and(|(rect, (x, y))| rect.contains(x, y));
-                        let toggle = ui.stack().w(26).h(26).children(|ui| {
-                            let turn = crate::shell::disclosure::turn(ui, open);
+                        let chevron = ui.stack().size(FOLD_CHEVRON, FOLD_CHEVRON).children(|ui| {
                             let response = ui
                                 .button("")
                                 .ghost()
                                 .aria_label(toggle_label)
-                                .metrics(26.0, 0.0, 5.0, size, 14.0)
-                                .w(26)
+                                .metrics(FOLD_CHEVRON, 0.0, 5.0, size, 14.0)
+                                .w(FOLD_CHEVRON)
                                 .tooltip(toggle_label)
                                 .response();
-                            let ink = if response.hovered() {
+                            let ink = if response.hovered() || hovered {
                                 palette.ink
                             } else {
                                 palette.muted
                             };
-                            ui.canvas(26., 26.).decorative().paint(|p| {
+                            let inset = (FOLD_CHEVRON - 12.) / 2.;
+                            ui.canvas(FOLD_CHEVRON, FOLD_CHEVRON).decorative().paint(|p| {
                                 crate::shell::disclosure::paint(
                                     p,
-                                    Rect::new(6., 6., 14., 14.),
+                                    Rect::new(inset, inset, 12., 12.),
                                     ink,
                                     turn,
+                                    crate::shell::disclosure::ROUND,
                                 );
                             });
                             response
                         });
-                        if toggle.clicked() {
-                            self.disclosures
-                                .edit(self.block.range.start, &self.path)
-                                .expanded = Some(!open);
-                            ui.request_repaint();
-                        }
+                        toggle |= chevron.clicked();
+                        let reserved = FOLD_INSET * 2. + gutter + FOLD_CHEVRON + 6. + 24.
+                            + if self.content.read_only { 0. } else { ACTION_SIZE + 6. };
+                        let room = (frame.w - reserved).max(48.);
                         if self.content.read_only || annotation_body {
+                            let font = cpui::Font::ui(size * 0.94).weight(cpui::FontWeight::SEMIBOLD);
+                            let width = (ui.measure_text(font, label).ceil() + 2.).min(room);
                             ui.text(label)
-                                .w_fill()
-                                .font(cpui::FontKind::Custom(0))
+                                .w(width)
+                                .truncate()
                                 .text_size(size * 0.94)
                                 .font_semibold()
                                 .text_color(palette.ink);
-                        } else {
-                            if let Some(title) = disclosure_title(ui, label, size * 0.94) {
-                                self.container_edit(
-                                    ContainerKind::Disclosure,
-                                    ContainerEdit::Title(Some(title)),
-                                );
-                            }
+                        } else if let Some(title) = disclosure_title(ui, label, size * 0.94, room) {
+                            self.container_edit(
+                                ContainerKind::Disclosure,
+                                ContainerEdit::Title(Some(title)),
+                            );
+                        }
+                        // The rest of the row expands and collapses, as the chevron does.
+                        let (_, rest) = ui
+                            .container(Style::row().w_fill().h(28))
+                            .children_with_response(|_| {});
+                        if rest.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        toggle |= rest.clicked();
+                        if !self.content.read_only && !annotation_body {
                             let anchor = action_button_with_visibility(
                                 ui,
                                 palette,
@@ -355,36 +376,62 @@ impl Draw<'_, '_> {
                             }
                         }
                     });
-                if open {
-                    ui.column()
+                if turn <= 0. {
+                    return;
+                }
+                ui.row().w_fill().px(FOLD_INSET + 2.).children(|ui| {
+                    ui.row()
+                        .w_fill()
                         .h(1)
-                        .w_fill()
-                        .bg(palette.border.alpha(0.8))
+                        .bg(palette.border.alpha(0.75 * turn))
                         .children(|_| {});
+                });
+                // The body's text starts under the title's, and its right margin matches the
+                // header's left one.
+                let body = Style::column()
+                    .w_fill()
+                    .pl(FOLD_INSET + FOLD_CHEVRON + 6. + 2.)
+                    .pr(FOLD_INSET + 8.)
+                    .pt(12)
+                    .pb(14);
+                let mut draw = |ui: &mut Ui<'_>| {
+                    ui.container(body).children_with_response(|ui| {
+                        if annotation_body {
+                            self.nested(ui, node, depth);
+                        } else {
+                            let ink = parse_color(attr(node, "blockTextColor"))
+                                .unwrap_or(palette.ink);
+                            self.container_body(
+                                ui,
+                                node,
+                                depth,
+                                ContainerKind::Disclosure,
+                                Palette { ink, heading: ink, ..palette },
+                            );
+                        }
+                    }).1
+                };
+                if turn < 1. && measured > 0. {
                     ui.column()
                         .w_fill()
-                        .pl(43)
-                        .pr(20)
-                        .py(16)
-                        .bg(palette.paper)
-                        .rounded_b(7)
+                        .h(measured * turn)
+                        .overflow_hidden()
                         .children(|ui| {
-                            if annotation_body {
-                                self.nested(ui, node, depth);
-                            } else {
-                                let ink = parse_color(attr(node, "blockTextColor"))
-                                    .unwrap_or(palette.ink);
-                                self.container_body(
-                                    ui,
-                                    node,
-                                    depth,
-                                    ContainerKind::Disclosure,
-                                    Palette { ink, heading: ink, ..palette },
-                                );
-                            }
+                            draw(ui);
                         });
+                } else {
+                    let height = draw(ui).rect().h;
+                    if (height - measured).abs() > 0.5 {
+                        ui.local_mut("fold-body-height", || 0f32, |stored| *stored = height);
+                    }
                 }
             });
+        if toggle {
+            self.disclosures
+                .edit(self.block.range.start, &self.path)
+                .expanded = Some(!open);
+            ui.request_repaint();
+        }
         if self.has_disclosure_ancestor()
             && let Some(blocked) = &mut self.blocked_handle_regions
         {
@@ -435,6 +482,10 @@ impl Draw<'_, '_> {
 }
 
 const ACTION_SIZE: f32 = 25.;
+const FOLD_RADIUS: f32 = 10.;
+/// The header's left padding, and the body's right one.
+const FOLD_INSET: f32 = 8.;
+const FOLD_CHEVRON: f32 = 24.;
 
 fn action_button_with_visibility(
     ui: &mut Ui<'_>,
@@ -483,12 +534,16 @@ fn action_button_with_visibility(
     })
 }
 
-fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32) -> Option<String> {
+/// The title, as wide as its text up to `room`, so the rest of the row stays a toggle.
+fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32, room: f32) -> Option<String> {
     let (mut value, was_focused) =
         ui.local(("disclosure-title", label), || (label.to_owned(), false));
     let mut theme = ui.theme();
     theme.font_size = size;
-    let field = ui.column().w_fill().px(2).pt(2).pb(1).children(|ui| {
+    let shown = if value.is_empty() { "标题" } else { value.as_str() };
+    let text = ui.measure_text(cpui::Font::ui(size).weight(cpui::FontWeight::SEMIBOLD), shown);
+    let width = (text.ceil() + 4. + size).clamp(48., room);
+    let field = ui.column().w(width).px(2).pt(2).pb(1).children(|ui| {
         let field = ui.with_theme(theme, |ui| {
             ui.text_input(&mut value)
                 .unframed()

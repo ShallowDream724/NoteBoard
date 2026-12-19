@@ -4,8 +4,14 @@ pub(super) fn height(ui: &Ui<'_>) -> f32 {
     (ui.theme().font_size + 10.0).max(24.0)
 }
 
+/// The drawn size of status bar text, for measuring and button metrics.
 pub(super) fn font_size(ui: &Ui<'_>) -> f32 {
     ui.theme().font_size - 1.0
+}
+
+/// The same size for `text_size`, which applies the system text size itself.
+pub(super) fn text_size(ui: &Ui<'_>) -> f32 {
+    ui.theme().with_text_scale(1.).font_size - 1.0
 }
 
 pub(super) fn button<'ui, 'frame>(
@@ -35,7 +41,7 @@ pub(super) fn button_with_padding<'ui, 'frame>(
 }
 
 pub(super) fn field(ui: &mut Ui<'_>, label: &str, color: Color, tooltip: &str) {
-    let font_size = font_size(ui);
+    let font_size = text_size(ui);
     ui.container(Style::row().h(height(ui)).px(9.0))
         .children(|ui| {
             ui.text(label)

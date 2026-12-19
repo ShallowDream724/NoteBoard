@@ -398,11 +398,8 @@ impl State {
                 {
                     self.check(ui, now);
                 }
-                if ui
-                    .button("发布记录")
+                if super::layout::link(ui, "发布记录")
                     .icon_end(IconName::ExternalLink)
-                    .ghost()
-                    .small()
                     .clicked()
                 {
                     self.link_error = open_releases().err();

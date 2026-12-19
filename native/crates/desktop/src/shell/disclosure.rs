@@ -21,15 +21,57 @@ fn rotate(rect: Rect, turn: f32) -> impl Fn(f32, f32) -> (f32, f32) {
     }
 }
 
-pub(crate) fn paint(p: &mut Painter<'_>, rect: Rect, color: Color, turn: f32) {
+/// Corner radius of a disclosure triangle that sits on its own, in units of the 12-unit box.
+pub(crate) const ROUND: f32 = 1.4;
+/// Corner radius of a small triangle in a dense column (outline, gutter): the points soften,
+/// the shape stays crisp at 10 to 12 px.
+pub(crate) const SOFT: f32 = 0.75;
+
+/// Fills the disclosure triangle in `rect`, a quarter turn per unit of `turn`, its corners
+/// rounded by `corner` units of the 12-unit box.
+pub(crate) fn paint(p: &mut Painter<'_>, rect: Rect, color: Color, turn: f32, corner: f32) {
     let at = rotate(rect, turn);
-    let (a, b, c) = (at(3., 1.5), at(9., 6.), at(3., 10.5));
-    let mut path = Path::new();
-    path.move_to(a.0, a.1)
-        .line_to(b.0, b.1)
-        .line_to(c.0, c.1)
-        .close();
+    let points = [at(3., 1.75), at(10., 6.), at(3., 10.25)];
+    let path = rounded_triangle(points, corner * rect.w / 12.);
     p.fill_path(&path, FillRule::NonZero, color);
+}
+
+/// The triangle through `points` with each corner replaced by a circular arc of `radius`,
+/// tangent to both sides.
+fn rounded_triangle(points: [(f32, f32); 3], radius: f32) -> Path {
+    let unit = |(x, y): (f32, f32)| {
+        let length = x.hypot(y).max(f32::EPSILON);
+        (x / length, y / length)
+    };
+    let mut path = Path::new();
+    for index in 0..3 {
+        let corner = points[index];
+        let previous = points[(index + 2) % 3];
+        let next = points[(index + 1) % 3];
+        let back = unit((previous.0 - corner.0, previous.1 - corner.1));
+        let ahead = unit((next.0 - corner.0, next.1 - corner.1));
+        let angle = (back.0 * ahead.0 + back.1 * ahead.1).clamp(-1., 1.).acos();
+        let cut = radius / (angle / 2.).tan();
+        let from = (corner.0 + back.0 * cut, corner.1 + back.1 * cut);
+        let to = (corner.0 + ahead.0 * cut, corner.1 + ahead.1 * cut);
+        // A cubic follows a circular arc of this sweep to within a fraction of a pixel.
+        let handle = 4. / 3. * ((std::f32::consts::PI - angle) / 4.).tan() * radius;
+        if index == 0 {
+            path.move_to(from.0, from.1);
+        } else {
+            path.line_to(from.0, from.1);
+        }
+        path.cubic_to(
+            from.0 - back.0 * handle,
+            from.1 - back.1 * handle,
+            to.0 - ahead.0 * handle,
+            to.1 - ahead.1 * handle,
+            to.0,
+            to.1,
+        );
+    }
+    path.close();
+    path
 }
 
 pub(super) fn chevron(p: &mut Painter<'_>, rect: Rect, color: Color, turn: f32) {

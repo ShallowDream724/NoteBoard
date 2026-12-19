@@ -34,6 +34,7 @@ mod specialty;
 mod tab;
 mod text_diff;
 mod tree;
+mod ui_size;
 
 use cpui::{Bitmap, Locale, Options};
 use palette::Palette;

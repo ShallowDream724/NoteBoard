@@ -112,6 +112,7 @@ impl Navigation {
                                                 Rect::new(2., 2., 12., 12.),
                                                 color,
                                                 turn,
+                                                crate::shell::disclosure::SOFT,
                                             );
                                         });
                                     if r.hovered() {

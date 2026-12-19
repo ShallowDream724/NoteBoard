@@ -313,8 +313,11 @@ impl Desktop {
                                         Rect::new(offset, offset, size, size),
                                         if hovered {
                                             palette.tree_ink
+                                        } else if enabled {
+                                            // Muted alone reads as disabled beside the title.
+                                            palette.tree_muted.mix(palette.tree_ink, 0.4)
                                         } else {
-                                            palette.tree_muted
+                                            palette.tree_muted.alpha(0.7)
                                         },
                                     );
                                 },

@@ -1,6 +1,6 @@
 use super::{
     choice,
-    layout::{content_width, hint, row, section},
+    layout::{control_width, hint, link, row, section},
 };
 use cpui::{FileDialog, Ui};
 use noteboard_settings::{
@@ -20,10 +20,6 @@ const WIDTHS: &[(&str, &str)] = &[
     ("wide", "宽屏"),
     ("full", "全宽"),
 ];
-
-fn control_width(ui: &Ui<'_>) -> f32 {
-    (ui.theme().font_size * 12. + 28.).min(content_width(ui) * 0.61)
-}
 
 pub(super) fn typography(
     ui: &mut Ui<'_>,
@@ -51,12 +47,8 @@ pub(super) fn typography(
             ui.column().w_fill().children(|ui| {
                 hint(ui, "双指捏合或 Ctrl + 滚轮缩放文件名");
             });
-            if ui
-                .button("恢复文件树默认大小")
-                .small()
-                .ghost()
-                .disabled(t.explorer_size() == TypographySettings::DEFAULT_EXPLORER_SIZE)
-                .clicked()
+            if t.explorer_size() != TypographySettings::DEFAULT_EXPLORER_SIZE
+                && link(ui, "恢复默认大小").icon(cpui::IconName::RotateCcw).clicked()
             {
                 (t.explorer_font_size, t.explorer_line_height) =
                     TypographySettings::DEFAULT_EXPLORER_SIZE;
@@ -337,12 +329,12 @@ impl Pandoc {
                 });
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 check |= ui.button("检查").small().outline().clicked();
-                if !path.is_empty() && ui.button("自动查找").small().ghost().clicked() {
+                if !path.is_empty() && link(ui, "自动查找").clicked() {
                     path.clear();
                     check = true;
                 }
                 ui.spacer();
-                if ui.button("下载 Pandoc").small().ghost().clicked()
+                if link(ui, "下载 Pandoc").icon_end(cpui::IconName::ExternalLink).clicked()
                     && let Err(error) =
                         crate::platform::open_link("https://pandoc.org/installing.html")
                 {

@@ -1726,11 +1726,14 @@ impl SourceEditor {
             let folded = self.display.folded(number);
             let line = self.lines.get(&self.buffer, number, p);
             if folded || structure::foldable(&self.syntax, number, line.text()) {
-                p.text(
-                    Font::ui(12.0),
-                    (if appearance.embedded { area.gutter - FOLD_WIDTH + 2.0 } else { 5.0 }, y),
-                    if folded { "▸" } else { "▾" },
+                let x = if appearance.embedded { area.gutter - FOLD_WIDTH + 3.0 } else { 3.0 };
+                let middle = area.y(row, self.view.top) + area.row_height * 0.5;
+                crate::shell::disclosure::paint(
+                    p,
+                    Rect::new(x, middle - 5.0, 10.0, 10.0),
                     palette.muted,
+                    if folded { 0.0 } else { 1.0 },
+                    crate::shell::disclosure::SOFT,
                 );
             }
         }

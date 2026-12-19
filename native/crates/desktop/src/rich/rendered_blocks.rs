@@ -1,7 +1,9 @@
 use super::{
     Draw, RichAction,
     assets::{self, Flavor, Key, Preview, Rendition},
-    attr, diagrams, editing, infographic, parse_color, theme, viewer,
+    attr,
+    diagram_look::{self, Look},
+    diagrams, editing, infographic, parse_color, theme, viewer,
 };
 use crate::{Palette, diagram_templates, source::embedded::Decorations};
 use cpui::{CursorIcon, IconName, Key as InputKey, Ui};
@@ -10,6 +12,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const HEADER: f32 = 34.0;
+/// Rendered diagrams share the code block's frame: one surface, a 10 px outline and a header
+/// that sits inside it, so the outline and corners stay visible all the way round.
+const FRAME_RADIUS: f32 = 10.0;
 
 pub(super) struct Draft {
     pub(super) block: usize,
@@ -301,7 +306,7 @@ impl Draw<'_, '_> {
         if editing {
             ui.column()
                 .w_fill()
-                .rounded(7)
+                .rounded(FRAME_RADIUS)
                 .border(1, palette.accent)
                 .bg(palette.code_surface)
                 .p(1)
@@ -312,9 +317,11 @@ impl Draw<'_, '_> {
         let frame = ui
             .column()
             .w_fill()
-            .rounded(8)
+            .p(1)
+            .rounded(FRAME_RADIUS)
             .border(1, palette.border)
-            .bg(palette.paper);
+            .bg(palette.code_surface);
+        let mut restyle = None;
         let edit = frame.children(|ui| {
             let empty = source.trim().is_empty();
             // PlantUML's header may use the existing cache. Network requests
@@ -324,21 +331,21 @@ impl Draw<'_, '_> {
             } else {
                 assets::request(ui, key.clone(), online.is_none())
             };
+            let styled = kind == Source::Mermaid && !source_only && !self.content.read_only;
             let edit = ui
                 .row()
                 .w_fill()
                 .h(HEADER)
-                .px(10)
-                .pr(10.0 + inset)
-                .bg(palette.bg)
+                .pl(12)
+                .pr(6.0 + inset)
                 .justify_between()
                 .items_center()
                 .children(|ui| {
-                    ui.text(title).text_size(11).font_semibold().text_color(
+                    ui.text(title).text_size(12).font_semibold().text_color(
                         if kind == Source::Infographic {
                             palette.accent
                         } else {
-                            palette.muted
+                            palette.code_language
                         },
                     );
                     ui.row().gap(2).items_center().children(|ui| {
@@ -351,6 +358,9 @@ impl Draw<'_, '_> {
                                     Some(viewer::Viewer::new(bitmap.clone(), title, stem));
                                 ui.request_repaint();
                             }
+                        }
+                        if styled {
+                            restyle = ui.key("diagram-look", |ui| look_menu(ui, source));
                         }
                         // Preview tools arrive asynchronously. Keep the edit
                         // target at the right edge with the same input identity.
@@ -365,9 +375,11 @@ impl Draw<'_, '_> {
                         })
                     })
                 });
-            ui.column().w_fill().h(1).bg(palette.border);
+            ui.row().w_fill().px(12).children(|ui| {
+                ui.row().w_fill().h(1).bg(palette.border.alpha(0.75)).children(|_| {});
+            });
             if source_only {
-                ui.column().w_fill().p(10).children(|ui| {
+                ui.column().w_fill().p(12).children(|ui| {
                     ui.text(source).mono().text_size(12).selectable();
                 });
                 return edit;
@@ -375,7 +387,7 @@ impl Draw<'_, '_> {
             let preview = if let Some(online) = online.filter(|_| !empty) {
                 ui.row()
                     .w_fill()
-                    .px(10)
+                    .px(12)
                     .pt(6)
                     .children(|ui| diagrams::request_embedded(ui, &key, &online))
             } else {
@@ -385,7 +397,9 @@ impl Draw<'_, '_> {
                 .column()
                 .w_fill()
                 .min_h(80)
-                .p(14)
+                .px(16)
+                .py(14)
+                .rounded_b(FRAME_RADIUS - 1.)
                 .items_center()
                 .justify_center()
                 .children_with_response(|ui| {
@@ -396,9 +410,33 @@ impl Draw<'_, '_> {
             }
             edit || body.double_clicked() || image_edit
         });
-        if edit {
+        if let Some(look) = restyle {
+            self.restyle_diagram(source, look);
+            ui.request_repaint();
+        } else if edit {
             self.begin_source_at(ui, self.path.clone());
         }
+    }
+
+    /// Rewrites the diagram's front matter for `look`, in a native block or a Markdown fence.
+    fn restyle_diagram(&mut self, source: &str, look: Look) {
+        let restyled = diagram_look::with_look(source, look);
+        if restyled == source {
+            return;
+        }
+        *self.action = if self.block.node.is_some() {
+            editing::rewrite_node(self.block, &self.path, |node| {
+                node["attrs"]["code"] = json!(restyled);
+            })
+        } else {
+            self.raw.find(source).filter(|_| !source.is_empty()).map(|at| {
+                let start = self.block.range.start + at;
+                RichAction::Replace {
+                    range: start..start + source.len(),
+                    replacement: restyled,
+                }
+            })
+        };
     }
 
     fn is_editing_source(&self) -> bool {
@@ -547,6 +585,35 @@ impl Draw<'_, '_> {
         self.source_draft.take();
         ui.request_repaint();
     }
+}
+
+/// The style switch in a Mermaid header: the current look, and a menu of all three.
+fn look_menu(ui: &mut Ui<'_>, source: &str) -> Option<Look> {
+    let current = diagram_look::look_of(source);
+    let trigger = ui
+        .button(current.label())
+        .small()
+        .ghost()
+        .menu_chevron()
+        .aria_label(format!("图表样式：{}", current.label()))
+        .tooltip("图表样式")
+        .response();
+    ui.dropdown_menu(&trigger)
+        .children(|ui| {
+            let mut chosen = None;
+            for look in Look::ALL {
+                if ui
+                    .menu_item(look.label())
+                    .description(look.description())
+                    .choice(look == current)
+                    .clicked()
+                {
+                    chosen = Some(look);
+                }
+            }
+            chosen.filter(|&look| look != current)
+        })
+        .flatten()
 }
 
 fn formula_resize(

@@ -15,6 +15,8 @@ mod explorer_tests;
 mod document_navigation_tests;
 #[path = "rich/history_tests.rs"]
 mod rich_history_tests;
+#[path = "ui_capture_tests.rs"]
+mod ui_capture_tests;
 
 struct Harness {
     app: Desktop,

@@ -301,11 +301,7 @@ impl Editor {
                 .aria_label("搜索快捷键")
                 .small()
                 .w_fill();
-            ui.button("恢复全部默认")
-                .small()
-                .ghost()
-                .disabled(settings.overrides.is_empty())
-                .clicked()
+            !settings.overrides.is_empty() && layout::link(ui, "恢复全部默认").clicked()
         });
         if query != self.query {
             self.query = query;
@@ -376,16 +372,13 @@ impl Editor {
                     operation = Some((Some(change), true));
                 }
                 if !keys.is_empty()
-                    && ui
-                        .button("停用")
-                        .small()
-                        .ghost()
+                    && layout::quiet_link(ui, "停用")
                         .tooltip(format!("停用{}的所有组合键", definition.label))
                         .clicked()
                 {
                     operation = Some((Some(vec![]), false));
                 }
-                if existing.is_some() && ui.button("恢复默认").small().ghost().clicked() {
+                if existing.is_some() && layout::link(ui, "恢复默认").clicked() {
                     operation = Some((None, false));
                 }
             });

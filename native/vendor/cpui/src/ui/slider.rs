@@ -10,6 +10,8 @@ use crate::style::{Length, Sizing, Style};
 const THUMB: f32 = 16.0;
 /// Thickness of slider tracks and progress bars.
 const TRACK: f32 = 6.0;
+/// Thickness of a slider's track, thinner than a progress bar so the knob reads as the handle.
+const SLIDER_TRACK: f32 = 4.0;
 /// The share of a progress bar that moves along it while the length of the work is unknown.
 const SWEEP: f32 = 0.4;
 /// The seconds that part takes to cross the bar.
@@ -292,7 +294,7 @@ impl<N: Num> Widget for Slider<'_, N> {
         let mut response = slider_canvas(ui, width, height).paint(|p| {
             let (track, accent) = slider_track(p, disabled);
             let x = thumb_x(t, track.w);
-            p.rounded(Rect { w: x, ..track }, TRACK / 2.0, accent);
+            p.rounded(Rect { w: x, ..track }, SLIDER_TRACK / 2.0, accent);
             thumb(p, x, accent, ring, hover);
         });
         if let Some(&(_, node)) = ui.ctx.widgets.last() {
@@ -504,7 +506,7 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
         let mut response = slider_canvas(ui, width, height).paint(|p| {
             let (track, accent) = slider_track(p, disabled);
             let (x_low, x_high) = (thumb_x(t_low, track.w), thumb_x(t_high, track.w));
-            p.rect(Rect::new(x_low, track.y, x_high - x_low, TRACK), accent);
+            p.rect(Rect::new(x_low, track.y, x_high - x_low, SLIDER_TRACK), accent);
             let mut thumbs = [
                 (x_low, ring_low, hover_low),
                 (x_high, ring_high, hover_high),
@@ -631,8 +633,8 @@ fn fraction_of<N: Num>(value: N, lo: N, hi: N) -> f32 {
 fn slider_track(p: &mut Painter<'_>, disabled: bool) -> (Rect, Color) {
     let (w, h) = p.size();
     let theme = *p.theme();
-    let track = Rect::new(0.0, (h - TRACK) / 2.0, w, TRACK);
-    p.rounded(track, TRACK / 2.0, theme.muted);
+    let track = Rect::new(0.0, (h - SLIDER_TRACK) / 2.0, w, SLIDER_TRACK);
+    p.rounded(track, SLIDER_TRACK / 2.0, theme.muted.mix(theme.border_strong, 0.35));
     let accent = if disabled {
         theme.border_strong
     } else {
@@ -645,22 +647,29 @@ fn thumb_x(fraction: f32, width: f32) -> f32 {
     fraction * (width - THUMB) + THUMB / 2.0
 }
 
-/// A thumb at `x`, its rim thinner as `hover` goes from 0 to 1.
+/// A thumb at `x`: a light knob with a hairline rim and a soft shadow, lifted a little as `hover`
+/// goes from 0 to 1. The accent stays on the filled track, so the knob reads as the handle.
 fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: f32) {
     let (_, h) = p.size();
     let theme = *p.theme();
-    let thumb = Rect::new(x - THUMB / 2.0, (h - THUMB) / 2.0, THUMB, THUMB);
+    let center = h / 2.0;
+    let disc = |p: &mut Painter<'_>, radius: f32, dy: f32, color: Color| {
+        let rect = Rect::new(x - radius, center - radius + dy, 2.0 * radius, 2.0 * radius);
+        p.rounded(rect, radius, color);
+    };
+    let radius = THUMB / 2.0 - 0.5 + 0.5 * hover;
     if ring > 0.0 {
-        let halo = Rect::new(thumb.x - 3.0, thumb.y - 3.0, THUMB + 6.0, THUMB + 6.0);
-        p.rounded(halo, halo.w / 2.0, theme.ring.alpha(theme.ring.a * ring));
+        disc(p, radius + 3.5, 0.0, theme.ring.alpha(theme.ring.a * ring));
     }
-    p.rounded(thumb, THUMB / 2.0, accent);
-    let inner = 3.0 - hover;
-    let core = Rect::new(
-        thumb.x + inner,
-        thumb.y + inner,
-        THUMB - 2.0 * inner,
-        THUMB - 2.0 * inner,
-    );
-    p.rounded(core, core.w / 2.0, theme.surface);
+    let shadow = theme.shadow;
+    disc(p, radius + 1.25, 1.25, shadow.alpha((shadow.a * 1.1).min(0.14)));
+    disc(p, radius + 0.5, 0.5, shadow.alpha((shadow.a * 2.0).min(0.22)));
+    let knob = if theme.is_dark() {
+        theme.foreground.mix(theme.background, 0.12)
+    } else {
+        theme.background
+    };
+    let rim = theme.border_strong.mix(knob, 0.25).mix(accent, 0.3 * hover);
+    disc(p, radius, 0.0, rim);
+    disc(p, radius - 0.75, 0.0, knob);
 }

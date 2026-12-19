@@ -22,7 +22,7 @@ impl Desktop {
         let Some(mut picker) = self.home.picker.take() else {
             return;
         };
-        let colors = Colors::from(self.theme.palette());
+        let colors = Colors::new(self.theme.palette(), ui);
         let mut action = picker.poll().map(|path| Action::Open(vec![path]));
         let busy = picker.busy();
         if let Some(browser) = &mut picker.browser {

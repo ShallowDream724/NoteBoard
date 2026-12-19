@@ -132,7 +132,7 @@ fn layout(ui: &mut Ui<'_>, parts: &[Crumb], width: f32) -> Vec<Segment> {
 
 impl Desktop {
     pub(super) fn footer_path(&mut self, ui: &mut Ui<'_>, width: f32) -> bool {
-        let size = statusbar::font_size(ui);
+        let size = statusbar::text_size(ui);
         let path = self
             .active_tab()
             .filter(|tab| {

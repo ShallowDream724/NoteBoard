@@ -561,7 +561,6 @@ fn document_tab(
     palette: Palette,
 ) -> (Response, Response) {
     let dirty = tab.dirty();
-    let font_size = ui.theme().font_size;
     let tone = if selected { palette.ink } else { ink(palette) };
     let details = if dirty { 6.0 + TAB_CONTENT_GAP } else { 0.0 }
         + if reference {
@@ -628,8 +627,8 @@ fn document_tab(
                     ))
                     .size(TAB_ICON, TAB_ICON);
                 }
+                // The theme's size, as measured above; `text_size` would scale it twice.
                 ui.text(&tab.title)
-                    .text_size(font_size)
                     .text_color(tone)
                     .truncate()
                     .w((width - tab_fixed_width() - details + TAB_TITLE_PADDING).max(0.0));

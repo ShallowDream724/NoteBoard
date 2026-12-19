@@ -269,22 +269,12 @@ impl Editor {
                             .filter("字体包 ZIP", &["zip"]),
                     );
                 }
-                if ui
-                    .button("重新检测")
-                    .small()
-                    .ghost()
-                    .disabled(pending)
-                    .clicked()
-                {
+                if !pending && layout::link(ui, "重新检测").clicked() {
                     self.start(ui, Action::Probe);
                 }
                 if matches!(self.status, Some(Status::Ready | Status::Invalid))
-                    && ui
-                        .button("卸载字体包")
-                        .small()
-                        .ghost()
-                        .disabled(pending)
-                        .clicked()
+                    && !pending
+                    && layout::link(ui, "卸载字体包").clicked()
                 {
                     self.confirm_remove = true;
                 }

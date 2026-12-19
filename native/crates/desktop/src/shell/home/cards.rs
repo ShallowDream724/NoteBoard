@@ -1,7 +1,7 @@
-use cpui::{Color, CursorIcon, Key, Style, Ui, accesskit::Role};
+use cpui::{Color, CursorIcon, FontWeight, Key, Style, Ui, accesskit::Role};
 
 use super::{Action, icons::Symbol};
-use crate::{Palette, app::home::NewDocument, file_icons};
+use crate::{Palette, app::home::NewDocument, file_icons, ui_size::Sizer};
 
 #[derive(Clone, Copy)]
 pub(super) struct Colors {
@@ -15,10 +15,12 @@ pub(super) struct Colors {
     pub active: Color,
     pub dark: bool,
     pub theme: usize,
+    /// Interface sizes at the current interface font size and system text size.
+    pub size: Sizer,
 }
 
-impl From<Palette> for Colors {
-    fn from(p: Palette) -> Self {
+impl Colors {
+    pub fn new(p: Palette, ui: &Ui<'_>) -> Self {
         Self {
             paper: p.paper,
             ink: p.ink,
@@ -30,6 +32,7 @@ impl From<Palette> for Colors {
             active: p.active,
             dark: p.dark,
             theme: usize::from(p.amber) + 2 * usize::from(p.dark),
+            size: Sizer::of(ui),
         }
     }
 }
@@ -82,18 +85,34 @@ pub(super) fn formats(
     pure_markdown: bool,
     colors: &Colors,
 ) -> Option<Action> {
+    let gap = if single_column { 2. } else { 6. };
+    let z = colors.size;
+    let row = z.len(if single_column { 42. } else { 38. });
+    let (pad, icon, spacing) = (10., z.icon(21.), 11.);
+    let widths: Vec<(f32, f32)> = entries
+        .iter()
+        .filter(|entry| entry.visible(pure_markdown))
+        .map(|entry| {
+            let title = entry.name.trim_start_matches("新建").trim_start();
+            let extension = format!(".{}", entry.extension);
+            (
+                z.width(ui, 14., FontWeight::NORMAL, title),
+                z.width(ui, 12., FontWeight::NORMAL, &extension),
+            )
+        })
+        .collect();
+    let longest = widths.iter().map(|w| w.0).fold(0., f32::max);
+    // As many columns as keep every name whole, at most three.
+    let need = 2. * pad + icon + spacing + longest;
     let columns = if single_column {
         1
-    } else if width >= 620. {
-        3
-    } else if width >= 330. {
-        2
     } else {
-        1
+        (((width + gap) / (need + gap)).floor() as u32).clamp(1, 3)
     };
-    let gap = if single_column { 2. } else { 6. };
-    let row = if single_column { 42. } else { 38. };
     let slot = (width - (columns - 1) as f32 * gap) / columns as f32;
+    // Extensions are hints: shown for every entry or none, and dropped before a name shortens.
+    let room = slot - 2. * pad - icon - spacing;
+    let hint = widths.iter().all(|(name, ext)| name + spacing + ext <= room);
     let mut selected = None;
     ui.grid_cols(columns).w(width).gap(gap).children(|ui| {
         for &entry in entries.iter().filter(|entry| entry.visible(pure_markdown)) {
@@ -101,23 +120,24 @@ pub(super) fn formats(
                 let label = entry.label();
                 let icon_file = format!("file.{}", entry.extension);
                 let title = entry.name.trim_start_matches("新建").trim_start();
+                let extension = format!(".{}", entry.extension);
                 let hit = button(ui, &label, (slot, row), colors, disabled, |ui| {
                     ui.row()
                         .size(slot, row)
-                        .px(10)
-                        .gap(11)
+                        .px(pad)
+                        .gap(spacing)
                         .items_center()
                         .children(|ui| {
                             ui.image(file_icons::bitmap(&icon_file, false, false, colors.dark))
-                                .size(21, 21);
+                                .size(icon, icon);
                             ui.text(title)
-                                .text_size(14)
+                                .text_size(z.text(14.))
                                 .text_color(colors.ink)
                                 .w_fill()
                                 .truncate();
-                            if slot >= 202. {
-                                ui.text(format!(".{}", entry.extension))
-                                    .text_size(12)
+                            if hint {
+                                ui.text(&extension)
+                                    .text_size(z.text(12.))
                                     .text_color(colors.secondary);
                             }
                         });
@@ -132,6 +152,12 @@ pub(super) fn formats(
     selected
 }
 
+/// The width a compact tool needs to show `title` in full.
+pub(super) fn tool_fit(ui: &Ui<'_>, title: &str, colors: &Colors) -> f32 {
+    let z = colors.size;
+    2. * 8. + z.icon(16.) + 7. + z.width(ui, 13., FontWeight::NORMAL, title)
+}
+
 pub(super) fn tool(
     ui: &mut Ui<'_>,
     symbol: Symbol,
@@ -141,8 +167,9 @@ pub(super) fn tool(
     disabled: bool,
     colors: &Colors,
 ) -> bool {
-    let compact = width < 130.;
-    let height = if compact { 34. } else { 38. };
+    let z = colors.size;
+    let compact = width < z.len(130.);
+    let height = z.len(if compact { 34. } else { 38. });
     let hit = button(ui, label, (width, height), colors, disabled, |ui| {
         ui.row()
             .size(width, height)
@@ -152,12 +179,12 @@ pub(super) fn tool(
             .children(|ui| {
                 symbol.show(
                     ui,
-                    if compact { 16. } else { 17. },
+                    z.icon(if compact { 16. } else { 17. }),
                     colors.secondary,
                     colors.theme,
                 );
                 ui.text(title)
-                    .text_size(13)
+                    .text_size(z.text(13.))
                     .text_color(if compact {
                         colors.secondary
                     } else {

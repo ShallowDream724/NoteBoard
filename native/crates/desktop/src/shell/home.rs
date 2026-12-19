@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-use cards::{Colors, activated, button, formats, tool};
+use cards::{Colors, activated, button, formats, tool, tool_fit};
 use icons::Symbol;
 
 const FORMATS_DIALOG: &str = "new-document-more-formats";
@@ -38,7 +38,7 @@ pub(super) enum Action {
 
 impl Desktop {
     pub(super) fn welcome(&mut self, ui: &mut Ui<'_>, width: f32, height: f32, palette: Palette) {
-        let colors = Colors::from(palette);
+        let colors = Colors::new(palette, ui);
         let mut action = None;
         let history = self.recent_history();
         let disabled = self.files.busy;
@@ -84,7 +84,7 @@ impl Desktop {
                             ui.container(columns.w(page_width)).children(|ui| {
                                 ui.column().w(rail).children(|ui| {
                                     ui.row()
-                                        .h(34)
+                                        .h(colors.size.len(34.))
                                         .pl(10)
                                         .w_fill()
                                         .items_center()
@@ -239,7 +239,7 @@ impl Desktop {
         }
         let mut action = None;
         let pure_markdown = self.preferences.values().editor.pure_markdown;
-        let colors = Colors::from(self.theme.palette());
+        let colors = Colors::new(self.theme.palette(), ui);
         let width = (ui.window_size().0 - 96.0).clamp(144.0, 460.0);
         ui.dialog(FORMATS_DIALOG)
             .title("更多新建格式")
@@ -316,6 +316,7 @@ impl Desktop {
         } else {
             Style::column().gap(10).pb(16)
         };
+        let z = colors.size;
         ui.container(header.w_fill()).children(|ui| {
             let edge = if panorama { 50. } else { 40. };
             ui.row().h(edge).items_center().gap(10).children(|ui| {
@@ -323,7 +324,7 @@ impl Desktop {
                     .size(edge, edge)
                     .alt("NoteBoard");
                 ui.heading("NoteBoard")
-                    .text_size(if panorama { 27 } else { 23 })
+                    .text_size(z.text(if panorama { 27. } else { 23. }))
                     .font_semibold()
                     .text_color(colors.heading);
             });
@@ -364,7 +365,7 @@ impl Desktop {
                         .icon(icon)
                         .aria_label(label)
                         .disabled(disabled)
-                        .metrics(36., 14., 8., 13., 16.)
+                        .metrics(z.len(36.), 14., 8., z.font(13.), z.icon(16.))
                         .tooltip(tooltip);
                     let button = if matches!(next, Action::OpenFiles) {
                         button.primary()
@@ -395,7 +396,7 @@ const TITLE_SIZE: f32 = 16.;
 
 fn title(ui: &mut Ui<'_>, label: &str, colors: &Colors) {
     ui.text(label)
-        .text_size(TITLE_SIZE)
+        .text_size(colors.size.text(TITLE_SIZE))
         .font_semibold()
         .truncate()
         .text_color(colors.heading);
@@ -407,13 +408,14 @@ fn more_formats(
     pure_markdown: bool,
     colors: &Colors,
 ) -> Option<Action> {
+    let z = colors.size;
     let trigger = ui
         .button("更多格式")
         .aria_label("更多格式新建")
         .ghost()
         .menu_chevron()
         .disabled(disabled)
-        .metrics(28., 9., 6., 12., 14.)
+        .metrics(z.len(28.), 9., 6., z.font(12.), z.icon(14.))
         .colors(
             colors.paper.alpha(0.),
             colors.hover,
@@ -462,7 +464,10 @@ fn history_group(
         let mut change_extent = false;
         ui.row().w_fill().flex_wrap().items_center().children(|ui| {
             if items.is_empty() {
-                ui.row().h(34).px(9).children(|ui| title(ui, label, colors));
+                ui.row()
+                    .h(colors.size.len(34.))
+                    .px(9)
+                    .children(|ui| title(ui, label, colors));
             } else {
                 toggle = history_summary(ui, label, open, colors);
             }
@@ -471,23 +476,25 @@ fn history_group(
                 change_extent = history_extent(ui, label, all, colors);
             } else if !workspace {
                 ui.column().w_fill();
+                let fit = tool_fit(ui, "收藏夹", colors);
                 if tool(
                     ui,
                     Symbol::Star,
                     "打开收藏夹",
                     "收藏夹",
-                    83.,
+                    fit,
                     disabled,
                     colors,
                 ) {
                     *action = Some(Action::Favorites);
                 }
+                let fit = tool_fit(ui, "暂存区", colors);
                 if tool(
                     ui,
                     Symbol::Archive,
                     "打开暂存区",
                     "暂存区",
-                    83.,
+                    fit,
                     disabled,
                     colors,
                 ) {
@@ -539,11 +546,12 @@ fn history_group(
 }
 
 fn history_extent(ui: &mut Ui<'_>, label: &str, all: bool, colors: &Colors) -> bool {
+    let z = colors.size;
     let text = if all { "显示更少" } else { "查看全部" };
     ui.button(text)
         .aria_label(format!("{text}{label}"))
         .ghost()
-        .metrics(28., 9., 6., 12., 14.)
+        .metrics(z.len(28.), 9., 6., z.font(12.), z.icon(14.))
         .colors(
             colors.paper.alpha(0.),
             colors.hover,
@@ -555,12 +563,13 @@ fn history_extent(ui: &mut Ui<'_>, label: &str, all: bool, colors: &Colors) -> b
 }
 
 fn history_summary(ui: &mut Ui<'_>, label: &str, open: bool, colors: &Colors) -> bool {
-    let (pad, gap, icon) = (9., 7., 14.);
-    let font = cpui::Font::ui(TITLE_SIZE).weight(cpui::FontWeight::SEMIBOLD);
-    let width = ui.measure_text(font, label).ceil() + 2. * pad + gap + icon;
-    let hit = button(ui, label, (width, 34.), colors, false, |ui| {
+    let z = colors.size;
+    let (pad, gap, icon, height) = (9., 7., z.icon(14.), z.len(34.));
+    let text = z.width(ui, TITLE_SIZE, cpui::FontWeight::SEMIBOLD, label);
+    let width = text + 2. * pad + gap + icon;
+    let hit = button(ui, label, (width, height), colors, false, |ui| {
         ui.row()
-            .size(width, 34.)
+            .size(width, height)
             .px(pad)
             .gap(gap)
             .items_center()
@@ -573,6 +582,7 @@ fn history_summary(ui: &mut Ui<'_>, label: &str, open: bool, colors: &Colors) ->
 }
 
 fn empty_history(ui: &mut Ui<'_>, width: f32, wide: bool, colors: &Colors) {
+    let z = colors.size;
     let height = if wide { 286. } else { 146. };
     // The whole page accepts dropped paths; this is a hint, not a second drop target.
     ui.column()
@@ -583,15 +593,15 @@ fn empty_history(ui: &mut Ui<'_>, width: f32, wide: bool, colors: &Colors) {
         .bg(colors.paper.mix(colors.hover, 0.45))
         .children(|ui| {
             ui.icon(IconName::FolderOpen)
-                .size(32)
+                .size(z.icon(32.))
                 .text_color(colors.accent);
             ui.column().h(3);
             ui.text("拖入文件或文件夹")
-                .text_size(14)
+                .text_size(z.text(14.))
                 .font_medium()
                 .text_color(colors.ink);
             ui.text("最近打开的文件会显示在这里")
-                .text_size(12)
+                .text_size(z.text(12.))
                 .text_color(colors.secondary)
                 .w_fill()
                 .text_align(Align::Center);
@@ -612,14 +622,16 @@ fn recent_row(
         .map_or_else(|| display_path(path), |n| n.to_string_lossy().into_owned());
     let directory = path.parent().map(display_path).unwrap_or_default();
     let full_path = display_path(path);
+    let z = colors.size;
     ui.key((workspace, path), |ui| {
-        let h = if workspace { 64. } else { 54. };
+        let h = z.rows(if workspace { 64. } else { 54. }, 2);
         ui.row()
             .size(width, h)
             .gap(4)
             .items_center()
             .children(|ui| {
-                let slot = (width - 30.).max(1.);
+                let close = z.len(26.);
+                let slot = (width - close - 4.).max(1.);
                 let hit = button(ui, &title, (slot, h), colors, disabled, |ui| {
                     ui.row()
                         .size(slot, h)
@@ -634,18 +646,18 @@ fn recent_row(
                                 colors.dark,
                             ))
                             .size(
-                                if workspace { 28 } else { 23 },
-                                if workspace { 28 } else { 23 },
+                                z.icon(if workspace { 28. } else { 23. }),
+                                z.icon(if workspace { 28. } else { 23. }),
                             );
                             ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                                 ui.text(&title)
-                                    .text_size(14)
+                                    .text_size(z.text(14.))
                                     .font_medium()
                                     .text_color(colors.ink)
                                     .w_fill()
                                     .truncate();
                                 ui.text(&directory)
-                                    .text_size(12)
+                                    .text_size(z.text(12.))
                                     .text_color(colors.secondary)
                                     .w_fill()
                                     .truncate();
@@ -670,7 +682,7 @@ fn recent_row(
                     .icon(IconName::Close)
                     .icon_only()
                     .ghost()
-                    .metrics(26., 0., 6., 12., 13.)
+                    .metrics(close, 0., 6., z.font(12.), z.icon(13.))
                     .disabled(disabled)
                     .colors(
                         colors.paper.alpha(0.),

@@ -574,7 +574,9 @@ fn header_icon(ui: &mut Ui<'_>, p: Palette, label: &str, icon: HeaderIcon) -> bo
             ui.canvas(width, 26.).decorative().paint(|paint| {
                 let rect = cpui::Rect::new((width - size) * 0.5, (26. - size) * 0.5, size, size);
                 match icon {
-                    HeaderIcon::Disclosure(turn) => disclosure::paint(paint, rect, ink, turn),
+                    HeaderIcon::Disclosure(turn) => {
+                        disclosure::paint(paint, rect, ink, turn, disclosure::ROUND);
+                    }
                     HeaderIcon::Wrap(_) => paint.bitmap(&Glyph::WrapText.bitmap(ink), rect),
                 }
             });

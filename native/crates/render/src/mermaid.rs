@@ -38,9 +38,27 @@ fn mermaid_error(error: HeadlessError) -> RenderError {
 }
 
 fn build_renderer(theme: Theme) -> HeadlessRenderer {
-    let mut config = json!({"securityLevel": "strict", "startOnLoad": false});
+    // Rounded by default; a diagram's own front matter may choose `classic` or `handDrawn`.
+    let mut config = json!({"securityLevel": "strict", "startOnLoad": false, "look": "neo"});
     match theme {
-        Theme::Light => config["theme"] = Value::from("default"),
+        // NoteBoard's own light colors, shared with export in mermaidTheme.ts.
+        Theme::Light => {
+            config["theme"] = Value::from("base");
+            config["themeVariables"] = json!({
+                "background": "#ffffff", "primaryColor": "#eff6ff",
+                "secondaryColor": "#f0fdf4", "tertiaryColor": "#faf5ff",
+                "primaryTextColor": "#1e293b", "secondaryTextColor": "#1e293b",
+                "tertiaryTextColor": "#1e293b", "textColor": "#334155",
+                "primaryBorderColor": "#93b4e8", "secondaryBorderColor": "#8fcfa6",
+                "tertiaryBorderColor": "#c4a8e8", "lineColor": "#8193ab",
+                "defaultLinkColor": "#8193ab", "edgeLabelBackground": "#ffffff",
+                "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1", "actorBkg": "#eff6ff",
+                "actorBorder": "#93b4e8", "actorTextColor": "#1e293b",
+                "signalColor": "#64748b", "signalTextColor": "#1e293b",
+                "labelBoxBkgColor": "#f8fafc", "labelTextColor": "#334155",
+                "noteBkgColor": "#fefce8", "noteBorderColor": "#e6d37a", "noteTextColor": "#3f3a1e",
+            });
+        }
         Theme::Dark => {
             config["theme"] = Value::from("base");
             config["themeVariables"] = json!({

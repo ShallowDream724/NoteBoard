@@ -1,4 +1,4 @@
-use cpui::{Color, CursorIcon, IconName, Key, Style, Ui, accesskit::Role};
+use cpui::{Button, Color, CursorIcon, Element, IconName, Key, Style, Ui, accesskit::Role};
 
 use super::{Page, ThemeName};
 use crate::{Palette, file_icons};
@@ -219,6 +219,39 @@ pub(super) fn body(
             }
         });
     });
+}
+
+/// The width of the control column on the right of a settings row.
+pub(super) fn control_width(ui: &Ui<'_>) -> f32 {
+    (ui.theme().font_size * 12. + 28.).min(content_width(ui) * 0.61)
+}
+
+/// A secondary action in the accent color and without a frame: plainly clickable, quieter than a
+/// button. Leave it out, rather than greying it, when it has nothing to do.
+pub(super) fn link<'u, 'a>(ui: &'u mut Ui<'a>, label: &str) -> Element<'u, 'a, Button> {
+    let theme = ui.theme();
+    let accent = theme.accent;
+    ui.button(label).small().ghost().colors(
+        accent.alpha(0.),
+        accent.alpha(0.08),
+        accent.alpha(0.14),
+        accent,
+        theme.accent_hover,
+    )
+}
+
+/// A [`link`] for an action repeated on every row of a list: it stays grey until pointed at, so a
+/// column of them does not turn the list blue.
+pub(super) fn quiet_link<'u, 'a>(ui: &'u mut Ui<'a>, label: &str) -> Element<'u, 'a, Button> {
+    let theme = ui.theme();
+    let accent = theme.accent;
+    ui.button(label).small().ghost().colors(
+        accent.alpha(0.),
+        accent.alpha(0.08),
+        accent.alpha(0.14),
+        theme.muted_foreground,
+        accent,
+    )
 }
 
 pub(super) fn hint(ui: &mut Ui<'_>, text: &str) {

@@ -15,6 +15,7 @@ mod editing;
 use crate::glyphs;
 mod heading_fold;
 mod infographic;
+mod diagram_look;
 mod diagrams;
 mod viewer;
 mod inline;
@@ -1303,9 +1304,21 @@ impl Draw<'_, '_> {
                 self.content.palette.ink = ink;
                 self.content.palette.heading = ink;
                 if let Some(background) = background {
-                    ui.column().w_fill().bg(background).rounded(3).children(|ui| {
-                        self.node_contents(ui, node, depth);
-                    });
+                    // Equal space on all four sides as seen: the line box already adds half its
+                    // leading above and below the text, so the sides get that much more.
+                    let presentation = self.content.presentation;
+                    let size = presentation.size;
+                    let vertical = (size * 0.45).round();
+                    let leading = size * (presentation.line_height - 1.).max(0.) / 2.;
+                    ui.column()
+                        .w_fill()
+                        .bg(background)
+                        .rounded(8)
+                        .px((vertical + leading).round())
+                        .py(vertical)
+                        .children(|ui| {
+                            self.node_contents(ui, node, depth);
+                        });
                 } else {
                     self.node_contents(ui, node, depth);
                 }
