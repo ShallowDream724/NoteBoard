@@ -60,8 +60,8 @@ pub(crate) fn plan(origin: &Origin, zone: &Zone, via: Via, ask_before_replacing:
         Zone::Gap { collection, index } => {
             (PlaceTarget::Gap { collection, index }, arrival("插到这里"), false)
         }
-        Zone::Append { collection, carousel } => {
-            let label = if carousel { "新增一页" } else { "新增一行" };
+        Zone::Append { collection, last_page } => {
+            let label = if last_page.is_some() { "新增一页" } else { "新增一行" };
             (PlaceTarget::Append { collection }, label.to_owned(), true)
         }
         Zone::Photo { image, part: Part::Center } if count == 1 => {
@@ -124,13 +124,15 @@ fn unchanged(image: &SemanticAnchor, zone: &Zone, moving: bool) -> bool {
                     && (*index == at || *index == at + 1)
             })
         }),
-        Zone::Photo { image: target, .. } => target == image,
-        Zone::Boundary { at, after } => {
-            neighbour(at, image).is_some_and(|step| {
-                step == 0 || moving && step == if *after { -1 } else { 1 }
-            })
+        Zone::Photo { image: target, part } => {
+            target == image || moving && matches!(part, Part::Top | Part::Bottom)
+                && adjacent(target, *part == Part::Bottom, image)
         }
-        Zone::Append { .. } => false,
+        Zone::Boundary { at, after } => at == image || moving && adjacent(at, *after, image),
+        Zone::Append { collection, last_page } => moving && last_page.is_some_and(|last| {
+            same_block(image, collection)
+                && image.path.strip_prefix(collection.path.as_slice()) == Some(&[last, 0][..])
+        }),
     }
 }
 
@@ -138,15 +140,8 @@ fn same_block(a: &SemanticAnchor, b: &SemanticAnchor) -> bool {
     a.block_index == b.block_index
 }
 
-/// How many siblings `at` lies after `image`, if they share a parent.
-fn neighbour(at: &SemanticAnchor, image: &SemanticAnchor) -> Option<isize> {
-    match (at.path.split_last(), image.path.split_last()) {
-        (None, None) => Some(at.block_index as isize - image.block_index as isize),
-        (Some((&a, left)), Some((&b, right))) if same_block(at, image) && left == right => {
-            Some(a as isize - b as isize)
-        }
-        _ => None,
-    }
+fn adjacent(at: &SemanticAnchor, after: bool, image: &SemanticAnchor) -> bool {
+    at.sibling(if after { 1 } else { -1 }).as_ref() == Some(image)
 }
 
 #[cfg(test)]
@@ -214,9 +209,9 @@ mod tests {
             ("note image into a seam", moved(2, &[0, 0]), Zone::Gap { collection: grid.clone(), index: 3 }, Drop,
                 expect(PlaceTarget::Gap { collection: grid.clone(), index: 3 }, "移到这里", false)),
             ("no seams for hover paste", new(1), Zone::Gap { collection: grid.clone(), index: 2 }, HoverPaste, None),
-            ("new row", new(1), Zone::Append { collection: grid.clone(), carousel: false }, Drop,
+            ("new row", new(1), Zone::Append { collection: grid.clone(), last_page: None }, Drop,
                 expect(PlaceTarget::Append { collection: grid.clone() }, "新增一行", false)),
-            ("hover paste asks before a new page", new(1), Zone::Append { collection: grid.clone(), carousel: true }, HoverPaste,
+            ("hover paste asks before a new page", new(1), Zone::Append { collection: grid.clone(), last_page: Some(2) }, HoverPaste,
                 expect(PlaceTarget::Append { collection: grid.clone() }, "新增一页", true)),
             // A standalone image: center replaces or swaps, sides pair up, top and bottom stack.
             ("new over an image", new(1), photo(5, Part::Center), Drop, expect(image(Replace), "替换", false)),
@@ -245,6 +240,24 @@ mod tests {
     fn hover_paste_can_stop_asking() {
         let plan = plan(&new(1), &cell(&[1], true), HoverPaste, false).unwrap();
         assert!(!plan.confirm);
+    }
+
+    #[test]
+    fn adjacent_photo_edges_and_last_carousel_page_allow_only_copies() {
+        for (image, zone) in [
+            (at(1, &[]), photo(2, Part::Top)),
+            (at(2, &[]), photo(1, Part::Bottom)),
+            (at(0, &[2, 1]), Zone::Photo { image: at(0, &[2, 2]), part: Part::Top }),
+            (at(0, &[0, 0]), Zone::Append { collection: at(0, &[]), last_page: Some(0) }),
+            (at(0, &[1, 2, 0]), Zone::Append { collection: at(0, &[1]), last_page: Some(2) }),
+        ] {
+            let origin = |copy| Origin::Existing { image: image.clone(), copy };
+            assert_eq!(plan(&origin(false), &zone, Drop, true), None);
+            assert!(plan(&origin(true), &zone, Drop, true).is_some());
+        }
+        let end = Zone::Append { collection: at(0, &[]), last_page: Some(1) };
+        assert!(plan(&moved(0, &[0, 0]), &end, Drop, true).is_some());
+        assert!(plan(&moved(1, &[1, 0]), &end, Drop, true).is_some());
     }
 
     #[test]

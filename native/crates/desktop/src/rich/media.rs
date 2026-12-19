@@ -177,7 +177,7 @@ impl Draw<'_, '_> {
                                 }
                             });
                         if let Some(placement) = &mut self.placement {
-                            placement.zones.append(here(self.index, &self.path), false, controls.rect());
+                            placement.zones.append(here(self.index, &self.path), None, controls.rect());
                         }
                     }
                 }
@@ -357,7 +357,7 @@ impl Draw<'_, '_> {
         if !self.content.read_only
             && let Some(placement) = &mut self.placement
         {
-            placement.zones.append(here(self.index, &self.path), true, footer.rect());
+            placement.zones.append(here(self.index, &self.path), Some(last), footer.rect());
         }
         let refocus = ui.local("carousel-refocus", || false);
         if next != track.target {
@@ -529,7 +529,8 @@ impl Draw<'_, '_> {
         if let (Some(placement), Some(target)) = (&mut self.placement, &response) {
             // Carousel pages sliding past stay inside the carousel.
             let rect = target.rect().intersect(collection.bounds);
-            placement.zones.cell(here(self.index, &self.path), has_image, slide.is_none(), rect);
+            let filled = has_image || matches!(nodes, [p] if kind(p) == "paragraph" && !children(p).is_empty());
+            placement.zones.cell(here(self.index, &self.path), filled, slide.is_none(), rect);
         }
         if focus_caption || added_caption.is_some() {
             ui.local_mut(
@@ -1953,6 +1954,51 @@ mod tests {
         button(&context, "Second");
         assert_eq!(note.document.source(), source);
         assert!(note.action.is_none());
+    }
+
+    #[test]
+    fn dragging_between_paragraphs_stays_inside_quotes_and_callouts() {
+        for kind in ["blockquote", "githubAlert"] {
+            let original = json!({"type":kind,"content":[
+                {"type":"paragraph","content":[{"type":"text","text":"Before"}]},
+                {"type":"paragraph","content":[{"type":"text","text":"After"}]},
+                {"type":"image","attrs":{"src":"fixtures/photo.png","alt":"Photo"}}
+            ]});
+            let (source, mut note, mut context, mut target) = media_note(&original);
+            let paragraph = |index: usize| note.rich.block_controls.nested.iter()
+                .find(|(at, _)| at.block_index == 0 && at.path == [index])
+                .unwrap_or_else(|| panic!("missing {kind} paragraph {index}")).1;
+            let (first, second) = (paragraph(0), paragraph(1));
+            let to = (first.x + first.w * 0.5, (first.bottom() + second.y) * 0.5);
+            let placed = drag_photo(&mut context, &mut target, &mut note, "Photo", to);
+            applied(&source, placed.expect("drop inside the container"), |blocks| {
+                let container = blocks[0].node.as_ref().unwrap();
+                assert_eq!(container["type"], kind);
+                let body = children(container);
+                assert_eq!(body.len(), 3);
+                assert_eq!(body[0]["content"][0]["text"], "Before");
+                assert_eq!(body[1]["attrs"]["alt"], "Photo");
+                assert_eq!(body[2]["content"][0]["text"], "After");
+            });
+        }
+    }
+
+    #[test]
+    fn a_caption_only_slot_swaps_with_a_captioned_photo() {
+        use noteboard_document::{OnFilled, PlaceTarget};
+        let original = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},
+            "content":[slot("Photo"), {"type":"imageSlot","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"Old caption"}]}
+            ]}]});
+        let (source, mut note, mut context, mut target) = media_note(&original);
+        let to = button(&context, "添加图片");
+        let placed = drag_photo(&mut context, &mut target, &mut note, "Photo", to).unwrap();
+        assert!(matches!(placed.1, PlaceTarget::Cell { filled: OnFilled::Swap, .. }));
+        applied(&source, placed, |blocks| {
+            let grid = blocks[0].node.as_ref().unwrap();
+            assert_eq!(children(grid)[0], original["content"][1]);
+            assert_eq!(children(grid)[1], slot("Photo"));
+        });
     }
 
     #[test]

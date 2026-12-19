@@ -12,8 +12,8 @@ pub(crate) enum Zone {
     Cell { slot: SemanticAnchor, filled: bool },
     /// The seam between two grid cells. A new cell takes `index`.
     Gap { collection: SemanticAnchor, index: usize },
-    /// Past a collection's last cell: a new grid row or carousel page.
-    Append { collection: SemanticAnchor, carousel: bool },
+    /// A new grid row, or a carousel page after the given last page.
+    Append { collection: SemanticAnchor, last_page: Option<usize> },
     /// A standalone image: its center or one of its edge bands.
     Photo { image: SemanticAnchor, part: Part },
     /// Before or after a block.
@@ -40,7 +40,7 @@ pub(crate) struct Hit {
 enum Area {
     Cell { slot: SemanticAnchor, filled: bool, grid: bool },
     Photo(SemanticAnchor),
-    Append { collection: SemanticAnchor, carousel: bool },
+    Append { collection: SemanticAnchor, last_page: Option<usize> },
 }
 
 /// How far the held zone's band reaches past its normal edge, so a pointer
@@ -69,8 +69,8 @@ impl Zones {
         self.push(Area::Photo(image), rect);
     }
 
-    pub(crate) fn append(&mut self, collection: SemanticAnchor, carousel: bool, rect: Rect) {
-        self.push(Area::Append { collection, carousel }, rect);
+    pub(crate) fn append(&mut self, collection: SemanticAnchor, last_page: Option<usize>, rect: Rect) {
+        self.push(Area::Append { collection, last_page }, rect);
     }
 
     fn push(&mut self, area: Area, rect: Rect) {
@@ -82,15 +82,25 @@ impl Zones {
     /// The media zone under `point`. `held` is the zone chosen on the
     /// previous frame; its band is widened so the choice is stable.
     pub(crate) fn hit(&self, point: (f32, f32), held: Option<&Zone>) -> Option<Hit> {
-        // Later areas were drawn on top: nested media inside a container.
+        // In a compressed grid a 6px seam can reach into the next cell.
+        // Prefer actual media bounds, then the topmost seam.
+        let mut seam = None;
         self.areas.iter().rev().find_map(|(area, rect)| match area {
-            Area::Cell { slot, filled, grid } => cell(slot, *filled, *grid, *rect, point, held),
+            Area::Cell { slot, filled, grid } => {
+                let hit = cell(slot, *filled, *grid, *rect, point, held)?;
+                if contains(*rect, point) {
+                    Some(hit)
+                } else {
+                    seam.get_or_insert(hit);
+                    None
+                }
+            }
             Area::Photo(image) => photo(image, *rect, point, held),
-            Area::Append { collection, carousel } => contains(*rect, point).then(|| Hit {
-                zone: Zone::Append { collection: collection.clone(), carousel: *carousel },
+            Area::Append { collection, last_page } => contains(*rect, point).then(|| Hit {
+                zone: Zone::Append { collection: collection.clone(), last_page: *last_page },
                 rect: *rect,
             }),
-        })
+        }).or(seam)
     }
 }
 
@@ -126,6 +136,8 @@ fn cell(
     } else if held == Some(&whole.zone) {
         band = (band - STICK).max(0.);
     }
+    // Reserve the middle third even when a held seam expands on a narrow cell.
+    let band = band.min(rect.w / 3.);
     let (x, _) = point;
     let gap = |index: usize, x: f32| Hit {
         zone: Zone::Gap { collection: collection.clone(), index },
@@ -150,18 +162,21 @@ fn photo(image: &SemanticAnchor, rect: Rect, point: (f32, f32), held: Option<&Zo
         Some(Zone::Photo { image: at, part }) if at == image => Some(*part),
         _ => None,
     };
-    let band = |part: Part, size: f32| match held {
-        Some(Part::Center) => (size - STICK).max(0.),
-        Some(other) if other == part => size + STICK,
-        _ => size,
+    let band = |part: Part, size: f32, extent: f32| {
+        let width = match held {
+            Some(Part::Center) => (size - STICK).max(0.),
+            Some(other) if other == part => size + STICK,
+            _ => size,
+        };
+        width.min(extent / 3.)
     };
     let (x, y) = point;
     // The nearest edge wins at a corner, measured against its own band.
     let part = [
-        (Part::Left, x - rect.x, band(Part::Left, horizontal)),
-        (Part::Right, rect.right() - x, band(Part::Right, horizontal)),
-        (Part::Top, y - rect.y, band(Part::Top, vertical)),
-        (Part::Bottom, rect.bottom() - y, band(Part::Bottom, vertical)),
+        (Part::Left, x - rect.x, band(Part::Left, horizontal, rect.w)),
+        (Part::Right, rect.right() - x, band(Part::Right, horizontal, rect.w)),
+        (Part::Top, y - rect.y, band(Part::Top, vertical, rect.h)),
+        (Part::Bottom, rect.bottom() - y, band(Part::Bottom, vertical, rect.h)),
     ]
     .into_iter()
     .filter(|&(_, distance, band)| distance < band)
@@ -238,7 +253,7 @@ mod tests {
         // Two 200×150 cells with a 12px gap; the second is empty.
         zones.cell(at(1, &[0]), true, true, Rect::new(0., 0., 200., 150.));
         zones.cell(at(1, &[1]), false, true, Rect::new(212., 0., 200., 150.));
-        zones.append(at(1, &[]), false, Rect::new(0., 150., 412., 32.));
+        zones.append(at(1, &[]), None, Rect::new(0., 150., 412., 32.));
         zones
     }
 
@@ -255,7 +270,7 @@ mod tests {
         // An empty cell is one target, edge to edge.
         assert_eq!(zone(214., 75.), Some(Zone::Cell { slot: at(1, &[1]), filled: false }));
         assert_eq!(zone(405., 75.), Some(Zone::Cell { slot: at(1, &[1]), filled: false }));
-        assert_eq!(zone(30., 160.), Some(Zone::Append { collection: at(1, &[]), carousel: false }));
+        assert_eq!(zone(30., 160.), Some(Zone::Append { collection: at(1, &[]), last_page: None }));
         assert_eq!(zone(30., 190.), None);
     }
 
@@ -308,6 +323,33 @@ mod tests {
         let zone = |x, held: &Zone| zones.hit((x, 75.), Some(held)).unwrap().zone;
         assert_eq!(zone(40., &seam), seam);
         assert_eq!(zone(34., &filled), filled);
+    }
+
+    #[test]
+    fn narrow_cells_and_small_photos_keep_their_center_even_after_an_edge_hit() {
+        let mut grid = Zones::default();
+        grid.cell(at(1, &[0]), true, true, Rect::new(0., 0., 18., 40.));
+        let center = Zone::Cell { slot: at(1, &[0]), filled: true };
+        for x in [1., 17.] {
+            let edge = grid.hit((x, 20.), None).unwrap().zone;
+            assert!(matches!(edge, Zone::Gap { .. }));
+            assert_eq!(grid.hit((9., 20.), Some(&edge)).unwrap().zone, center);
+        }
+
+        // At 160px across 32 columns the gap shrinks to 4px.
+        grid.clear();
+        grid.cell(at(1, &[0]), true, true, Rect::new(0., 0., 1.125, 40.));
+        grid.cell(at(1, &[1]), true, true, Rect::new(5.125, 0., 1.125, 40.));
+        assert_eq!(grid.hit((0.5625, 20.), None).unwrap().zone, center);
+
+        let mut photos = Zones::default();
+        photos.photo(at(0, &[]), Rect::new(0., 0., 24., 15.));
+        let center = Zone::Photo { image: at(0, &[]), part: Part::Center };
+        for point in [(1., 7.), (23., 7.), (12., 1.), (12., 14.)] {
+            let edge = photos.hit(point, None).unwrap().zone;
+            assert_ne!(edge, center);
+            assert_eq!(photos.hit((12., 7.), Some(&edge)).unwrap().zone, center);
+        }
     }
 
     #[test]

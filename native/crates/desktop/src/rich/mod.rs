@@ -1475,22 +1475,14 @@ impl Draw<'_, '_> {
     }
 
     fn nested(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        let body_controls = kind(node) == "disclosure"
-            && self.nested_regions.is_some()
-            && self.block.node.as_ref().is_some_and(|root| {
-                self.path.iter().try_fold(root, |parent, &slot| {
-                    if matches!(kind(parent), "orderedList" | "bulletList" | "taskList" | "listItem" | "taskItem") {
-                        children(parent).get(slot)
-                    } else {
-                        None
-                    }
-                }).is_some()
-            });
+        // Placement also needs the children of containers without block handles.
+        let register_children = self.nested_regions.is_some()
+            && matches!(kind(node), "blockquote" | "githubAlert" | "disclosure");
         let scoped = matches!(kind(node), "blockquote" | "githubAlert" | "disclosure" | "annotationBody");
         for (i, child) in children(node).iter().enumerate() {
             if scoped { self.nested_gap(ui, children(node), i, true); }
             ui.key(i, |ui| {
-                if body_controls {
+                if register_children {
                     let (_, region) = ui.column().w_fill().children_with_response(|ui| {
                         self.at_child(i, |view| view.node(ui, child, depth + 1));
                     });
