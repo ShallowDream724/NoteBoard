@@ -577,6 +577,8 @@ pub struct Context {
     pub(crate) end_requests: Vec<Id>,
     /// Offsets asked for through `Ui::set_scroll_offset` this frame.
     pub(crate) offset_requests: Vec<(Id, f32)>,
+    /// Scroll area, child widget, and its requested top in viewport coordinates.
+    pub(crate) scroll_anchors: Vec<(Id, Id, f32)>,
     /// Focus reveals can refine an app's offset for the rest of this frame.
     focus_offsets: Vec<(Id, f32)>,
     reveal_offsets: Vec<(Id, f32)>,
@@ -931,6 +933,7 @@ impl Context {
             sticky: Vec::new(),
             end_requests: Vec::new(),
             offset_requests: Vec::new(),
+            scroll_anchors: Vec::new(),
             focus_offsets: Vec::new(),
             reveal_offsets: Vec::new(),
             text_requests: Vec::new(),
@@ -1221,6 +1224,7 @@ impl Context {
         self.row_goals.retain(|goal| self.inertia[0].left_of(goal.list()).is_some());
         self.end_requests.clear();
         self.offset_requests.clear();
+        self.scroll_anchors.clear();
         self.focus_offsets.clear();
         self.text_requests.clear();
         // Not stable at the limit, input or requests still waiting or a theme still fading:
@@ -1786,7 +1790,14 @@ impl Context {
                 requests.iter().find(|&&(area, _)| area == id).map(|&(_, offset)| offset)
             };
             let focus_offset = find_offset(&self.focus_offsets);
-            let asked = focus_offset.or_else(|| find_offset(&self.offset_requests));
+            // Resolve against this pass's full geometry. A previous pass or a
+            // virtual list may already have changed the requested offset.
+            let anchor = self.scroll_anchors.iter().find(|&&(area, _, _)| area == id && !horizontal)
+                .and_then(|&(_, child, y)| {
+                    let (_, rect) = self.rects.get(&child)?;
+                    Some((drawn as f32 / scale + rect.y - n.rect.y - p.top - y).max(0.0))
+                });
+            let asked = focus_offset.or(anchor).or_else(|| find_offset(&self.offset_requests));
             // Where input, or code setting the offset, took it since the last layout.
             let wanted = asked.unwrap_or(state.offset);
             let first = state.seen == 0;

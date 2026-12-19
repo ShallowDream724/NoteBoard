@@ -34,13 +34,16 @@ pub(crate) enum Part {
 pub(crate) struct Hit {
     pub zone: Zone,
     pub rect: Rect,
+    /// Where the receiving row starts. A footer previews the action, but
+    /// the new page or row can start elsewhere.
+    pub top: f32,
 }
 
 #[derive(Clone, Debug)]
 enum Area {
     Cell { slot: SemanticAnchor, filled: bool, grid: bool },
     Photo(SemanticAnchor),
-    Append { collection: SemanticAnchor, last_page: Option<usize> },
+    Append { collection: SemanticAnchor, last_page: Option<usize>, top: f32 },
 }
 
 /// How far the held zone's band reaches past its normal edge, so a pointer
@@ -69,8 +72,8 @@ impl Zones {
         self.push(Area::Photo(image), rect);
     }
 
-    pub(crate) fn append(&mut self, collection: SemanticAnchor, last_page: Option<usize>, rect: Rect) {
-        self.push(Area::Append { collection, last_page }, rect);
+    pub(crate) fn append(&mut self, collection: SemanticAnchor, last_page: Option<usize>, rect: Rect, top: f32) {
+        self.push(Area::Append { collection, last_page, top }, rect);
     }
 
     fn push(&mut self, area: Area, rect: Rect) {
@@ -96,9 +99,10 @@ impl Zones {
                 }
             }
             Area::Photo(image) => photo(image, *rect, point, held),
-            Area::Append { collection, last_page } => contains(*rect, point).then(|| Hit {
+            Area::Append { collection, last_page, top } => contains(*rect, point).then(|| Hit {
                 zone: Zone::Append { collection: collection.clone(), last_page: *last_page },
                 rect: *rect,
+                top: *top,
             }),
         }).or(seam)
     }
@@ -120,7 +124,7 @@ fn cell(
     if !contains(Rect::new(rect.x - reach, rect.y, rect.w + reach * 2., rect.h), point) {
         return None;
     }
-    let whole = Hit { zone: Zone::Cell { slot: slot.clone(), filled }, rect };
+    let whole = Hit { zone: Zone::Cell { slot: slot.clone(), filled }, rect, top: rect.y };
     // Only a filled grid cell has seams: inserting before an empty cell
     // would just push the empty cell along.
     let (Some((&index, parent)), true, true) = (slot.path.split_last(), grid, filled) else {
@@ -141,6 +145,7 @@ fn cell(
     let (x, _) = point;
     let gap = |index: usize, x: f32| Hit {
         zone: Zone::Gap { collection: collection.clone(), index },
+        top: rect.y,
         rect: Rect::new(x - 2., rect.y, 4., rect.h),
     };
     Some(if x < rect.x + band {
@@ -190,7 +195,8 @@ fn photo(image: &SemanticAnchor, rect: Rect, point: (f32, f32), held: Option<&Zo
         Part::Top => Rect::new(rect.x, rect.y - 1., rect.w, 2.),
         Part::Bottom => Rect::new(rect.x, rect.bottom() - 1., rect.w, 2.),
     };
-    Some(Hit { zone: Zone::Photo { image: image.clone(), part }, rect: feedback })
+    let top = if part == Part::Bottom { rect.bottom() } else { rect.y };
+    Some(Hit { zone: Zone::Photo { image: image.clone(), part }, rect: feedback, top })
 }
 
 /// Where a block boundary falls among `entries` (top to bottom, with a flag
@@ -253,7 +259,7 @@ mod tests {
         // Two 200×150 cells with a 12px gap; the second is empty.
         zones.cell(at(1, &[0]), true, true, Rect::new(0., 0., 200., 150.));
         zones.cell(at(1, &[1]), false, true, Rect::new(212., 0., 200., 150.));
-        zones.append(at(1, &[]), None, Rect::new(0., 150., 412., 32.));
+        zones.append(at(1, &[]), None, Rect::new(0., 150., 412., 32.), 150.);
         zones
     }
 

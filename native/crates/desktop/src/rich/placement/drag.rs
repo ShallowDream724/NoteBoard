@@ -138,12 +138,12 @@ impl RichView {
         if released {
             self.end_placement();
             ui.request_repaint();
-            return plan.map(|plan| RichAction::Place {
+            return plan.map(|(plan, anchor)| RichAction::Place {
                 source: PlaceSource::Existing {
                     image: drag.image,
                     copy,
                 },
-                anchor: pointer.map(|point| self.placement_anchor(point, &plan.target)),
+                anchor: Some(anchor),
                 target: plan.target,
             });
         }

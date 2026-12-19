@@ -177,7 +177,8 @@ impl Draw<'_, '_> {
                                 }
                             });
                         if let Some(placement) = &mut self.placement {
-                            placement.zones.append(here(self.index, &self.path), None, controls.rect());
+                            let top = controls.rect().y - footer_gap as f32 + gap;
+                            placement.zones.append(here(self.index, &self.path), None, controls.rect(), top);
                         }
                     }
                 }
@@ -360,7 +361,7 @@ impl Draw<'_, '_> {
         if !self.content.read_only
             && let Some(placement) = &mut self.placement
         {
-            placement.zones.append(here(self.index, &self.path), Some(last), footer.rect());
+            placement.zones.append(here(self.index, &self.path), Some(last), footer.rect(), collection.bounds.y);
         }
         let refocus = ui.local("carousel-refocus", || false);
         if next != track.target {
@@ -684,7 +685,7 @@ impl Draw<'_, '_> {
                 (target, preview, handle)
             });
         let bounds = frame.rect();
-        self.reveal_drop(ui, &target, height, matches!(result, Ok(assets::Preview::Pending)));
+        self.anchor_drop(&target, height);
         let hovered = menu_open || !moving
             && !self.content.placing
             && ui

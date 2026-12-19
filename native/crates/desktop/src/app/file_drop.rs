@@ -551,13 +551,13 @@ impl Desktop {
         let revision = loaded.source.revision();
         let note = loaded.note.as_mut()?;
         let origin = Origin::New { count };
-        let plan = note
+        let (plan, anchor) = note
             .view
             .placement(&note.document, at, &origin, Via::Drop, palette, ui)?;
         Some(ImageDrop {
             id,
             revision,
-            anchor: Some(note.view.placement_anchor(at, &plan.target)),
+            anchor: Some(anchor),
             target: plan.target,
             confirm: false,
         })

@@ -1,5 +1,7 @@
 # CPUI 桌面适配
 
+`Ui::anchor_scroll_y` 按本轮布局中子控件的实际位置调整指定滚动区，使控件顶端保持在给定的视口纵坐标。滚动范围以布局后的内容为准，子控件未挂载时忽略该请求。
+
 Windows 的 `FileDialog::open_folder` 使用 `IFileOpenDialog` 和 `FOS_PICKFOLDERS`，支持地址栏、常用位置和搜索。对话框在独立 STA 线程上运行，只禁用发起选择的窗口。初始目录失效时沿用系统最近位置。取消返回空路径列表，系统调用失败保留错误结果。
 
 搜索式菜单可通过 `Popover::compact()` 使用紧凑间距。菜单项的 `choice` 标记当前选项并在选择后关闭菜单，`shortcuts` 显示对应的快捷键。浮动导航用 `Ui::overlay_intersects` 避开同帧已打开的菜单。

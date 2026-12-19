@@ -847,6 +847,37 @@ fn placement_options_turn_a_swap_into_a_replacement_and_back() {
 }
 
 #[test]
+fn moving_a_tall_photo_into_a_grid_keeps_the_receiving_row_in_place() {
+    use noteboard_document::authored_block;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("photo.png"), test_image_png()).unwrap();
+    let photo = json!({"type":"image","attrs":{"src":"photo.png","alt":"原图","width":"45%"}});
+    let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2,"width":"50%"},
+        "content":[{"type":"imageSlot","content":[{"type":"image","attrs":{"src":"photo.png","alt":"邻图"}}]},
+            {"type":"imageSlot"}]});
+    // Removing the source changes the layout inside the same outer block.
+    let group = authored_block(&json!({"type":"blockquote","content":[photo,grid]}));
+    let file = tmp.path().join("note.md");
+    fs::write(&file, format!("{}{group}\n\n{}", "前文\n\n".repeat(24), "后文\n\n".repeat(24))).unwrap();
+    let mut h = open_fixture(vec![file]);
+    settle(&mut h);
+    h.context.input.pointer = Some((720., 400.));
+    h.context.input.scroll = 1000.;
+    settle(&mut h);
+    wait_for_photo(&mut h, "原图");
+    settle(&mut h);
+    h.context.input.scroll = label_bounds(&h, "邻图")[0].y - 480.;
+    settle(&mut h);
+    let before = label_bounds(&h, "邻图")[0];
+    let to = pointer_target(&h, "添加图片");
+    drag_photo(&mut h, "原图", to);
+    let after = label_bounds(&h, "原图")[0];
+    assert!(after.x > before.right(), "the photo should occupy the second cell");
+    assert!((before.y - after.y).abs() < 2., "row moved from {} to {}", before.y, after.y);
+}
+
+#[test]
 fn dragging_a_carousel_photo_into_a_new_grid_row_keeps_the_photo_in_view() {
     use serde_json::json;
 
@@ -919,7 +950,8 @@ fn a_delayed_drop_keeps_the_readers_new_position_and_caret() {
     let target = PlaceTarget::Boundary {
         at: SemanticAnchor::block(0), after: false, arrange: Arrange::Separate,
     };
-    let anchor = view.placement_anchor(pointer_target(&h, "正文段落"), &target);
+    let point = pointer_target(&h, "正文段落");
+    let anchor = view.placement_anchor(point, point.1);
 
     // Hold the worker's result until after a scroll and a new text selection.
     h.context.input.pointer = Some((750., 400.));

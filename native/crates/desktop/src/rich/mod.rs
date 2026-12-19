@@ -519,7 +519,7 @@ impl RichView {
             .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
             .or(previous_focus)
             .and_then(|block| shown.binary_search(&block).ok())
-            .or(landing.map(|(slot, _)| slot));
+            .or(landing);
         let focus_block = self.editor.focus_block();
         let focus = focus_block.and_then(|block| shown.binary_search(&block).ok());
         // Scroll the caret's block into view once per focus change. A caret on
@@ -606,16 +606,16 @@ impl RichView {
                             navigation::Placement::Heading => self.scroll.centered(center.slot, Some(center.within.unwrap_or(0.)), 0.) - 40.0_f32.min(height / 6.),
                             navigation::Placement::ReadingOffset(offset) => offset,
                         };
-                    } else if changed && let Some((slot, block_top)) = landing {
-                        // Removing the source can change every block index and
-                        // invalidate the estimated heights above the destination.
-                        position = top + self.scroll.space(0, slot) - block_top;
+                    } else if landing.is_some() {
+                        // Mount the destination now. Its actual widget, not
+                        // the virtual height estimate, owns this scroll offset.
+                        position = offset;
                     } else if scroll_delta != 0.0 {
                         position += scroll_delta;
                     } else if let Some(focus) = reveal {
                         position = self.scroll.reveal(position, height, focus);
                     }
-                    let position = self.scroll.clamp(position, height);
+                    let position = if landing.is_some() { position } else { self.scroll.clamp(position, height) };
                     self.scroll.offset = position;
                     let window = self.scroll.window(position, height);
                     let mounted = self.scroll.mounted(&window, retained);
@@ -832,6 +832,7 @@ impl RichView {
                                 }
                             });
                     });
+                    self.placement.anchor_viewport(ui, &area);
                     if !self.read_only && !self.annotation_body && !reflow
                         && let Some(metrics) = ui.scroll_metrics(&area)
                     {

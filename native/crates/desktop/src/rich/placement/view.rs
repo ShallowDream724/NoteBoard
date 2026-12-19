@@ -33,7 +33,7 @@ impl RichView {
         via: Via,
         palette: Palette,
         ui: &mut Ui<'_>,
-    ) -> Option<Plan> {
+    ) -> Option<(Plan, super::PlacementAnchor)> {
         if !self.placement.active {
             // An external drag starts outside the window, so no pointer press
             // has released a previous search or outline navigation target.
@@ -52,7 +52,7 @@ impl RichView {
         if via == Via::Drop {
             preview(ui, palette, &hit, &plan.label, self.scroll.viewport, point);
         }
-        Some(plan)
+        Some((plan, self.placement_anchor(point, hit.top)))
     }
 
     pub(crate) fn end_placement(&mut self) {
@@ -92,7 +92,7 @@ impl RichView {
             .map(|(at, rect)| (at, rect, false))
             .collect();
         let (at, after, line) = boundary(entries, viewport, viewport, (x, y))?;
-        Some(Hit { zone: Zone::Boundary { at, after }, rect: line })
+        Some(Hit { zone: Zone::Boundary { at, after }, rect: line, top: line.y })
     }
 }
 

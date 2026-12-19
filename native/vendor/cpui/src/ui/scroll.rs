@@ -406,6 +406,16 @@ impl<'a> Ui<'a> {
         self.request_offset(area.id, offset.px());
     }
 
+    /// Keep the top of a child widget at `y` logical pixels from the top of
+    /// the scrollable viewport, within the content's scroll limits. The child
+    /// must be declared in the area this frame. Resolves after layout, so a
+    /// change in height above the child is compensated before painting.
+    pub fn anchor_scroll_y(&mut self, area: &Response, child: &Response, y: f32) {
+        let anchors = &mut self.ctx.scroll_anchors;
+        anchors.retain(|&(id, _, _)| id != area.id);
+        anchors.push((area.id, child.id, y));
+    }
+
     /// Scrolls a table, or a scroll area that scrolls
     /// [both ways](crate::Container::both_axes), to `offset` logical pixels from its left, as far
     /// as its content allows, as [`Self::set_scroll_offset`] does down. Other areas ignore it.
