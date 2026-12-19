@@ -316,6 +316,47 @@ fn settle(harness: &mut Harness) {
 }
 
 #[test]
+fn clipboard_images_use_the_placement_worker_and_undo_as_one_edit() {
+    use crate::image_sources::image_items;
+    use noteboard_document::{Arrange, PlaceTarget, SemanticAnchor};
+
+    // An offscreen frame reads its own clipboard write without opening the system clipboard.
+    struct Paste(Desktop, Option<cpui::ClipboardImage>);
+    impl cpui::App for Paste {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let Some(image) = self.1.take() else { return };
+            ui.copy_image(image);
+            let items = image_items(&ui.clipboard_data().unwrap());
+            let id = self.0.active_tab().unwrap().id;
+            let target = PlaceTarget::Boundary {
+                at: SemanticAnchor { block_index: 0, path: vec![], byte_in_value: 0 },
+                after: false,
+                arrange: Arrange::Separate,
+            };
+            self.0.place_items(id, items, target, ui);
+        }
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    let (note, body) = media_note(temporary.path());
+    let mut harness = open_fixture(vec![note]);
+    harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
+    settle(&mut harness);
+    let image = cpui::ClipboardImage::from_png(test_image_png()).unwrap();
+    let mut paste = Paste(harness.app, Some(image));
+    harness.context.frame(&mut harness.target, &mut paste);
+    harness.app = paste.0;
+    harness.wait_until(|app| {
+        app.active_tab().and_then(Tab::ready)
+            .is_some_and(|loaded| loaded.source.text().contains(".noteboard-assets"))
+    });
+    assert!(staged(&rich_blocks(&harness)[0]));
+    harness.shortcut('z');
+    let loaded = harness.app.active_tab().and_then(Tab::ready).unwrap();
+    assert_eq!(loaded.source.text(), body);
+}
+
+#[test]
 fn dropped_images_fill_a_cell_pair_up_beside_a_photo_and_group_between_blocks() {
     let temporary = tempfile::tempdir().unwrap();
     let (note, body) = media_note(temporary.path());

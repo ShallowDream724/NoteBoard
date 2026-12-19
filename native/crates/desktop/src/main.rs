@@ -14,6 +14,8 @@ mod file_icons;
 mod file_preview;
 mod format;
 mod history;
+mod image_io;
+mod image_sources;
 mod instance;
 mod linked_save;
 mod navigation;

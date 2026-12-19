@@ -1,13 +1,14 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::image_io::{client, decode_data_url, download, limited_read};
 use cpui::{Bitmap, Ui};
 use flate2::{Compression, read::GzDecoder, write::DeflateEncoder};
 use noteboard_render::{RenderedImage, Renderer, Theme, rasterize_svg_at_scale};
 use percent_encoding::percent_decode_str;
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use std::collections::HashMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
+#[cfg(test)]
 use std::time::Duration;
 
 const IMAGE_BYTES: usize = noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE_BYTES;
@@ -338,7 +339,7 @@ impl Worker {
                 let client = client(&mut self.client, Policy::limited(5))?;
                 download(client, src, IMAGE_BYTES)
             }
-            Key::Data(src) => decode_data_url(src),
+            Key::Data(src) => decode_data_url(src, IMAGE_BYTES),
             _ => Err("无法打开此图片".into()),
         }
     }
@@ -407,67 +408,6 @@ fn theme_of(palette: u8) -> Theme {
         2 => Theme::Sepia,
         _ => Theme::Light,
     }
-}
-
-fn client(slot: &mut Option<Client>, redirect: Policy) -> Result<&Client, String> {
-    if slot.is_none() {
-        *slot = Some(
-            Client::builder()
-                .redirect(redirect)
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(20))
-                .referer(false)
-                .build()
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    Ok(slot.as_ref().unwrap())
-}
-
-fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let response = client
-        .get(url)
-        .send()
-        .and_then(|res| res.error_for_status())
-        .map_err(|error| error.without_url().to_string())?;
-    if response
-        .content_length()
-        .is_some_and(|bytes| bytes > limit as u64)
-    {
-        return Err("预览资源超过大小限制".into());
-    }
-    limited_read(response, limit)
-}
-
-fn limited_read(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > limit {
-        return Err("预览资源超过大小限制".into());
-    }
-    Ok(bytes)
-}
-
-fn decode_data_url(src: &str) -> Result<Vec<u8>, String> {
-    let (kind, bytes) = src.split_once(',').ok_or("无效的图片数据地址")?;
-    if !kind.starts_with("data:image/") {
-        return Err("数据地址不包含图片".into());
-    }
-    let unescaped: Vec<_> = percent_decode_str(bytes).collect();
-    let decoded = if kind.ends_with(";base64") {
-        STANDARD
-            .decode(unescaped)
-            .map_err(|error| error.to_string())?
-    } else {
-        unescaped
-    };
-    if decoded.len() > IMAGE_BYTES {
-        return Err("图片数据过大".into());
-    }
-    Ok(decoded)
 }
 
 fn decode_image(bytes: &[u8]) -> Result<Rendition, String> {

@@ -28,36 +28,48 @@ fn fixture() -> Layout {
 }
 
 #[test]
-fn disk_paths_only_and_whole_image_batches_are_previewed_for_notes() {
+fn notes_accept_image_offers_but_open_and_tree_targets_require_disk_paths() {
     let mut layout = fixture();
     let note = (300.0, 160.0);
     let images = [PathBuf::from("Photo.PNG"), PathBuf::from("照片.jpg")];
     let mixed = [images[0].clone(), PathBuf::from("brief.txt")];
     assert!(matches!(
-        layout.hover_destination(note, &images),
+        layout.hover_destination(note, &images, 2),
         Destination::Note(7)
     ));
     assert!(matches!(
-        layout.hover_destination(note, &mixed),
+        layout.hover_destination(note, &mixed, 0),
         Destination::Unavailable
     ));
     assert!(matches!(
-        layout.hover_destination((300.0, 25.0), &mixed),
+        layout.hover_destination((300.0, 25.0), &mixed, 0),
         Destination::Open
     ));
-    for point in [note, (300.0, 25.0), (50.0, 72.0)] {
+    assert!(matches!(
+        layout.hover_destination(note, &[], 1),
+        Destination::Note(7)
+    ));
+    assert!(matches!(
+        layout.hover_destination(note, &[], 0),
+        Destination::Unavailable
+    ));
+    for point in [(300.0, 25.0), (50.0, 72.0)] {
         assert!(matches!(
-            layout.hover_destination(point, &[]),
+            layout.hover_destination(point, &[], 1),
             Destination::Unavailable
         ));
         assert!(matches!(
-            layout.hover_destination(point, &vec![images[0].clone(); MAX_PATHS + 1]),
+            layout.hover_destination(
+                point,
+                &vec![images[0].clone(); MAX_PATHS + 1],
+                MAX_PATHS + 1
+            ),
             Destination::Unavailable
         ));
     }
     layout.blocked = true;
     assert!(matches!(
-        layout.hover_destination(note, &images),
+        layout.hover_destination(note, &images, 2),
         Destination::Unavailable
     ));
     assert!(matches!(
@@ -72,7 +84,7 @@ fn external_folder_feedback_and_edge_scrolling_follow_the_drop_pointer() {
     let paths = [PathBuf::from("导入.txt")];
     let mut drops = Drops::default();
     for at in [(50.0, 72.0), (50.0, 94.0)] {
-        let Destination::Folder { directory, .. } = layout.hover_destination(at, &paths) else {
+        let Destination::Folder { directory, .. } = layout.hover_destination(at, &paths, 0) else {
             panic!("a folder or its child should target that folder");
         };
         assert_eq!(directory, Path::new("Workspace").join("归档"));
@@ -80,7 +92,7 @@ fn external_folder_feedback_and_edge_scrolling_follow_the_drop_pointer() {
         assert!(drops.hover_path_hint().unwrap().0.starts_with("复制到 "));
     }
     assert!(matches!(
-        layout.hover_destination((185.0, 72.0), &paths),
+        layout.hover_destination((185.0, 72.0), &paths, 0),
         Destination::Unavailable
     ));
     let tree = layout.explorer.as_ref().unwrap();
@@ -97,4 +109,49 @@ fn external_folder_feedback_and_edge_scrolling_follow_the_drop_pointer() {
     drops.external_hover = None;
     assert_eq!(scroll(&drops, Some((50.0, 430.0))), None);
     assert!(drops.hover_path_hint().is_none());
+}
+
+#[test]
+fn staging_uses_the_content_type_and_rejects_a_web_page_with_an_svg_logo() {
+    let temp = tempfile::tempdir().unwrap();
+    let svg = b"<?xml version='1.0'?><!--icon--><svg xmlns='http://www.w3.org/2000/svg'/>";
+    let items = vec![
+        ImageItem::Bytes {
+            name: "original.png".into(),
+            bytes: svg.to_vec(),
+        },
+        ImageItem::Bytes {
+            name: "wrong.svg".into(),
+            bytes: cpui_render::png::encode(1, 1, &[1; 4]),
+        },
+    ];
+    let nodes = read_images(items, temp.path()).unwrap();
+    assert!(nodes[0]["attrs"]["src"].as_str().unwrap().ends_with(".svg"));
+    assert_eq!(nodes[0]["attrs"]["alt"], "original");
+    assert!(nodes[1]["attrs"]["src"].as_str().unwrap().ends_with(".png"));
+    let page = ImageItem::Bytes {
+        name: "logo.svg".into(),
+        bytes: b"<html><svg/></html>".to_vec(),
+    };
+    assert!(
+        read_images(vec![page], temp.path())
+            .unwrap_err()
+            .contains("不是可识别的图片")
+    );
+}
+
+#[test]
+fn one_budget_covers_all_images_before_any_file_is_staged() {
+    let temp = tempfile::tempdir().unwrap();
+    let item = ImageItem::Bytes {
+        name: "a.svg".into(),
+        bytes: b"<svg/>".to_vec(),
+    };
+    let other = ImageItem::Bytes {
+        name: "b.png".into(),
+        bytes: vec![0; crate::image_sources::MAX_IMAGE_BYTES - 5],
+    };
+    let error = read_images(vec![item, other], temp.path()).unwrap_err();
+    assert!(error.contains("32 MiB"));
+    assert!(!temp.path().join(".noteboard-assets").exists());
 }

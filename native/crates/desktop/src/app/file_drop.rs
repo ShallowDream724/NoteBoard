@@ -1,22 +1,25 @@
 use std::{
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use cpui::{CursorIcon, DropEffect, Rect, Ui};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{session::View, tab::TabId};
+use crate::image_sources::{
+    ImageItem, MAX_ITEMS as MAX_PATHS, all_images, hover_count, image_items,
+};
 use crate::rich::placement::{Origin, Via};
+use crate::{session::View, tab::TabId};
 use noteboard_document::{PlaceSource, PlaceTarget};
 
 use super::{Desktop, Work};
 
-const MAX_PATHS: usize = 256;
+mod read;
+pub(super) use read::read_images;
+
 const FOLDER_HOVER_DELAY: Duration = Duration::from_millis(650);
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const DOWNLOADING: &str = "正在下载图片…";
 pub(crate) type Point = (f32, f32);
 
 #[cfg(test)]
@@ -53,12 +56,14 @@ pub(crate) enum Destination {
 }
 
 impl Layout {
-    fn hover_destination(&self, at: Point, paths: &[PathBuf]) -> Destination {
-        if paths.is_empty() || paths.len() > MAX_PATHS {
-            return Destination::Unavailable;
-        }
+    fn hover_destination(&self, at: Point, paths: &[PathBuf], images: usize) -> Destination {
         match self.destination(at) {
-            Destination::Note(_) if !all_images(paths) => Destination::Unavailable,
+            Destination::Note(_) if images == 0 || images > MAX_PATHS => Destination::Unavailable,
+            Destination::Open | Destination::Folder { .. }
+                if paths.is_empty() || paths.len() > MAX_PATHS =>
+            {
+                Destination::Unavailable
+            }
             destination => destination,
         }
     }
@@ -242,19 +247,7 @@ impl Desktop {
         self.route_internal_move(ui, &layout);
         self.scroll_drop_tree(ui, &layout);
         if !layout.blocked {
-            // Native drops have their own release point. Winit and offscreen input only
-            // provide the legacy paths and pointer. Never consume both representations.
-            let (at, paths) = match (ui.dropped_info(), ui.dropped_data()) {
-                (Some(info), Some(data)) => (Some(info.at), data.files.as_slice()),
-                _ => (ui.pointer(), ui.dropped_files()),
-            };
-            if !paths.is_empty() {
-                if let Some(at) = at {
-                    self.finish_file_drop(at, paths.to_vec(), layout.destination(at), ui);
-                } else {
-                    self.report("请将文件拖到顶部标签栏或主页打开。", false);
-                }
-            }
+            self.route_external_release(ui, &layout);
         }
         self.advance_drop_folders(ui, layout.blocked);
     }
@@ -263,7 +256,9 @@ impl Desktop {
         let mut folder = None;
         let mut placing = None;
         if let Some(hover) = ui.drop_hover() {
-            let destination = layout.hover_destination(hover.at, ui.drop_hover_paths());
+            let paths = ui.drop_hover_paths();
+            let count = hover_count(hover.kinds, paths, ui.drop_hover_names());
+            let destination = layout.hover_destination(hover.at, paths, count);
             let accepted = match destination {
                 Destination::Open => !self.files.busy,
                 Destination::Folder { root, directory }
@@ -276,7 +271,6 @@ impl Desktop {
                 }
                 Destination::Note(id) => {
                     placing = Some(id);
-                    let count = ui.drop_hover_paths().len();
                     self.note_placement(id, hover.at, count, ui).is_some()
                 }
                 _ => false,
@@ -330,12 +324,19 @@ impl Desktop {
         let placement = note.and_then(|(id, at)| self.note_placement(id, at, count, ui));
         self.end_placement(note.map(|(id, _)| id));
         let hover = if ui.input().released || !ui.input().down {
-            let Some(drag) = self.drops.gesture.take() else { return };
+            let Some(drag) = self.drops.gesture.take() else {
+                return;
+            };
             self.end_placement(None);
             if ui.input().released
                 && let (Some((id, at)), Some(_)) = (note, &placement)
             {
-                self.begin_image_drop(id, at, drag.sources, ui);
+                self.begin_image_drop(
+                    id,
+                    at,
+                    drag.sources.into_iter().map(ImageItem::File).collect(),
+                    ui,
+                );
             } else if ui.input().released
                 && let Some(directory) = destination
             {
@@ -364,27 +365,49 @@ impl Desktop {
         }
     }
 
-    fn finish_file_drop(
-        &mut self,
-        at: Point,
-        paths: Vec<PathBuf>,
-        destination: Destination,
-        ui: &mut Ui<'_>,
-    ) {
-        if paths.len() > MAX_PATHS {
+    fn route_external_release(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
+        // Winit and offscreen input supply only the legacy paths and pointer.
+        let legacy;
+        let (at, data) = if let Some((info, data)) = ui.dropped_info().zip(ui.dropped_data()) {
+            if !(info.kinds.files || info.kinds.images || info.kinds.url) {
+                return;
+            }
+            (info.at, data)
+        } else if !ui.dropped_files().is_empty() {
+            let Some(at) = ui.pointer() else {
+                self.report("请将文件拖到顶部标签栏或主页打开。", false);
+                return;
+            };
+            legacy = cpui::TransferData {
+                files: ui.dropped_files().to_vec(),
+                ..Default::default()
+            };
+            (at, &legacy)
+        } else {
+            return;
+        };
+        if data.files.len() > MAX_PATHS {
             self.report("一次最多拖入 256 项，请分批拖入。", true);
             return;
         }
-        match destination {
-            Destination::Open => self.open_paths(paths, ui),
+        match layout.destination(at) {
+            Destination::Note(id) => {
+                let items = image_items(data);
+                if items.is_empty() {
+                    self.report("未找到可插入的图片，请拖入图片文件或图片直链。", false);
+                } else {
+                    self.begin_image_drop(id, at, items, ui);
+                }
+            }
+            _ if data.files.is_empty() => {}
+            Destination::Open => self.open_paths(data.files.clone(), ui),
             Destination::Folder { root, directory } if self.tree.root.as_ref() == Some(&root) => {
-                if let Err(error) = self.copy_files(paths, &directory, ui) {
+                if let Err(error) = self.copy_files(data.files.clone(), &directory, ui) {
                     self.report(error, true);
                 } else {
                     self.drops.pending_folder = Some(directory);
                 }
             }
-            Destination::Note(id) => self.begin_image_drop(id, at, paths, ui),
             _ => self.report("请将文件拖到顶部标签栏或主页打开。", false),
         }
     }
@@ -501,9 +524,15 @@ impl Desktop {
         let revision = loaded.source.revision();
         let note = loaded.note.as_mut()?;
         let origin = Origin::New { count };
-        let plan = note.view.placement(&note.document, at, &origin, Via::Drop, palette, ui)?;
+        let plan = note
+            .view
+            .placement(&note.document, at, &origin, Via::Drop, palette, ui)?;
         self.drops.placing = Some(id);
-        Some(ImageDrop { id, revision, target: plan.target })
+        Some(ImageDrop {
+            id,
+            revision,
+            target: plan.target,
+        })
     }
 
     /// Clear the preview unless note `keep` still shows it this frame.
@@ -518,15 +547,15 @@ impl Desktop {
         }
     }
 
-    fn begin_image_drop(&mut self, id: TabId, at: Point, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
-        if !all_images(&paths) {
-            self.report("正文支持拖入图片，其他文件请拖到顶部标签栏打开。", false);
+    fn begin_image_drop(&mut self, id: TabId, at: Point, items: Vec<ImageItem>, ui: &mut Ui<'_>) {
+        if items.len() > MAX_PATHS {
+            self.report("一次最多拖入 256 项，请分批拖入。", true);
             return;
         }
-        let target = self.note_placement(id, at, paths.len(), ui);
+        let target = self.note_placement(id, at, items.len(), ui);
         self.end_placement(None);
         if let Some(target) = target {
-            self.read_placed_images(target, paths, ui);
+            self.read_placed_images(target, items, ui);
         } else {
             self.report("请把图片拖到当前可编辑的正文中。", false);
         }
@@ -540,6 +569,29 @@ impl Desktop {
         target: PlaceTarget,
         ui: &mut Ui<'_>,
     ) {
+        self.place_items(
+            id,
+            paths.into_iter().map(ImageItem::File).collect(),
+            target,
+            ui,
+        );
+    }
+
+    /// Paste or pick images at a target already resolved by the editor.
+    pub(crate) fn place_items(
+        &mut self,
+        id: TabId,
+        items: Vec<ImageItem>,
+        target: PlaceTarget,
+        ui: &mut Ui<'_>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() > MAX_PATHS {
+            self.report("一次最多插入 256 张图片，请分批插入。", true);
+            return;
+        }
         let Some(revision) = self
             .tab(id)
             .and_then(|tab| tab.ready())
@@ -547,16 +599,20 @@ impl Desktop {
         else {
             return;
         };
-        if all_images(&paths) {
-            self.read_placed_images(ImageDrop { id, revision, target }, paths, ui);
-        } else {
-            self.report("不支持的图片格式。", false);
-        }
+        self.read_placed_images(
+            ImageDrop {
+                id,
+                revision,
+                target,
+            },
+            items,
+            ui,
+        );
     }
 
-    fn read_placed_images(&mut self, target: ImageDrop, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
+    fn read_placed_images(&mut self, target: ImageDrop, items: Vec<ImageItem>, ui: &mut Ui<'_>) {
         match self.drops.image_staging() {
-            Ok(directory) => self.queue(Work::ReadDropImages(target, paths, directory), ui),
+            Ok(directory) => self.queue(Work::ReadDropImages(target, items, directory), ui),
             Err(error) => self.report(format!("无法暂存图片：{error}"), true),
         }
     }
@@ -567,6 +623,13 @@ impl Desktop {
         result: Result<Vec<Value>, String>,
         ui: &mut Ui<'_>,
     ) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|(message, _)| message == DOWNLOADING)
+        {
+            self.status = None;
+        }
         let nodes = match result {
             Ok(nodes) => nodes,
             Err(error) => {
@@ -608,45 +671,4 @@ impl Desktop {
         }
         ui.request_repaint();
     }
-}
-
-fn all_images(paths: &[PathBuf]) -> bool {
-    paths.iter().all(|path| image_extension(path).is_some())
-}
-
-fn image_extension(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico"
-    )
-    .then_some(extension)
-}
-
-pub(super) fn read_images(paths: Vec<PathBuf>, root: &Path) -> Result<Vec<Value>, String> {
-    let mut remaining = MAX_IMAGE_BYTES;
-    paths
-        .into_iter()
-        .map(|path| {
-            let extension = image_extension(&path).ok_or("不支持的图片格式。")?;
-            let file = File::open(&path).map_err(|e| e.to_string())?;
-            if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-                return Err("需要可读取的图片文件。".into());
-            }
-            let mut data = Vec::new();
-            file.take(remaining as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(|e| e.to_string())?;
-            if data.is_empty() || data.len() > remaining {
-                return Err("拖入图片为空，或总大小超过 32 MiB。".into());
-            }
-            remaining -= data.len();
-            let src = noteboard_workspace::image_assets::stage_bytes(root, &extension, &data)?;
-            let name = path
-                .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            Ok(json!({"type":"image","attrs":{"src":src,"alt":name}}))
-        })
-        .collect()
 }

@@ -1,5 +1,6 @@
 use crate::{
     format::{FileFormat, FileKind},
+    image_sources::ImageItem,
     linked_save::{self, LinkState, LinkedIssue, LinkedSaved, LinkedUpdate},
     palette::ThemeName,
     recovery::{Recovery, Reopen, Revision as RecoveryRevision},
@@ -62,6 +63,8 @@ pub(crate) struct Desktop {
     persist_session: bool,
     pub(super) recovery: Recovery,
     work: Sender<(Work, Waker)>,
+    image_work: std::sync::OnceLock<Sender<(Work, Waker)>>,
+    output: Sender<Completed>,
     completed: Receiver<Completed>,
     pub theme: ThemeName,
     pub preferences: crate::preferences::Preferences,
@@ -146,7 +149,7 @@ enum Work {
         String,
     ),
     Files(files::FileTask),
-    ReadDropImages(file_drop::ImageDrop, Vec<PathBuf>, PathBuf),
+    ReadDropImages(file_drop::ImageDrop, Vec<ImageItem>, PathBuf),
 }
 
 struct ReadRequest {
@@ -169,10 +172,21 @@ enum Completed {
     Save(TabId, TextFile, Option<Encoding>, io::Result<Option<LinkedSaved>>),
     SaveAs(TabId, Option<Encoding>, io::Result<(TextFile, Option<LinkedSaved>)>),
     Files(files::FileResult),
+    DownloadingImages,
     DropImages(file_drop::ImageDrop, Result<Vec<serde_json::Value>, String>),
 }
 
 impl Work {
+    fn worker(output: Sender<Completed>) -> Sender<(Self, Waker)> {
+        let (work, requests) = channel::<(Self, Waker)>();
+        std::thread::spawn(move || {
+            while let Ok((request, waker)) = requests.recv() {
+                request.complete(&output, &waker);
+            }
+        });
+        work
+    }
+
     fn complete(self, output: &Sender<Completed>, waker: &Waker) {
         let result = match self {
             Self::Recover => Completed::Recovery(coordinator().recover()),
@@ -280,8 +294,16 @@ impl Work {
                 };
                 Completed::Files(result)
             }
-            Self::ReadDropImages(target, paths, directory) =>
-                Completed::DropImages(target, file_drop::read_images(paths, &directory)),
+            Self::ReadDropImages(target, items, directory) => {
+                // Announce the batch when it starts, after earlier placements have completed.
+                if items.iter().any(|item| matches!(item, ImageItem::Remote(_))) {
+                    if output.send(Completed::DownloadingImages).is_err() {
+                        return;
+                    }
+                    waker.wake();
+                }
+                Completed::DropImages(target, file_drop::read_images(items, &directory))
+            }
         };
         if output.send(result).is_ok() {
             waker.wake();
@@ -349,13 +371,7 @@ impl Desktop {
                 .as_ref()
                 .and_then(|_| tabs.last().map(|tab| tab.id))
         });
-        let (work, requests) = channel::<(Work, Waker)>();
         let (output, completed) = channel();
-        std::thread::spawn(move || {
-            while let Ok((request, waker)) = requests.recv() {
-                request.complete(&output, &waker);
-            }
-        });
         let startup_showcase = !cfg!(test) && restore && paths.is_empty() && tabs.is_empty()
             && !release.upgraded()
             && session.root.is_none() && preferences.values().revision == 0
@@ -369,7 +385,9 @@ impl Desktop {
             next_id,
             persist_session: restore,
             recovery,
-            work,
+            work: Work::worker(output.clone()),
+            image_work: Default::default(),
+            output,
             completed,
             theme: session.theme,
             preferences,
@@ -583,6 +601,7 @@ impl Desktop {
                     Err(error) => self.finish_save(id, Err(error), ui),
                 },
                 Completed::Files(result) => self.finish_file_task(result, ui),
+                Completed::DownloadingImages => self.report(file_drop::DOWNLOADING, false),
                 Completed::DropImages(target, images) => self.finish_image_drop(target, images, ui),
             }
         }
@@ -650,7 +669,12 @@ impl Desktop {
     }
 
     fn queue(&self, work: Work, ui: &Ui<'_>) {
-        let _ = self.work.send((work, ui.waker()));
+        // A slow download must not hold up a save or opening another document.
+        let queue = match &work {
+            Work::ReadDropImages(..) => self.image_work.get_or_init(|| Work::worker(self.output.clone())),
+            _ => &self.work,
+        };
+        let _ = queue.send((work, ui.waker()));
     }
 
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
