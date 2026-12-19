@@ -1405,6 +1405,7 @@ impl Context {
             || !input.shortcuts.is_empty()
             || !input.dropped.is_empty()
             || input.dropped_text.is_some()
+            || input.drop_event.is_some()
             || input.drag_ended.is_some()
             || input.file_dialog.is_some()
             || input.file_dialog_unavailable.is_some()

@@ -820,6 +820,10 @@ pub struct Input {
     pub dropped_text: Option<String>,
     /// Text is being dragged over the window.
     pub text_hover: bool,
+    pub(crate) drop_hover: Option<crate::DropInfo>,
+    pub(crate) drop_event: Option<(crate::DropInfo, crate::TransferData)>,
+    #[cfg(windows)]
+    pub(crate) drag_feedback: Option<std::sync::Arc<crate::transfer::DragFeedback>>,
     /// How a drag out of the window to another program ended, from
     /// [`FrameOutput::drag_out`](crate::FrameOutput::drag_out).
     pub drag_ended: Option<crate::DragEnd>,
@@ -1052,6 +1056,7 @@ impl Input {
         self.key_text.clear();
         self.dropped.clear();
         self.dropped_text = None;
+        self.drop_event = None;
         (self.file_dialog, self.file_dialog_unavailable) = (None, None);
         self.drag_ended = None;
         self.shortcuts.clear();

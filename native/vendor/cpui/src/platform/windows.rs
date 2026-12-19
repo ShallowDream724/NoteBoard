@@ -22,7 +22,7 @@ mod touchpad;
 
 pub(crate) use caption::set_maximize_button;
 pub(crate) use drag::drag_out;
-pub(crate) use drop::DropTarget;
+pub(crate) use drop::{DropTarget, clipboard_data};
 pub(crate) use file_dialog::{raise as raise_file_dialog, show as show_file_dialog};
 pub(crate) use frame::{keep_sizing_frame, request_inner_size};
 pub(crate) use frame_clock::FrameClock;
@@ -175,6 +175,9 @@ pub(crate) fn text() -> Option<String> {
                 return None;
             }
             let units = GlobalSize(handle) / 2;
+            if units > (16 << 20) {
+                return None;
+            }
             let data = GlobalLock(handle).cast::<u16>();
             if data.is_null() {
                 return None;
@@ -263,7 +266,8 @@ pub(crate) fn image() -> Option<ClipboardImage> {
     })?;
     match read {
         Read::Png(image) => Some(image),
-        Read::Pixels(width, height, rgba) => ClipboardImage::from_rgba(width, height, rgba),
+        Read::Pixels(width, height, rgba) => ClipboardImage::from_rgba(width, height, rgba)
+            .filter(|image| image.png().len() <= drop::MAX_ITEM),
     }
 }
 
@@ -277,6 +281,10 @@ fn data(format: u32) -> Option<Vec<u8>> {
             return None;
         }
         let size = GlobalSize(handle);
+        let header = if matches!(format, CF_DIB | CF_DIBV5) { 4096 } else { 0 };
+        if size > drop::MAX_ITEM + header {
+            return None;
+        }
         let bytes = GlobalLock(handle).cast::<u8>();
         if bytes.is_null() {
             return None;

@@ -112,6 +112,9 @@ fn windows_newlines(text: &str) -> String {
     unix_newlines(text.to_owned()).replace('\n', "\r\n")
 }
 
+#[cfg(windows)]
+pub(crate) use windows::clipboard_data;
+
 /// The clipboard's image as PNG, on Windows, Apple platforms and the X11 clipboard.
 pub(crate) fn clipboard_image() -> Option<ClipboardImage> {
     #[cfg(windows)]

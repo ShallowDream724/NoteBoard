@@ -77,7 +77,8 @@ fn what_is_dragged_over_a_view_is_reported_where_it_is_and_taken_on_a_drop() {
             hover.kinds,
             Kinds {
                 text: true,
-                files: false
+                files: false,
+                ..Default::default()
             }
         );
         assert_eq!(hover.at, (10.0, 70.0));
@@ -85,8 +86,9 @@ fn what_is_dragged_over_a_view_is_reported_where_it_is_and_taken_on_a_drop() {
         assert!(perform_drag(view, sel!(performDragOperation:), info()).as_bool());
         let dropped = shared.state.take().expect("a drop");
         assert_eq!(dropped.hover, None);
-        assert_eq!(dropped.text.as_deref(), Some("a\nb"));
-        assert_eq!(dropped.at, Some((10.0, 70.0)));
+        let (info, data) = dropped.event.unwrap();
+        assert_eq!(data.text.as_deref(), Some("a\nb"));
+        assert_eq!(info.at, (10.0, 70.0));
 
         // Files are not also text, and a drag of neither is refused.
         let _: isize = msg_send![board_, clearContents];
@@ -101,12 +103,13 @@ fn what_is_dragged_over_a_view_is_reported_where_it_is_and_taken_on_a_drop() {
             hover.kinds,
             Kinds {
                 files: true,
-                text: false
+                text: false,
+                ..Default::default()
             }
         );
         assert!(perform_drag(view, sel!(performDragOperation:), info()).as_bool());
         assert_eq!(
-            shared.state.take().expect("a drop").files,
+            shared.state.take().expect("a drop").event.unwrap().1.files,
             [PathBuf::from("/tmp/a.txt")]
         );
 

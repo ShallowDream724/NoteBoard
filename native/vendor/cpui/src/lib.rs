@@ -117,6 +117,7 @@ mod date;
 #[doc(hidden)]
 pub mod doctest;
 mod drag_out;
+mod transfer;
 mod edit;
 pub mod words;
 mod element;
@@ -157,6 +158,7 @@ pub use cpui_render::{
 };
 pub use date::{Date, Time};
 pub use drag_out::{DragEnd, DragOut};
+pub use transfer::{DropEffect, DropInfo, DropKinds, HtmlFragment, TransferData, VirtualFile};
 pub use file_dialog::{FileDialog, FileDialogKind, FileDialogOutcome, FileFilter};
 pub use id::Id;
 pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Pinch, Shortcut};

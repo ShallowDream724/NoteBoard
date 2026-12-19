@@ -183,6 +183,7 @@ pub(crate) fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(dib.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
     let header = u32_at(0)? as usize;
+    dib.get(..header)?;
     // The first header has 16-bit sizes; the later ones extend the 40-byte one.
     let (width, height, bits, compression, used) = match header {
         12 => (
@@ -207,7 +208,10 @@ pub(crate) fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     // else right after it.
     let mut masks_after = 0;
     let masks = match (compression, bits) {
-        (BI_RGB, 32) => [0xff_0000, 0xff00, 0xff, 0xff00_0000],
+        (BI_RGB, 32) => {
+            let alpha = if header >= 56 { u32_at(52)? } else { 0xff00_0000 };
+            [0xff_0000, 0xff00, 0xff, alpha]
+        }
         (BI_RGB, 16) => [0x7c00, 0x3e0, 0x1f, 0],
         (BI_RGB, 1 | 4 | 8 | 24) => [0; 4],
         (BI_BITFIELDS | BI_ALPHABITFIELDS, 16 | 32) => {
@@ -272,7 +276,9 @@ pub(crate) fn dib_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     // The fourth byte of a 32-bit bitmap without an alpha mask is often left zero: opaque.
-    if bits == 32 && rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+    let explicit_alpha = compression == BI_ALPHABITFIELDS
+        || (header >= 56 && u32_at(52)? != 0);
+    if bits == 32 && !explicit_alpha && rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
         rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
     }
     Some((width, height, rgba))

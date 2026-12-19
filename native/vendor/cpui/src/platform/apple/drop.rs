@@ -188,6 +188,7 @@ fn kinds(board: *mut AnyObject) -> Kinds {
         Kinds {
             files: files.as_bool(),
             text: text && !files.as_bool(),
+            ..Default::default()
         }
     }
 }
@@ -276,6 +277,7 @@ extern "C-unwind" fn dragging(view: *mut AnyObject, _: Sel, info: *mut AnyObject
     shared.state.over(Hover {
         kinds,
         at: place(view, info),
+        ..Default::default()
     });
     (shared.redraw)();
     operation
@@ -303,7 +305,10 @@ extern "C-unwind" fn perform_drag(view: *mut AnyObject, _: Sel, info: *mut AnyOb
     let text = if kinds.text { text(board) } else { None };
     let taken = !files.is_empty() || text.is_some();
     if taken {
-        shared.state.dropped(files, text, place(view, info));
+        shared.state.dropped(
+            Hover { kinds, at: place(view, info), ..Default::default() },
+            crate::TransferData { files, text, ..Default::default() },
+        );
     } else {
         shared.state.left();
     }

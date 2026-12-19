@@ -1222,19 +1222,31 @@ impl View {
         let Some(drops) = drops else {
             return;
         };
+        let zoom = self.ctx.zoom();
+        let logical = |mut info: crate::DropInfo| {
+            info.at = (info.at.0 / zoom, info.at.1 / zoom);
+            info
+        };
         let input = &mut self.ctx.input;
-        let (hover, was_over) = (drops.hover, input.file_hover || input.text_hover);
+        let (hover, was_over) = (drops.hover.map(logical), input.drop_hover.is_some());
+        input.drop_hover = hover;
+        #[cfg(windows)]
+        {
+            input.drag_feedback = drops.feedback;
+        }
         input.file_hover = hover.is_some_and(|h| h.kinds.files);
         input.text_hover = hover.is_some_and(|h| h.kinds.text);
-        match hover.map(|h| h.at).or(drops.at) {
+        let event = drops.event.map(|(info, data)| (logical(info), data));
+        match hover.map(|h| h.at).or_else(|| event.as_ref().map(|(info, _)| info.at)) {
             Some(at) => input.pointer = Some(at),
             // What was over the window has left, and the pointer with it.
             None if was_over => input.pointer = None,
             None => {}
         }
-        if !drops.files.is_empty() || drops.text.is_some() {
-            input.dropped.extend(drops.files);
-            input.dropped_text = drops.text;
+        if let Some((info, data)) = event {
+            input.dropped.extend_from_slice(&data.files);
+            input.dropped_text.clone_from(&data.text);
+            input.drop_event = Some((info, data));
             self.touched = true;
         }
     }

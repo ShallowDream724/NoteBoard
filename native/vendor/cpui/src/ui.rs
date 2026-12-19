@@ -840,6 +840,22 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Reads all supported representations together on Windows. Call only on paste, since
+    /// virtual files and images may be expensive. Other platforms provide text or an image.
+    pub fn clipboard_data(&self) -> Option<crate::TransferData> {
+        #[cfg(windows)]
+        if self.ctx.clipboard.is_none() && self.ctx.clipboard_image.is_none() {
+            return crate::platform::clipboard_data();
+        }
+        let text = self.clipboard_text();
+        let image = text.is_none().then(|| self.clipboard_image()).flatten();
+        (text.is_some() || image.is_some()).then_some(crate::TransferData {
+            text,
+            image,
+            ..Default::default()
+        })
+    }
+
     /// Sets the pointer shape. Call it every frame that needs it.
     ///
     /// # Examples
@@ -952,6 +968,44 @@ impl<'a> Ui<'a> {
     /// Returns whether this window is currently in full screen.
     pub fn is_fullscreen(&self) -> bool {
         self.ctx.window_fullscreen
+    }
+
+    /// The current external drag, including refused positions. Available on Windows and macOS.
+    /// Only Windows reports modifiers, the initiating button and rich formats.
+    pub fn drop_hover(&self) -> Option<crate::DropInfo> {
+        self.ctx.input.drop_hover
+    }
+
+    /// Full paths followed by virtual file names, read once on entering a Windows window.
+    /// Empty outside a drag or when names are unavailable.
+    pub fn drop_hover_names(&self) -> &[String] {
+        #[cfg(windows)]
+        if let Some(drag) = &self.ctx.input.drag_feedback {
+            return &drag.names;
+        }
+        &[]
+    }
+
+    /// Selects the effect for the current Windows drag. Set this each frame while hovering.
+    /// Subsequent drag-over and release callbacks use the last choice, or refuse it if the
+    /// source disallows it. Each new drag starts with [`Copy`](crate::DropEffect::Copy).
+    pub fn set_drop_effect(&mut self, effect: crate::DropEffect) {
+        #[cfg(windows)]
+        if let Some(drag) = &self.ctx.input.drag_feedback {
+            *drag.effect.lock().unwrap() = effect;
+        }
+        #[cfg(not(windows))]
+        let _ = effect;
+    }
+
+    /// The external drop delivered this frame on Windows or macOS.
+    pub fn dropped_data(&self) -> Option<&crate::TransferData> {
+        self.ctx.input.drop_event.as_ref().map(|(_, data)| data)
+    }
+
+    /// Position and key state at release for [`dropped_data`](Self::dropped_data).
+    pub fn dropped_info(&self) -> Option<crate::DropInfo> {
+        self.ctx.input.drop_event.as_ref().map(|(info, _)| *info)
     }
 
     /// Returns the files dropped onto the window this frame.
