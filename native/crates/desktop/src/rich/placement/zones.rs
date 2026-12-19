@@ -52,11 +52,13 @@ const SEAM: f32 = 6.0;
 #[derive(Default)]
 pub(crate) struct Zones {
     areas: Vec<(Area, Rect)>,
+    pub(super) hover: super::hover::Hover,
 }
 
 impl Zones {
     pub(crate) fn clear(&mut self) {
         self.areas.clear();
+        self.hover.clear_areas();
     }
 
     pub(crate) fn cell(&mut self, slot: SemanticAnchor, filled: bool, grid: bool, rect: Rect) {

@@ -35,6 +35,9 @@ impl RichView {
             ui.request_repaint();
         }
         self.placement.point = Some(point);
+        if via == Via::Drop {
+            self.placement.zones.hover.advance(self.placement.point, self.scroll.viewport, ui);
+        }
         let hit = self.placement_hit(document, point, ui);
         self.placement.held = hit.as_ref().map(|hit| hit.zone.clone());
         let hit = hit?;
@@ -46,6 +49,7 @@ impl RichView {
     }
 
     pub(crate) fn end_placement(&mut self) {
+        self.placement.zones.hover.reset();
         self.placement.held = None;
         self.placement.point = None;
         self.placement.active = false;

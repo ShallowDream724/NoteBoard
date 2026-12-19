@@ -7,6 +7,7 @@
 //! 4. `Document::place_rich_media` performs it as one undoable edit.
 
 mod drag;
+mod hover;
 mod plan;
 mod view;
 mod zones;

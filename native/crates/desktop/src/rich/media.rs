@@ -309,7 +309,7 @@ impl Draw<'_, '_> {
                 .items_center()
                 .gap(10)
                 .children(|ui| {
-                    if nav_button(ui, "上一张图片", IconName::ChevronLeft, current == 0) {
+                    if self.nav_button(ui, "上一张图片", IconName::ChevronLeft, current == 0) {
                         next = current - 1;
                     }
                     ui.row()
@@ -336,7 +336,7 @@ impl Draw<'_, '_> {
                                 });
                             }
                         });
-                    if nav_button(
+                    if self.nav_button(
                         ui,
                         "下一张图片",
                         IconName::ChevronRight,
@@ -383,6 +383,18 @@ impl Draw<'_, '_> {
             Some(delay) => ui.request_repaint_after(delay),
             None => {}
         }
+    }
+
+    fn nav_button(&mut self, ui: &mut Ui<'_>, label: &str, icon: IconName, disabled: bool) -> bool {
+        let button = ui.button(label)
+            .ghost()
+            .icon(icon)
+            .icon_only()
+            .metrics(30., 8., 15., 13., 15.)
+            .disabled(disabled)
+            .tooltip(label)
+            .response();
+        !disabled && (button.clicked() || self.placement_hover(button.id(), button.rect()))
     }
 
     fn image_slot(
@@ -1318,17 +1330,6 @@ fn page_window(active: usize, count: usize, capacity: usize) -> (usize, usize) {
     (active.saturating_sub(dots / 2).min(count - dots), dots)
 }
 
-fn nav_button(ui: &mut Ui<'_>, label: &str, icon: IconName, disabled: bool) -> bool {
-    ui.button(label)
-        .ghost()
-        .icon(icon)
-        .icon_only()
-        .metrics(30., 8., 15., 13., 15.)
-        .disabled(disabled)
-        .tooltip(label)
-        .clicked()
-}
-
 fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
     ui.button(label)
         .ghost()
@@ -1862,6 +1863,95 @@ mod tests {
             context.frame(&mut target, &mut note);
         }
         (source, note, context, target)
+    }
+
+    #[test]
+    fn placement_hover_opens_a_disclosure_after_an_uninterrupted_pause() {
+        let image = json!({"type":"image","attrs":{"src":"fixtures/photo.png","alt":"Source","width":"25%"}});
+        let disclosure = json!({"type":"disclosure","attrs":{"title":"Details","open":false},
+            "content":[{"type":"paragraph","content":[{"type":"text","text":"Inside"}]}]});
+        let source = format!("{}\n\n{}", authored_block(&image), authored_block(&disclosure));
+        let mut note = Note {
+            rich: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(760., 560., 1.).unwrap();
+        context.input.time = Some(Instant::now());
+        advance(&mut context, &mut target, &mut note, 0);
+        let start = button(&context, "Source");
+        let (x, y) = button(&context, "展开内容");
+        let title = (x + 56., y);
+        context.input.pointer = Some(start);
+        context.frame(&mut target, &mut note);
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut note);
+        context.input.pointer = Some(title);
+        advance(&mut context, &mut target, &mut note, 0);
+        advance(&mut context, &mut target, &mut note, 500);
+        context.input.pointer = Some(start);
+        advance(&mut context, &mut target, &mut note, 10);
+        context.input.pointer = Some(title);
+        advance(&mut context, &mut target, &mut note, 10);
+        advance(&mut context, &mut target, &mut note, 599);
+        button(&context, "展开内容");
+        advance(&mut context, &mut target, &mut note, 1);
+        button(&context, "收起内容");
+        context.input.push_key(Key::Escape);
+        context.frame(&mut target, &mut note);
+        context.input.down = false;
+        advance(&mut context, &mut target, &mut note, 800);
+        button(&context, "收起内容");
+        assert_eq!(note.document.source(), source);
+        assert!(note.action.is_none());
+    }
+
+    #[test]
+    fn placement_hover_repeats_carousel_turns_and_restarts_on_direction_change() {
+        let original = json!({"type":"imageCollection","attrs":{"layout":"carousel","width":"75%"},
+            "content":[slot("First"),slot("Second"),slot("Third")]});
+        let (source, mut note, mut context, mut target) = media_note(&original);
+        context.input.time = Some(Instant::now());
+        let (x, y) = button(&context, "First");
+        let next = button(&context, "下一张图片");
+        let previous = button(&context, "上一张图片");
+        context.input.pointer = Some((x, y));
+        context.frame(&mut target, &mut note);
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut note);
+        // A vertical lift selects the photo drag instead of the carousel's swipe gesture.
+        context.input.pointer = Some((x, y + 12.));
+        context.frame(&mut target, &mut note);
+        context.input.pointer = Some(next);
+        advance(&mut context, &mut target, &mut note, 0);
+        advance(&mut context, &mut target, &mut note, 599);
+        button(&context, "First");
+        advance(&mut context, &mut target, &mut note, 1);
+        advance(&mut context, &mut target, &mut note, 360);
+        button(&context, "Second");
+        advance(&mut context, &mut target, &mut note, 240);
+        advance(&mut context, &mut target, &mut note, 360);
+        button(&context, "Third");
+        // Staying on the disabled arrow stops at the end. Reversing takes a fresh pause.
+        advance(&mut context, &mut target, &mut note, 700);
+        button(&context, "Third");
+        context.input.pointer = Some(previous);
+        advance(&mut context, &mut target, &mut note, 0);
+        advance(&mut context, &mut target, &mut note, 599);
+        button(&context, "Third");
+        advance(&mut context, &mut target, &mut note, 1);
+        advance(&mut context, &mut target, &mut note, 360);
+        button(&context, "Second");
+        context.input.push_key(Key::Escape);
+        context.frame(&mut target, &mut note);
+        context.input.down = false;
+        advance(&mut context, &mut target, &mut note, 800);
+        button(&context, "Second");
+        assert_eq!(note.document.source(), source);
+        assert!(note.action.is_none());
     }
 
     #[test]

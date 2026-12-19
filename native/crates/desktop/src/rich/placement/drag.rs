@@ -103,6 +103,10 @@ impl RichView {
             ui.request_repaint();
             return None;
         }
+        if pointer.is_none() {
+            // The button can stay down outside the window. Re-entry starts a fresh hover.
+            self.end_placement();
+        }
         let origin = Origin::Existing {
             image: drag.image.clone(),
             copy,

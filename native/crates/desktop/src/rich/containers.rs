@@ -338,6 +338,9 @@ impl Draw<'_, '_> {
                             response
                         });
                         toggle |= chevron.clicked();
+                        if !open && !annotation_body && let Some(rect) = ui.container_rect() {
+                            toggle |= self.placement_hover(chevron.id(), rect);
+                        }
                         let reserved = FOLD_INSET * 2. + gutter + FOLD_CHEVRON + 6. + 24.
                             + if self.content.read_only { 0. } else { ACTION_SIZE + 6. };
                         let room = (frame.w - reserved).max(48.);
