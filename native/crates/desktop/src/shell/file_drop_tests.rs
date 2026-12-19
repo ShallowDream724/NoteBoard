@@ -847,6 +847,36 @@ fn placement_options_turn_a_swap_into_a_replacement_and_back() {
 }
 
 #[test]
+fn moving_a_photo_between_paragraphs_reveals_the_whole_photo() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("photo.png"), test_image_png()).unwrap();
+    let image = noteboard_document::authored_block(&serde_json::json!({
+        "type":"image","attrs":{"src":"photo.png","alt":"插图","width":"50%"}
+    }));
+    let file = tmp.path().join("note.md");
+    fs::write(&file, format!("{}{image}\n\n上段\n\n下段\n\n{}", "前文\n\n".repeat(24), "后文\n\n".repeat(24))).unwrap();
+    let mut h = open_fixture(vec![file]);
+    settle(&mut h);
+    h.context.input.pointer = Some((720., 400.));
+    h.context.input.scroll = 1000.;
+    settle(&mut h);
+    wait_for_photo(&mut h, "插图");
+    settle(&mut h);
+    let gap = |h: &Harness| {
+        let bottom = label_bounds(h, "插图")[0].bottom();
+        let mut below = label_bounds(h, "正文段落").into_iter().filter(|r| r.y >= bottom);
+        (below.next().unwrap().bottom() + below.next().unwrap().y) / 2.
+    };
+    h.context.input.scroll = gap(&h) - 680.;
+    settle(&mut h);
+    let to = (720., gap(&h));
+    drag_photo(&mut h, "插图", to);
+    let moved = label_bounds(&h, "插图")[0];
+    assert!(note_source(&h).contains(&format!("上段\n\n{image}\n\n下段")));
+    assert!(moved.y >= 100. && (to.1..=760.).contains(&moved.bottom()), "{moved:?}");
+}
+
+#[test]
 fn moving_a_tall_photo_into_a_grid_keeps_the_receiving_row_in_place() {
     use noteboard_document::authored_block;
     use serde_json::json;

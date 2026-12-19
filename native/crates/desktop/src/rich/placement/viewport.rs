@@ -87,12 +87,11 @@ impl Draw<'_, '_> {
         if drop.image.block_index != self.index || drop.image.path != self.path {
             return;
         }
-        // Keep the receiving row where it was. At an edge, make room for
-        // the result without letting a tall photo displace the entire view.
-        let view = self.content.viewport.h.max(0.);
-        let inset = 8.0_f32.min(view * 0.5);
-        let visible = height.min(view * 0.5 - inset);
-        let y = drop.top.clamp(inset + visible - height, view - inset - visible);
+        // Keep the landing as close as possible to the preview while fitting
+        // the entire frame. Give up padding first, then show a tall photo from the top.
+        let room = (self.content.viewport.h - height).max(0.);
+        let inset = 8.0_f32.min(room * 0.5);
+        let y = drop.top.clamp(inset, room - inset);
         drop.widget = Some((*target, y));
     }
 }
