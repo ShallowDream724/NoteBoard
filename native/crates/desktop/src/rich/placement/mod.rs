@@ -13,9 +13,10 @@ mod options;
 mod paste;
 mod plan;
 mod view;
+mod viewport;
 mod zones;
 
-pub(crate) use options::PlacementAnchor;
+pub(crate) use viewport::PlacementAnchor;
 pub(super) use options::Options;
 pub(crate) use plan::{Origin, Plan, Via};
 use plan::plan;

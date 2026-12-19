@@ -143,8 +143,8 @@ impl RichView {
                     image: drag.image,
                     copy,
                 },
+                anchor: pointer.map(|point| self.placement_anchor(point, &plan.target)),
                 target: plan.target,
-                anchor: pointer.map(|point| self.placement_anchor(point)),
             });
         }
         let inside = pointer.is_some_and(|(x, y)| self.scroll.viewport.contains(x, y));

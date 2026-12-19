@@ -218,6 +218,9 @@ impl Draw<'_, '_> {
         let now = ui.input().time.unwrap_or_else(Instant::now);
         let motion = ui.theme().motion;
         let mut track = ui.local("carousel-track", CarouselTrack::default);
+        if let Some(page) = self.dropped_page() {
+            track.show(page, now, 0.);
+        }
         let height = (width * 9. / 16.).min(MAX_SLIDE_HEIGHT);
         let mut selected = None;
         let mut focused = None;
@@ -681,6 +684,7 @@ impl Draw<'_, '_> {
                 (target, preview, handle)
             });
         let bounds = frame.rect();
+        self.reveal_drop(ui, &target, height, matches!(result, Ok(assets::Preview::Pending)));
         let hovered = menu_open || !moving
             && !self.content.placing
             && ui

@@ -122,7 +122,7 @@ impl Draft {
             // Undo and redo replace the parent's attributes without running
             // the caption editor. Rebuild only the one editable paragraph.
             self.paragraph = paragraph(&runs);
-            self.editor.select_table_structure();
+            self.editor.clear_selection();
             self.editor
                 .set_caret(selection::paragraph_edge(0, self.runs(), true));
         }

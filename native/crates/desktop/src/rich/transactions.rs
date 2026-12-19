@@ -92,7 +92,7 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
             let note = loaded.note.as_mut().unwrap();
             let draft = super::rendered_blocks::Draft::open(&note.document, &at)
                 .ok_or("所选块已变化")?;
-            note.view.editor.select_table_structure();
+            note.view.editor.clear_selection();
             note.view.caption_draft = None;
             note.view.source_draft = Some(draft);
             return Ok(());
@@ -350,14 +350,19 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         _ => target.as_ref().and_then(|at| local_selection(note, at))
             .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b))),
     };
+    // A file can finish downloading after the reader has moved on. Keep
+    // their current selection through the edit instead of following the drop.
+    let background_drop = matches!(&action, RichAction::Place { anchor: Some(anchor), .. }
+        if !note.view.placement.still_at_drop(*anchor));
     let placement = match &action {
         RichAction::Place { source, target, anchor: Some(anchor) }
-            if Options::available(&note.document, source, target) =>
+            if !background_drop && Options::available(&note.document, source, target) =>
         {
             Some((source.clone(), target.clone(), *anchor))
         }
         _ => None,
     };
+    let mut dropped = None;
     let mut caret = match action {
         RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
             note.document.remove_nested_boundary_child(&at).map(|(near, after)| {
@@ -468,7 +473,12 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 })
             })
         }
-        RichAction::Place { source, target, .. } | RichAction::ConfirmPlace { source, target, .. } => note
+        RichAction::Place { source, target, anchor } => note.document.place_rich_media(source, target)
+            .map(|image| {
+                dropped = anchor.map(|anchor| (anchor, image));
+                None
+            }),
+        RichAction::ConfirmPlace { source, target, .. } => note
             .document
             .place_rich_media(source, target)
             .map(|_| None),
@@ -571,11 +581,22 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         if let Some((from, to)) = selected {
             loaded.source.select_range(from..to);
         }
+        let previous = background_drop.then(|| (loaded.source.selection(), loaded.source.caret()));
         if loaded.source.replace(range, &text) {
+            if let Some((previous, head)) = previous {
+                let anchor = if previous.start == head { previous.end } else { previous.start };
+                let rebase = |byte| note.document.rebase_source_byte(revision, byte);
+                if let Some((a, b)) = rebase(anchor).zip(rebase(head)) {
+                    loaded.source.select_range(a..b);
+                    note.view.revealed_focus = note.document.semantic_anchor_at(b).map(|at| at.block_index);
+                } else {
+                    note.view.editor.clear_selection();
+                }
+            } else if let Some((anchor, image)) = dropped {
+                note.view.finish_drop(anchor, image, loaded.source.revision());
+            }
             note.view.placement.options = placement.and_then(|(source, target, anchor)| {
                 let order = loaded.source.history_order(false)?;
-                // Refocusing the prose after a tall group scrolls the drop point out of view.
-                note.view.editor.select_table_structure();
                 Some(Options::new(source, target, anchor, loaded.source.revision(), order))
             });
         }

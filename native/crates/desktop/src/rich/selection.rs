@@ -359,7 +359,7 @@ impl Editor {
         self.selection.as_ref()
     }
 
-    pub(super) fn select_table_structure(&mut self) {
+    pub(super) fn clear_selection(&mut self) {
         self.boundary = None;
         self.boundary_node = None;
         self.selection = None;

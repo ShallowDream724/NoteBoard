@@ -557,8 +557,8 @@ impl Desktop {
         Some(ImageDrop {
             id,
             revision,
+            anchor: Some(note.view.placement_anchor(at, &plan.target)),
             target: plan.target,
-            anchor: Some(note.view.placement_anchor(at)),
             confirm: false,
         })
     }

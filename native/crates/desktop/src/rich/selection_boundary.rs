@@ -8,7 +8,7 @@ impl Editor {
     }
 
     pub(super) fn select_boundary(&mut self, boundary: (SemanticAnchor, bool)) {
-        self.select_table_structure();
+        self.clear_selection();
         self.boundary = Some(boundary);
         self.focus = true;
         self.selection_changed = true;

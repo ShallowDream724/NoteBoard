@@ -18,6 +18,8 @@ pub(in crate::rich) struct State {
     pub(super) drag: Option<super::drag::Drag>,
     pub(super) confirm: Option<super::paste::Confirm>,
     pub(in crate::rich) options: Option<super::Options>,
+    pub(in crate::rich) landing: Option<super::viewport::Landing>,
+    pub(super) interaction: u64,
 }
 
 impl RichView {
@@ -33,6 +35,9 @@ impl RichView {
         ui: &mut Ui<'_>,
     ) -> Option<Plan> {
         if !self.placement.active {
+            // An external drag starts outside the window, so no pointer press
+            // has released a previous search or outline navigation target.
+            self.center = None;
             self.placement.active = true;
             ui.request_repaint();
         }

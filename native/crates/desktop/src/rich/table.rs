@@ -567,7 +567,7 @@ impl Draw<'_, '_> {
         }
         let selection_changed = state.cell_drag && (down || released) || pressed || escape;
         if editable && state.selection.is_some() && self.editor.selection().is_some() {
-            self.editor.select_table_structure();
+            self.editor.clear_selection();
             ui.request_repaint();
         }
         if editable

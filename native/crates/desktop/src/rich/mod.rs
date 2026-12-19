@@ -511,13 +511,15 @@ impl RichView {
             placing: self.placement.active,
         };
         let shown = &self.visible_blocks;
+        let landing = self.placement.begin_frame(ui.input(), source_version, shown, self.center.is_some());
         let retained = self
             .source_draft
             .as_ref()
             .map(|draft| draft.block)
             .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
             .or(previous_focus)
-            .and_then(|block| shown.binary_search(&block).ok());
+            .and_then(|block| shown.binary_search(&block).ok())
+            .or(landing.map(|(slot, _)| slot));
         let focus_block = self.editor.focus_block();
         let focus = focus_block.and_then(|block| shown.binary_search(&block).ok());
         // Scroll the caret's block into view once per focus change. A caret on
@@ -604,6 +606,10 @@ impl RichView {
                             navigation::Placement::Heading => self.scroll.centered(center.slot, Some(center.within.unwrap_or(0.)), 0.) - 40.0_f32.min(height / 6.),
                             navigation::Placement::ReadingOffset(offset) => offset,
                         };
+                    } else if changed && let Some((slot, block_top)) = landing {
+                        // Removing the source can change every block index and
+                        // invalidate the estimated heights above the destination.
+                        position = top + self.scroll.space(0, slot) - block_top;
                     } else if scroll_delta != 0.0 {
                         position += scroll_delta;
                     } else if let Some(focus) = reveal {
@@ -690,7 +696,10 @@ impl RichView {
                                                 .as_ref()
                                                 .filter(|center| center.reveal_disclosure)
                                                 .and_then(|center| center.anchor.as_ref())
-                                                .map(|anchor| anchor.path.clone());
+                                                .map(|anchor| anchor.path.clone())
+                                                .or_else(|| self.placement.landing.as_ref()
+                                                    .filter(|drop| drop.image.block_index == index)
+                                                    .map(|drop| drop.image.path.clone()));
                                             let block_view_top = position - top - self.scroll.space(0, slot);
                                             let mut draw = Draw {
                                                 content,
@@ -956,7 +965,7 @@ impl RichView {
 
     fn open_caption(&mut self, document: &Document, at: SemanticAnchor) {
         if let Some(draft) = captions::Draft::new(document, at) {
-            self.editor.select_table_structure();
+            self.editor.clear_selection();
             self.caption_draft = Some(Box::new(draft));
         }
     }

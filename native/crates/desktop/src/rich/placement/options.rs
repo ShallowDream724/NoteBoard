@@ -1,18 +1,12 @@
 //! Change the last placement while it is still the top undo entry.
 //! Retain the staged nodes, never the files or the clipboard that supplied them.
 
+use super::PlacementAnchor;
 use crate::glyphs::Glyph;
 use crate::palette::Palette;
 use crate::rich::{RichAction, RichView, children, kind, toolbar::rich_dropdown};
 use cpui::{Key, Place, Ui};
 use noteboard_document::{Arrange, Document, OnFilled, PlaceSource, PlaceTarget};
-
-/// Document coordinates, captured before an asynchronous read can outlive a scroll.
-#[derive(Clone, Copy)]
-pub(crate) struct PlacementAnchor {
-    x: f32,
-    y: f32,
-}
 
 pub(in crate::rich) struct Options {
     pub(in crate::rich) source: PlaceSource,
@@ -85,24 +79,19 @@ impl Options {
 }
 
 impl RichView {
-    pub(crate) fn placement_anchor(&self, (x, y): (f32, f32)) -> PlacementAnchor {
-        let viewport = self.scroll.viewport;
-        PlacementAnchor {
-            x: x - viewport.x,
-            y: y - viewport.y + self.scroll.offset,
-        }
-    }
-
     pub(in crate::rich) fn placement_options(
         &mut self,
         ui: &mut Ui<'_>,
         revision: u64,
         palette: Palette,
     ) -> Option<RichAction> {
-        let options = self.placement.options.take()?;
+        let mut options = self.placement.options.take()?;
+        if self.placement.landing.is_some() {
+            options.anchor.offset = self.scroll.offset;
+        }
         let viewport = self.scroll.viewport;
         let x = viewport.x + options.anchor.x;
-        let y = viewport.y + options.anchor.y - self.scroll.offset;
+        let y = viewport.y + options.anchor.y + options.anchor.offset - self.scroll.offset;
         if options.revision != revision
             || !viewport.contains(x, y)
             || self.read_only
@@ -148,6 +137,7 @@ impl RichView {
                     // An outside press has already closed the menu; one inside it has not.
                     menu_open = ui.popup_open(&trigger);
                     if let Some(index) = picked.flatten().filter(|&index| index != options.current) {
+                        options.anchor.interaction = self.placement.interaction;
                         action = Some(RichAction::Rearrange(options.choices[index].2.clone()));
                     }
                 })

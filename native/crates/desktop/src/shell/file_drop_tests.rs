@@ -285,6 +285,35 @@ fn label_bounds(harness: &Harness, label: &str) -> Vec<cpui::Rect> {
         .collect()
 }
 
+fn wait_for_photo(h: &mut Harness, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.context.accessibility().nodes.iter().any(|(_, node)| {
+        node.label() == Some(label) && node.role() == cpui::accesskit::Role::Button
+    }) {
+        assert!(Instant::now() < deadline, "{label} did not finish loading");
+        h.frame();
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn drag_photo(h: &mut Harness, label: &str, to: (f32, f32)) {
+    let from = pointer_target(h, label);
+    h.context.input.pointer = Some(from);
+    h.frame();
+    h.context.input.pressed = true;
+    h.context.input.down = true;
+    h.frame();
+    // Start vertically so a carousel treats this as a drag, not a page turn.
+    h.context.input.pointer = Some((from.0, from.1 + 12.));
+    h.frame();
+    h.context.input.pointer = Some(to);
+    assert_eq!(h.frame().cursor, CursorIcon::Move);
+    h.context.input.down = false;
+    h.context.input.released = true;
+    h.frame();
+    settle(h);
+}
+
 fn staged(node: &serde_json::Value) -> bool {
     node["attrs"]["src"].as_str().is_some_and(|src| src.contains(".noteboard-assets"))
 }
@@ -609,14 +638,7 @@ fn leaving_an_invalid_hover_restores_hover_paste() {
 fn escape_during_a_drag_suppresses_only_the_release_click() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut h, body) = paste_fixture(tmp.path());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !h.context.accessibility().nodes.iter().any(|(_, node)| {
-        node.label() == Some("单图") && node.role() == cpui::accesskit::Role::Button
-    }) {
-        assert!(Instant::now() < deadline, "the photo did not finish loading");
-        h.frame();
-        thread::sleep(Duration::from_millis(3));
-    }
+    wait_for_photo(&mut h, "单图");
     let viewing = |h: &Harness| h.app.active_tab().and_then(Tab::ready).unwrap()
         .note.as_ref().unwrap().view.viewing_editable_photo();
     let from = single_photo(&h);
@@ -702,8 +724,13 @@ fn dropped_images_fill_a_cell_pair_up_beside_a_photo_and_group_between_blocks() 
     assert_eq!(pair["attrs"]["width"], "50%");
     assert_eq!(pair["content"][0]["content"][0]["attrs"]["src"], "cover.png");
     assert!(staged(&pair["content"][1]["content"][0]), "{pair}");
+    settle(&mut harness);
+    let placed = label_bounds(&harness, "新图")[0];
+    assert!(placed.y > 0. && placed.bottom() <= 790., "{placed:?}");
     harness.shortcut('z');
     assert_eq!(source(&harness), body);
+    // Revealing the pair can move the opening paragraph above the viewport.
+    harness.context.input.scroll = -1000.;
     settle(&mut harness);
 
     // Two images above the opening paragraph become one grid.
@@ -793,19 +820,8 @@ fn placement_options_turn_a_swap_into_a_replacement_and_back() {
     let second = |h: &Harness| rich_blocks(h)[0]["content"][1]["content"][0]["attrs"]["src"].clone();
     for swap_back in [false, true] {
         settle(&mut harness);
-        let from = pointer_target(&harness, "甲图");
         let to = pointer_target(&harness, "乙图");
-        harness.context.input.pointer = Some(from);
-        harness.frame();
-        harness.context.input.pressed = true;
-        harness.context.input.down = true;
-        harness.frame();
-        harness.context.input.pointer = Some(to);
-        harness.frame();
-        harness.context.input.down = false;
-        harness.context.input.released = true;
-        harness.frame();
-        settle(&mut harness);
+        drag_photo(&mut harness, "甲图", to);
         assert_eq!(first(&harness), "乙图.png");
         assert_eq!(second(&harness), "甲图.png");
         harness.click_label("放置选项");
@@ -828,6 +844,148 @@ fn placement_options_turn_a_swap_into_a_replacement_and_back() {
         harness.shortcut('z');
         assert_eq!(harness.app.active_tab().and_then(Tab::ready).unwrap().source.text(), body);
     }
+}
+
+#[test]
+fn dragging_a_carousel_photo_into_a_new_grid_row_keeps_the_photo_in_view() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let note = temporary.path().join("note.md");
+    fs::write(temporary.path().join("photo.png"), test_image_png()).unwrap();
+    let slot = |label| {
+        json!({"type":"imageSlot","content":[{"type":"image","attrs":{"src":"photo.png","alt":label}}]})
+    };
+    let carousel = json!({"type":"imageCollection","attrs":{"layout":"carousel","width":"50%"},
+        "content":[slot("待移动图片"), slot("轮播第二张")]});
+    let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2,"width":"50%"},
+        "content":[slot("宫格第一张"), slot("宫格第二张")]});
+    let body = format!(
+        "开头段落\n\n{}{}\n\n{}\n\n{}",
+        "前面的正文。\n\n".repeat(28),
+        noteboard_document::authored_block(&carousel),
+        noteboard_document::authored_block(&grid),
+        "后面的正文。\n\n".repeat(28),
+    );
+    fs::write(&note, body).unwrap();
+    let mut h = open_fixture(vec![note]);
+    settle(&mut h);
+    focus_opening(&mut h);
+
+    h.context.input.pointer = Some((750., 400.));
+    for _ in 0..8 {
+        if label_bounds(&h, "宫格第一张").first().is_some_and(|r| r.y < 640.) {
+            break;
+        }
+        h.context.input.scroll = 300.;
+        settle(&mut h);
+    }
+    wait_for_photo(&mut h, "宫格第一张");
+    h.context.input.pointer = Some(pointer_target(&h, "宫格第一张"));
+    settle(&mut h);
+    let footer = pointer_target(&h, "+ 加行");
+    // Place near the bottom so the new row needs room to come into view.
+    h.context.input.scroll = footer.1 - 730.;
+    settle(&mut h);
+    h.context.input.pointer = Some(pointer_target(&h, "宫格第一张"));
+    settle(&mut h);
+    let to = pointer_target(&h, "+ 加行");
+    drag_photo(&mut h, "待移动图片", to);
+
+    let blocks = rich_blocks(&h);
+    let grid = blocks.iter().find(|block| block["attrs"]["layout"] == "grid").unwrap();
+    assert_eq!(grid["content"][2]["content"][0]["attrs"]["alt"], "待移动图片");
+    let moved = label_bounds(&h, "待移动图片")[0];
+    assert!(moved.y > 100. && moved.bottom() <= 760., "{moved:?}");
+
+    h.context.input.pointer = Some((750., 400.));
+    h.context.input.scroll = -10_000.;
+    settle(&mut h);
+    assert!(label_bounds(&h, "待移动图片").is_empty());
+}
+
+#[test]
+fn a_delayed_drop_keeps_the_readers_new_position_and_caret() {
+    use crate::rich::{RichAction, handle_rich_action};
+    use noteboard_document::{Arrange, PlaceSource, PlaceTarget, SemanticAnchor};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.md");
+    fs::write(&file, format!("{}末段", "开头\n\n".repeat(60))).unwrap();
+    let mut h = open_fixture(vec![file]);
+    settle(&mut h);
+    let tab = h.app.active_tab().unwrap();
+    let id = tab.id;
+    let view = &tab.ready().unwrap().note.as_ref().unwrap().view;
+    let target = PlaceTarget::Boundary {
+        at: SemanticAnchor::block(0), after: false, arrange: Arrange::Separate,
+    };
+    let anchor = view.placement_anchor(pointer_target(&h, "正文段落"), &target);
+
+    // Hold the worker's result until after a scroll and a new text selection.
+    h.context.input.pointer = Some((750., 400.));
+    h.context.input.scroll = 10_000.;
+    settle(&mut h);
+    let last_paragraph = |h: &Harness| *label_bounds(h, "正文段落").last().unwrap();
+    let end = last_paragraph(&h);
+    h.click(end.x + 2., end.y + end.h * 0.5);
+    h.key(Key::End);
+    let image = serde_json::json!({"type":"image","attrs":{"src":"photo.png"}});
+    handle_rich_action(h.app.tab_mut(id).unwrap().ready_mut().unwrap(), RichAction::Place {
+        source: PlaceSource::New(vec![image]), target, anchor: Some(anchor),
+    }).unwrap();
+    settle(&mut h);
+    assert!((last_paragraph(&h).y - end.y).abs() < 2.);
+    h.context.input.text = "继续".into();
+    settle(&mut h);
+    assert!(note_source(&h).contains("末段继续"));
+}
+
+#[test]
+fn appending_a_batch_at_the_end_shows_the_first_new_grid_row() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("note.md");
+    let picture = tmp.path().join("批量.png");
+    fs::write(&picture, test_image_png()).unwrap();
+    let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2,"width":"50%"},
+        "content":[{"type":"imageSlot"}, {"type":"imageSlot"}]});
+    fs::write(&note, format!("{}{}", "前文\n\n".repeat(28), noteboard_document::authored_block(&grid))).unwrap();
+    let mut h = open_fixture(vec![note]);
+    h.app.drops.image_staging = Some(tmp.path().join("drafts"));
+    settle(&mut h);
+    h.context.input.pointer = Some((750., 400.));
+    h.context.input.scroll = 10_000.;
+    settle(&mut h);
+    h.context.input.pointer = Some(pointer_target(&h, "添加图片"));
+    settle(&mut h);
+    let footer = pointer_target(&h, "+ 加行");
+    drop_files(&mut h, footer, vec![picture; 12]);
+    wait_for_image(&mut h);
+    wait_for_photo(&mut h, "批量");
+    settle(&mut h);
+    let first = label_bounds(&h, "批量")[0];
+    assert!(first.y > 100. && first.bottom() <= 760., "{first:?}");
+}
+
+#[test]
+fn dropping_a_file_on_the_carousel_footer_shows_the_new_page() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("note.md");
+    let picture = tmp.path().join("新增页.png");
+    fs::write(&picture, test_image_png()).unwrap();
+    let carousel = json!({"type":"imageCollection","attrs":{"layout":"carousel"},
+        "content":[{"type":"imageSlot"}, {"type":"imageSlot"}]});
+    fs::write(&note, noteboard_document::authored_block(&carousel)).unwrap();
+    let mut h = open_fixture(vec![note]);
+    h.app.drops.image_staging = Some(tmp.path().join("drafts"));
+    settle(&mut h);
+    let footer = pointer_target(&h, "下一张图片");
+    drop_files(&mut h, footer, vec![picture]);
+    wait_for_image(&mut h);
+    settle(&mut h);
+    assert!(staged(&rich_blocks(&h)[0]["content"][2]["content"][0]));
+    assert!(!label_bounds(&h, "新增页").is_empty());
 }
 
 #[test]
