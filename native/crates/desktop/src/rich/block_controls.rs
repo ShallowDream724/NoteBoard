@@ -63,17 +63,10 @@ impl Controls {
 
     pub(super) fn drag_scroll_speed(&self, ui: &Ui<'_>, viewport: Rect) -> f32 {
         let input = ui.input();
-        let Some((_, y)) = input.pointer.filter(|_| {
-            viewport.h > 0.0 && input.down && self.drag.as_ref().is_some_and(|drag| drag.moving)
-        }) else {
-            return 0.0;
-        };
-        let margin = 56.0_f32.min(viewport.h * 0.5);
-        let upper = viewport.y + margin;
-        let lower = (viewport.y + viewport.h - margin).max(upper);
-        let distance = y - y.clamp(upper, lower);
-        let proximity = (distance / margin).clamp(-1.0, 1.0);
-        840.0 * proximity * (0.15 + 0.85 * proximity.abs())
+        input
+            .pointer
+            .filter(|_| input.down && self.drag.as_ref().is_some_and(|drag| drag.moving))
+            .map_or(0.0, |(_, y)| super::scroll::edge_speed(viewport, y))
     }
 
     pub(super) fn show(

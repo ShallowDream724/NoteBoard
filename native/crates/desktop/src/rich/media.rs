@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 mod carousel;
-mod detach;
 use carousel::CarouselTrack;
 
 const GRID_GAP: f32 = 12.0;
@@ -35,6 +34,8 @@ struct Slide {
     height: f32,
     moving: bool,
     dragged: bool,
+    /// Several pages: horizontal drags turn them.
+    swipe: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -57,8 +58,8 @@ impl Draw<'_, '_> {
         let handle = aligned(ui.column().w(width).gap(6), attr(node, "align")).children(|ui| {
             let (frame, handle) =
                 self.photo_frame(ui, node, width, None, true, resizing.is_some(), None);
-            if let Some(zones) = &mut self.media_zones {
-                zones.photo(here(self.index, &self.path), frame.rect());
+            if let Some(placement) = &mut self.placement {
+                placement.zones.photo(here(self.index, &self.path), frame.rect());
             }
             self.mount_handle_anchor(super::block_handle_view::Anchor::block(frame.rect()));
             self.caption_or_add(ui, node, frame.rect());
@@ -175,8 +176,8 @@ impl Draw<'_, '_> {
                                     self.resize_grid(columns, rows + 1);
                                 }
                             });
-                        if let Some(zones) = &mut self.media_zones {
-                            zones.append(here(self.index, &self.path), false, controls.rect());
+                        if let Some(placement) = &mut self.placement {
+                            placement.zones.append(here(self.index, &self.path), false, controls.rect());
                         }
                     }
                 }
@@ -234,6 +235,7 @@ impl Draw<'_, '_> {
                     height,
                     moving: track.moving(),
                     dragged,
+                    swipe: last > 0,
                 };
                 for index in track.visible() {
                     ui.key(index, |ui| {
@@ -353,9 +355,9 @@ impl Draw<'_, '_> {
             }
         });
         if !self.content.read_only
-            && let Some(zones) = &mut self.media_zones
+            && let Some(placement) = &mut self.placement
         {
-            zones.append(here(self.index, &self.path), true, footer.rect());
+            placement.zones.append(here(self.index, &self.path), true, footer.rect());
         }
         let refocus = ui.local("carousel-refocus", || false);
         if next != track.target {
@@ -512,10 +514,10 @@ impl Draw<'_, '_> {
             ui.local_mut("slot-hover", || false, |value| *value = hovered);
             ui.request_repaint();
         }
-        if let (Some(zones), Some(target)) = (&mut self.media_zones, &response) {
+        if let (Some(placement), Some(target)) = (&mut self.placement, &response) {
             // Carousel pages sliding past stay inside the carousel.
             let rect = target.rect().intersect(collection.bounds);
-            zones.cell(here(self.index, &self.path), has_image, slide.is_none(), rect);
+            placement.zones.cell(here(self.index, &self.path), has_image, slide.is_none(), rect);
         }
         if focus_caption || added_caption.is_some() {
             ui.local_mut(
@@ -561,6 +563,10 @@ impl Draw<'_, '_> {
             .map(|slide| slide.height)
             .unwrap_or_else(|| aspect.map_or(104., |aspect| width / aspect).min(maximum));
         let moving = slide.is_some_and(|slide| slide.moving);
+        let lifted = self
+            .placement
+            .as_ref()
+            .is_some_and(|placement| placement.lifted(self.index, &self.path));
         let hover = !moving && ui.local("photo-hover", || false);
         let mut menu_open = false;
         let ((target, preview, handle), frame) =
@@ -586,6 +592,9 @@ impl Draw<'_, '_> {
                                     .size(w * scale, h * scale)
                                     .alt(label);
                             });
+                        }
+                        if lifted {
+                            ui.column().size(width, height).bg(palette.paper.alpha(0.6));
                         }
                     });
                 let target = ui
@@ -669,9 +678,8 @@ impl Draw<'_, '_> {
             ui.local_mut("photo-hover", || false, |value| *value = hovered);
             ui.request_repaint();
         }
-        let dragged = collection.is_some_and(|group| {
-            self.detach_drag(ui, &target, group.bounds, moving)
-        });
+        let dragged =
+            self.press_image(ui, &target, slide.is_some_and(|slide| slide.swipe), moving);
         if let Some(bitmap) = ready
             && (preview
                 || (target.clicked() && !dragged && !slide.is_some_and(|slide| slide.dragged))
@@ -1785,16 +1793,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vertical_photo_drag_moves_only_the_image_and_undo_restores_the_source() {
+    /// Presses the photo labelled `label`, moves to `to` and releases;
+    /// a first pass pressing Escape mid-drag must leave no action.
+    fn drag_photo(
+        context: &mut Context,
+        target: &mut Offscreen,
+        note: &mut Note,
+        label: &str,
+        to: (f32, f32),
+    ) -> Option<(noteboard_document::PlaceSource, noteboard_document::PlaceTarget)> {
+        for cancel in [true, false] {
+            let (x, y) = button(context, label);
+            context.input.pointer = Some((x, y));
+            context.frame(target, note);
+            context.input.pressed = true;
+            context.input.down = true;
+            context.frame(target, note);
+            context.input.pointer = Some(to);
+            if cancel {
+                context.input.push_key(Key::Escape);
+            }
+            context.frame(target, note);
+            context.input.down = false;
+            context.input.released = true;
+            context.frame(target, note);
+            if cancel {
+                assert!(note.action.is_none(), "Escape cancels the drag");
+            }
+        }
+        match note.action.take() {
+            Some(RichAction::Place { source, target }) => Some((source, target)),
+            _ => None,
+        }
+    }
+
+    fn applied(
+        source: &str,
+        (from, to): (noteboard_document::PlaceSource, noteboard_document::PlaceTarget),
+        check: impl Fn(&[noteboard_document::Block])) {
         use crate::{
             format::{FileFormat, FileKind},
             rich::handle_rich_action,
             tab::Tab,
         };
-        let original = json!({"type":"imageCollection","attrs":{"layout":"carousel","columns":2},
-            "content":[slot("First"),slot("Second")]});
-        let source = format!("{}\n\nAfter the group.\n", authored_block(&original));
+        for file_kind in [FileKind::Markdown, FileKind::NoteBoard] {
+            let mut tab = Tab::draft(1, FileFormat::draft(file_kind));
+            let loaded = tab.ready_mut().unwrap();
+            loaded.source.replace(0..0, source);
+            loaded.sync_note().unwrap();
+            let action = RichAction::Place { source: from.clone(), target: to.clone() };
+            handle_rich_action(loaded, action).unwrap();
+            check(loaded.note.as_ref().unwrap().document.block_slice());
+            handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
+            assert_eq!(loaded.source.text(), source);
+        }
+    }
+
+    fn media_note(original: &Value) -> (String, Note, Context, Offscreen) {
+        let source = format!("{}\n\nAfter the group.\n", authored_block(original));
         let mut note = Note {
             rich: RichView::new(),
             document: Document::open(Format::Markdown, &source),
@@ -1805,45 +1861,47 @@ mod tests {
         for _ in 0..5 {
             context.frame(&mut target, &mut note);
         }
-        for cancel in [true, false] {
-            let (x, y) = button(&context, "First");
-            context.input.pointer = Some((x, y));
-            context.frame(&mut target, &mut note);
-            context.input.pressed = true;
-            context.input.down = true;
-            context.frame(&mut target, &mut note);
-            context.input.pointer = Some((x, 540.));
-            if cancel {
-                context.input.push_key(Key::Escape);
-            }
-            context.frame(&mut target, &mut note);
-            context.input.down = false;
-            context.input.released = true;
-            context.frame(&mut target, &mut note);
-            if cancel {
-                assert!(note.action.is_none());
-            }
-        }
-        let Some(RichAction::DetachImage { at, after }) = note.action else {
-            panic!("vertical drop below the group should detach the photo");
+        (source, note, context, target)
+    }
+
+    #[test]
+    fn dragging_a_carousel_photo_below_moves_it_out_and_drops_its_page() {
+        use noteboard_document::{PlaceSource, PlaceTarget};
+        let original = json!({"type":"imageCollection","attrs":{"layout":"carousel","columns":2},
+            "content":[slot("First"),slot("Second")]});
+        let (source, mut note, mut context, mut target) = media_note(&original);
+        let (x, _) = button(&context, "First");
+        let placed = drag_photo(&mut context, &mut target, &mut note, "First", (x, 540.));
+        let Some((PlaceSource::Existing { image, copy: false }, place)) = &placed else {
+            panic!("dropping below the carousel should move the photo, got {placed:?}");
         };
-        assert!(after);
-        assert_eq!(at.path, [0, 0]);
-        for file_kind in [FileKind::Markdown, FileKind::NoteBoard] {
-            let mut tab = Tab::draft(1, FileFormat::draft(file_kind));
-            let loaded = tab.ready_mut().unwrap();
-            loaded.source.replace(0..0, &source);
-            loaded.sync_note().unwrap();
-            let action = RichAction::DetachImage { at: at.clone(), after };
-            handle_rich_action(loaded, action).unwrap();
-            let blocks = loaded.note.as_ref().unwrap().document.block_slice();
+        assert_eq!(image.path, [0, 0]);
+        assert!(matches!(place, PlaceTarget::Boundary { .. }));
+        applied(&source, placed.unwrap(), |blocks| {
             let group = blocks[0].node.as_ref().unwrap();
-            assert_eq!(children(&children(group)[0]), &children(&children(&original)[0])[1..]);
-            assert_eq!(children(group)[1], slot("Second"));
-            assert_eq!(blocks[1].node.as_ref().unwrap(), &children(&children(&original)[0])[0]);
-            handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();
-            assert_eq!(loaded.source.text(), source);
-        }
+            assert_eq!(children(group), [slot("Second")]);
+            let moved = blocks[1..].iter().filter_map(|block| block.node.as_ref())
+                .find(|node| node["type"] == "image").expect("the photo stands on its own");
+            assert_eq!(moved["attrs"]["alt"], "First");
+        });
+    }
+
+    #[test]
+    fn dragging_a_grid_photo_onto_another_swaps_them() {
+        use noteboard_document::{OnFilled, PlaceTarget};
+        let original = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},
+            "content":[slot("First"),slot("Second")]});
+        let (source, mut note, mut context, mut target) = media_note(&original);
+        let to = button(&context, "Second");
+        let placed = drag_photo(&mut context, &mut target, &mut note, "First", to);
+        let Some((_, PlaceTarget::Cell { slot: cell, filled: OnFilled::Swap })) = &placed else {
+            panic!("dropping on a filled cell should swap, got {placed:?}");
+        };
+        assert_eq!(cell.path, [1]);
+        applied(&source, placed.unwrap(), |blocks| {
+            let group = blocks[0].node.as_ref().unwrap();
+            assert_eq!(children(group), [slot("Second"), slot("First")]);
+        });
     }
 
     #[test]

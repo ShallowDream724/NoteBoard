@@ -6,6 +6,7 @@
 //! 3. `plan` decides what releasing there does — a pure decision table.
 //! 4. `Document::place_rich_media` performs it as one undoable edit.
 
+mod drag;
 mod plan;
 mod view;
 mod zones;

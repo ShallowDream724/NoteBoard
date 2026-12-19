@@ -20,8 +20,6 @@ pub use rich_format::{RichFormat, TextAlignment, TextMark};
 mod rich_restore;
 #[path = "rich_list.rs"]
 mod rich_list;
-#[path = "rich_image.rs"]
-mod rich_image;
 #[path = "rich_place.rs"]
 mod rich_place;
 pub use rich_place::{Arrange, OnFilled, PlaceSource, PlaceTarget};

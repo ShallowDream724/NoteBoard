@@ -230,7 +230,6 @@ fn structural_target(document: &Document, action: &RichAction) -> Option<Semanti
             let index = document.anchor_at(range.start)?.block_index;
             Some(SemanticAnchor { block_index: index, path: path.clone(), byte_in_value: 0 })
         }
-        RichAction::DetachImage { at, .. } => Some(at.clone()),
         RichAction::BlockEdit { range, .. } => Some(SemanticAnchor::block(range.start)),
         RichAction::NestedBlockEdit { parent, range, .. } => {
             let mut at = parent.clone();
@@ -429,10 +428,6 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 })
             })
         }
-        RichAction::DetachImage { at, after } => note
-            .document
-            .detach_rich_image(&at, after)
-            .map(|()| None),
         RichAction::Place { source, target } => note
             .document
             .place_rich_media(source, target)

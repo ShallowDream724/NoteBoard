@@ -151,7 +151,7 @@ struct Draw<'a, 'view> {
     nested_regions: Option<&'view mut Vec<(SemanticAnchor, Rect)>>,
     blocked_handle_regions: Option<&'view mut Vec<Rect>>,
     handle_anchors: Option<&'view mut Vec<(SemanticAnchor, block_handle_view::Anchor)>>,
-    media_zones: Option<&'view mut placement::Zones>,
+    placement: Option<&'view mut placement::State>,
 }
 
 impl RichView {
@@ -485,6 +485,7 @@ impl RichView {
         self.update_find_hit(source_version, document);
         let mut action = None;
         let mut heading_toggle = None;
+        let placement_speed = self.placement_scroll_speed();
         let mut presentation = self.presentation;
         let navigation_placement = self.navigation.placement;
         presentation.font_revision = ui.font_revision();
@@ -533,7 +534,8 @@ impl RichView {
             } else {
                 0.0
             };
-        let speed = self.block_controls.drag_scroll_speed(ui, self.scroll.viewport);
+        let speed = self.block_controls.drag_scroll_speed(ui, self.scroll.viewport)
+            + placement_speed;
         let (scroll_delta, wake) = self.scroll.drag_scroll(drag, speed, std::time::Instant::now());
         if let Some(wake) = wake {
             ui.request_repaint_after(wake);
@@ -729,7 +731,7 @@ impl RichView {
                                                 nested_regions: regions.then_some(&mut self.block_controls.nested),
                                                 blocked_handle_regions: block_controls.then_some(&mut self.block_controls.blocked),
                                                 handle_anchors: block_controls.then_some(&mut self.block_controls.visual_anchors),
-                                                media_zones: regions.then_some(&mut self.placement.zones),
+                                                placement: regions.then_some(&mut self.placement),
                                             };
                                             let gap = scroll::block_gap(block, shown.get(slot + 1).map(|&i| &blocks[i]), layout);
                                             let gap = if self.annotation_body && self.read_only {
@@ -895,6 +897,9 @@ impl RichView {
                 self.block_controls.reset();
             } else if block_controls {
                 action = self.block_controls.show(ui, document, &self.editor, body.rect(), content);
+            }
+            if action.is_none() {
+                action = self.drag_image(ui, document, palette);
             }
             if action.is_none() && self.form.is_none() {
                 action = self.editor.finish(ui, document, palette, document_path, body.rect());

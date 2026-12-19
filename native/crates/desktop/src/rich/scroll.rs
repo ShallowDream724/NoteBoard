@@ -554,3 +554,16 @@ mod tests {
         assert_eq!(scroll.window(corrected, 500.).anchor, 30);
     }
 }
+
+/// Speed for a drag resting at `y`: zero in the middle, rising to full
+/// speed at the viewport's top or bottom edge.
+pub(super) fn edge_speed(viewport: Rect, y: f32) -> f32 {
+    if viewport.h <= 0.0 {
+        return 0.0;
+    }
+    let margin = 56.0_f32.min(viewport.h * 0.5);
+    let upper = viewport.y + margin;
+    let lower = (viewport.y + viewport.h - margin).max(upper);
+    let proximity = ((y - y.clamp(upper, lower)) / margin).clamp(-1.0, 1.0);
+    840.0 * proximity * (0.15 + 0.85 * proximity.abs())
+}

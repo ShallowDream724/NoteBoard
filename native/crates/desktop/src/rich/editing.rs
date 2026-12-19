@@ -42,10 +42,6 @@ pub(crate) enum RichAction {
         target: SemanticAnchor,
         after: bool,
     },
-    DetachImage {
-        at: SemanticAnchor,
-        after: bool,
-    },
     /// Media already in hand, placed as one edit (see `rich::placement`).
     Place {
         source: noteboard_document::PlaceSource,

@@ -13,6 +13,9 @@ pub(in crate::rich) struct State {
     held: Option<Zone>,
     /// A gesture is under way: hover controls stay out of the preview's way.
     pub(in crate::rich) active: bool,
+    /// Where the gesture was last resolved, for scrolling at the viewport's edges.
+    point: Option<(f32, f32)>,
+    pub(super) drag: Option<super::drag::Drag>,
 }
 
 impl RichView {
@@ -31,6 +34,7 @@ impl RichView {
             self.placement.active = true;
             ui.request_repaint();
         }
+        self.placement.point = Some(point);
         let hit = self.placement_hit(document, point, ui);
         self.placement.held = hit.as_ref().map(|hit| hit.zone.clone());
         let hit = hit?;
@@ -43,7 +47,16 @@ impl RichView {
 
     pub(crate) fn end_placement(&mut self) {
         self.placement.held = None;
+        self.placement.point = None;
         self.placement.active = false;
+    }
+
+    /// Scrolling speed while a gesture rests near the top or bottom edge.
+    pub(in crate::rich) fn placement_scroll_speed(&self) -> f32 {
+        self.placement
+            .point
+            .filter(|_| self.placement.active)
+            .map_or(0.0, |(_, y)| crate::rich::scroll::edge_speed(self.scroll.viewport, y))
     }
 
     fn placement_hit(&self, document: &Document, (x, y): (f32, f32), ui: &Ui<'_>) -> Option<Hit> {
