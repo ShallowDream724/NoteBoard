@@ -2,6 +2,14 @@
 
 本 crate 负责 Mermaid 和 TeX 预览。Rust 渲染器输出 SVG 和直通 alpha 的 sRGB RGBA 像素。桌面调用方在后台执行排版，以选中的浅色、琥珀或深色主题为每次请求提供默认配色，并把像素交给 CPUI。
 
+## Mermaid 标签与手绘样式
+
+普通图表按正文西文、正文中文、界面西文、界面中文的顺序选字，最后回退到 Segoe UI、Microsoft YaHei 和 sans-serif。原生端使用系统字体库，网页端通过 `--mermaid-font-family` 向预览和导出传递同一顺序。网页预览和单图导出缓存随字体设置变化而失效。
+
+原生端为简单的中西文标签逐段选字。每个 `<text>` 内的文本沿用最近的 `<text>` 或 `<tspan>` 声明的字体列表。遇到组合标记、复杂文字、CDATA、指定排版长度或对节点数敏感的空格时，保留整段 SVG，交给 usvg 排版。超过 1,024 个字符、48 个字体分段或 32 KiB 的标签也走这条路径。每个 SVG 的改写增量上限为 1 MiB。
+
+手绘样式读取 YAML 的 `config.look` 和 `init`、`initialize` 指令的顶层 `look`，后面的指令可覆盖前面的设置。手绘图使用加深的排线颜色、手写字体和固定种子。两端共用[样式识别用例](../../../test/diagram-preview/mermaidLookCases.json)。
+
 ## 验证范围
 
 - Mermaid 路径锁定 Merman 0.8.0-alpha.5，对应现版 Mermaid 11.16.1。测试覆盖原版 38 个非错误注册 ID，每个 ID 检查识别结果并验证 SVG 可栅格化出可见像素。不同布局入口、四种 railroad 语法及 swimlane 各有独立样例。此覆盖以每种入口的基础样例为单位，语法分支、浏览器交互、字体与像素逐项等价仍需分别验证。[Merman 0.8.0-alpha.5](https://github.com/Latias94/merman/releases/tag/v0.8.0-alpha.5) · [Mermaid 11.16.1 注册逻辑](https://github.com/mermaid-js/mermaid/blob/v11.16.1/packages/mermaid/src/diagram-api/diagram-orchestration.ts)

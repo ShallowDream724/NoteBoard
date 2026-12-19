@@ -30,7 +30,8 @@ import { ChartExportMenu } from '../export/ChartExportMenu';
 import { buildExportFileName, type ChartImageSource } from '../export/chartExport';
 import { Tooltip } from '../../components/Tooltip';
 import { renderMermaidSvg } from './mermaidRenderer';
-import { useDiagramTheme } from './mermaidTheme';
+import { useDiagramTheme, type MermaidTheme } from './mermaidTheme';
+import { useMermaidFont } from './mermaidFont';
 import { useMermaidExportSource } from './mermaidExportSource';
 import { PlantUmlOnlinePreview } from '../plantuml/PlantUmlOnlinePreview';
 import { useEditorActive } from '../../core/editor/EditorActivityContext';
@@ -44,6 +45,7 @@ type LayoutMode = 'split' | 'code' | 'preview';
 export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
   const active = useEditorActive();
   const theme = useDiagramTheme();
+  const font = useMermaidFont();
   const [onlinePreviewKey, setOnlinePreviewKey] = useState<string | null>(null);
   const onlinePreview = onlinePreviewKey === docKey;
   const doc = useDocumentStore((s) => s.documents.get(docKey));
@@ -68,7 +70,8 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
   const editorViewRef = useRef<EditorView | null>(null);
   const renderTokenRef = useRef(0);
   const renderAbortRef = useRef<AbortController | null>(null);
-  const sourceCodeRef = useRef(''), renderedCodeRef = useRef(''), renderedDocumentRef = useRef('');
+  const sourceCodeRef = useRef('');
+  const renderedPreviewRef = useRef<{ code: string; docKey: string; theme: MermaidTheme; font: string } | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => { setOnlinePreviewKey(null); return () => resizeCleanupRef.current?.(); }, [docKey]);
   useEffect(() => { if (!active || layoutMode !== 'split') resizeCleanupRef.current?.(); if (!active) setIsDragging(false); }, [active, layoutMode]);
@@ -114,7 +117,8 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
     return 'plantuml';
   }, [doc?.language, doc?.displayName, doc?.key, docKey]);
   const renderTheme = diagramType === 'mermaid' ? theme : 'default';
-  const prepareMermaidExport = useMermaidExportSource(doc?.content ?? '', docKey);
+  const renderFont = diagramType === 'mermaid' ? font : '';
+  const prepareMermaidExport = useMermaidExportSource(doc?.content ?? '', docKey, renderFont);
 
   // 处理分隔条鼠标拖拽调整左右分栏比例
   const handleResizerMouseDown = (e: React.MouseEvent) => {
@@ -152,7 +156,8 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
       const controller = new AbortController(); renderAbortRef.current = controller;
       const token = ++renderTokenRef.current;
       const trimmed = code.trim(); sourceCodeRef.current = trimmed;
-      if (renderedCodeRef.current !== trimmed || renderedDocumentRef.current !== docKey) setSvgContent('');
+      const rendered = renderedPreviewRef.current;
+      if (rendered?.code !== trimmed || rendered.docKey !== docKey || rendered.theme !== renderTheme || rendered.font !== renderFont) setSvgContent('');
       if (!active || layoutMode === 'code') { setIsRendering(false); return; }
       if (!trimmed) {
         setSvgContent('');
@@ -164,12 +169,13 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
       setIsRendering(diagramType !== 'plantuml' || onlinePreview);
       setRenderError(null);
       setSvgContent('');
+      const snapshot = { code: trimmed, docKey, theme: renderTheme, font: renderFont };
 
       try {
         if (diagramType === 'mermaid') {
-          const svg = await renderMermaidSvg(trimmed, renderTheme, controller.signal);
+          const svg = await renderMermaidSvg(trimmed, renderTheme, controller.signal, renderFont);
           if (token === renderTokenRef.current) {
-            renderedCodeRef.current = trimmed; renderedDocumentRef.current = docKey;
+            renderedPreviewRef.current = snapshot;
             setSvgContent(svg);
           }
         } else {
@@ -181,7 +187,7 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
               setRenderError(result.error);
               setSvgContent('');
             } else {
-              if (!result.error) { renderedCodeRef.current = trimmed; renderedDocumentRef.current = docKey; }
+              if (!result.error) renderedPreviewRef.current = snapshot;
               setSvgContent(result.svg);
               if (result.error) setRenderError(result.error);
             }
@@ -197,7 +203,7 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
         }
       }
     },
-    [diagramType, onlinePreview, active, layoutMode, docKey, renderTheme],
+    [diagramType, onlinePreview, active, layoutMode, docKey, renderTheme, renderFont],
   );
   const renderDiagramRef = useRef(renderDiagram); renderDiagramRef.current = renderDiagram;
 
@@ -278,7 +284,11 @@ export function DiagramSplitEditor({ docKey }: DiagramSplitEditorProps) {
   }, [layoutMode, splitRatio]);
 
   // 导出来源：只有渲染出 SVG 后复制/导出才可用
-  const exportSource: ChartImageSource | null = svgContent && !renderError && renderedDocumentRef.current === docKey && renderedCodeRef.current === sourceCodeRef.current ? { kind: 'svg', svg: svgContent } : null;
+  const rendered = renderedPreviewRef.current;
+  const exportSource: ChartImageSource | null = svgContent && !renderError
+    && rendered?.docKey === docKey && rendered.code === sourceCodeRef.current
+    && rendered.theme === renderTheme && rendered.font === renderFont
+    ? { kind: 'svg', svg: svgContent } : null;
   const exportFileName = buildExportFileName(doc?.displayName, diagramType);
 
   // 画布鼠标拖拽平移

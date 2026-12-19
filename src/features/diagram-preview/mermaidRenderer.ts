@@ -1,7 +1,8 @@
 /** One lazy module and serial queue for editor views and document export.
  * Mermaid needs a real browser SVG layout engine; it must not run in a DOM shim. */
+import { currentMermaidFont } from './mermaidFont';
 import { mermaidThemeConfig, type MermaidTheme as Theme } from './mermaidTheme';
-type RenderTask = { id: number; code: string; theme: Theme; signal: AbortSignal; resolve(svg: string): void; reject(error: Error): void };
+type RenderTask = { id: number; code: string; theme: Theme; font: string; signal: AbortSignal; resolve(svg: string): void; reject(error: Error): void };
 const queue: RenderTask[] = [];
 let processing = false, nextId = 0;
 let loading: Promise<typeof import('mermaid')> | undefined;
@@ -16,8 +17,7 @@ async function processQueue(): Promise<void> {
     loading ??= import('mermaid').catch(error => { loading = undefined; throw error; });
     const mermaid = await loading;
     if (task.signal.aborted) { task.resolve(''); return; }
-    const font = getComputedStyle(document.documentElement).getPropertyValue('--content-font-family').trim();
-    mermaid.default.initialize({ startOnLoad: false, securityLevel: 'strict', ...mermaidThemeConfig(task.theme, task.code, font) });
+    mermaid.default.initialize({ startOnLoad: false, securityLevel: 'strict', ...mermaidThemeConfig(task.theme, task.code, task.font) });
     // A measurable, hidden host prevents Mermaid's temporary/error SVGs from
     // flashing in the editor. Every success, failure and cancellation releases it.
     host = document.createElement('div');
@@ -30,10 +30,10 @@ async function processQueue(): Promise<void> {
   finally { host?.remove(); processing = false; if (queue.length) void processQueue(); }
 }
 
-export function renderMermaidSvg(code: string, theme: Theme = 'default', signal = new AbortController().signal): Promise<string> {
+export function renderMermaidSvg(code: string, theme: Theme = 'default', signal = new AbortController().signal, font = currentMermaidFont()): Promise<string> {
   return new Promise((resolve, reject) => {
     const abort = () => { const index = queue.indexOf(task); if (index >= 0) queue.splice(index, 1); task.resolve(''); };
-    const task: RenderTask = { id: nextId++, code, theme, signal,
+    const task: RenderTask = { id: nextId++, code, theme, font, signal,
       resolve: svg => { signal.removeEventListener('abort', abort); resolve(svg); },
       reject: error => { signal.removeEventListener('abort', abort); reject(error); } };
     if (signal.aborted) { resolve(''); return; }

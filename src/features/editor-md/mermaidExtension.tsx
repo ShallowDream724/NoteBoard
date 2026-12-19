@@ -11,7 +11,7 @@
 // 6. Skeleton 占位
 // 7. 主题切换时重渲染
 
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, type KeyboardEvent } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, type KeyboardEvent } from 'react';
 import { dispatchEditorShortcut } from './dispatchEditorShortcut';
 import { useNativeSourceInput } from './useNativeSourceInput';
 import { MermaidNode } from './documentNodes';
@@ -109,6 +109,7 @@ import { Tooltip } from '../../components/Tooltip';
 
 import { renderMermaidSvg, resetMermaidRenderer } from '../diagram-preview/mermaidRenderer';
 import { useDiagramTheme } from '../diagram-preview/mermaidTheme';
+import { useMermaidFont } from '../diagram-preview/mermaidFont';
 import { useMermaidExportSource } from '../diagram-preview/mermaidExportSource';
 
 import { Maximize2, Edit2, X, AlertCircle } from 'lucide-react';
@@ -152,9 +153,12 @@ function MermaidSourceField({ value, onChange, onKeyDown, autoFocus = true, read
 function MermaidComponent({ node, updateAttributes, selected, editor, getPos, decorations }: NodeViewProps) {
   const active = useEditorActive();
   const theme = useDiagramTheme();
+  const font = useMermaidFont();
   const enabled = useSettingsStore(state => state.settings.editor.enableMermaid);
-  // 保留已渲染图形；重新激活且正文/主题未变时不重复运行 Mermaid。
-  const renderedSignatureRef = useRef<string | null>(null);
+  const code = node.attrs.code || '';
+  const signature = useMemo(() => ({ code, theme, font }), [code, theme, font]);
+  // 保留已渲染图形，重新激活时仅在正文、主题或字体变化后渲染。
+  const renderedSignatureRef = useRef<typeof signature | null>(null);
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -168,8 +172,7 @@ function MermaidComponent({ node, updateAttributes, selected, editor, getPos, de
   const containerRef = useRef<HTMLDivElement>(null);
   const renderTokenRef = useRef<number>(0);
 
-  const code = node.attrs.code || '';
-  const prepareExportSource = useMermaidExportSource(code);
+  const prepareExportSource = useMermaidExportSource(code, '', font);
 
   const beginEditing = useCallback(() => {
     initialCodeRef.current = code;
@@ -192,9 +195,10 @@ function MermaidComponent({ node, updateAttributes, selected, editor, getPos, de
     beginEditing();
   });
 
-  const doRender = useCallback(async (currentCode: string, signal: AbortSignal) => {
+  const doRender = useCallback(async (signal: AbortSignal) => {
     if (signal.aborted) return;
-    if (!currentCode.trim()) {
+    const { code, theme, font } = signature;
+    if (!code.trim()) {
       setSvg(null);
       setError(null);
       setLoading(false);
@@ -202,14 +206,13 @@ function MermaidComponent({ node, updateAttributes, selected, editor, getPos, de
       return;
     }
 
-    const signature = `${theme}:${currentCode}`;
     if (renderedSignatureRef.current === signature) return;
     const token = ++renderTokenRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      const result = await renderMermaidSvg(currentCode, theme, signal);
+      const result = await renderMermaidSvg(code, theme, signal, font);
       // 陈旧守卫：检查内容是否已变
       if (signal.aborted || token !== renderTokenRef.current) return;
       setSvg(result);
@@ -222,7 +225,7 @@ function MermaidComponent({ node, updateAttributes, selected, editor, getPos, de
         setLoading(false);
       }
     }
-  }, [theme]);
+  }, [signature]);
 
   // 视口门控
   useEffect(() => {
@@ -243,13 +246,13 @@ function MermaidComponent({ node, updateAttributes, selected, editor, getPos, de
     if (!active || !inViewport || editing) return;
     const controller = new AbortController();
     const identity = `mermaid:${editorTaskId(editor)}:${getPos()}`;
-    scheduleTask(identity, () => doRender(code, controller.signal));
+    scheduleTask(identity, () => doRender(controller.signal));
     // 切走时取消尚未执行的展示任务；正文/保存链不受影响。
     return () => { cancelTask(identity); controller.abort(); renderTokenRef.current++; };
-  }, [enabled, active, inViewport, editing, code, doRender, editor, getPos]);
+  }, [enabled, active, inViewport, editing, doRender, editor, getPos]);
 
   // 导出来源：渲染出 SVG 后复制/导出才可用
-  const exportSource: ChartImageSource | null = svg ? { kind: 'svg', svg } : null;
+  const exportSource: ChartImageSource | null = svg && renderedSignatureRef.current === signature ? { kind: 'svg', svg } : null;
   const exportFileName = buildExportFileName('', 'mermaid');
 
   if (!enabled && !editing) return <NodeViewWrapper as="div" data-editor-control="true" contentEditable={false} style={{ margin: '12px 0' }}>

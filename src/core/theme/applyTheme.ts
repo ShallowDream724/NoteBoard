@@ -249,6 +249,13 @@ export function applyTypography(t: Partial<TypographySettings>): void {
   root.style.setProperty('--ui-font-family', uiFontFamilyCss);
   root.style.setProperty('--ui-font-size', `${merged.uiFontSize ?? 13}px`);
 
+  // Match the native Mermaid renderer's order, before adding system fallbacks.
+  const mermaidFonts = [merged.contentFontFamily, merged.contentFontFamilyZh, merged.uiFontFamily, merged.uiFontFamilyZh]
+    .map(font => font?.trim())
+    .filter((font): font is string => Boolean(font))
+    .map(font => `"${font.replace(/"/g, '').replace(/\\/g, '\\\\')}"`);
+  root.style.setProperty('--mermaid-font-family', [...mermaidFonts, '"Segoe UI"', '"Microsoft YaHei"', 'sans-serif'].join(', '));
+
   // 缓存到 localStorage，供 main.tsx 防首屏闪烁读取
   try {
     localStorage.setItem(TYPOGRAPHY_KEY, JSON.stringify(merged));

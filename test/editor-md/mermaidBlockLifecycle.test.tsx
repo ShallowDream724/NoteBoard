@@ -13,7 +13,8 @@ import { moveTopLevelBlock } from '@/features/editor-md/blockReorder';
 
 vi.mock('@/features/editor-md/viewportActivation', () => ({ observe: (_element: HTMLElement, callback: () => void) => { callback(); return () => {}; } }));
 vi.mock('@/features/editor-md/viewportWorkScheduler', () => ({ scheduleTask: (_id: string, task: () => unknown) => { void task(); }, cancelTask: () => {} }));
-vi.mock('@/features/diagram-preview/mermaidRenderer', () => ({ renderMermaidSvg: async () => '<svg xmlns="http://www.w3.org/2000/svg"/>', resetMermaidRenderer: () => {} }));
+const render = vi.hoisted(() => vi.fn(async () => '<svg xmlns="http://www.w3.org/2000/svg"/>'));
+vi.mock('@/features/diagram-preview/mermaidRenderer', () => ({ renderMermaidSvg: render, resetMermaidRenderer: () => {} }));
 vi.mock('@/features/diagram-preview/SvgDiagramViewport', () => ({ SvgDiagramViewport: () => <svg/> }));
 vi.mock('@/features/export/ChartExportMenu', () => ({ ChartExportMenu: () => null }));
 
@@ -28,6 +29,25 @@ const mermaid = () => ({ type: 'mermaidBlock', attrs: { code: DEFAULT_MERMAID_CO
 const diagramIndex = (editor: Editor) => Array.from({ length: editor.state.doc.childCount }, (_, index) => index)
   .find(index => editor.state.doc.child(index).type.name === 'mermaidBlock');
 const diagramCode = (editor: Editor) => editor.state.doc.child(diagramIndex(editor)!).attrs.code;
+
+it('refreshes a mounted preview when only its font changes', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  const style = document.documentElement.style;
+  const original = style.cssText;
+  const { editor, root, dispose } = mount([mermaid()]);
+  try {
+    style.setProperty('--mermaid-font-family', 'Arial');
+    render.mockClear();
+    await act(async () => { root.render(<TooltipProvider><EditorContent editor={editor}/></TooltipProvider>); });
+    expect(render).toHaveBeenLastCalledWith(DEFAULT_MERMAID_CODE, expect.any(String), expect.anything(), 'Arial');
+    await act(async () => { style.setProperty('--mermaid-font-family', 'Georgia'); });
+    expect(render).toHaveBeenCalledTimes(2);
+    expect(render).toHaveBeenLastCalledWith(DEFAULT_MERMAID_CODE, expect.any(String), expect.anything(), 'Georgia');
+  } finally {
+    await dispose();
+    style.cssText = original;
+  }
+});
 
 it('keeps an existing Mermaid in preview through a block move and undo/redo', async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
