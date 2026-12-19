@@ -228,7 +228,7 @@ impl Draw<'_, '_> {
             "添加图注"
         };
         let palette = self.content.palette;
-        let show = ui.input().pointer.is_some_and(|(x, y)| {
+        let show = !self.content.placing && ui.input().pointer.is_some_and(|(x, y)| {
             x >= owner.x && x < owner.right() && y >= owner.y && y < owner.bottom() + 38.
         });
         let line = self.caption_line();

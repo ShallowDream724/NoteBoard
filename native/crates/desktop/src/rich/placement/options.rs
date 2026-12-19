@@ -126,8 +126,9 @@ impl RichView {
             1
         };
         let height = ROW * rows as f32 + 6.;
-        let left = (x + 10.).min(viewport.right() - WIDTH).max(viewport.x);
-        let top = (y + 10.).min(viewport.bottom() - height).max(viewport.y);
+        // The viewport includes the vertical scrollbar.
+        let left = (x + 10.).min(viewport.right() - WIDTH - 12.).max(viewport.x + 4.);
+        let top = (y + 10.).min(viewport.bottom() - height - 4.).max(viewport.y + 4.);
         let mut action = None;
         let (_, panel) = ui.key("placement-options", |ui| {
             ui.overlay(Place::At(left, top))
@@ -141,7 +142,7 @@ impl RichView {
                 .children_with_response(|ui| {
                     if ui
                         .button("放置选项")
-                        .icon(IconName::ChevronDown)
+                        .icon(if options.open { IconName::ChevronUp } else { IconName::ChevronDown })
                         .ghost()
                         .metrics(ROW, 6., 6., 13., 14.)
                         .w_fill()

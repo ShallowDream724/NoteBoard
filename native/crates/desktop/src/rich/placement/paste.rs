@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::path::Path;
 
 const DIALOG: &str = "noteboard-place-confirm";
-const THUMB: f32 = 132.;
+const THUMB: f32 = 110.;
+const THUMB_ROW: f32 = THUMB + 22.; // Label and its gap.
 
 /// Staged images waiting on the confirmation card.
 pub(in crate::rich) struct Confirm {
@@ -133,7 +134,7 @@ impl<'a> Card<'a> {
     fn show(&self, ui: &mut Ui<'_>, p: Palette, path: Option<&Path>, stop_asking: &mut bool) -> Option<bool> {
         let font = ui.theme().font_size;
         let width = (ui.window_size().0 - 40.).clamp(1., 400.);
-        let height = 24. + 28. + 16. + THUMB + 16. + 26. + 18. + 35. + 24.;
+        let height = 2. + 48. + 3. * 16. + 28. + THUMB_ROW + 26. + 35.;
         let mut theme = ui.theme();
         theme.scrim = Color::hex(0).alpha(0.30);
         theme.radius_lg = 12.;
@@ -141,25 +142,36 @@ impl<'a> Card<'a> {
         ui.with_theme(theme, |ui| {
             ui.dialog(DIALOG).title(self.title).frame(width, height).children(|ui| {
                 ui.column().w_fill().h_fill().p(24).gap(16).children(|ui| {
-                    ui.text(self.title).text_size(18).font_bold().w_fill();
-                    ui.row().w_fill().h(THUMB).gap(12).items_center().justify_center().children(|ui| {
+                    ui.row().w_fill().h(28).items_center().children(|ui| {
+                        ui.text(self.title).text_size(18).font_bold().w_fill();
+                    });
+                    ui.row().w_fill().h(THUMB_ROW).gap(12).items_start().justify_center().children(|ui| {
                         if let Some(before) = self.before {
                             thumbnail(ui, p, before, path, "原图");
-                            ui.icon(cpui::IconName::ChevronRight).text_color(p.muted);
+                            ui.column().h(THUMB).justify_center().children(|ui| {
+                                ui.icon(cpui::IconName::ChevronRight).text_color(p.muted);
+                            });
                         }
                         let label = if self.count > 1 { format!("新图（共 {} 张）", self.count) } else { "新图".into() };
                         if let Some(after) = self.after {
                             thumbnail(ui, p, after, path, &label);
                         }
                     });
-                    // CPUI activates a focused checkbox on Enter as well as
-                    // Space. Enter accepts the card with its existing choice.
-                    let mut checked = *stop_asking;
-                    let checkbox = ui.checkbox(&mut checked, "以后不再询问").response();
-                    let confirm_key = ui.key_pressed_on(&checkbox, Key::Enter);
-                    if !confirm_key {
-                        *stop_asking = checked;
-                    }
+                    let confirm_key = ui.row().w_fill().h(26).items_center().children(|ui| {
+                        let mut controls = ui.theme();
+                        controls.border_strong = p.faint;
+                        ui.with_theme(controls, |ui| {
+                            // CPUI activates a focused checkbox on Enter as well as
+                            // Space. Enter accepts the card with its existing choice.
+                            let mut checked = *stop_asking;
+                            let checkbox = ui.checkbox(&mut checked, "以后不再询问").response();
+                            let confirm_key = ui.key_pressed_on(&checkbox, Key::Enter);
+                            if !confirm_key {
+                                *stop_asking = checked;
+                            }
+                            confirm_key
+                        })
+                    });
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         let cancel = ui.button("取消").outline().metrics(35., 15., 6., font, 14.).clicked();
                         let accept = ui.button(self.action).primary().metrics(35., 15., 6., font, 14.).clicked()
@@ -173,7 +185,7 @@ impl<'a> Card<'a> {
 }
 
 fn thumbnail(ui: &mut Ui<'_>, p: Palette, src: &str, path: Option<&Path>, label: &str) {
-    let size = THUMB - 22.;
+    let size = THUMB;
     ui.column().w(size).gap(6).items_center().children(|ui| {
         ui.stack().size(size, size).rounded(8).border(1, p.border).bg(p.bar).overflow_hidden().children(|ui| {
             let ready = assets::Key::photo(src, path).ok().map(|key| assets::request(ui, key, true));

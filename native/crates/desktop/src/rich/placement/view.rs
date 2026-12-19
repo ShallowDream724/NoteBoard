@@ -123,7 +123,7 @@ fn preview(ui: &mut Ui<'_>, palette: Palette, hit: &Hit, label: &str, viewport: 
         Zone::Cell { filled: false, .. } | Zone::Append { .. } => area(ui, palette.accent.alpha(0.10)),
         // Dim what is about to be replaced or swapped.
         Zone::Cell { filled: true, .. } | Zone::Photo { part: super::Part::Center, .. } => {
-            area(ui, palette.ink.alpha(0.32))
+            area(ui, Color::hex(0).alpha(0.32))
         }
         Zone::Photo { part: super::Part::Left | super::Part::Right, .. } => {
             area(ui, palette.accent.alpha(0.16))
