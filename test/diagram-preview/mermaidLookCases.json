@@ -1,0 +1,21 @@
+[
+  ["YAML comments", "---\nconfig:\n  # look: handDrawn\n  look: classic # look: handDrawn\n---\nflowchart LR", false],
+  ["an inline YAML comment after the real setting", "---\nconfig: # sketch options\n  look: handDrawn # make it look sketched\n---\nflowchart LR", true],
+  ["quoted YAML keys and values with CRLF", "---\r\n'config':\r\n  \"look\": 'handDrawn'\r\n---\r\nflowchart LR", true],
+  ["a YAML title string", "---\ntitle: \"look: handDrawn\"\nconfig:\n  look: classic\n---\nflowchart LR", false],
+  ["a YAML block title", "---\ntitle: |\n  config:\n    look: handDrawn\n---\nflowchart LR", false],
+  ["YAML flow mapping and comments", "---\nconfig: {\n  # ignore look: classic,\n  look: handDrawn\n  }\n---\nflowchart LR", true],
+  ["an unrelated nested YAML look", "---\nconfig:\n  flowchart:\n    look: handDrawn\n---\nflowchart LR", false],
+  ["an earlier YAML property containing look", "---\nconfig: { outlook: classic, look: handDrawn }\n---\nflowchart LR", true],
+  ["a multiline init directive", "%%{init:\n  {\"theme\": \"base\",\n   \"look\": \"handDrawn\"}\n}%%\nflowchart LR", true],
+  ["a JSON5 initialize directive", "  %%{ initialize: {outlook: 'classic', look: 'handDrawn'} }%%\nflowchart LR", true],
+  ["repeated look keys", "%%{init: {\"look\": \"classic\", \"look\": \"handDrawn\"}}%%\nflowchart LR", true],
+  ["a later init look", "%%{init: {\"look\": \"handDrawn\"}}%%\n%%{init: {\"look\": \"classic\"}}%%\nflowchart LR", false],
+  ["a look in adjacent init directives", "%%{init: {\"look\": \"classic\"}}%% %%{init: {\"look\": \"handDrawn\"}}%%\nflowchart LR", true],
+  ["an init overriding front matter", "---\nconfig:\n  look: handDrawn\n---\n%%{init: {\"look\": \"classic\"}}%%\nflowchart LR", false],
+  ["a directive title string", "%%{init: {\"title\": \"x, look: handDrawn\"}}%%\nflowchart LR", false],
+  ["a real look after a string containing escaped quotes", "%%{init: {\"title\": \"x, \\\"look\\\": classic\", \"look\": \"handDrawn\"}}%%\nflowchart LR", true],
+  ["an unrelated directive and diagram comment", "%%{other: {\"look\": \"handDrawn\"}}%%\nflowchart LR\n%% look: handDrawn", false],
+  ["a directive with a similarly named key and value", "%%{init: {\"outlook\": \"handDrawn\", \"look\": \"handDrawnExtra\"}}%%\nflowchart LR", false],
+  ["an unrelated nested directive look", "%%{init: {\"config\": {\"look\": \"handDrawn\"}}}%%\nflowchart LR", false]
+]

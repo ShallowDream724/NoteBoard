@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { asksHandDrawn, currentDiagramTheme, mermaidThemeConfig, useDiagramTheme } from '../../src/features/diagram-preview/mermaidTheme';
 import { contrastRatio } from '../../src/core/theme/contrast';
+import lookCases from './mermaidLookCases.json';
 
 it('uses actual theme IDs, visible dark strokes, and an independent light export', () => {
   document.documentElement.dataset.theme = 'mo-ye';
@@ -24,8 +25,9 @@ it('labels in the document font, and sketches in handwriting with the native fil
   const sketch = mermaidThemeConfig('mo-ye', '---\nconfig:\n  look: handDrawn\n---\nflowchart LR\n A --> B', font);
   expect(sketch).toMatchObject({ handDrawnSeed: 1, themeVariables: { primaryColor: '#3a5a86', darkMode: true } });
   expect(sketch.fontFamily).toContain('Segoe Print');
-  expect(asksHandDrawn('%%{init: {"look": "handDrawn"}}%%\nflowchart LR')).toBe(true);
-  expect(asksHandDrawn('---\nconfig:\n  look: classic\n---\nflowchart LR\n %% look: handDrawn')).toBe(false);
+});
+it.each(lookCases)('detects the hand-drawn look in %s', (_name, source, expected) => {
+  expect(asksHandDrawn(source as string)).toBe(expected);
 });
 it('shares one theme observer and releases it when the final diagram unmounts', async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;

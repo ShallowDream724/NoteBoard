@@ -55,15 +55,95 @@ const HAND_FONT = '"Segoe Print", "Ink Free", KaiTi, STKaiti, sans-serif';
 
 /** Whether front matter or an init directive asks for the hand-drawn look, as native detects it. */
 export function asksHandDrawn(code: string): boolean {
-  const asks = (text: string) => /look["']?\s*:\s*["']?handDrawn/.test(text);
-  const lines = code.split(/\r?\n/);
-  if (lines[0]?.trimEnd() === '---') {
-    for (const line of lines.slice(1)) {
-      if (line.trimEnd() === '---') break;
-      if (asks(line)) return true;
+  if (!code.includes('handDrawn')) return false;
+  const frontmatter = /^([ \t]*)---[ \t]*\r?\n([\s\S]*?)^\1---[ \t]*(?:\r?\n|$)/my.exec(code);
+  let requested = frontmatter ? frontmatterLook(frontmatter[2]) : false;
+  const diagram = frontmatter ? code.slice(frontmatter[0].length) : code;
+  let offset = 0;
+  for (let open = diagram.indexOf('%%{'); open !== -1; open = diagram.indexOf('%%{', offset)) {
+    const prefix = diagram.slice(offset, open);
+    offset = open + 3;
+    if (prefix.slice(prefix.lastIndexOf('\n') + 1).trim()) continue;
+    const close = diagram.indexOf('}%%', offset);
+    if (close === -1) break;
+    const directive = diagram.slice(offset, close);
+    offset = close + 3;
+    const init = /^\s*(?:init|initialize)\s*:\s*/.exec(directive);
+    if (init) requested = flowLook(directive.slice(init[0].length)) ?? requested;
+  }
+  return requested;
+}
+
+function fieldValue(field: string, name: string): string | undefined {
+  const colon = field.indexOf(':');
+  if (colon === -1) return;
+  const key = field.slice(0, colon).trim();
+  if (key === name || key === `'${name}'` || key === `"${name}"`) return field.slice(colon + 1).trim();
+}
+
+function isHandDrawn(value: string): boolean {
+  return value === 'handDrawn' || value === "'handDrawn'" || value === '"handDrawn"';
+}
+
+function frontmatterLook(body: string): boolean {
+  const lines = body.split(/\r?\n/);
+  let rootIndent: number | undefined;
+  let configIndent: number | undefined;
+  let inConfig = false;
+  let requested = false;
+  for (const [index, raw] of lines.entries()) {
+    const line = raw.trimStart();
+    if (!line || line.startsWith('#')) continue;
+    const indent = raw.length - line.length;
+    rootIndent ??= indent;
+    if (indent === rootIndent) {
+      const value = fieldValue(line, 'config');
+      if (value?.startsWith('{')) return flowLook([value, ...lines.slice(index + 1)].join('\n'), true) ?? false;
+      inConfig = value === '' || value?.startsWith('#') === true;
+      configIndent = undefined;
+    } else if (inConfig) {
+      configIndent ??= indent;
+      if (indent === configIndent) {
+        const look = fieldValue(line, 'look');
+        if (look !== undefined) requested = isHandDrawn(look.replace(/\s+#.*$/, '').trimEnd());
+      }
     }
   }
-  return lines.some(line => line.trimStart().startsWith('%%{') && asks(line));
+  return requested;
+}
+
+/** Inspect the object's own fields, so quoted strings and nested settings stay opaque. */
+function flowLook(text: string, yaml = false): boolean | undefined {
+  if (!text.startsWith('{')) return;
+  let requested: boolean | undefined;
+  let start = 1;
+  let beforeComment = '';
+  let nesting = 0;
+  let quote = '';
+  for (let index = start; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      if (char === '\\') index++;
+      else if (char === quote) quote = '';
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (yaml && char === '#' && /\s/.test(text[index - 1])) {
+      beforeComment += text.slice(start, index);
+      const newline = text.indexOf('\n', index);
+      if (newline === -1) return;
+      index = start = newline;
+    } else if (char === '{' || char === '[') {
+      nesting++;
+    } else if (!nesting && (char === ',' || char === '}')) {
+      const look = fieldValue(beforeComment + text.slice(start, index), 'look');
+      if (look !== undefined) requested = isHandDrawn(look);
+      if (char === '}') return requested;
+      start = index + 1;
+      beforeComment = '';
+    } else if (char === '}' || char === ']') {
+      nesting--;
+    }
+  }
 }
 
 /** Rounded by default, as on screen; a diagram's own front matter may choose `classic` or `handDrawn`.

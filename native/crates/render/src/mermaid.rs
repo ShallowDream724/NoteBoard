@@ -1,5 +1,6 @@
 use merman::svg::{HeadlessError, HeadlessRenderer, SvgOutputPolicy, SvgPipelinePreset};
 use merman::{MermaidConfig, runtime::RuntimePolicy};
+use merman_core::preprocess::{parse_frontmatter_yaml_fields, split_frontmatter_block};
 use serde_json::{Value, json};
 
 use crate::{RenderError, Theme, checkpoint};
@@ -34,27 +35,90 @@ fn mermaid_error(error: HeadlessError) -> RenderError {
 }
 
 /// Whether the diagram's front matter or an init directive asks for the `handDrawn` look.
-pub(crate) fn hand_drawn(source: &str) -> bool {
-    let asks = |text: &str| {
-        text.split_once("look").is_some_and(|(_, rest)| {
-            let rest = rest.trim_start_matches(['"', '\'']).trim_start();
-            rest.strip_prefix(':').is_some_and(|value| {
-                value.trim_start().trim_start_matches(['"', '\'']).starts_with("handDrawn")
-            })
-        })
-    };
-    let mut lines = source.lines();
-    if lines.next().is_some_and(|first| first.trim_end() == "---") {
-        for line in lines.by_ref() {
-            if line.trim_end() == "---" {
-                break;
-            }
-            if asks(line) {
-                return true;
-            }
+pub(crate) fn hand_drawn(mut source: &str) -> bool {
+    if !source.contains("handDrawn") {
+        return false;
+    }
+    let mut requested = false;
+    if let Some(frontmatter) = split_frontmatter_block(source) {
+        source = frontmatter.stripped;
+        let body = frontmatter.dedented_body;
+        if body.contains("handDrawn") && let Ok(fields) = parse_frontmatter_yaml_fields(&body) {
+            requested = fields
+                .get("config")
+                .and_then(|config| config.get("look"))
+                .and_then(Value::as_str)
+                == Some("handDrawn");
         }
     }
-    source.lines().any(|line| line.trim_start().starts_with("%%{") && asks(line))
+
+    while let Some((prefix, rest)) = source.split_once("%%{") {
+        if !prefix.rsplit('\n').next().unwrap_or_default().trim().is_empty() {
+            source = rest;
+            continue;
+        }
+        let Some((directive, remaining)) = rest.split_once("}%%") else { break };
+        source = remaining;
+        let Some((name, args)) = directive.split_once(':') else { continue };
+        if matches!(name.trim(), "init" | "initialize")
+            && let Some(look) = directive_look(args.trim())
+        {
+            requested = look;
+        }
+    }
+    requested
+}
+
+/// Inspect the init object's own fields, so quoted strings and nested settings stay opaque.
+fn directive_look(args: &str) -> Option<bool> {
+    let fields = args.strip_prefix('{')?;
+    let mut look = None;
+    let mut start = 0;
+    let mut nesting = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, byte) in fields.bytes().enumerate() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'{' | b'[' => nesting += 1,
+            b',' | b'}' if nesting == 0 => {
+                if let Some((key, value)) = fields[start..index].split_once(':')
+                    && matches!(key.trim(), "look" | "'look'" | "\"look\"")
+                {
+                    look = Some(matches!(value.trim(), "handDrawn" | "'handDrawn'" | "\"handDrawn\""));
+                }
+                if byte == b'}' {
+                    return look;
+                }
+                start = index + 1;
+            }
+            b'}' | b']' => nesting -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn detects_hand_drawn_look() {
+    let cases: Vec<(String, String, bool)> = serde_json::from_str(include_str!(
+        "../../../../test/diagram-preview/mermaidLookCases.json"
+    ))
+    .unwrap();
+    for (name, source, expected) in cases {
+        assert_eq!(hand_drawn(&source), expected, "{name}");
+    }
 }
 
 /// Sketched shapes fill with hatching in the fill color. The plain palette's pale fills
