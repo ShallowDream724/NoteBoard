@@ -24,3 +24,5 @@ ratex-types = "=0.1.16"
 resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 serde_json = "1"
 thiserror = "2"
+# Same release as fontdb's, used to check glyph coverage for per-character font fallback.
+ttf-parser = "0.25"

@@ -1,4 +1,4 @@
-use super::assets::{self, Flavor, Key, Preview};
+use super::assets::{self, Key, Preview};
 use super::{
     Draw, RichAction, attr, children, commands::InsertKind, kind, links, parse_color,
     selection::InlineClick, theme,
@@ -370,9 +370,8 @@ impl Draw<'_, '_> {
                                                     .text_color(palette.muted);
                                                 return;
                                             }
-                                            let key = Key::Diagram(
+                                            let key = Key::Math(
                                                 latex.into(),
-                                                Flavor::Math,
                                                 false,
                                                 theme(palette),
                                                 self.content.dpi,

@@ -197,6 +197,7 @@ impl Draw<'_, '_> {
                                                 color,
                                             )
                                             .metrics(size * 1.5, 0.0, 4.0, size, size)
+                                            .font(cpui::FontKind::Custom(0))
                                             .font_weight(cpui::FontWeight(650))
                                             .aria_label("编辑提示块标题")
                                             .tooltip("编辑提示块标题")
@@ -341,11 +342,13 @@ impl Draw<'_, '_> {
                             + if self.content.read_only { 0. } else { ACTION_SIZE + 6. };
                         let room = (frame.w - reserved).max(48.);
                         if self.content.read_only || annotation_body {
-                            let font = cpui::Font::ui(size * 0.94).weight(cpui::FontWeight::SEMIBOLD);
+                            let font = cpui::Font::new(cpui::FontKind::Custom(0), size * 0.94)
+                                .weight(cpui::FontWeight::SEMIBOLD);
                             let width = (ui.measure_text(font, label).ceil() + 2.).min(room);
                             ui.text(label)
                                 .w(width)
                                 .truncate()
+                                .font(cpui::FontKind::Custom(0))
                                 .text_size(size * 0.94)
                                 .font_semibold()
                                 .text_color(palette.ink);
@@ -541,12 +544,15 @@ fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32, room: f32) -> Optio
     let mut theme = ui.theme();
     theme.font_size = size;
     let shown = if value.is_empty() { "标题" } else { value.as_str() };
-    let text = ui.measure_text(cpui::Font::ui(size).weight(cpui::FontWeight::SEMIBOLD), shown);
+    // The title is document text: measure and edit it in the document's font.
+    let font = cpui::Font::new(cpui::FontKind::Custom(0), size).weight(cpui::FontWeight::SEMIBOLD);
+    let text = ui.measure_text(font, shown);
     let width = (text.ceil() + 4. + size).clamp(48., room);
     let field = ui.column().w(width).px(2).pt(2).pb(1).children(|ui| {
         let field = ui.with_theme(theme, |ui| {
             ui.text_input(&mut value)
                 .unframed()
+                .font(cpui::FontKind::Custom(0))
                 .font_weight(cpui::FontWeight::SEMIBOLD)
                 .w_fill()
                 .aria_label("折叠块标题")

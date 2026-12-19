@@ -179,9 +179,7 @@ fn mermaid_11_16_1_renders_each_registered_diagram() {
         match renderer.render_mermaid(source, Theme::Light) {
             Ok(image) if has_ink(&image) => {
                 let detected = renderer
-                    .light
-                    .get()
-                    .unwrap()
+                    .mermaid_renderer(Theme::Light, None, false)
                     .parse_metadata_sync(source)
                     .unwrap();
                 if detected.diagram_type != expected {
@@ -288,7 +286,7 @@ fn cancelled_previews_release_work_at_stage_boundaries() {
             Err(RenderError::Cancelled)
         ));
     }
-    assert!(renderer.dark.get().is_none());
+    assert!(!renderer.has_mermaid(Theme::Dark));
 
     for i in 0..128 {
         let probes = Cell::new(0);
@@ -325,7 +323,7 @@ fn cancelled_previews_release_work_at_stage_boundaries() {
             .render_mermaid("flowchart LR\nA --> B", Theme::Light)
             .unwrap()
     ));
-    assert!(renderer.sepia.get().is_none());
+    assert!(!renderer.has_mermaid(Theme::Sepia));
 }
 
 #[test]
@@ -359,4 +357,58 @@ fn mermaid_is_rounded_by_default_and_front_matter_chooses_another_look() {
         let svg = renderer.render_mermaid(graph, theme).unwrap().svg;
         assert!(node(&svg).contains(" rx="));
     }
+}
+
+#[test]
+fn mermaid_labels_follow_the_document_font_and_sketches_use_their_own() {
+    let renderer = Renderer::new();
+    let graph = "flowchart LR\n  A[收集] --> B[整理]\n";
+    let plain = renderer.render_mermaid(graph, Theme::Light).unwrap().svg;
+    assert!(plain.contains("trebuchet"), "Mermaid's default font without a document font");
+    let document = r#""LXGW WenKai", "Microsoft YaHei", sans-serif"#;
+    let styled = renderer.render_mermaid_in_font(graph, Theme::Light, document, 1.0).unwrap();
+    assert!(styled.svg.contains("LXGW WenKai") && !styled.svg.contains("trebuchet"));
+    assert!(has_ink(&styled));
+
+    let sketch = format!("---\nconfig:\n  look: handDrawn\n---\n{graph}");
+    let first = renderer.render_mermaid_in_font(&sketch, Theme::Light, document, 1.0).unwrap().svg;
+    let again = renderer.render_mermaid_in_font(&sketch, Theme::Light, document, 1.0).unwrap().svg;
+    assert_eq!(first, again, "a fixed seed draws the same strokes every time");
+    assert!(first.contains("Segoe Print") && !first.contains("LXGW WenKai"));
+    assert!(first.contains("#bfdbfe"), "hatching in a fill strong enough to show on paper");
+    let cylinder = renderer.render_mermaid(&format!("{sketch}  B --> C[(归档)]\n"), Theme::Light).unwrap().svg;
+    assert!(cylinder.contains(".rough-node .outer-path {fill:#bfdbfe"), "unsketched shapes keep the fill");
+    let init = format!("%%{{init: {{\"look\": \"handDrawn\"}}}}%%\n{graph}");
+    assert!(crate::mermaid::hand_drawn(&init));
+    assert!(!crate::mermaid::hand_drawn(&format!("---\nconfig:\n  look: classic\n---\n{graph}")));
+}
+
+#[test]
+fn svg_text_takes_each_character_from_the_first_listed_font_that_has_it() {
+    let fonts = crate::fonts::system();
+    let installed =
+        |name: &str| fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == name));
+    if !installed("Arial") || !installed("Microsoft YaHei") {
+        return;
+    }
+    let label = |family: &str, text: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="40"><text x="4" y="28" style="font-size:20px;font-family:{family}">{text}</text></svg>"#
+        )
+    };
+    let listed = rasterize_svg(label("Arial, &quot;Microsoft YaHei&quot;", "整理笔记")).unwrap();
+    let direct = rasterize_svg(label("&quot;Microsoft YaHei&quot;", "整理笔记")).unwrap();
+    assert!(listed.rgba == direct.rgba, "CJK falls back to the listed font, not the first in the system");
+
+    let mixed = label("Arial, &quot;Microsoft YaHei&quot;", "整理 Notes &amp; 收集");
+    let split = crate::fonts::split_runs(&mixed, &fonts);
+    let runs = concat!(
+        r#"<tspan font-family="&quot;Microsoft YaHei&quot;, noteboard-resolved-run">整理 </tspan>"#,
+        r#"<tspan font-family="&quot;Arial&quot;, noteboard-resolved-run">Notes &amp; </tspan>"#,
+        r#"<tspan font-family="&quot;Microsoft YaHei&quot;, noteboard-resolved-run">收集</tspan>"#,
+    );
+    assert!(split.contains(runs), "{split}");
+    assert!(has_ink(&rasterize_svg(mixed).unwrap()));
+    let covered = label("&quot;Microsoft YaHei&quot;, Arial", "整理 Notes");
+    assert!(matches!(crate::fonts::split_runs(&covered, &fonts), std::borrow::Cow::Borrowed(_)));
 }

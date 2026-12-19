@@ -1,6 +1,6 @@
 use super::{
     Draw, RichAction,
-    assets::{self, Flavor, Key, Preview, Rendition},
+    assets::{self, Key, Preview, Rendition},
     attr,
     diagram_look::{self, Look},
     diagrams, editing, infographic, parse_color, theme, viewer,
@@ -234,9 +234,8 @@ impl Draw<'_, '_> {
                     }
                     return None;
                 }
-                let key = Key::Diagram(
+                let key = Key::Math(
                     source.into(),
-                    Flavor::Math,
                     true,
                     theme(palette),
                     self.content.dpi,
@@ -291,7 +290,8 @@ impl Draw<'_, '_> {
     pub(super) fn diagram(&mut self, ui: &mut Ui<'_>, source: &str, language: &str) {
         let palette = self.content.palette;
         let language = language.to_ascii_lowercase();
-        let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi) else {
+        let font = self.content.presentation.diagram_font;
+        let Some((key, label)) = diagrams::key(&language, source, palette, self.content.dpi, font) else {
             self.fenced_code(ui, source, &language, true);
             return;
         };

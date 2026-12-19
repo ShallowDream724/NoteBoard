@@ -1,5 +1,5 @@
 use super::{
-    assets::{self, Flavor, Key, Preview, Rendition},
+    assets::{self, Key, Preview, Rendition},
     placeholder, theme,
     viewer::{Actions, Viewer},
 };
@@ -10,16 +10,49 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
+
+/// Mermaid labels in a standalone diagram file, which has no note font to follow.
+pub(super) const INTERFACE_FONT: &str = r#""Segoe UI", "Microsoft YaHei", sans-serif"#;
+
+/// The CSS font stack for Mermaid labels: the note's content font, then the interface font.
+pub(super) fn font_stack(typography: &noteboard_settings::TypographySettings) -> &'static str {
+    let names = [
+        &typography.content_font_family,
+        &typography.content_font_family_zh,
+        &typography.ui_font_family,
+        &typography.ui_font_family_zh,
+    ];
+    let mut stack: String = names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("\"{}\", ", name.replace('"', "")))
+        .collect();
+    if stack.is_empty() {
+        return INTERFACE_FONT;
+    }
+    stack.push_str(INTERFACE_FONT);
+    // Presentations are `Copy`, so each stack the user picks is kept for the process.
+    static STACKS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut stacks = STACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = stacks.iter().find(|known| **known == stack) {
+        return known;
+    }
+    let stack: &'static str = Box::leak(stack.into_boxed_str());
+    stacks.push(stack);
+    stack
+}
 
 pub(super) fn key(
     kind: &str,
     source: &str,
     palette: Palette,
     dpi: u16,
+    font: &'static str,
 ) -> Option<(Key, &'static str)> {
-    key_from_arc(kind, source.into(), palette, dpi)
+    key_from_arc(kind, source.into(), palette, dpi, font)
 }
 
 fn key_from_arc(
@@ -27,12 +60,10 @@ fn key_from_arc(
     source: Arc<str>,
     palette: Palette,
     dpi: u16,
+    font: &'static str,
 ) -> Option<(Key, &'static str)> {
     Some(match kind {
-        "mermaid" | "mmd" => (
-            Key::Diagram(source, Flavor::Mermaid, true, theme(palette), dpi),
-            "Mermaid",
-        ),
+        "mermaid" | "mmd" => (Key::Mermaid(source, font, theme(palette), dpi), "Mermaid"),
         "plantuml" | "puml" => {
             let trimmed = source.trim();
             let source = if trimmed.len() == source.len() {
@@ -136,7 +167,7 @@ pub(crate) fn standalone_diagram(
         state.kind.push_str(kind);
         state.source = Some(source.clone());
         state.request = (!source.trim().is_empty())
-            .then(|| key_from_arc(kind, source.clone(), palette, dpi))
+            .then(|| key_from_arc(kind, source.clone(), palette, dpi, INTERFACE_FONT))
             .flatten();
         state.ready = None;
     }
@@ -198,6 +229,24 @@ pub(crate) fn standalone_diagram(
 mod tests {
     use super::*;
     use cpui::{App, Bitmap, Context, Offscreen, Theme};
+
+    #[test]
+    fn mermaid_labels_follow_the_content_font_then_the_interface_font() {
+        let mut typography = noteboard_settings::TypographySettings::default();
+        typography.content_font_family = "Georgia".into();
+        typography.content_font_family_zh = "霞鹜文楷 GB 屏幕阅读版".into();
+        typography.ui_font_family.clear();
+        typography.ui_font_family_zh.clear();
+        let stack = font_stack(&typography);
+        assert_eq!(
+            stack,
+            r#""Georgia", "霞鹜文楷 GB 屏幕阅读版", "Segoe UI", "Microsoft YaHei", sans-serif"#
+        );
+        assert!(std::ptr::eq(stack, font_stack(&typography)), "one copy per setting");
+        typography.content_font_family.clear();
+        typography.content_font_family_zh.clear();
+        assert_eq!(font_stack(&typography), INTERFACE_FONT);
+    }
 
     #[test]
     fn plantuml_permission_survives_edits_and_is_revoked_only_for_that_tab() {

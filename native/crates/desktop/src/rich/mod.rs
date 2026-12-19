@@ -1257,7 +1257,8 @@ impl Draw<'_, '_> {
             _ => {
                 ui.text(&block.text)
                     .w_fill()
-                    .text_size(15)
+                    .font(cpui::FontKind::Custom(0))
+                    .text_size(self.content.presentation.size)
                     .text_color(palette.ink)
                     .selectable();
             }
@@ -1414,7 +1415,8 @@ impl Draw<'_, '_> {
             }
             "text" => {
                 ui.text(node["text"].as_str().unwrap_or_default())
-                    .text_size(15)
+                    .font(cpui::FontKind::Custom(0))
+                    .text_size(self.content.presentation.size)
                     .selectable();
             }
             _ => {
@@ -1899,7 +1901,7 @@ fn paginated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::assets::{Flavor, Key as MediaKey};
+    use super::assets::Key as MediaKey;
     use crate::palette::ThemeName;
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
@@ -2304,9 +2306,9 @@ fn main() { println!("hello"); }
             };
             let palette = theme(appearance.palette());
             let keys = [
-                MediaKey::Diagram(INLINE.into(), Flavor::Math, false, palette, 192),
-                MediaKey::Diagram(BLOCK.into(), Flavor::Math, true, palette, 192),
-                MediaKey::Diagram(GRAPH.into(), Flavor::Mermaid, true, palette, 192),
+                MediaKey::Math(INLINE.into(), false, palette, 192),
+                MediaKey::Math(BLOCK.into(), true, palette, 192),
+                MediaKey::Mermaid(GRAPH.into(), Presentation::default().diagram_font, palette, 192),
             ];
             let mut ctx = Context::new(appearance.theme());
             let mut target = Offscreen::new(720.0, 470.0, 2.0).unwrap();

@@ -1,14 +1,12 @@
-use std::sync::{Arc, OnceLock};
+use std::borrow::Cow;
 
 use resvg::{tiny_skia, usvg};
 
-use crate::{RenderError, RenderedImage, checkpoint};
+use crate::{RenderError, RenderedImage, checkpoint, fonts};
 
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SIDE: f32 = 4096.0;
 const MAX_PIXELS: f32 = 8.0 * 1024.0 * 1024.0;
-
-static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
 
 /// Rasterize an SVG preview. External image references are ignored.
 pub fn rasterize_svg(svg: String) -> Result<RenderedImage, RenderError> {
@@ -104,15 +102,14 @@ fn parse_svg(svg: &str) -> Result<usvg::Tree, RenderError> {
         },
         ..usvg::Options::default()
     };
-    if svg.contains("<text") {
-        options.fontdb = Arc::clone(FONTS.get_or_init(|| {
-            let mut fonts = usvg::fontdb::Database::new();
-            fonts.load_system_fonts();
-            if cfg!(windows) {
-                fonts.set_sans_serif_family("Arial");
-            }
-            Arc::new(fonts)
-        }));
-    }
-    usvg::Tree::from_str(svg, &options).map_err(|error| RenderError::Svg(error.to_string()))
+    let svg = if svg.contains("<text") {
+        let fonts = fonts::system();
+        options.font_resolver = fonts::resolver();
+        let svg = fonts::split_runs(svg, &fonts);
+        options.fontdb = fonts;
+        svg
+    } else {
+        Cow::Borrowed(svg)
+    };
+    usvg::Tree::from_str(&svg, &options).map_err(|error| RenderError::Svg(error.to_string()))
 }

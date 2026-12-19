@@ -489,9 +489,8 @@ impl Editor {
                 if !style.render_math || kind(node) != "mathInline" {
                     return None;
                 }
-                let key = assets::Key::Diagram(
+                let key = assets::Key::Math(
                     attr(node, "latex").into(),
-                    assets::Flavor::Math,
                     false,
                     theme(palette),
                     dpi,

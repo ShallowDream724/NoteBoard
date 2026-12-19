@@ -6,6 +6,8 @@ pub(crate) struct Presentation {
     pub(super) mono_size: f32,
     pub(super) line_height: f32,
     pub(super) font_revision: u64,
+    /// CSS font stack for diagram labels.
+    pub(super) diagram_font: &'static str,
     width: Width,
     pub(super) math: bool,
     pub(super) mermaid: bool,
@@ -57,6 +59,7 @@ impl Presentation {
             mono_size: typography.mono_font_size.clamp(8, 48) as f32,
             line_height: (typography.content_line_height as f32).clamp(1.0, 3.0),
             font_revision: 0,
+            diagram_font: super::diagrams::font_stack(typography),
             width,
             math: editor.enable_math,
             mermaid: editor.enable_mermaid,

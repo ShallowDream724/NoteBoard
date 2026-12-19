@@ -219,9 +219,8 @@ pub(super) fn preview(
     use super::{assets, theme};
     let result = assets::request(
         ui,
-        assets::Key::Diagram(
+        assets::Key::Math(
             value.into(),
-            assets::Flavor::Math,
             false,
             theme(palette),
             dpi,

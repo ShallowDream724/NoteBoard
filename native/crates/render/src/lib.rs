@@ -1,12 +1,14 @@
 //! Headless rendering for NoteBoard's Mermaid and TeX blocks.
 
+mod fonts;
 mod math;
 mod mermaid;
 mod raster;
 #[cfg(test)]
 mod tests;
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use merman::svg::HeadlessRenderer;
 
@@ -50,9 +52,9 @@ pub enum RenderError {
 /// A reusable renderer. The caller schedules these synchronous operations off the UI thread.
 #[derive(Default)]
 pub struct Renderer {
-    light: OnceLock<HeadlessRenderer>,
-    sepia: OnceLock<HeadlessRenderer>,
-    dark: OnceLock<HeadlessRenderer>,
+    /// One Mermaid renderer per theme, font family and sketch style, as the site config
+    /// fixes all three.
+    mermaid: Mutex<HashMap<(Theme, Option<Arc<str>>, bool), Arc<HeadlessRenderer>>>,
 }
 
 impl Renderer {
@@ -71,7 +73,7 @@ impl Renderer {
         theme: Theme,
         cancelled: impl Fn() -> bool,
     ) -> Result<RenderedImage, RenderError> {
-        self.mermaid_at_scale(source, theme, 1.0, cancelled)
+        self.mermaid_at_scale(source, theme, None, 1.0, cancelled)
     }
 
     pub fn render_mermaid_at_scale(
@@ -80,24 +82,61 @@ impl Renderer {
         theme: Theme,
         pixel_scale: f32,
     ) -> Result<RenderedImage, RenderError> {
-        self.mermaid_at_scale(source, theme, pixel_scale, || false)
+        self.mermaid_at_scale(source, theme, None, pixel_scale, || false)
+    }
+
+    /// Render a diagram with its labels in `font_family`, a CSS font-family list such as
+    /// `"Source Han Serif SC", sans-serif`, in place of Mermaid's own default.
+    pub fn render_mermaid_in_font(
+        &self,
+        source: &str,
+        theme: Theme,
+        font_family: &str,
+        pixel_scale: f32,
+    ) -> Result<RenderedImage, RenderError> {
+        let font = Some(font_family.trim()).filter(|family| !family.is_empty());
+        self.mermaid_at_scale(source, theme, font, pixel_scale, || false)
     }
 
     fn mermaid_at_scale(
         &self,
         source: &str,
         theme: Theme,
+        font: Option<&str>,
         pixel_scale: f32,
         cancelled: impl Fn() -> bool,
     ) -> Result<RenderedImage, RenderError> {
         checkpoint(&cancelled)?;
-        let renderer = match theme {
-            Theme::Light => &self.light,
-            Theme::Sepia => &self.sepia,
-            Theme::Dark => &self.dark,
-        };
-        let svg = mermaid::render(renderer, source, theme, &cancelled)?;
+        let renderer = self.mermaid_renderer(theme, font, mermaid::hand_drawn(source));
+        let svg = mermaid::render(&renderer, source, &cancelled)?;
         raster::rasterize(svg, pixel_scale, &cancelled)
+    }
+
+    /// Whether a Mermaid renderer for `theme` was built: only a render that starts builds one.
+    #[cfg(test)]
+    fn has_mermaid(&self, theme: Theme) -> bool {
+        let renderers = self.mermaid.lock().unwrap_or_else(PoisonError::into_inner);
+        renderers.keys().any(|(built, ..)| *built == theme)
+    }
+
+    fn mermaid_renderer(
+        &self,
+        theme: Theme,
+        font: Option<&str>,
+        hand_drawn: bool,
+    ) -> Arc<HeadlessRenderer> {
+        let mut renderers = self.mermaid.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (theme, font.map(Arc::from), hand_drawn);
+        if let Some(renderer) = renderers.get(&key) {
+            return Arc::clone(renderer);
+        }
+        // A font change makes the old renderers unreachable; keep the cache small.
+        if renderers.len() >= 8 {
+            renderers.clear();
+        }
+        let renderer = Arc::new(mermaid::build_renderer(theme, font, hand_drawn));
+        renderers.insert(key, Arc::clone(&renderer));
+        renderer
     }
 
     pub fn render_math(

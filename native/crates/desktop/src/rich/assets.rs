@@ -22,21 +22,18 @@ pub(super) enum Key {
     File(PathBuf),
     Remote(Arc<str>),
     Data(Arc<str>),
-    Diagram(Arc<str>, Flavor, bool, u8, u16),
+    /// LaTeX source, display style, palette and DPI.
+    Math(Arc<str>, bool, u8, u16),
+    /// Source, label font stack, palette and DPI.
+    Mermaid(Arc<str>, &'static str, u8, u16),
     PlantUml(Arc<str>, u16),
     Infographic(Arc<str>, bool, u16),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Flavor {
-    Math,
-    Mermaid,
 }
 
 impl Key {
     pub(super) fn diagram_stem(&self) -> Option<&'static str> {
         match self {
-            Self::Diagram(_, Flavor::Mermaid, ..) => Some("mermaid"),
+            Self::Mermaid(..) => Some("mermaid"),
             Self::PlantUml(..) => Some("plantuml"),
             Self::Infographic(..) => Some("infographic"),
             _ => None,
@@ -45,7 +42,8 @@ impl Key {
 
     fn storage_bytes(&self) -> usize {
         match self {
-            Self::Diagram(source, _, _, _, _)
+            Self::Math(source, ..)
+            | Self::Mermaid(source, ..)
             | Self::PlantUml(source, _)
             | Self::Infographic(source, _, _)
             | Self::Data(source)
@@ -348,22 +346,22 @@ impl Worker {
     fn load(&mut self, key: &Key) -> Result<Rendition, String> {
         match key {
             Key::File(_) | Key::Remote(_) | Key::Data(_) => decode_image(&self.photo_bytes(key)?),
-            Key::Diagram(source, flavor, display, palette, dpi) => {
-                let theme = match palette {
-                    1 => Theme::Dark,
-                    2 => Theme::Sepia,
-                    _ => Theme::Light,
-                };
+            Key::Math(source, display, palette, dpi) => {
+                let renderer = self.renderer.get_or_insert_with(Renderer::new);
+                let render = renderer
+                    .render_math_at_scale(source, *display, theme_of(*palette), f32::from(*dpi) / 96.0)
+                    .map_err(|error| error.to_string())?;
+                Rendition::rendered(render)
+            }
+            Key::Mermaid(source, font, palette, dpi) => {
                 let renderer = self.renderer.get_or_insert_with(Renderer::new);
                 let density = f32::from(*dpi) / 96.0;
-                let render = match flavor {
-                    Flavor::Math => renderer.render_math_at_scale(source, *display, theme, density),
-                    Flavor::Mermaid => renderer.render_mermaid_at_scale(source, theme, density),
-                }
-                .map_err(|error| error.to_string())?;
+                let render = renderer
+                    .render_mermaid_in_font(source, theme_of(*palette), font, density)
+                    .map_err(|error| error.to_string())?;
                 let mut image = Rendition::rendered(render)?;
-                if *flavor == Flavor::Mermaid && *palette != 0 {
-                    image.light_export = Some(Key::Diagram(source.clone(), *flavor, *display, 0, *dpi));
+                if *palette != 0 {
+                    image.light_export = Some(Key::Mermaid(source.clone(), font, 0, *dpi));
                 }
                 Ok(image)
             }
@@ -401,6 +399,14 @@ impl Worker {
 #[cfg(windows)]
 pub(super) fn editor_photo_bytes(key: &Key) -> Result<Vec<u8>, String> {
     Worker::default().photo_bytes(key)
+}
+
+fn theme_of(palette: u8) -> Theme {
+    match palette {
+        1 => Theme::Dark,
+        2 => Theme::Sepia,
+        _ => Theme::Light,
+    }
 }
 
 fn client(slot: &mut Option<Client>, redirect: Policy) -> Result<&Client, String> {
@@ -564,7 +570,7 @@ mod tests {
     #[test]
     fn exporting_a_dark_mermaid_diagram_reuses_the_light_image_and_keeps_the_preview() {
         let source: Arc<str> = "flowchart LR\n A[导出配色] --> B[验证]".into();
-        let key = |palette| Key::Diagram(source.clone(), Flavor::Mermaid, true, palette, 96);
+        let key = |palette| Key::Mermaid(source.clone(), super::super::diagrams::INTERFACE_FONT, palette, 96);
         let mut worker = Worker::default();
         let dark = Arc::new(worker.load(&key(1)).unwrap());
         let light = worker.load(&key(0)).unwrap();

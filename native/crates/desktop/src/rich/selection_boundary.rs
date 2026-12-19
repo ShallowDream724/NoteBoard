@@ -92,7 +92,8 @@ impl Editor {
                                 1.0
                             };
                             if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
-                                let font = Font::ui(14.);
+                                // What is being typed becomes document text.
+                                let font = Font::new(cpui::FontKind::Custom(0), 14.);
                                 p.text(font, (0., 0.), ime.preedit(), palette.ink);
                                 let x = p.measure(font, crate::caret::preedit_prefix(ime));
                                 let rect = crate::caret::rect(p, font, x, 0., height, 0.0..p.size().0);

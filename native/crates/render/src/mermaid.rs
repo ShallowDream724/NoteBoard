@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 use merman::svg::{HeadlessError, HeadlessRenderer, SvgOutputPolicy, SvgPipelinePreset};
 use merman::{MermaidConfig, runtime::RuntimePolicy};
 use serde_json::{Value, json};
@@ -7,12 +5,10 @@ use serde_json::{Value, json};
 use crate::{RenderError, Theme, checkpoint};
 
 pub(crate) fn render(
-    renderer: &OnceLock<HeadlessRenderer>,
+    renderer: &HeadlessRenderer,
     source: &str,
-    theme: Theme,
     cancelled: &impl Fn() -> bool,
 ) -> Result<String, RenderError> {
-    let renderer = renderer.get_or_init(|| build_renderer(theme));
     checkpoint(cancelled)?;
     let semantic = renderer
         .prepare_semantic_sync(source)
@@ -37,7 +33,62 @@ fn mermaid_error(error: HeadlessError) -> RenderError {
     }
 }
 
-fn build_renderer(theme: Theme) -> HeadlessRenderer {
+/// Whether the diagram's front matter or an init directive asks for the `handDrawn` look.
+pub(crate) fn hand_drawn(source: &str) -> bool {
+    let asks = |text: &str| {
+        text.split_once("look").is_some_and(|(_, rest)| {
+            let rest = rest.trim_start_matches(['"', '\'']).trim_start();
+            rest.strip_prefix(':').is_some_and(|value| {
+                value.trim_start().trim_start_matches(['"', '\'']).starts_with("handDrawn")
+            })
+        })
+    };
+    let mut lines = source.lines();
+    if lines.next().is_some_and(|first| first.trim_end() == "---") {
+        for line in lines.by_ref() {
+            if line.trim_end() == "---" {
+                break;
+            }
+            if asks(line) {
+                return true;
+            }
+        }
+    }
+    source.lines().any(|line| line.trim_start().starts_with("%%{") && asks(line))
+}
+
+/// Sketched shapes fill with hatching in the fill color. The plain palette's pale fills
+/// vanish as hatching on paper, so the sketch uses stronger ones, and a handwriting face.
+/// Kept in step with `HAND_DRAWN` in `src/features/diagram-preview/mermaidTheme.ts`.
+fn sketch(theme: Theme, variables: &mut Value) {
+    let colors = match theme {
+        Theme::Light => json!({
+            "primaryColor": "#bfdbfe", "secondaryColor": "#bbf7d0", "tertiaryColor": "#e9d5ff",
+            "primaryBorderColor": "#5b7fb8", "secondaryBorderColor": "#4f9a6c",
+            "tertiaryBorderColor": "#8b6bbf", "lineColor": "#5f6f86", "defaultLinkColor": "#5f6f86",
+            "clusterBkg": "#eef2f7", "actorBkg": "#bfdbfe", "actorBorder": "#5b7fb8",
+            "noteBkgColor": "#fde68a", "noteBorderColor": "#c9a93a",
+        }),
+        Theme::Sepia => json!({
+            "primaryColor": "#e2d3b4", "secondaryColor": "#d3ddbd", "tertiaryColor": "#e6cfc4",
+            "primaryBorderColor": "#7a705f", "secondaryBorderColor": "#6f7a5c",
+            "tertiaryBorderColor": "#8a6e62", "actorBkg": "#e2d3b4", "actorBorder": "#7a705f",
+        }),
+        Theme::Dark => json!({
+            "primaryColor": "#3a5a86", "secondaryColor": "#2f6052", "tertiaryColor": "#54467a",
+            "primaryBorderColor": "#9bb3d4", "secondaryBorderColor": "#8cc2b0",
+            "tertiaryBorderColor": "#b8a8d8", "actorBkg": "#3a5a86", "actorBorder": "#9bb3d4",
+        }),
+    };
+    if let (Some(variables), Value::Object(colors)) = (variables.as_object_mut(), colors) {
+        variables.extend(colors);
+    }
+}
+
+/// Latin handwriting faces that ship with Windows, then KaiTi for Chinese.
+const HAND_FONT: &str = r#""Segoe Print", "Ink Free", KaiTi, STKaiti, sans-serif"#;
+
+pub(crate) fn build_renderer(theme: Theme, font: Option<&str>, hand_drawn: bool) -> HeadlessRenderer {
     // Rounded by default; a diagram's own front matter may choose `classic` or `handDrawn`.
     let mut config = json!({"securityLevel": "strict", "startOnLoad": false, "look": "neo"});
     match theme {
@@ -91,6 +142,30 @@ fn build_renderer(theme: Theme) -> HeadlessRenderer {
                 "labelBoxBkgColor": "#faf9f5", "labelTextColor": "#45433c",
             });
         }
+    }
+    // Labels in the document's own font, or a handwriting one for a sketch. Merman measures
+    // from its tables of known fonts, and an unknown family falls back to the generic family
+    // at the end.
+    let font = if hand_drawn {
+        sketch(theme, &mut config["themeVariables"]);
+        // Merman draws cylinders as plain paths inside a `rough-node`, which the theme's
+        // `.node path` fill rule misses, so they come out in the default black.
+        let color = |name: &str| config["themeVariables"][name].as_str().unwrap_or("none").to_owned();
+        let css = format!(
+            ".rough-node .outer-path{{fill:{};stroke:{};stroke-width:1.3px;}}",
+            color("primaryColor"),
+            color("primaryBorderColor"),
+        );
+        config["themeCSS"] = Value::from(css);
+        // The same strokes on every render, as the web export draws them.
+        config["handDrawnSeed"] = Value::from(1);
+        Some(HAND_FONT)
+    } else {
+        font
+    };
+    if let Some(font) = font {
+        config["fontFamily"] = Value::from(font);
+        config["themeVariables"]["fontFamily"] = Value::from(font);
     }
     let svg_output = SvgOutputPolicy {
         preset: SvgPipelinePreset::ResvgSafe,
