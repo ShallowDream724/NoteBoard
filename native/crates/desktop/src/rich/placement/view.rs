@@ -16,6 +16,7 @@ pub(in crate::rich) struct State {
     /// Where the gesture was last resolved, for scrolling at the viewport's edges.
     point: Option<(f32, f32)>,
     pub(super) drag: Option<super::drag::Drag>,
+    pub(super) confirm: Option<super::paste::Confirm>,
 }
 
 impl RichView {
@@ -41,7 +42,7 @@ impl RichView {
         let hit = self.placement_hit(document, point, ui);
         self.placement.held = hit.as_ref().map(|hit| hit.zone.clone());
         let hit = hit?;
-        let plan = plan(origin, &hit.zone, via, true)?;
+        let plan = plan(origin, &hit.zone, via, self.presentation.ask_before_replacing)?;
         if via == Via::Drop {
             preview(ui, palette, &hit, &plan.label, self.scroll.viewport, point);
         }

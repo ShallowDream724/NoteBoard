@@ -333,7 +333,7 @@ fn clipboard_images_use_the_placement_worker_and_undo_as_one_edit() {
                 after: false,
                 arrange: Arrange::Separate,
             };
-            self.0.place_items(id, items, target, ui);
+            self.0.place_items(id, items, target, false, ui);
         }
     }
 

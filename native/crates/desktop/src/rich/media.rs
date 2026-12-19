@@ -1009,12 +1009,13 @@ impl Draw<'_, '_> {
         }
         // Copied into the note like any other placed image.
         if let Some(path) = ui.file_dialog_result(picker).and_then(|paths| paths.first()) {
-            *self.action = Some(RichAction::PlaceFiles {
-                paths: vec![path.clone()],
+            *self.action = Some(RichAction::PlaceItems {
+                items: vec![crate::image_sources::ImageItem::File(path.clone())],
                 target: noteboard_document::PlaceTarget::Cell {
                     slot: here(self.index, &self.path),
                     filled: noteboard_document::OnFilled::Replace,
                 },
+                confirm: false,
             });
         }
     }

@@ -140,6 +140,8 @@ pub(crate) struct Drops {
     external_hover: Option<PathBuf>,
     /// The note showing where dragged images would land.
     placing: Option<TabId>,
+    /// Images the external drag offered on its last hover over a note.
+    hover_count: usize,
     gesture: Option<Gesture>,
     internal_hover: Option<PathBuf>,
     spring: Option<(PathBuf, Instant)>,
@@ -239,22 +241,27 @@ pub(super) struct ImageDrop {
     id: TabId,
     revision: u64,
     target: PlaceTarget,
+    /// Show the note's confirmation card before placing.
+    confirm: bool,
 }
 
 impl Desktop {
     pub(crate) fn route_file_drops(&mut self, ui: &mut Ui<'_>, layout: Layout) {
-        self.route_external_hover(ui, &layout);
-        self.route_internal_move(ui, &layout);
-        self.scroll_drop_tree(ui, &layout);
+        // Resolve a release while the last hover's zone is still held, so a
+        // side-by-side preview cannot turn into a replacement on release.
         if !layout.blocked {
             self.route_external_release(ui, &layout);
         }
+        self.route_external_hover(ui, &layout);
+        self.route_internal_move(ui, &layout);
+        self.scroll_drop_tree(ui, &layout);
         self.advance_drop_folders(ui, layout.blocked);
     }
 
     fn route_external_hover(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
         let mut folder = None;
         let mut placing = None;
+        self.drops.hover_count = 0;
         if let Some(hover) = ui.drop_hover() {
             let paths = ui.drop_hover_paths();
             let count = hover_count(hover.kinds, paths, ui.drop_hover_names());
@@ -271,6 +278,7 @@ impl Desktop {
                 }
                 Destination::Note(id) => {
                     placing = Some(id);
+                    self.drops.hover_count = count;
                     self.note_placement(id, hover.at, count, ui).is_some()
                 }
                 _ => false,
@@ -329,14 +337,11 @@ impl Desktop {
             };
             self.end_placement(None);
             if ui.input().released
-                && let (Some((id, at)), Some(_)) = (note, &placement)
+                && let Some(target) = placement
             {
-                self.begin_image_drop(
-                    id,
-                    at,
-                    drag.sources.into_iter().map(ImageItem::File).collect(),
-                    ui,
-                );
+                // The target previewed this frame, with the zone still held.
+                let items = drag.sources.into_iter().map(ImageItem::File).collect();
+                self.read_placed_images(target, items, ui);
             } else if ui.input().released
                 && let Some(directory) = destination
             {
@@ -393,10 +398,16 @@ impl Desktop {
         match layout.destination(at) {
             Destination::Note(id) => {
                 let items = image_items(data);
+                // Resolve as previewed: fewer readable images than the hover
+                // announced must not turn "beside" into "replace".
+                let count = match self.drops.hover_count {
+                    0 => items.len(),
+                    announced => announced,
+                };
                 if items.is_empty() {
                     self.report("未找到可插入的图片，请拖入图片文件或图片直链。", false);
                 } else {
-                    self.begin_image_drop(id, at, items, ui);
+                    self.begin_image_drop(id, at, items, count, ui);
                 }
             }
             _ if data.files.is_empty() => {}
@@ -514,6 +525,11 @@ impl Desktop {
         count: usize,
         ui: &mut Ui<'_>,
     ) -> Option<ImageDrop> {
+        // Claim the note before resolving, so a miss can still be cleared.
+        if self.drops.placing != Some(id) {
+            self.end_placement(None);
+            self.drops.placing = Some(id);
+        }
         let palette = self.theme.palette();
         let editable = self.active == Some(id) && !self.saving.contains(&id);
         let loaded = self
@@ -527,11 +543,11 @@ impl Desktop {
         let plan = note
             .view
             .placement(&note.document, at, &origin, Via::Drop, palette, ui)?;
-        self.drops.placing = Some(id);
         Some(ImageDrop {
             id,
             revision,
             target: plan.target,
+            confirm: false,
         })
     }
 
@@ -547,12 +563,19 @@ impl Desktop {
         }
     }
 
-    fn begin_image_drop(&mut self, id: TabId, at: Point, items: Vec<ImageItem>, ui: &mut Ui<'_>) {
+    fn begin_image_drop(
+        &mut self,
+        id: TabId,
+        at: Point,
+        items: Vec<ImageItem>,
+        count: usize,
+        ui: &mut Ui<'_>,
+    ) {
         if items.len() > MAX_PATHS {
             self.report("一次最多拖入 256 项，请分批拖入。", true);
             return;
         }
-        let target = self.note_placement(id, at, items.len(), ui);
+        let target = self.note_placement(id, at, count, ui);
         self.end_placement(None);
         if let Some(target) = target {
             self.read_placed_images(target, items, ui);
@@ -561,20 +584,13 @@ impl Desktop {
         }
     }
 
-    /// Images chosen for a known target, such as an empty cell's picker.
-    pub(crate) fn place_image_files(
-        &mut self,
-        id: TabId,
-        paths: Vec<PathBuf>,
-        target: PlaceTarget,
-        ui: &mut Ui<'_>,
-    ) {
-        self.place_items(
-            id,
-            paths.into_iter().map(ImageItem::File).collect(),
-            target,
-            ui,
-        );
+    /// "Don't ask again" on the note's overwrite card.
+    pub(crate) fn stop_asking_before_replacing_images(&mut self, ui: &mut Ui<'_>) {
+        let patch = serde_json::json!({ "editor": { "confirmImageReplace": false } });
+        match noteboard_settings::patch(patch) {
+            Ok(values) => self.preferences.accept_window_settings(values, ui),
+            Err(error) => self.report(format!("无法保存设置：{error}"), true),
+        }
     }
 
     /// Paste or pick images at a target already resolved by the editor.
@@ -583,6 +599,7 @@ impl Desktop {
         id: TabId,
         items: Vec<ImageItem>,
         target: PlaceTarget,
+        confirm: bool,
         ui: &mut Ui<'_>,
     ) {
         if items.is_empty() {
@@ -604,6 +621,7 @@ impl Desktop {
                 id,
                 revision,
                 target,
+                confirm,
             },
             items,
             ui,
@@ -662,6 +680,13 @@ impl Desktop {
             self.report("图片插入已取消，目标文档发生变化。", false);
             return;
         };
+        if target.confirm {
+            if let Some(note) = &mut loaded.note {
+                note.view.confirm_placement(nodes, target.target, target.revision, ui);
+            }
+            ui.request_repaint();
+            return;
+        }
         let action = crate::rich::RichAction::Place {
             source: PlaceSource::New(nodes),
             target: target.target,

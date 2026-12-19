@@ -227,6 +227,7 @@ impl RichView {
     pub(crate) fn dialog_open(&self, ui: &Ui<'_>) -> bool {
         self.viewer.as_ref().is_some_and(|viewer| viewer.photo.is_some())
             || self.form.is_some() && ui.is_dialog_open(FORM_DIALOG)
+            || self.confirming(ui)
             || self.insert.as_ref().is_some_and(|draft| draft.showing(ui))
             || self.caption_draft.as_ref().is_some_and(|draft| draft.link.is_some())
             || self
@@ -874,7 +875,9 @@ impl RichView {
         if self.caption_draft.as_ref().is_some_and(|draft| !draft.mounted) {
             self.caption_draft = None;
         }
-        if let Some(form) = &mut self.form {
+        if self.placement.confirm_pending() {
+            action = self.show_confirm(ui, document, palette, document_path);
+        } else if let Some(form) = &mut self.form {
             if let Some(patch) = form.show(ui, palette, document_path) {
                 action = Some(patch);
             }
@@ -902,7 +905,9 @@ impl RichView {
                 action = self.drag_image(ui, document, palette);
             }
             if action.is_none() && self.form.is_none() {
-                action = self.editor.finish(ui, document, palette, document_path, body.rect());
+                action = self
+                    .hover_paste(ui)
+                    .or_else(|| self.editor.finish(ui, document, palette, document_path, body.rect()));
             }
             if action.is_none() && self.form.is_none() && !self.annotation_body && !self.block_controls.obscures_selection_toolbar() {
                 action = self.selected_text_toolbar(ui, document, body.rect(), palette);

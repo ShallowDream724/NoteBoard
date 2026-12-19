@@ -8,6 +8,7 @@
 
 mod drag;
 mod hover;
+mod paste;
 mod plan;
 mod view;
 mod zones;

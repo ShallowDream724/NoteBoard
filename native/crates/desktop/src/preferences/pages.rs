@@ -171,6 +171,7 @@ pub(super) fn editor(ui: &mut Ui<'_>, e: &mut EditorSettings) {
             .w(width);
         });
         toggle(ui, "显示块把手", "", &mut e.enable_block_handle);
+        toggle(ui, "粘贴覆盖图片前询问", "", &mut e.confirm_image_replace);
         toggle(ui, "渲染数学公式", "", &mut e.enable_math);
         toggle(ui, "渲染 Mermaid 图表", "", &mut e.enable_mermaid);
     });

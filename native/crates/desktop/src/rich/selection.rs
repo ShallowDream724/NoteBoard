@@ -343,6 +343,18 @@ impl Editor {
         }
     }
 
+    /// Ctrl+V reached the note this frame.
+    pub(in crate::rich) fn pasting(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| input.paste && !input.composing)
+    }
+
+    /// Another target took this frame's paste.
+    pub(in crate::rich) fn cancel_paste(&mut self) {
+        if self.pasting() {
+            self.input = None;
+        }
+    }
+
     pub(super) fn selection(&self) -> Option<&(SemanticAnchor, SemanticAnchor)> {
         self.selection.as_ref()
     }

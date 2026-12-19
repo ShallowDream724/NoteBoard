@@ -260,6 +260,9 @@ pub struct EditorSettings {
     pub enable_alerts: bool,
     #[serde(default = "default_true")]
     pub enable_block_handle: bool,
+    /// Ask before a hover paste replaces an image or extends a full collection.
+    #[serde(default = "default_true")]
+    pub confirm_image_replace: bool,
     // 显示空格与空白字符（默认 false）
     #[serde(default)]
     pub show_whitespace: bool,
@@ -287,6 +290,7 @@ impl Default for EditorSettings {
             enable_mermaid: true,
             enable_alerts: true,
             enable_block_handle: true,
+            confirm_image_replace: true,
             show_whitespace: false,
             show_line_endings: false,
         }

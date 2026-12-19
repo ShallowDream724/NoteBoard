@@ -119,7 +119,7 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
         }
         RichAction::Rejected(error) => return Err(error),
         // The app reads and stages the files first, then sends `Place`.
-        RichAction::PlaceFiles { .. } => return Err("图片尚未读取。".into()),
+        RichAction::PlaceItems { .. } => return Err("图片尚未读取。".into()),
         RichAction::FollowLink(_) => return Ok(()),
         #[cfg(windows)]
         RichAction::EditImage(_) => return Ok(()),
@@ -428,7 +428,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 })
             })
         }
-        RichAction::Place { source, target } => note
+        RichAction::Place { source, target } | RichAction::ConfirmPlace { source, target, .. } => note
             .document
             .place_rich_media(source, target)
             .map(|_| None),

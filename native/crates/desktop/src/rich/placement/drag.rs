@@ -15,7 +15,15 @@ pub(in crate::rich) struct Drag {
     version: u64,
     /// A carousel keeps horizontal drags for turning pages.
     swipe: bool,
-    started: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Pressed,
+    Dragging,
+    /// Cancelled with the button still down: the release is not a click.
+    Cancelled,
 }
 
 impl Draw<'_, '_> {
@@ -50,10 +58,12 @@ impl Draw<'_, '_> {
                 origin,
                 version: self.version,
                 swipe,
-                started: false,
+                phase: Phase::Pressed,
             });
         }
-        state.lifted(image.block_index, &image.path)
+        state.drag.as_ref().is_some_and(|drag| {
+            drag.phase != Phase::Pressed && drag.image == image
+        })
     }
 }
 
@@ -61,7 +71,9 @@ impl super::State {
     /// The photo at `block`, `path` is being dragged and should look lifted.
     pub(in crate::rich) fn lifted(&self, block: usize, path: &[usize]) -> bool {
         self.drag.as_ref().is_some_and(|drag| {
-            drag.started && drag.image.block_index == block && drag.image.path == path
+            drag.phase == Phase::Dragging
+                && drag.image.block_index == block
+                && drag.image.path == path
         })
     }
 }
@@ -81,17 +93,23 @@ impl RichView {
         let cancelled = input.cancel
             || ui.key_pressed(Key::Escape)
             || self.version != Some(drag.version);
-        if !drag.started {
+        if drag.phase == Phase::Cancelled {
+            if down {
+                self.placement.drag = Some(drag);
+            }
+            return None;
+        }
+        if drag.phase == Phase::Pressed {
             if let Some((x, y)) = pointer {
                 let (dx, dy) = ((x - drag.origin.0).abs(), (y - drag.origin.1).abs());
                 if dx.max(dy) >= START {
                     if drag.swipe && dx > dy {
                         return None;
                     }
-                    drag.started = true;
+                    drag.phase = Phase::Dragging;
                 }
             }
-            if !drag.started {
+            if drag.phase == Phase::Pressed {
                 if down && !cancelled {
                     self.placement.drag = Some(drag);
                 }
@@ -101,6 +119,10 @@ impl RichView {
         if cancelled || !(down || released) {
             self.end_placement();
             ui.request_repaint();
+            if down {
+                drag.phase = Phase::Cancelled;
+                self.placement.drag = Some(drag);
+            }
             return None;
         }
         if pointer.is_none() {

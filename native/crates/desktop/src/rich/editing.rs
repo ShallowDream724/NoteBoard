@@ -47,10 +47,18 @@ pub(crate) enum RichAction {
         source: noteboard_document::PlaceSource,
         target: noteboard_document::PlaceTarget,
     },
-    /// Image files the app reads and stages before placing them.
-    PlaceFiles {
-        paths: Vec<std::path::PathBuf>,
+    /// Images the app reads and stages before placing them. With `confirm`,
+    /// the note asks first (see `placement::confirm`).
+    PlaceItems {
+        items: Vec<crate::image_sources::ImageItem>,
         target: noteboard_document::PlaceTarget,
+        confirm: bool,
+    },
+    /// Accepted on the confirmation card; `stop_asking` turns the card off.
+    ConfirmPlace {
+        source: noteboard_document::PlaceSource,
+        target: noteboard_document::PlaceTarget,
+        stop_asking: bool,
     },
     Navigate(super::navigation::NavigationAction),
     BookmarkBlock(SemanticAnchor),
