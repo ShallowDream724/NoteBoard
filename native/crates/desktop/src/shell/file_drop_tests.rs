@@ -409,6 +409,116 @@ fn dropped_images_fill_a_cell_pair_up_beside_a_photo_and_group_between_blocks() 
 }
 
 #[test]
+fn placement_options_rearrange_staged_images_as_one_undoable_edit() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (note, body) = media_note(temporary.path());
+    let picture = temporary.path().join("新图.png");
+    fs::write(&picture, test_image_png()).unwrap();
+    let mut harness = open_fixture(vec![note]);
+    harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
+    let text = |h: &Harness| h.app.active_tab().and_then(Tab::ready).unwrap().source.text();
+
+    for switches in [1, 2] {
+        settle(&mut harness);
+        let opening = label_bounds(&harness, "正文段落")[0];
+        let point = (opening.x + 20., opening.y + 2.);
+        drop_files(&mut harness, point, vec![picture.clone(), picture.clone()]);
+        harness.context.input.pointer = Some((900., 630.));
+        harness.wait_until(|app| app.active_tab().and_then(Tab::ready)
+            .is_some_and(|l| l.source.text().contains(".noteboard-assets")));
+        settle(&mut harness);
+        assert_eq!(rich_blocks(&harness)[0]["attrs"]["layout"], "grid");
+        let button = label_bounds(&harness, "放置选项")[0];
+        assert!((button.x - point.0).abs() < 30. && (button.y - point.1).abs() < 30.);
+        harness.click_label("放置选项");
+        harness.click_label("逐张");
+        settle(&mut harness);
+        let blocks = rich_blocks(&harness);
+        assert!(staged(&blocks[0]) && staged(&blocks[1]), "{blocks:?}");
+        if switches == 2 {
+            harness.click_label("放置选项");
+            harness.click_label("轮播");
+            settle(&mut harness);
+            let group = &rich_blocks(&harness)[0];
+            assert_eq!(group["attrs"]["layout"], "carousel");
+            assert!(staged(&group["content"][0]["content"][0]) && staged(&group["content"][1]["content"][0]));
+        }
+        let result = text(&harness);
+        if switches == 1 {
+            harness.context.input.pointer = Some((760., 370.));
+            harness.context.input.scroll = 900.;
+            settle(&mut harness);
+            assert!(label_bounds(&harness, "放置选项").is_empty());
+            harness.context.input.scroll = -900.;
+            settle(&mut harness);
+            assert!(label_bounds(&harness, "放置选项").is_empty());
+        }
+        harness.shortcut('z');
+        assert_eq!(text(&harness), body);
+        assert!(label_bounds(&harness, "放置选项").is_empty());
+        harness.shortcut('y');
+        assert_eq!(text(&harness), result);
+        harness.shortcut('z');
+    }
+}
+
+#[test]
+fn placement_options_turn_a_swap_into_a_replacement_and_back() {
+    use serde_json::json;
+    let temporary = tempfile::tempdir().unwrap();
+    let note = temporary.path().join("note.md");
+    let slot = |name: &str| {
+        let src = format!("{name}.png");
+        fs::write(temporary.path().join(&src), test_image_png()).unwrap();
+        json!({"type":"imageSlot","content":[{"type":"image","attrs":{"src":src,"alt":name}}]})
+    };
+    let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},
+        "content":[slot("甲图"), slot("乙图")]});
+    let body = format!("{}\n\n结尾段落\n", noteboard_document::authored_block(&grid));
+    fs::write(&note, &body).unwrap();
+    let mut harness = open_fixture(vec![note]);
+    let first = |h: &Harness| rich_blocks(h)[0]["content"][0]["content"][0]["attrs"]["src"].clone();
+    let second = |h: &Harness| rich_blocks(h)[0]["content"][1]["content"][0]["attrs"]["src"].clone();
+    for swap_back in [false, true] {
+        settle(&mut harness);
+        let from = pointer_target(&harness, "甲图");
+        let to = pointer_target(&harness, "乙图");
+        harness.context.input.pointer = Some(from);
+        harness.frame();
+        harness.context.input.pressed = true;
+        harness.context.input.down = true;
+        harness.frame();
+        harness.context.input.pointer = Some(to);
+        harness.frame();
+        harness.context.input.down = false;
+        harness.context.input.released = true;
+        harness.frame();
+        settle(&mut harness);
+        assert_eq!(first(&harness), "乙图.png");
+        assert_eq!(second(&harness), "甲图.png");
+        harness.click_label("放置选项");
+        harness.click_label("替换");
+        settle(&mut harness);
+        assert!(first(&harness).is_null());
+        assert_eq!(second(&harness), "甲图.png");
+        if swap_back {
+            harness.click_label("放置选项");
+            harness.click_label("互换");
+            settle(&mut harness);
+            assert_eq!(first(&harness), "乙图.png");
+            harness.key(Key::Escape);
+            assert!(label_bounds(&harness, "放置选项").is_empty());
+        } else {
+            harness.click_label("放置选项");
+            harness.click(300., 105.);
+            assert!(label_bounds(&harness, "放置选项").is_empty());
+        }
+        harness.shortcut('z');
+        assert_eq!(harness.app.active_tab().and_then(Tab::ready).unwrap().source.text(), body);
+    }
+}
+
+#[test]
 fn an_image_dragged_from_the_sidebar_is_copied_into_an_empty_cell() {
     let temporary = tempfile::tempdir().unwrap();
     let workspace = temporary.path().join("Workspace");
@@ -434,6 +544,7 @@ fn an_image_dragged_from_the_sidebar_is_copied_into_an_empty_cell() {
     harness.frame();
     harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some_and(|l| l.source.text().contains(".noteboard-assets")));
     assert!(staged(&rich_blocks(&harness)[1]["content"][1]["content"][0]));
+    assert!(label_bounds(&harness, "放置选项").is_empty());
     assert!(workspace.join("侧栏图.png").exists(), "the sidebar file is copied, not moved");
     harness.shortcut('z');
     let loaded = harness.app.active_tab().and_then(Tab::ready).unwrap();

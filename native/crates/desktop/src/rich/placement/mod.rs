@@ -5,14 +5,18 @@
 //! 2. The pointer resolves to a zone, held steady across band edges.
 //! 3. `plan` decides what releasing there does — a pure decision table.
 //! 4. `Document::place_rich_media` performs it as one undoable edit.
+//! 5. `options` can change how that edit was performed until the next edit.
 
 mod drag;
 mod hover;
+mod options;
 mod paste;
 mod plan;
 mod view;
 mod zones;
 
+pub(crate) use options::PlacementAnchor;
+pub(super) use options::Options;
 pub(crate) use plan::{Origin, Plan, Via};
 use plan::plan;
 pub(super) use view::State;

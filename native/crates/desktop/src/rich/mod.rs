@@ -934,6 +934,8 @@ impl RichView {
             self.block_controls.reset();
             ui.request_repaint();
         }
+        let option = self.placement_options(ui, source_version, palette);
+        action = action.or(option);
         let restart = self.numbering_preview.finish_if_closed(ui, document.revision());
         // Pressing an inline formula first moves the prose caret. Don't reflow its
         // paragraph until the release has decided which editor should get focus.

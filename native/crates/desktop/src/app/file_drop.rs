@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::image_sources::{
     ImageItem, MAX_ITEMS as MAX_PATHS, all_images, hover_count, image_items,
 };
-use crate::rich::placement::{Origin, Via};
+use crate::rich::placement::{Origin, PlacementAnchor, Via};
 use crate::{session::View, tab::TabId};
 use noteboard_document::{PlaceSource, PlaceTarget};
 
@@ -241,6 +241,7 @@ pub(super) struct ImageDrop {
     id: TabId,
     revision: u64,
     target: PlaceTarget,
+    anchor: Option<PlacementAnchor>,
     /// Show the note's confirmation card before placing.
     confirm: bool,
 }
@@ -547,6 +548,7 @@ impl Desktop {
             id,
             revision,
             target: plan.target,
+            anchor: Some(note.view.placement_anchor(at)),
             confirm: false,
         })
     }
@@ -621,6 +623,7 @@ impl Desktop {
                 id,
                 revision,
                 target,
+                anchor: None,
                 confirm,
             },
             items,
@@ -690,6 +693,7 @@ impl Desktop {
         let action = crate::rich::RichAction::Place {
             source: PlaceSource::New(nodes),
             target: target.target,
+            anchor: target.anchor,
         };
         if let Err(error) = crate::rich::handle_rich_action(loaded, action) {
             self.report(format!("无法插入图片：{error}"), true);

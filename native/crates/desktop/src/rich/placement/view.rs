@@ -17,6 +17,7 @@ pub(in crate::rich) struct State {
     point: Option<(f32, f32)>,
     pub(super) drag: Option<super::drag::Drag>,
     pub(super) confirm: Option<super::paste::Confirm>,
+    pub(in crate::rich) options: Option<super::Options>,
 }
 
 impl RichView {

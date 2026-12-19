@@ -1,6 +1,6 @@
-use super::{AnnotationTarget, RichAction};
+use super::{AnnotationTarget, RichAction, placement::Options};
 use crate::tab::{LoadedTab, Note};
-use noteboard_document::{Document, EditError, SemanticAnchor};
+use noteboard_document::{Document, EditError, PlaceTarget, SemanticAnchor};
 use serde_json::Value;
 use std::ops::Range;
 
@@ -108,6 +108,7 @@ pub(crate) fn handle_rich_action(loaded: &mut LoadedTab, action: RichAction) -> 
             loaded.replay_editor_history(redo);
             return loaded.sync_note();
         }
+        RichAction::Rearrange(target) => return rearrange(loaded, target),
         RichAction::Edit(range) => (range, None),
         RichAction::Replace { range, replacement } => (range, Some(replacement)),
         RichAction::MoveSelection(range) => {
@@ -283,6 +284,37 @@ fn local_selection(note: &Note, target: &SemanticAnchor) -> Option<(SemanticAnch
     Some((caret.clone(), caret))
 }
 
+/// Only the source editor owns the undo entry. Re-resolve the original
+/// addresses in its previous snapshot, then replace the redo branch in one edit.
+fn rearrange(loaded: &mut LoadedTab, target: PlaceTarget) -> Result<(), String> {
+    let Some(last) = loaded.note.as_mut().and_then(|note| note.view.placement.options.take()) else {
+        return Ok(());
+    };
+    if loaded.source.revision() != last.revision
+        || loaded.source.history_order(false) != Some(last.order)
+        || loaded.block.is_some()
+        || loaded.pending_source_edit()
+        || !last.offers(&target)
+    {
+        return Ok(());
+    }
+    if !loaded.source.undo() {
+        return Ok(());
+    }
+    let before = loaded.source.revision();
+    let result = loaded.sync_note().and_then(|()| {
+        write_semantic_edit(loaded, RichAction::Place {
+            source: last.source, target, anchor: Some(last.anchor),
+        })
+    });
+    // A rejected or stationary placement left the previous edit on the redo stack.
+    if loaded.source.revision() == before {
+        loaded.source.redo();
+        loaded.sync_note()?;
+    }
+    result
+}
+
 fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(), String> {
     let Some(note) = &mut loaded.note else {
         return Ok(());
@@ -317,6 +349,14 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         RichAction::JoinPreviousList(at) => note.document.source_byte_at(at).map(|byte| (byte, byte)),
         _ => target.as_ref().and_then(|at| local_selection(note, at))
             .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b))),
+    };
+    let placement = match &action {
+        RichAction::Place { source, target, anchor: Some(anchor) }
+            if Options::available(&note.document, source, target) =>
+        {
+            Some((source.clone(), target.clone(), *anchor))
+        }
+        _ => None,
     };
     let mut caret = match action {
         RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
@@ -428,7 +468,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 })
             })
         }
-        RichAction::Place { source, target } | RichAction::ConfirmPlace { source, target, .. } => note
+        RichAction::Place { source, target, .. } | RichAction::ConfirmPlace { source, target, .. } => note
             .document
             .place_rich_media(source, target)
             .map(|_| None),
@@ -531,7 +571,14 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         if let Some((from, to)) = selected {
             loaded.source.select_range(from..to);
         }
-        loaded.source.replace(range, &text);
+        if loaded.source.replace(range, &text) {
+            note.view.placement.options = placement.and_then(|(source, target, anchor)| {
+                let order = loaded.source.history_order(false)?;
+                // Refocusing the prose after a tall group scrolls the drop point out of view.
+                note.view.editor.select_table_structure();
+                Some(Options::new(source, target, anchor, loaded.source.revision(), order))
+            });
+        }
         if rebind && caret.is_none() && let Some(target) = &target {
             caret = local_selection(note, target);
         }

@@ -1825,7 +1825,7 @@ mod tests {
             }
         }
         match note.action.take() {
-            Some(RichAction::Place { source, target }) => Some((source, target)),
+            Some(RichAction::Place { source, target, .. }) => Some((source, target)),
             _ => None,
         }
     }
@@ -1844,7 +1844,7 @@ mod tests {
             let loaded = tab.ready_mut().unwrap();
             loaded.source.replace(0..0, source);
             loaded.sync_note().unwrap();
-            let action = RichAction::Place { source: from.clone(), target: to.clone() };
+            let action = RichAction::Place { source: from.clone(), target: to.clone(), anchor: None };
             handle_rich_action(loaded, action).unwrap();
             check(loaded.note.as_ref().unwrap().document.block_slice());
             handle_rich_action(loaded, RichAction::History { redo: false }).unwrap();

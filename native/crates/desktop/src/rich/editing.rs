@@ -46,7 +46,10 @@ pub(crate) enum RichAction {
     Place {
         source: noteboard_document::PlaceSource,
         target: noteboard_document::PlaceTarget,
+        anchor: Option<super::placement::PlacementAnchor>,
     },
+    /// Another target offered by the most recent placement.
+    Rearrange(noteboard_document::PlaceTarget),
     /// Images the app reads and stages before placing them. With `confirm`,
     /// the note asks first (see `placement::confirm`).
     PlaceItems {
