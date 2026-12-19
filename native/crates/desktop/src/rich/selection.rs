@@ -255,6 +255,12 @@ impl Editor {
         ))
     }
 
+    /// The line of the block just drawn, when its text fits on one.
+    pub(super) fn last_single_line(&self, block: usize, path: &[usize]) -> Option<Rect> {
+        let region = self.regions.last()?;
+        (region.layout.lines.len() == 1).then(|| self.last_first_line(block, path)).flatten()
+    }
+
     pub(super) fn selection_rect(&self, body: Rect) -> Option<Rect> {
         if self.dragging.is_some() || self.slash.is_some() || self.dismiss_selection_toolbar || self.context_menu_open {
             return None;

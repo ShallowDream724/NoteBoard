@@ -1477,6 +1477,33 @@ mod tests {
     }
 
     #[test]
+    fn a_one_line_fill_hugs_its_text_and_a_wrapped_one_spans_the_column() {
+        let filled = |text: &str| {
+            noteboard_document::authored_block(&serde_json::json!({"type":"paragraph",
+                "attrs":{"blockBackground":"#dbeafe"},"content":[{"type":"text","text":text}]}))
+        };
+        let source = format!("{}\n\n{}", filled("短句"), filled(&"很长的一段文字".repeat(30)));
+        let mut app = Panel {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(750.0, 410.0, 1.0).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut app); }
+        let mut rows = bounds(&context, "正文段落");
+        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let snapshot = target.snapshot();
+        let at = |x: f32, y: f32| snapshot.pixels[y as usize * snapshot.width as usize + x as usize];
+        let [short, long] = rows[..] else { panic!("{rows:?}") };
+        // Inside the top padding, left of the text, where the fill always is.
+        let fill = at(long.x - 4., long.y + 3.);
+        assert_eq!(at(short.x - 4., short.y + 3.), fill);
+        assert_ne!(at(short.x + 120., short.y + 3.), fill, "a short line's fill ends after its text");
+        assert_eq!(at(long.x + long.w - 4., long.y + 3.), fill, "a wrapped paragraph fills the column");
+    }
+
+    #[test]
     fn body_gutter_opens_the_menu_and_drags_a_complete_block() {
         let mut settings = noteboard_settings::Settings::default();
         settings.editor.enable_block_handle = true;

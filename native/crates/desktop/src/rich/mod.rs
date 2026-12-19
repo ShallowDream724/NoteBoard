@@ -1317,15 +1317,40 @@ impl Draw<'_, '_> {
                     let size = presentation.size;
                     let vertical = (size * 0.45).round();
                     let leading = size * (presentation.line_height - 1.).max(0.) / 2.;
-                    let (_, fill) = ui.column()
-                        .w_fill()
-                        .bg(background)
-                        .rounded(8)
-                        .px((vertical + leading).round())
-                        .py(vertical)
-                        .children_with_response(|ui| {
-                            self.node_contents(ui, node, depth);
-                        });
+                    let side = (vertical + leading).round();
+                    // A paragraph or heading on one line is filled only behind its text, as
+                    // print does with `width: fit-content`. The text keeps the full width, so
+                    // its wrapping never depends on the fill, which follows the line laid out
+                    // in the previous frame.
+                    let fit = ui.local(("fill-fit", self.index, self.path.clone()), || {
+                        std::rc::Rc::new(std::cell::Cell::new(None::<(f32, f32)>))
+                    });
+                    let mut fill = None;
+                    ui.stack().w_fill().children(|ui| {
+                        let backdrop = ui.column().bg(background).rounded(8).self_stretch();
+                        match fit.get() {
+                            Some((left, width)) => backdrop.w(width).ml(left).justify_self_start(),
+                            None => backdrop.w_fill(),
+                        }
+                        .children(|_| {});
+                        let (_, response) = ui.column()
+                            .w_fill()
+                            .px(side)
+                            .py(vertical)
+                            .children_with_response(|ui| {
+                                self.node_contents(ui, node, depth);
+                            });
+                        fill = Some(response.rect());
+                    });
+                    let fill = fill.unwrap_or_default();
+                    let line = matches!(name, "paragraph" | "heading")
+                        .then(|| self.editor.last_single_line(self.index, &self.path))
+                        .flatten()
+                        .filter(|line| line.w >= 1.);
+                    fit.set(line.map(|line| {
+                        let left = (line.x - fill.x - side).max(0.);
+                        (left, (line.w + 2. * side).min(fill.w - left))
+                    }));
                     // The drag handle stands left of the first line of text.
                     // Measure from the fill's edge instead, so that it stays
                     // outside the fill rather than over its padding.
@@ -1334,7 +1359,8 @@ impl Draw<'_, '_> {
                         && at.block_index == self.index
                         && at.path == self.path
                     {
-                        anchor.left = anchor.left.min(fill.rect().x);
+                        let edge = fill.x + fit.get().map_or(0., |(left, _)| left);
+                        anchor.left = anchor.left.min(edge);
                     }
                 } else {
                     self.node_contents(ui, node, depth);
