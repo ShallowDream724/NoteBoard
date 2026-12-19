@@ -384,6 +384,16 @@ fn mermaid_labels_follow_the_document_font_and_sketches_use_their_own() {
 }
 
 #[test]
+fn svg_combining_kana_survives_font_fallback() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><text x="4" y="28" font-family="Arial, Microsoft YaHei">Aか&#x3099;</text></svg>"#;
+    let fonts = crate::fonts::system();
+    assert_eq!(crate::fonts::split_runs(svg, &fonts), svg);
+    if fonts.faces().any(|face| face.families.iter().any(|(name, _)| name == "Microsoft YaHei")) {
+        assert!(has_ink(&rasterize_svg(svg.to_owned()).unwrap()));
+    }
+}
+
+#[test]
 fn svg_text_takes_each_character_from_the_first_listed_font_that_has_it() {
     let fonts = crate::fonts::system();
     let installed =
