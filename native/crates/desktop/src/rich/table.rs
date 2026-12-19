@@ -445,19 +445,17 @@ impl Draw<'_, '_> {
                     .scroll()
                     .flex_row()
                     .w_fill()
-                    .pb(10)
+                    // The bar widens to 10 px under the pointer: keep its strip
+                    // clear of the last row and of the caption below.
+                    .scrollbar_gutter()
                     .children_with_response(&mut draw);
                 horizontal_scroll = Some(response);
             } else {
                 draw(ui);
             }
-            let caption_gap = if self.needs_caption_button(node) {
-                4.
-            } else if editable {
-                14.
-            } else {
-                6.
-            };
+            // The placeholder sits where the caption will: clicking it opens
+            // the editor without moving the rows below.
+            let caption_gap = if editable { 14. } else { 6. };
             geometry.add_caption = super::aligned(
                 ui.column().w(width.min(available)).pt(caption_gap),
                 alignment,

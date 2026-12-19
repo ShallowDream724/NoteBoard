@@ -209,6 +209,13 @@ impl Draw<'_, '_> {
                 .is_some_and(|runs| !runs.is_empty())
     }
 
+    /// One line of caption text. An empty caption's placeholder takes exactly
+    /// this height so that opening the editor in its place moves nothing.
+    pub(super) fn caption_line(&self) -> f32 {
+        let presentation = self.content.presentation;
+        presentation.caption_size() * presentation.line_height
+    }
+
     /// The table uses the actual button bounds to keep selection handles clear.
     pub(super) fn caption_or_add(&mut self, ui: &mut Ui<'_>, node: &Value, owner: Rect) -> Rect {
         if !self.needs_caption_button(node) {
@@ -224,13 +231,14 @@ impl Draw<'_, '_> {
         let show = ui.input().pointer.is_some_and(|(x, y)| {
             x >= owner.x && x < owner.right() && y >= owner.y && y < owner.bottom() + 38.
         });
-        ui.column().w_fill().items_center().children(|ui| {
+        let line = self.caption_line();
+        ui.column().w_fill().h(line).items_center().justify_center().children(|ui| {
             let clear = Color::hex(0).alpha(0.);
             let button = ui
                 .button(label)
                 .aria_label(label)
                 .w(64)
-                .metrics(24., 8., 4., 12., 14.)
+                .metrics(line.min(24.), 8., 4., 12., 14.)
                 .ghost()
                 .colors(
                     clear,

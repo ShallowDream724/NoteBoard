@@ -78,6 +78,7 @@ pub(crate) struct RichView {
     scroll_target: Option<usize>,
     target_end: Option<usize>,
     center: Option<Center>,
+    revealed_focus: Option<usize>,
     editor: selection::Editor,
     block_controls: block_controls::Controls,
     numbering_preview: numbering::Preview,
@@ -185,6 +186,7 @@ impl RichView {
             scroll_target: None,
             target_end: None,
             center: None,
+            revealed_focus: None,
             editor: selection::Editor::default(),
             block_controls: block_controls::Controls::default(),
             numbering_preview: numbering::Preview::default(),
@@ -513,10 +515,14 @@ impl RichView {
             .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
             .or(previous_focus)
             .and_then(|block| shown.binary_search(&block).ok());
-        let focus = self
-            .editor
-            .focus_block()
-            .and_then(|block| shown.binary_search(&block).ok());
+        let focus_block = self.editor.focus_block();
+        let focus = focus_block.and_then(|block| shown.binary_search(&block).ok());
+        // Scroll the caret's block into view once per focus change. A caret on
+        // a node with no visible text (an empty carousel page, a new grid row)
+        // keeps `focus` set, and revealing it every frame would pull the view
+        // back whenever the user scrolls away.
+        let reveal = focus.filter(|_| focus_block != self.revealed_focus);
+        self.revealed_focus = focus_block;
         let focus_path = focus
             .filter(|_| keep_open)
             .and_then(|_| self.editor.selection().map(|(_, head)| &head.path)
@@ -596,7 +602,7 @@ impl RichView {
                         };
                     } else if scroll_delta != 0.0 {
                         position += scroll_delta;
-                    } else if let Some(focus) = focus {
+                    } else if let Some(focus) = reveal {
                         position = self.scroll.reveal(position, height, focus);
                     }
                     let position = self.scroll.clamp(position, height);
@@ -1310,15 +1316,25 @@ impl Draw<'_, '_> {
                     let size = presentation.size;
                     let vertical = (size * 0.45).round();
                     let leading = size * (presentation.line_height - 1.).max(0.) / 2.;
-                    ui.column()
+                    let (_, fill) = ui.column()
                         .w_fill()
                         .bg(background)
                         .rounded(8)
                         .px((vertical + leading).round())
                         .py(vertical)
-                        .children(|ui| {
+                        .children_with_response(|ui| {
                             self.node_contents(ui, node, depth);
                         });
+                    // The drag handle stands left of the first line of text.
+                    // Measure from the fill's edge instead, so that it stays
+                    // outside the fill rather than over its padding.
+                    if let Some(anchors) = &mut self.handle_anchors
+                        && let Some((at, anchor)) = anchors.last_mut()
+                        && at.block_index == self.index
+                        && at.path == self.path
+                    {
+                        anchor.left = anchor.left.min(fill.rect().x);
+                    }
                 } else {
                     self.node_contents(ui, node, depth);
                 }

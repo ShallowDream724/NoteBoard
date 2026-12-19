@@ -460,9 +460,27 @@ impl Draw<'_, '_> {
                     })
                 });
             }
-            if has_image && !has_caption && !self.content.read_only && was_hovered {
-                ui.row().w_fill().justify_center().children(|ui| {
-                    if ui.button("添加图注").small().ghost().clicked() {
+            if has_image && !has_caption && !self.content.read_only {
+                // Keep the caption's line whether or not the pointer is over
+                // the cell, so that neither showing the button nor opening the
+                // editor in its place changes the row's height.
+                let line = self.caption_line();
+                let palette = self.content.palette;
+                ui.row().w_fill().h(line).items_center().justify_center().children(|ui| {
+                    let clear = Color::hex(0).alpha(0.);
+                    let add = ui
+                        .button("添加图注")
+                        .aria_label("添加图注")
+                        .metrics(line.min(24.), 8., 4., 12., 14.)
+                        .ghost()
+                        .colors(
+                            clear,
+                            palette.hover,
+                            palette.active,
+                            if was_hovered { palette.faint } else { clear },
+                            palette.muted,
+                        );
+                    if add.clicked() {
                         self.change_media(|slot| {
                             if let Some(content) = slot["content"].as_array_mut() {
                                 content.push(json!({"type": "paragraph"}));
@@ -1915,6 +1933,83 @@ mod tests {
                         })
                     })
             );
+        }
+    }
+
+    #[test]
+    fn a_caret_on_a_new_empty_carousel_page_does_not_pin_the_scroll_position() {
+        let collection = json!({"type":"imageCollection","attrs":{"layout":"carousel","columns":1},
+            "content":[{"type":"imageSlot"}]});
+        let source = format!("{}{}", authored_block(&collection), "\n\n正文".repeat(80));
+        let mut note = Note {
+            rich: RichView::new(),
+            document: Document::open(Format::Markdown, &source),
+            action: None,
+        };
+        let mut theme = ThemeName::ChenGuang.theme();
+        theme.motion = 0.;
+        let mut context = Context::new(theme);
+        let mut target = Offscreen::new(940., 560., 1.).unwrap();
+        for _ in 0..4 { context.frame(&mut target, &mut note); }
+        // Where a rewrite of the collection leaves the caret: on the node
+        // itself, which draws no text that could take keyboard focus.
+        note.rich.editor.set_caret(SemanticAnchor { block_index: 0, path: Vec::new(), byte_in_value: 0 });
+        for _ in 0..3 { context.frame(&mut target, &mut note); }
+        assert_eq!(note.rich.editor.focus_block(), Some(0));
+        context.input.pointer = Some((470., 300.));
+        for _ in 0..6 {
+            context.input.scroll = 120.;
+            context.frame(&mut target, &mut note);
+        }
+        context.input.scroll = 0.;
+        for _ in 0..4 { context.frame(&mut target, &mut note); }
+        assert!(note.rich.scroll.offset > 500., "scrolled back to {}", note.rich.scroll.offset);
+    }
+
+    #[test]
+    fn caption_placeholders_open_in_place_and_grid_hover_keeps_the_row_height() {
+        use base64::Engine;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="teal"/></svg>"#;
+        let src = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg));
+        let image = json!({"type":"image","attrs":{"src":src,"alt":"山景","width":"50%"}});
+        let grid = json!({"type":"imageCollection","attrs":{"layout":"grid","columns":2},"content":[
+            {"type":"imageSlot","content":[image.clone()]}, {"type":"imageSlot","content":[image.clone()]}
+        ]});
+        let table = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |".to_owned();
+        let key = assets::Key::photo(&src, None).unwrap();
+        let bounds = |cx: &Context, name: &str| {
+            cx.accessibility().nodes.iter().filter_map(|(_, item)| {
+                (item.label() == Some(name) || item.value() == Some(name)).then(|| item.bounds()).flatten()
+            }).max_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap_or_else(|| panic!("missing {name}"))
+        };
+        for (block, label) in [(authored_block(&image), "添加图注"), (table, "添加表注"), (authored_block(&grid), "")] {
+            let mut note = Note {
+                rich: RichView::new(),
+                document: Document::open(Format::Markdown, &format!("{block}\n\n后面的正文")),
+                action: None,
+            };
+            let mut theme = ThemeName::ChenGuang.theme();
+            theme.motion = 0.;
+            let mut context = Context::new(theme);
+            let mut target = Offscreen::new(940., 560., 1.).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while label != "添加表注" && !assets::ready(&key) {
+                context.frame(&mut target, &mut note);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for _ in 0..4 { context.frame(&mut target, &mut note); }
+            let before = bounds(&context, "正文段落");
+            if label.is_empty() {
+                context.input.pointer = Some(button(&context, "山景"));
+                for _ in 0..4 { context.frame(&mut target, &mut note); }
+                assert_eq!(before, bounds(&context, "正文段落"), "hovering a grid cell resized its row");
+                continue;
+            }
+            let add = button(&context, label);
+            click(&mut context, &mut target, &mut note, add);
+            assert!(note.rich.caption_draft.is_some(), "{label} did not open the caption editor");
+            assert!((bounds(&context, "正文段落").y0 - before.y0).abs() < 0.5, "{label} moved the next block");
         }
     }
 }

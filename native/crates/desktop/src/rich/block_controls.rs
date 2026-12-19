@@ -1449,6 +1449,34 @@ mod tests {
     }
 
     #[test]
+    fn a_filled_paragraph_keeps_its_handle_outside_the_fill() {
+        let mut settings = noteboard_settings::Settings::default();
+        settings.editor.enable_block_handle = true;
+        let mut view = RichView::new();
+        view.configure(Presentation::new(&settings));
+        let filled = serde_json::json!({"type":"paragraph","attrs":{"blockBackground":"#dbeafe"},
+            "content":[{"type":"text","text":"带底色的段落"}]});
+        let source = format!("普通段落\n\n{}", noteboard_document::authored_block(&filled));
+        let mut app = Panel { view, document: Document::open(Format::Markdown, &source), action: None };
+        let mut context = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(750.0, 410.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        let mut rows = bounds(&context, "正文段落");
+        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(rows.len(), 2);
+        let mut handle = |row: Rect| {
+            context.input.pointer = Some((row.x + 5.0, row.y + row.h * 0.5));
+            for _ in 0..3 { context.frame(&mut target, &mut app); }
+            bounds(&context, "内容块操作")[0]
+        };
+        let plain = handle(rows[0]);
+        let filled = handle(rows[1]);
+        // The fill starts where unfilled text does, so both handles line up.
+        assert!((plain.x - filled.x).abs() < 0.5, "{plain:?} {filled:?}");
+        assert!(filled.x + filled.w < rows[1].x - 8.0, "{filled:?} {:?}", rows[1]);
+    }
+
+    #[test]
     fn body_gutter_opens_the_menu_and_drags_a_complete_block() {
         let mut settings = noteboard_settings::Settings::default();
         settings.editor.enable_block_handle = true;
