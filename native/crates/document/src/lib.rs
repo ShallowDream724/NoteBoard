@@ -85,6 +85,26 @@ pub fn authored_block(node: &Value) -> String {
     markdown::project(node)
 }
 
+/// A standalone thematic break, as recognized by the document parser.
+pub fn is_markdown_rule(line: &str) -> bool {
+    let body = line.trim_start_matches(' ');
+    let Some(&marker @ (b'*' | b'-' | b'_')) = body.as_bytes().first() else {
+        return false;
+    };
+    if line.len() - body.len() > 3 {
+        return false;
+    }
+    let mut count = 0;
+    for byte in body.bytes() {
+        if byte == marker {
+            count += 1;
+        } else if !matches!(byte, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditError(pub String);
 impl fmt::Display for EditError {
@@ -224,7 +244,7 @@ impl Document {
     /// At a separator, choose the following block. At EOF choose the final one.
     pub fn block_at(&self, byte: usize) -> Option<Block> {
         let blocks = self.block_slice();
-        let i = blocks.partition_point(|b| b.range.end <= byte);
+        let i = blocks.partition_point(|b| b.range.end < byte || b.range.end == byte && !b.is_blank_line());
         blocks.get(i).or_else(|| blocks.last()).cloned()
     }
 
@@ -234,7 +254,7 @@ impl Document {
         }
         let blocks = self.block_slice();
         let index = blocks
-            .partition_point(|b| b.range.end <= byte)
+            .partition_point(|b| b.range.end < byte || b.range.end == byte && !b.is_blank_line())
             .min(blocks.len().checked_sub(1)?);
         let range = &blocks[index].range;
         Some(BlockAnchor {

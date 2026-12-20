@@ -254,11 +254,14 @@ impl Document {
                 code["attrs"]["language"] = language.into();
             }
             (code, WritingFocus::Code)
-        } else if line.bytes().all(|b| b == b'-') && line.len() >= 3 {
-            (
-                markdown::node("horizontalRule", vec![]),
-                WritingFocus::Boundary,
-            )
+        } else if crate::is_markdown_rule(line) {
+            // The normal structural paste path supplies a trailing paragraph
+            // and its text anchor, in the same undo step as the rule.
+            let caret = self.replace_selection(
+                &run.anchor(0), &run.anchor(run.text.len()),
+                &[markdown::node("horizontalRule", vec![])], None, &[], false,
+            )?;
+            return Ok(Some(WritingOutcome { caret, focus: WritingFocus::Text }));
         } else if let Some(label) = line
             .strip_prefix(":::")
             .or_else(|| line.strip_prefix("：：："))
@@ -647,7 +650,9 @@ mod tests {
     fn writing_input_blocks_keep_literals_in_history() {
         for format in [Format::Markdown, Format::NoteBoard] {
             for (input, expected, focus) in [
-                ("---", "horizontalRule", WritingFocus::Boundary),
+                ("---", "horizontalRule", WritingFocus::Text),
+                ("***", "horizontalRule", WritingFocus::Text),
+                ("___", "horizontalRule", WritingFocus::Text),
                 ("···rust", "codeBlock", WritingFocus::Code),
                 ("```js", "codeBlock", WritingFocus::Code),
                 ("￥￥", "mathBlock", WritingFocus::BlockMath),
@@ -666,6 +671,13 @@ mod tests {
                     panic!("{format:?} {input:?} at {at:?}: {:?}", doc.block_slice())
                 });
                 assert_eq!(result.focus, focus);
+                if expected == "horizontalRule" {
+                    assert_eq!(result.caret, SemanticAnchor::block(1));
+                    assert_eq!(ty(doc.rich_subtree_node(&result.caret).unwrap()), "paragraph");
+                    if format == Format::Markdown {
+                        assert_eq!(doc.source(), "---\n\n");
+                    }
+                }
                 assert_eq!(
                     ty(doc.block_slice()[0].node.as_ref().unwrap()),
                     expected,

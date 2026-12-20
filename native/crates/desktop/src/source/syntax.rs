@@ -372,10 +372,7 @@ fn markdown(text: &str) -> Vec<(Range<usize>, Tone)> {
         }
         return spans;
     }
-    if ["---", "==="]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
+    if trimmed.starts_with("===") || noteboard_document::is_markdown_rule(text) {
         return vec![(indent..text.len(), Tone::Marker)];
     }
     let mut spans = Vec::new();

@@ -324,8 +324,10 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     };
     let mut revision = note.document.revision();
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
+    let deletes_block = matches!(action, RichAction::DeleteBoundaryNode { .. });
     let prefer_right = matches!(&action, RichAction::DeleteBoundaryNode { at, from: Some(from) }
-        if (from.block_index, &from.path) > (at.block_index, &at.path));
+        if from.block_index > at.block_index
+            || from.block_index == at.block_index && !from.path.starts_with(&at.path) && from.path > at.path);
     let target = structural_target(&note.document, &action);
     let table_cells = matches!(&action, RichAction::Table { path, .. }
         if target.as_ref().is_some_and(|at| at.path.len() > path.len()));
@@ -649,6 +651,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         }
         let previous = background_drop.then(|| (loaded.source.selection(), loaded.source.caret()));
         if loaded.source.replace(range, &text) {
+            note.view.editor.suppress_delete_repeat = deletes_block;
             if let Some((previous, head)) = previous {
                 let anchor = if previous.start == head { previous.end } else { previous.start };
                 let rebase = |byte| note.document.rebase_source_byte(revision, byte);

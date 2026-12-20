@@ -1,6 +1,6 @@
 use super::{attr, children, kind, text_of};
 use crate::palette::Palette;
-use cpui::Ui;
+use cpui::{Input, Key, Ui};
 use noteboard_document::{ContainerEdit, ContainerKind};
 use noteboard_document::{
     Block, BlockEdit, NumberingEdit, RichBlockMove, RichFormat, SemanticAnchor, TableEdit,
@@ -8,6 +8,16 @@ use noteboard_document::{
 };
 use serde_json::{Value, json};
 use std::{ops::Range, path::Path};
+
+pub(super) fn empty_editor_delete(input: &Input, allow_delete: bool) -> bool {
+    let deletes = |key| key == Key::Backspace || (allow_delete && key == Key::Delete);
+    input.preedit.is_empty()
+        && input.text.is_empty()
+        && !input.pressed
+        && !input.secondary
+        && input.keys.iter().all(|&key| deletes(key))
+        && input.keys.iter().any(|&key| input.has_fresh_key_press(key))
+}
 
 pub(crate) enum RichAction {
     BeginSource(SemanticAnchor),

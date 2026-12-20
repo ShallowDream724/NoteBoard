@@ -23,6 +23,7 @@ pub(super) struct Draft {
     pub(super) inline: Option<super::selection::FormulaEditor>,
     pub(super) was_focused: bool,
     pub(super) input_handoff: bool,
+    composing: bool,
     kind: Source,
     pending: Option<(usize, bool)>,
     height: f32,
@@ -40,6 +41,7 @@ impl Draft {
             inline: None,
             was_focused: false,
             input_handoff: false,
+            composing: false,
             kind,
             pending: Some((start, false)),
             height: 0.0,
@@ -509,7 +511,9 @@ impl Draw<'_, '_> {
             (false, false)
         };
         let composing = !ui.input().preedit.is_empty();
-        let empty = draft.text.trim().is_empty();
+        let was_composing = std::mem::replace(&mut draft.composing, composing);
+        let remove = !was_composing && draft.text.trim().is_empty()
+            && editing::empty_editor_delete(ui.input(), !diagram);
         let viewport = ui.window_size().1;
         let maximum = (viewport * 0.4).clamp(120.0, 480.0);
         let field = ui.column().w_fill().px(12).py(10);
@@ -560,19 +564,21 @@ impl Draw<'_, '_> {
             !diagram && draft.was_focused && !editor.focused() && !composing && !resize
                 && !ui.input().down;
         draft.was_focused |= editor.focused();
+        if remove && (editor.focused() || acquire_focus) && draft.text.trim().is_empty() {
+            *self.action = Some(RichAction::DeleteBoundaryNode {
+                at: SemanticAnchor { block_index: draft.block, path: draft.path.clone(), byte_in_value: 0 },
+                from: None,
+            });
+            ui.take_key(InputKey::Backspace);
+            if !diagram {
+                ui.take_key(InputKey::Delete);
+            }
+            self.source_draft.take();
+            ui.request_repaint();
+            return;
+        }
         if !diagram {
-            let remove = (editor.focused() || acquire_focus)
-                && !composing
-                && empty
-                && draft.text.trim().is_empty()
-                && (ui.input().keys.contains(&InputKey::Backspace)
-                    || ui.input().keys.contains(&InputKey::Delete));
-            if let Some(action) = if remove {
-                Some(RichAction::DeleteBoundaryNode {
-                    at: SemanticAnchor { block_index: draft.block, path: draft.path.clone(), byte_in_value: 0 },
-                    from: None,
-                })
-            } else if editor.changed() || handed_off {
+            if let Some(action) = if editor.changed() || handed_off {
                 draft.publish(self.block)
             } else {
                 if editor.focused() && self.editor.formula_history_pressed(ui) {
@@ -583,7 +589,7 @@ impl Draw<'_, '_> {
                 *self.action = Some(action);
                 ui.request_repaint();
             }
-            if !remove && !apply && !escape && !formula_blurred {
+            if !apply && !escape && !formula_blurred {
                 return;
             }
             if apply || escape {
@@ -833,7 +839,11 @@ mod tests {
 
     impl Pane {
         fn new(source: &str) -> Self {
-            let mut tab = Tab::draft(1, FileFormat::draft(FileKind::Markdown));
+            Self::with_format(FileKind::Markdown, source)
+        }
+
+        fn with_format(kind: FileKind, source: &str) -> Self {
+            let mut tab = Tab::draft(1, FileFormat::draft(kind));
             let loaded = tab.ready_mut().unwrap();
             loaded.source.replace(0..0, source);
             loaded.sync_note().unwrap();
@@ -874,6 +884,7 @@ mod tests {
             });
             if let Some(action) = action {
                 handle_rich_action(loaded, action).unwrap();
+                loaded.sync_note().unwrap();
                 self.version += u64::from(loaded.source.revision() != revision);
                 ui.request_repaint();
             }
@@ -941,6 +952,124 @@ mod tests {
         let loaded = app.tab.ready_mut().unwrap();
         let revision = loaded.source.revision();
         loaded.note.as_mut().unwrap().view.restore_selection(revision, (caret.clone(), caret));
+    }
+
+    #[test]
+    fn empty_formula_hint_sits_midway_between_paragraphs() {
+        for (width, scale, font_size) in [(800., 1., 16.), (408., 2., 23.)] {
+            let mut app = Pane::new("前文\n\n$$\n\n$$\n\n后文");
+            app.tab.ready_mut().unwrap().note.as_mut().unwrap().view.presentation.size = font_size;
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(width, 620., scale).unwrap();
+            for _ in 0..4 {
+                cx.frame(&mut surface, &mut app);
+            }
+            let tree = cx.accessibility();
+            let hint = tree.nodes.iter().find_map(|(_, node)| {
+                (node.value() == Some("点击编辑公式")).then(|| node.bounds()).flatten()
+            }).expect("empty formula hint");
+            let mut paragraphs: Vec<_> = tree.nodes.iter().filter_map(|(_, node)| {
+                (node.label() == Some("正文段落")).then(|| node.bounds()).flatten()
+            }).collect();
+            assert_eq!(paragraphs.len(), 2);
+            paragraphs.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            let above = hint.y0 - paragraphs[0].y1;
+            let below = paragraphs[1].y0 - hint.y1;
+            assert!(above > 0. && below > 0. && (above - below).abs() <= 1., "{above} vs {below}");
+        }
+    }
+
+    #[test]
+    fn empty_code_requires_a_new_backspace_then_returns_to_the_previous_paragraph() {
+        for (kind, fence) in [
+            (FileKind::Markdown, "~~~rust\nx\n~~~".to_owned()),
+            (FileKind::NoteBoard, authored_block(&json!({
+                "type": "codeBlock", "attrs": {"language": "rust"},
+                "content": [{"type": "text", "text": "x"}]
+            }))),
+        ] {
+            let mut app = Pane::with_format(kind, &format!("前文\n\n{fence}\n\n后文"));
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+            for _ in 0..3 {
+                cx.frame(&mut surface, &mut app);
+            }
+            click(&mut cx, &mut surface, &mut app, "代码内容");
+            cx.input.push_key(InputKey::End);
+            cx.frame(&mut surface, &mut app);
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            let empty = app.note().document.source().to_owned();
+            let blocks = app.note().document.block_slice();
+            assert_eq!(blocks.len(), 3, "{empty}");
+            assert!(blocks[1].text.is_empty(), "{empty}");
+
+            cx.input.push_key_event(InputKey::Backspace, true);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), empty);
+            cx.input.preedit = "ni".into();
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            cx.input.preedit.clear();
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), empty);
+
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), "前文\n\n后文");
+            assert!(cx.frame(&mut surface, &mut app).ime_area.is_some());
+            cx.input.push_key_event(InputKey::Backspace, true);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), "前文\n\n后文");
+
+            for (shortcut, expected) in [
+                (Shortcut::command('z'), empty.as_str()),
+                (Shortcut::command('z').shift(), "前文\n\n后文"),
+            ] {
+                cx.input.push_shortcut(shortcut);
+                cx.frame(&mut surface, &mut app);
+                cx.frame(&mut surface, &mut app);
+                assert_eq!(app.note().document.source(), expected);
+            }
+            cx.input.text = "新".into();
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), "前文新\n\n后文");
+        }
+    }
+
+    #[test]
+    fn deleting_an_empty_diagram_draft_undoes_to_the_saved_diagram() {
+        for (kind, source) in [
+            (FileKind::Markdown, "~~~mermaid\ngraph LR\nA-->B\n~~~".to_owned()),
+            (FileKind::NoteBoard, authored_block(&json!({
+                "type": "infographicBlock", "attrs": {"code": "infographic list-row-simple-horizontal-arrow"}
+            }))),
+        ] {
+            let original = format!("前文\n\n{source}\n\n后文");
+            let mut app = Pane::with_format(kind, &original);
+            let loaded = app.tab.ready_mut().unwrap();
+            handle_rich_action(loaded, RichAction::BeginSource(SemanticAnchor::block(1))).unwrap();
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+            for _ in 0..3 {
+                cx.frame(&mut surface, &mut app);
+            }
+            enter(&mut cx, &mut surface, &mut app, "");
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), original);
+            assert!(app.note().view.source_draft.as_ref().unwrap().text.is_empty());
+
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), "前文\n\n后文");
+            assert!(app.note().view.source_draft.is_none());
+            assert!(cx.frame(&mut surface, &mut app).ime_area.is_some());
+            cx.input.push_shortcut(Shortcut::command('z'));
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), original);
+        }
     }
 
     #[test]

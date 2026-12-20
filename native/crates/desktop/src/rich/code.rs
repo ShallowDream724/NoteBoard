@@ -9,6 +9,7 @@ use std::{
 use super::{Draw, RichAction, editing, glyphs::Glyph};
 use crate::{Palette, shell::disclosure, source::SourceEditor};
 use cpui::{IconName, Key, Ui};
+use noteboard_document::SemanticAnchor;
 
 struct Language {
     id: &'static str,
@@ -204,6 +205,10 @@ impl Draw<'_, '_> {
                     let max_height = (ui.window_size().1 - 136.).max(160.);
                     let height = source.fence_height(max_height);
                     let before = source.revision();
+                    let remove = !readonly
+                        && source.text_rope().len_bytes() == 0
+                        && !source.is_composing()
+                        && editing::empty_editor_delete(ui.input(), false);
                     let mut colors = p;
                     colors.paper = p.code_surface;
                     colors.sidebar = p.code_surface;
@@ -250,6 +255,17 @@ impl Draw<'_, '_> {
                     if before != source.revision() && !readonly {
                         change = Some(Edit::Body(source.text()));
                         state.reported = None;
+                    } else if remove && source.comparison_focused() && self.action.is_none() {
+                        *self.action = Some(RichAction::DeleteBoundaryNode {
+                            at: SemanticAnchor {
+                                block_index: self.index,
+                                path: self.path.clone(),
+                                byte_in_value: 0,
+                            },
+                            from: None,
+                        });
+                        ui.take_key(Key::Backspace);
+                        ui.request_repaint();
                     } else if !readonly
                         && source.comparison_focused()
                         && let Some(f) = &fence

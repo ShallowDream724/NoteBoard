@@ -172,44 +172,7 @@ impl Document {
                 byte_in_value: 0,
             });
         }
-        let edge = block.edit_range().end;
-        let eol = if self.source().contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let text = self.project_block(&paragraph).replace('\n', eol);
-        let separator = if self.source()[..edge].ends_with('\n') {
-            eol.to_owned()
-        } else {
-            eol.repeat(2)
-        };
-        let start = edge + separator.len();
-        let mut candidate = self.source().to_owned();
-        let suffix = if edge < candidate.len() {
-            eol.repeat(2)
-        } else {
-            String::new()
-        };
-        candidate.insert_str(edge, &format!("{separator}{text}{suffix}"));
-        let blocks = self.parse_source(&candidate);
-        let block_index = blocks
-            .iter()
-            .position(|block| {
-                block.range.start == start
-                    && block
-                        .node
-                        .as_ref()
-                        .is_some_and(|node| ty(node) == "paragraph")
-            })
-            .ok_or_else(selection_error)?;
-        self.set_source(&candidate)?;
-        let _ = self.view.set(blocks);
-        Ok(SemanticAnchor {
-            block_index,
-            path: Vec::new(),
-            byte_in_value: 0,
-        })
+        self.insert_block_paragraphs(block.edit_range().end, "")
     }
 
     pub fn format_rich_selection(

@@ -118,6 +118,64 @@ impl Document {
         .then_some((parent, index))
     }
 
+    /// The innermost wrapper containing just the current empty input. For a
+    /// table only the very first cell can stand for the entire grid.
+    pub fn empty_rich_container(&self, at: &SemanticAnchor) -> Option<SemanticAnchor> {
+        if at.byte_in_value != 0 || at.path.last() != Some(&0) {
+            return None;
+        }
+        let empty_body = |node: &Value| matches!(children(node), [child]
+            if ty(child) == "paragraph" && children(child).is_empty());
+        let mut parent = at.clone();
+        parent.path.pop();
+        let node = self.rich_subtree_node(&parent)?;
+        if !empty_body(node) {
+            return None;
+        }
+        match ty(node) {
+            "blockquote" | "githubAlert" | "disclosure" => {}
+            "listItem" | "taskItem" if parent.path.pop()? == 0 => {
+                let list = self.rich_subtree_node(&parent)?;
+                if !matches!(ty(list), "orderedList" | "bulletList" | "taskList")
+                    || children(list).len() != 1 {
+                    return None;
+                }
+            }
+            "tableCell" | "tableHeader" if parent.path.ends_with(&[0, 0]) => {
+                parent.path.truncate(parent.path.len() - 2);
+                let table = self.rich_subtree_node(&parent)?;
+                if ty(table) != "table" || !children(table).iter().flat_map(children).all(empty_body) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(parent)
+    }
+
+    /// A table's layout, a caption or an authored title can carry information
+    /// even after the last character in its input has been erased.
+    pub fn confirm_empty_container_removal(&self, at: &SemanticAnchor) -> bool {
+        let Some(node) = self.rich_subtree_node(at) else { return true };
+        let mut owner = node;
+        loop {
+            if owner["attrs"]["annotationId"].is_string() || owner["attrs"]["checked"] == true {
+                return true;
+            }
+            let [child] = children(owner) else { break };
+            owner = child;
+        }
+        let default = match ty(node) {
+            "table" => return true,
+            "githubAlert" => crate::CalloutKind::from_name(crate::attr(node, "kind"))
+                .unwrap_or(crate::CalloutKind::Note).title(),
+            "disclosure" => "更多内容",
+            _ => "",
+        };
+        let title = crate::attr(node, "title").trim();
+        !title.is_empty() && title != default
+    }
+
     /// The structural block immediately beyond a paragraph edge in the same writing scope.
     pub fn rich_adjacent_structure(&self, caret: &SemanticAnchor, forward: bool) -> Option<SemanticAnchor> {
         let mut paragraph = caret.clone();
@@ -256,9 +314,8 @@ impl Document {
     ) -> Result<(SemanticAnchor, bool), EditError> {
         let (parent, i) = self.nested_child_parent(at).ok_or_else(selection_error)?;
         let nodes = children(parent);
-        let cell_formula = matches!(ty(parent), "tableCell" | "tableHeader")
-            && ty(&nodes[i]) == "mathBlock";
-        if !cell_formula && self.nested_boundary_parent(at).is_none() {
+        let in_cell = matches!(ty(parent), "tableCell" | "tableHeader");
+        if !in_cell && self.nested_boundary_parent(at).is_none() {
             return Err(selection_error());
         }
         if !Block::is_structural_node(&nodes[i])
@@ -269,7 +326,7 @@ impl Document {
         let mut near = at.clone();
         // Cells have no structural gap UI. Keep a local text target if neither
         // adjacent block can accept typing through the rich-text editor.
-        if cell_formula
+        if in_cell
             && i.checked_sub(1).and_then(|prev| nodes.get(prev)).is_none_or(Block::is_structural_node)
             && nodes.get(i + 1).is_none_or(Block::is_structural_node)
         {
@@ -344,7 +401,11 @@ impl Document {
         self.insert_block_paragraphs(edge, text)
     }
 
-    fn insert_block_paragraphs(&mut self, edge: usize, text: &str) -> Result<SemanticAnchor, EditError> {
+    pub(super) fn insert_block_paragraphs(
+        &mut self,
+        edge: usize,
+        text: &str,
+    ) -> Result<SemanticAnchor, EditError> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let nodes: Vec<_> = text
             .split('\n')

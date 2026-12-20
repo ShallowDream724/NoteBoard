@@ -203,6 +203,7 @@ fn canonical(n: &Value) -> Value {
                         | "caption"
                 ))
                 || (k == "concealed" && val == false)
+                || (ty(n) == "disclosure" && k == "open" && val == true)
                 || (k == "indent" && val == 0)
                 || (ty(n) == "mathBlock" && k == "textColor" && val.is_null())
                 || (matches!(ty(n), "paragraph" | "heading") && k == "textAlign" && val == "left")

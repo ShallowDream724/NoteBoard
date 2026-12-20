@@ -83,11 +83,62 @@ fn parse_document(
     visit: Option<PreservationVisitor<'_>>,
 ) -> Vec<Block> {
     let mut blocks = parse_at(source, 0, "", preserved, 0, visit);
+    if preserved.is_none() {
+        restore_empty_paragraphs(source, &mut blocks);
+    }
     crate::annotations::resolve(source, &mut blocks);
     for b in &mut blocks {
         crate::positions::collect(source, b);
     }
     blocks
+}
+
+impl Block {
+    pub(crate) fn is_blank_line(&self) -> bool {
+        self.range.is_empty() && self.kind == crate::BlockKind::Paragraph
+    }
+}
+
+/// Projection joins top-level blocks with two line endings. A plain empty
+/// paragraph occupies a zero-width slot between such separators. Inspect only
+/// gaps between parsed blocks, never blank lines inside a fence or list.
+fn restore_empty_paragraphs(source: &str, blocks: &mut Vec<Block>) {
+    let mut extra = Vec::new();
+    let mut left = 0;
+    for i in 0..=blocks.len() {
+        let right = blocks.get(i).map_or(source.len(), |block| block.range.start);
+        if let Some(gap) = source.get(left..right)
+            && gap.len() >= 2
+            && gap.bytes().all(|b| matches!(b, b'\n' | b'\r'))
+        {
+            let mut at = left;
+            for (pair, (end, _)) in gap.match_indices('\n').skip(1).step_by(2).enumerate() {
+                if i == 0 || pair > 0 {
+                    extra.push((i, at));
+                }
+                at = left + end + 1;
+            }
+            if i == blocks.len() && at > left {
+                extra.push((i, at));
+            }
+        }
+        if let Some(block) = blocks.get(i) {
+            left = block.edit_range().end;
+        }
+    }
+    if extra.is_empty() {
+        return;
+    }
+    let mut result = Vec::with_capacity(blocks.len() + extra.len());
+    let mut raw = blocks.drain(..);
+    let mut consumed = 0;
+    for (index, at) in extra {
+        result.extend(raw.by_ref().take(index - consumed));
+        consumed = index;
+        result.push(display(at..at, node("paragraph", vec![])));
+    }
+    result.extend(raw);
+    *blocks = result;
 }
 
 type PreservationVisitor<'a> = &'a dyn Fn(Range<usize>, &Value, bool);
@@ -634,6 +685,7 @@ fn table_cell_blocks(source: &str, depth: usize) -> Vec<Value> {
 fn finish(f: Frame<'_>, source: &str) -> Vec<Value> {
     let mut c = f.children;
     let value = match f.tag {
+        Tag::HtmlBlock | Tag::Paragraph if source.trim() == "<br>" => node("paragraph", vec![]),
         Tag::Paragraph => {
             if c.len() == 1 && matches!(ty(&c[0]), "image" | "mathBlock") {
                 c.pop().unwrap()
@@ -908,7 +960,15 @@ fn literal_command(name: &str, value: &str) -> String {
     source
 }
 
+fn plain_blank(n: &Value) -> bool {
+    ty(n) == "paragraph" && children(n).is_empty()
+        && crate::native::equivalent(n, &node("paragraph", vec![]))
+}
+
 pub(crate) fn project(n: &Value) -> String {
+    if plain_blank(n) {
+        return String::new();
+    }
     try_projection(n, false, false)
 }
 
@@ -917,7 +977,17 @@ pub(crate) fn project_native(n: &Value) -> String {
 }
 
 fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
-    let child_source = |child: &Value| try_projection(child, nb, false);
+    let child_source = |child: &Value| {
+        // Nested Markdown parsers discard empty paragraphs at either end.
+        // A standalone break keeps their position without a private record.
+        if (!nb || matches!(ty(n), "blockquote" | "bulletList" | "taskList" | "orderedList"))
+            && plain_blank(child)
+        {
+            "<br>".to_owned()
+        } else {
+            try_projection(child, nb, false)
+        }
+    };
     let layout = (nb && matches!(ty(n), "paragraph" | "heading" | "mathBlock"))
         .then(|| block_layout(n))
         .flatten();
@@ -1052,16 +1122,15 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
             defs.join("\n\n")
         }
         "disclosure" | "githubAlert" => {
-            let content = children(n)
-                .iter()
-                .map(child_source)
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let content = match children(n) {
+                [only] if plain_blank(only) => String::new(),
+                body => body.iter().map(child_source).collect::<Vec<_>>().join("\n\n"),
+            };
             let mut header = if ty(n) == "disclosure" {
                 format!(
                     "fold {}{}",
                     json!(attr(n, "title")),
-                    if n["attrs"]["open"] == true {
+                    if n["attrs"]["open"].as_bool().unwrap_or(true) {
                         " open"
                     } else {
                         ""
@@ -1118,10 +1187,11 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
         "bulletList" | "orderedList" | "taskList" => {
             let mut rows = vec![];
             for (i, item) in children(n).iter().enumerate() {
-                let source = children(item)[crate::list_item_body_start(item)..]
+                let body = &children(item)[crate::list_item_body_start(item)..];
+                let source = body
                     .iter()
                     .map(|child| {
-                        if ty(child) == "paragraph" && children(child).is_empty() {
+                        if body.len() == 1 && plain_blank(child) {
                             String::new()
                         } else { child_source(child) }
                     })

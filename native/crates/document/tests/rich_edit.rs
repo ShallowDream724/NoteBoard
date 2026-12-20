@@ -66,6 +66,47 @@ fn nested_structural_boundaries_roundtrip_and_undo_inside_their_own_scope() {
 }
 
 #[test]
+fn markdown_empty_paragraphs_remain_editable_after_save_and_reopen() {
+    for eol in ["\n", "\r\n"] {
+        let initial = format!("前文{eol}## 标题{eol}");
+        let mut doc = Document::open(Format::Markdown, &initial);
+        let end = doc.rich_block_text_range(0).unwrap().1;
+        let blank = doc.insert_rich_paragraph_after(&end).unwrap();
+        assert_eq!(doc.source(), format!("前文{}## 标题{eol}", eol.repeat(4)));
+        let mut reopened = Document::open(Format::Markdown, &doc.try_serialize().unwrap());
+        let byte = reopened.source_byte_at(&blank).unwrap();
+        assert_eq!(reopened.semantic_anchor_at(byte), Some(blank.clone()));
+        reopened.replace_rich_selection(&blank, &blank, "新").unwrap();
+        assert_eq!(reopened.source(), format!("前文{eol}{eol}新{eol}{eol}## 标题{eol}"));
+        assert!(doc.undo());
+        assert_eq!(doc.source(), initial);
+    }
+}
+
+#[test]
+fn empty_inputs_in_markdown_containers_need_no_native_record() {
+    let blank = json!({"type":"paragraph"});
+    for block in [
+        json!({"type":"blockquote", "content":[blank]}),
+        json!({"type":"disclosure","attrs":{"title":"步骤"},"content":[blank]}),
+        json!({"type":"githubAlert","attrs":{"kind":"note"},"content":[blank]}),
+        json!({"type":"bulletList","content":[{"type":"listItem","content":[
+            {"type":"paragraph","content":[{"type":"text","text":"说明"}]}, blank
+        ]}]}),
+    ] {
+        let source = noteboard_document::authored_block(&block);
+        assert!(!source.contains("::: native"), "{source}");
+        let reopened = Document::open(Format::Markdown, &source);
+        assert_eq!(node(&reopened, 0)["type"], block["type"]);
+        assert_eq!(node(&reopened, 0)["content"], block["content"]);
+        assert_eq!(node(&reopened, 0)["attrs"]["title"], block["attrs"]["title"]);
+        if block["type"] == "disclosure" {
+            assert_eq!(node(&reopened, 0)["attrs"]["open"], true);
+        }
+    }
+}
+
+#[test]
 fn command_blocks_and_boundary_typing_preserve_the_insertion_position() {
     let mut doc = Document::open(Format::Markdown, "左边右边");
     let middle = anchor(0, &[0], "左边".len());

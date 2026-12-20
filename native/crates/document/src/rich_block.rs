@@ -258,7 +258,7 @@ impl Document {
                 .split(|block| block.node.as_ref().is_some_and(document_metadata))
                 .filter_map(|blocks| {
                     Some((
-                        deletion_range(self.source(), blocks.first()?.edit_range().start..blocks.last()?.edit_range().end),
+                        blocks.first()?.edit_range().start..blocks.last()?.edit_range().end,
                         &[][..],
                     ))
                 })
@@ -454,22 +454,6 @@ fn content_block(document: &Document, index: usize) -> Result<&Block, EditError>
 
 pub(super) fn document_metadata(node: &Value) -> bool {
     matches!(ty(node), "annotationStore" | "documentPresentation")
-}
-
-/// Remove one surrounding separator with a whole block or section.
-pub(super) fn deletion_range(source: &str, mut range: Range<usize>) -> Range<usize> {
-    let before = &source[..range.start];
-    let suffix = &source[range.end..];
-    let rest = suffix.trim_start_matches(['\r', '\n']);
-    if rest.is_empty() {
-        range.start = before.trim_end_matches(['\r', '\n']).len();
-        if range.start == 0 {
-            range.end = source.len();
-        }
-    } else if before.is_empty() || before.ends_with("\n\n") || before.ends_with("\r\n\r\n") {
-        range.end += suffix.len() - rest.len();
-    }
-    range
 }
 
 pub(super) fn text_edge(

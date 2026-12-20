@@ -661,28 +661,36 @@ fn project_edits(
                 .then(|| document.project_block(&markdown::node("annotationStore", retained)))
         })
         .collect();
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let mut candidate = String::with_capacity(source.len());
         let mut starts = Vec::with_capacity(expected.len());
         let mut unchanged = Vec::with_capacity(changes.len());
         let mut cursor = 0;
         let mut values = projections.iter();
-        for ((range, nodes), definitions) in changes.iter().zip(&definitions) {
+        for (change, ((range, nodes), definitions)) in changes.iter().zip(&definitions).enumerate() {
             candidate.push_str(&source[cursor..range.start]);
+            let boundary = list_boundaries.is_some_and(|b| b.binary_search(&range.start).is_ok());
+            if nodes.is_empty() && definitions.is_none() && !boundary {
+                // A removal (including the source half of a move) takes one
+                // separator with it. Further pairs belong to empty paragraphs.
+                let limit = changes.get(change + 1).map_or(source.len(), |(r, _)| r.start);
+                let after = &source[range.end..limit];
+                cursor = range.end;
+                cursor += remove_block_separator(&mut candidate, after);
+                unchanged.push((cursor, candidate.len()));
+                continue;
+            }
             let structural_insert = list_boundaries.is_some() && range.is_empty() && !nodes.is_empty();
-            if structural_insert && !candidate.is_empty() {
-                let missing = if let Some(prefix) = candidate.strip_suffix(eol) {
-                    usize::from(!prefix.ends_with(eol))
-                } else {
-                    2
-                };
+            let first = starts.len();
+            let blank_at = |i| projections.get(i).is_some_and(String::is_empty);
+            let separate = structural_insert || attempt > 0 && !nodes.is_empty();
+            if (separate || !nodes.is_empty() && blank_at(first)) && !candidate.is_empty() {
+                let missing = missing_breaks(&candidate, prev_line);
                 candidate.push_str(&eol.repeat(missing));
             } else if !candidate.is_empty() && !candidate.ends_with('\n') && range.is_empty() {
                 candidate.push_str(eol);
             }
-            if list_boundaries.is_some_and(|boundaries| boundaries.binary_search(&range.start).is_ok())
-                && nodes.is_empty()
-            {
+            if boundary && nodes.is_empty() {
                 candidate.push_str(markdown::LIST_BOUNDARY);
             }
             for (index, (node, block)) in nodes
@@ -708,24 +716,29 @@ fn project_edits(
                 push_source(&mut candidate, block, eol);
             }
             if let Some(definitions) = definitions {
-                candidate.push_str(eol);
-                candidate.push_str(eol);
+                if !nodes.is_empty() {
+                    candidate.push_str(eol);
+                    candidate.push_str(eol);
+                }
                 push_source(&mut candidate, definitions, eol);
             }
             let suffix = &source[range.end..];
-            if structural_insert && !suffix.is_empty() {
-                let missing = if let Some(suffix) = suffix.strip_prefix(eol) {
-                    usize::from(!suffix.starts_with(eol))
-                } else {
-                    2
-                };
-                candidate.push_str(&eol.repeat(missing));
+            let ends_blank = !nodes.is_empty() && blank_at(starts.len() - 1) && definitions.is_none();
+            if (separate || ends_blank) && !suffix.is_empty() && next_line(suffix) != Some("") {
+                candidate.push_str(&eol.repeat(missing_breaks(suffix, next_line)));
             }
             cursor = range.end;
             unchanged.push((cursor, candidate.len()));
         }
         candidate.push_str(&source[cursor..]);
-        let blocks = document.parse_source(&candidate);
+        let mut blocks = document.parse_source(&candidate);
+        // An empty file and its sole editable paragraph have the same source.
+        if blocks.is_empty() && expected.len() == 1 && projections[0].is_empty()
+            && candidate.trim_matches(['\r', '\n']).is_empty()
+        {
+            let at = starts[0];
+            blocks.push(crate::display(at..at, markdown::node("paragraph", vec![])));
+        }
         if !annotation_bodies.iter().all(|body| {
             blocks
                 .iter()
@@ -760,13 +773,48 @@ fn project_edits(
                 unchanged,
             });
         }
+        if attempt == 0 {
+            // A former heading next to prose can become one CommonMark
+            // paragraph. Try a real separator before using a lossless record.
+            continue;
+        }
         for (index, matched) in indices.iter().enumerate() {
             if matched.is_none() {
+                if projections[index].is_empty() {
+                    return Err(selection_error());
+                }
                 projections[index] = document.preserved_block(expected[index]);
             }
         }
     }
     Err(selection_error())
+}
+
+fn prev_line(text: &str) -> Option<&str> {
+    text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n'))
+}
+
+fn next_line(text: &str) -> Option<&str> {
+    text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n'))
+}
+
+fn missing_breaks(text: &str, strip: fn(&str) -> Option<&str>) -> usize {
+    strip(text).map_or(2, |rest| usize::from(strip(rest).is_none()))
+}
+
+/// Remove at most one delimiter, even in a file with mixed line endings.
+/// Keep two single newlines when both neighbors survive as separate blocks.
+fn remove_block_separator(before: &mut String, after: &str) -> usize {
+    if let Some(prefix) = prev_line(before) {
+        if let Some(rest) = prev_line(prefix) {
+            before.truncate(rest.len());
+        } else if after.is_empty() || next_line(after).is_none_or(|s| s.is_empty() || next_line(s).is_some()) {
+            before.truncate(prefix.len());
+        }
+    } else if let Some(suffix) = next_line(after) {
+        return after.len() - next_line(suffix).unwrap_or(suffix).len();
+    }
+    0
 }
 
 fn push_source(candidate: &mut String, block: &str, eol: &str) {

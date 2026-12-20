@@ -139,6 +139,34 @@ fn dragging_from_a_heading_into_a_list_supports_delete_undo_redo_and_typing() {
 }
 
 #[test]
+fn typed_rule_returns_to_prose_in_one_undo_step() {
+    for marker in ["***", "---"] {
+        let (_dir, mut h) = fixture("开头", "分隔线.md");
+        let (x, y) = button(&h, "正文段落").unwrap();
+        h.click(x, y);
+        h.key(Key::End);
+        h.key(Key::Enter);
+        let source = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().source.text();
+        assert_eq!(source(&h), "开头\n\n");
+        for ch in marker.chars() {
+            h.context.input.text.push(ch);
+            h.frame();
+        }
+        let literal = source(&h);
+        h.key(Key::Enter);
+        assert_eq!(source(&h), "开头\n\n---\n\n");
+        focused_caret(&mut h);
+        history(&mut h, false);
+        assert_eq!(source(&h), literal);
+        history(&mut h, true);
+        focused_caret(&mut h);
+        h.context.input.text.push('新');
+        h.frame();
+        assert_eq!(source(&h), "开头\n\n---\n\n新");
+    }
+}
+
+#[test]
 fn adjacent_rule_deletion_keeps_the_typing_edge_through_history() {
     for (source, key, paragraph, expected) in [
         ("甲\n\n---\n\n乙", Key::Delete, SemanticAnchor::block(0), "甲新"),

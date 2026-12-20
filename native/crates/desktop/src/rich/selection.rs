@@ -79,6 +79,7 @@ pub(super) struct Editor {
     completed_formula: Option<SemanticAnchor>,
     boundary: Option<(SemanticAnchor, bool)>,
     boundary_node: Option<BoundaryNode>,
+    pub(super) suppress_delete_repeat: bool,
     pending_boundary: Option<(SemanticAnchor, bool)>,
     boundaries: Vec<(SemanticAnchor, bool)>,
     hovered_boundary: Option<(SemanticAnchor, bool)>,
@@ -1076,7 +1077,14 @@ impl Editor {
         document: &Document,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        let input = self.input.take()?;
+        let mut input = self.input.take()?;
+        if self.suppress_delete_repeat {
+            input.keys.retain(|&key| !matches!(key, Key::Backspace | Key::Delete)
+                || ui.input().has_fresh_key_press(key));
+            if !input.keys.is_empty() || !input.text.is_empty() || ui.input().pressed {
+                self.suppress_delete_repeat = false;
+            }
+        }
         if let Some(node) = &self.boundary_node {
             let Some(key) = node.confirmation else {
                 return self.boundary_node_input(ui, document, input, node.at.clone());
@@ -1278,6 +1286,19 @@ impl Editor {
                     if key == Key::Backspace && let Some(pair) = self.writing.pair(document, &head) {
                         return Some(replace(&pair.start, &pair.end, ""));
                     }
+                    if key == Key::Backspace && self.caption_label.is_none()
+                        && let Some(at) = document.empty_rich_container(&head)
+                    {
+                        if !ui.input().has_fresh_key_press(key) {
+                            return None;
+                        }
+                        if document.confirm_empty_container_removal(&at) {
+                            self.boundary_node = Some(BoundaryNode { at, confirmation: Some(key), highlight_rect: None });
+                            ui.request_repaint();
+                            return None;
+                        }
+                        return Some(RichAction::DeleteBoundaryNode { at, from: Some(head) });
+                    }
                     if key == Key::Backspace && document.at_rich_list_item_start(&head) {
                         return Some(RichAction::FormatSelection {
                             from: anchor,
@@ -1285,13 +1306,8 @@ impl Editor {
                             format: RichFormat::LiftListItem,
                         });
                     }
-                    if key == Key::Backspace && self.caption_label.is_none() {
-                        if let Some(parent) = document.empty_rich_container(&head) {
-                            return Some(RichAction::DeleteBoundaryNode { at: parent, from: None });
-                        }
-                        if document.can_join_previous_list(&head) {
-                            return Some(RichAction::JoinPreviousList(head));
-                        }
+                    if key == Key::Backspace && self.caption_label.is_none() && document.can_join_previous_list(&head) {
+                        return Some(RichAction::JoinPreviousList(head));
                     }
                     if self.caption_label.is_none()
                         && let Some(at) = document.rich_adjacent_structure(&head, key == Key::Delete)

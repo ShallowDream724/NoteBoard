@@ -276,25 +276,6 @@ impl Document {
         self.replace_rich_selection(start, end, "\n")
     }
 
-    /// Backspace in a wrapper's sole empty paragraph deletes that wrapper.
-    pub fn empty_rich_container(&self, at: &SemanticAnchor) -> Option<SemanticAnchor> {
-        let mut parent = at.clone();
-        if at.byte_in_value != 0 || parent.path.pop()? != 0 {
-            return None;
-        }
-        let node = self.rich_subtree_node(&parent)?;
-        if !matches!(ty(node), "blockquote" | "githubAlert" | "disclosure")
-            || node["attrs"]["annotationId"].is_string()
-        {
-            return None;
-        }
-        let [child] = children(node) else { return None };
-        (ty(child) == "paragraph"
-            && children(child).is_empty()
-            && !child["attrs"]["annotationId"].is_string())
-        .then_some(parent)
-    }
-
     /// After the first Backspace lifted the row, its text is a sibling of
     /// the list. The next Backspace can safely cross this specific boundary.
     pub fn can_join_previous_list(&self, at: &SemanticAnchor) -> bool {

@@ -272,7 +272,7 @@ impl Document {
         } else {
             let i = blocks
                 .partition_point(|b| {
-                    b.range.end < byte || b.range.end == byte && b.range.is_empty()
+                    b.range.end < byte || b.range.end == byte && b.range.is_empty() && !b.is_blank_line()
                 })
                 .min(blocks.len().checked_sub(1)?);
             (i, &blocks[i])

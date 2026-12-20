@@ -9,7 +9,7 @@ use std::{
 /// Positive vertical margins of adjacent blocks collapse to the larger one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Flow {
-    Paragraph, Heading, List, Table, Callout, Disclosure, Collection, Rule, Figure, Math,
+    Paragraph, Heading, List, Table, Callout, Disclosure, Collection, Rule, Figure, Math, EmptyMath,
 }
 
 impl Flow {
@@ -22,7 +22,7 @@ impl Flow {
             "disclosure" => Self::Disclosure,
             "imageCollection" => Self::Collection,
             "horizontalRule" => Self::Rule,
-            "mathBlock" => Self::Math,
+            "mathBlock" => Self::math(super::attr(node, "latex")),
             "codeBlock" | "image" | "mermaidBlock" | "plantumlBlock" | "infographicBlock" => Self::Figure,
             _ => Self::Paragraph,
         }
@@ -34,10 +34,14 @@ impl Flow {
             BlockKind::List => Self::List,
             BlockKind::Table => Self::Table,
             BlockKind::Rule => Self::Rule,
-            BlockKind::Math => Self::Math,
+            BlockKind::Math => Self::math(&block.text),
             BlockKind::Code(_) | BlockKind::Image | BlockKind::Diagram(_) => Self::Figure,
             _ => Self::Paragraph,
         })
+    }
+
+    fn math(source: &str) -> Self {
+        if source.trim().is_empty() { Self::EmptyMath } else { Self::Math }
     }
 
     fn margins(self, size: f32, line_height: f32, editing: bool) -> (f32, f32) {
@@ -50,7 +54,7 @@ impl Flow {
             Self::Disclosure => (size, size),
             Self::Collection => (1.3 * size, 1.3 * size),
             Self::Rule => (12.0, 12.0),
-            Self::Figure => (16.0, 16.0),
+            Self::Figure | Self::EmptyMath => (16.0, 16.0),
             Self::Math => (0.0, 0.0),
         }
     }

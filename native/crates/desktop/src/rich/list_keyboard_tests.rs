@@ -224,6 +224,37 @@ fn list_keyboard_ctrl_z_y_share_history_with_source_mode() {
 }
 
 #[test]
+fn custom_container_title_survives_cancel_and_key_repeat() {
+    for header in ["note title=\"方法\"", "fold \"方法\" open"] {
+        let source = format!("前文\n\n::: {header}\n::: blank\n:::\n:::\n\n后文");
+        let mut pane = Pane::new(FileKind::NoteBoard, &source, 0);
+        let loaded = pane.0.ready_mut().unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        let inside = SemanticAnchor { block_index: 1, path: vec![0], byte_in_value: 0 };
+        note.view.restore_selection(loaded.source.revision(), (inside.clone(), inside));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+        for _ in 0..3 { cx.frame(&mut surface, &mut pane); }
+        for (key, repeat) in [
+            (Key::Backspace, false), (Key::Backspace, true),
+            (Key::Escape, false), (Key::Backspace, false),
+        ] {
+            cx.input.push_key_event(key, repeat);
+            cx.frame(&mut surface, &mut pane);
+            assert_eq!(pane.note().document.source(), source);
+        }
+        cx.input.push_key(Key::Backspace);
+        cx.frame(&mut surface, &mut pane);
+        cx.input.push_key_event(Key::Backspace, true);
+        cx.frame(&mut surface, &mut pane);
+        assert_eq!(pane.note().document.source(), "前文\n\n后文");
+        assert_eq!(pane.0.ready().unwrap().source.caret(), "前文".len());
+        pane.history(false);
+        assert_eq!(pane.note().document.source(), source);
+    }
+}
+
+#[test]
 fn list_keyboard_empty_container_backspace_preserves_neighbors_and_undo() {
     use noteboard_document::ContainerKind;
     for kind in [

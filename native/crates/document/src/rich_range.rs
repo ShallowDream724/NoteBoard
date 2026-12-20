@@ -185,19 +185,15 @@ impl Plan {
     pub(super) fn commit(
         self,
         document: &mut Document,
-        mut range: Range<usize>,
+        range: Range<usize>,
         bodies: &[Value],
     ) -> Result<SemanticAnchor, EditError> {
         if !self.gap {
             return document.commit_selection(range, self.paste, &self.path, bodies);
         }
-        let original = range.clone();
-        if self.paste.nodes.is_empty() {
-            range = rich_block::deletion_range(document.source(), range);
-        }
-        let start = range.start;
         let edit =
-            project_changes_with_annotations(document, &[(range, &self.paste.nodes)], bodies)?;
+            project_changes_with_annotations(document, &[(range.clone(), &self.paste.nodes)], bodies)?;
+        let start = range.start;
         let slot = edit
             .indices
             .first()
@@ -227,7 +223,7 @@ impl Plan {
                 let mut nodes = self.paste.nodes;
                 nodes.insert(0, markdown::node("paragraph", vec![]));
                 return document.commit_selection(
-                    original,
+                    range,
                     Paste {
                         nodes,
                         index: 0,
