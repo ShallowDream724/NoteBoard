@@ -214,6 +214,19 @@ impl Drops {
             .is_some_and(|drag| drag.moved || pointer.is_some_and(|at| distant(drag.start, at)))
     }
 
+    pub(crate) fn pane_drag(&self, ui: &Ui<'_>) -> Option<bool> {
+        let supported = |info: cpui::DropInfo| info.kinds.files || info.kinds.images || info.kinds.url;
+        if ui.dropped_info().is_some_and(supported) || !ui.dropped_files().is_empty() {
+            Some(false)
+        } else if ui.drop_hover().is_some_and(supported) {
+            Some(true)
+        } else if self.dragging(ui.pointer()) {
+            Some(ui.input().down && !ui.input().released)
+        } else {
+            None
+        }
+    }
+
     pub fn folder_hover(&self) -> Option<PathBuf> {
         self.external_hover
             .as_ref()
@@ -256,8 +269,8 @@ impl Desktop {
     pub(crate) fn route_file_drops(&mut self, ui: &mut Ui<'_>, layout: Layout) {
         // Resolve a release while the last hover's zone is still held, so a
         // side-by-side preview cannot turn into a replacement on release.
+        self.route_tab_drops(ui, layout.blocked);
         if !layout.blocked {
-            self.route_tab_drops(ui);
             self.route_external_release(ui, &layout);
         }
         self.route_external_hover(ui, &layout);

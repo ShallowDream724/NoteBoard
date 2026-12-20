@@ -217,6 +217,7 @@ pub(crate) struct Panes {
     pub group_rects: HashMap<GroupId, Rect>,
     pub layout_area: Option<Response>,
     pub tab_strips: HashMap<GroupId, TabStripDrop>,
+    pub tab_press: Option<(DragTab, (f32, f32))>,
     pub body_blocked: bool,
     groups: HashMap<GroupId, Group>,
     next: GroupId,
@@ -237,6 +238,7 @@ impl Default for Panes {
             group_rects: HashMap::new(),
             layout_area: None,
             tab_strips: HashMap::new(),
+            tab_press: None,
             body_blocked: false,
             groups: HashMap::from([(0, Group::default())]),
             next: 1,
@@ -801,6 +803,7 @@ mod tests {
     struct Workspace {
         desktop: Desktop,
         operation: Option<Operation>,
+        floating_tool: Option<Rect>,
     }
 
     impl App for Workspace {
@@ -810,6 +813,11 @@ mod tests {
                 operation(&mut self.desktop, ui);
             }
             self.desktop.ui(ui);
+            if let Some(rect) = self.floating_tool {
+                ui.overlay(cpui::Place::At(rect.x, rect.y))
+                    .size(rect.w, rect.h)
+                    .children_with_response(|_| {});
+            }
         }
     }
 
@@ -831,6 +839,7 @@ mod tests {
         Workspace {
             desktop,
             operation: None,
+            floating_tool: None,
         }
     }
 
@@ -910,14 +919,19 @@ mod tests {
         let panes = &app.desktop.panes;
         let root = panes.layout_area.unwrap().rect();
         let y = root.y + root.h / 2.;
-        let edge = (root.right() - 5., y);
+        let edge = (root.right() - 30., y);
         assert_eq!(panes.dock_at(edge, false), Some(Dock::Split(SplitTarget::Editor, Side::Right)));
         assert_eq!(
-            panes.dock_at((root.right() - 30., y), false),
+            panes.dock_at((root.right() - 64., y), false),
             Some(Dock::Split(SplitTarget::Group(1), Side::Right)),
         );
+        let divider = (panes.body_rects[&0].right() + PANE_DIVIDER / 2., y);
+        assert!(matches!(panes.dock_at(divider, false), Some(Dock::Split(SplitTarget::Group(_), _))));
         let preview = panes.projected_rect(panes.dock_at(edge, false).unwrap(), &[DragTab(1, 2)]).unwrap();
         let tab = panes.tab_strips[&1].tabs[0].1;
+        // Floating editor widgets must not steal drops from pane geometry.
+        app.floating_tool = Some(Rect::new(edge.0 - 12., edge.1 - 16., 24., 32.));
+        ctx.frame(&mut target, &mut app);
         ctx.input.pointer = Some((tab.x + 8., tab.y + tab.h / 2.));
         ctx.input.pressed = true;
         ctx.input.down = true;
@@ -955,7 +969,7 @@ mod tests {
             ctx.frame(&mut target, &mut app);
         }
         let root = app.desktop.panes.layout_area.unwrap().rect();
-        ctx.input.pointer = Some((root.x + root.w / 4., root.y + 5.));
+        ctx.input.pointer = Some((root.x + root.w / 4., root.y + 30.));
         ctx.input.dropped.push(path.clone());
         for _ in 0..4 {
             ctx.frame(&mut target, &mut app);

@@ -5,7 +5,7 @@ use crate::{
     Palette,
     app::{
         Desktop,
-        panes::{DragTab, GroupId, Layout, PANE_DIVIDER},
+        panes::{GroupId, Layout, PANE_DIVIDER},
     },
 };
 
@@ -47,6 +47,7 @@ impl Desktop {
         if split
             && ui.input().pressed
             && !self.panes.body_blocked
+            && self.drops.pane_drag(ui).is_none()
             && !*menu_open
             && self.pending_close.is_none()
             && self.save_dialog.is_none()
@@ -182,7 +183,7 @@ impl Desktop {
                         .overflow_hidden()
                         .bg(palette.titlebar),
                 )
-                .children(|ui| *menu_open |= self.tab_strip(ui, group, width, palette).0);
+                .children(|ui| *menu_open |= self.tab_strip(ui, group, width, tabs_height, palette).0);
             }
             let active = self.panes.active == group;
             let id = if active {
@@ -199,8 +200,8 @@ impl Desktop {
             let (_, response) = ui
                 .container(Style::stack().size(width, height).overflow_hidden())
                 .children_with_response(|ui| {
-                    let embedded = ui.drag_background::<DragTab, _>(|ui| {
-                        self.editor_area(ui, group, id, active, width, height, palette, menu_open)
+                    let embedded = self.with_pane_input(ui, |desktop, ui| {
+                        desktop.editor_area(ui, group, id, active, width, height, palette, menu_open)
                     });
                     if active {
                         *surface = embedded;

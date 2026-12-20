@@ -105,7 +105,7 @@ fn dropped_files_split_one_nested_group_and_a_tab_inserts_between_groups() {
     let right = h.app.panes.active;
     assert_ne!(0, right);
     let upper_right = h.app.panes.body_rects[&right];
-    drop_files(&mut h, (center(upper_right).0, upper_right.bottom() - 30.), files[3..].to_vec());
+    drop_files(&mut h, (center(upper_right).0, upper_right.bottom() - 68.), files[3..].to_vec());
     let lower = h.app.panes.active;
     let lower_rect = h.app.panes.group_rects[&lower];
     assert!(lower_rect.y > upper_right.y + 100.);
@@ -120,11 +120,64 @@ fn dropped_files_split_one_nested_group_and_a_tab_inserts_between_groups() {
         panic!("the lower pane should display both tabs");
     };
     let to = ((first.right() + second.x) / 2., center(first).1);
+    let body_sample = center(h.app.panes.body_rects[&0]);
+    let marker_sample = (second.x + 1., to.1);
+    let pixel = |h: &Harness, (x, y): (f32, f32)| {
+        let image = h.target.snapshot();
+        image.pixels[y as usize * image.width as usize + x as usize]
+    };
+    let body_before = pixel(&h, body_sample);
+    let marker_before = pixel(&h, marker_sample);
     drag_to(&mut h, center(from), to);
+    assert_eq!(pixel(&h, body_sample), body_before);
+    assert_ne!(pixel(&h, marker_sample), marker_before);
     release_drag(&mut h);
     assert_eq!(h.app.panes.tabs(0), [left, moved, right]);
     assert_eq!(h.app.panes.tabs(lower), [remaining]);
     assert_eq!(h.app.panes.active, 0);
+}
+
+#[test]
+fn tab_dropped_on_the_first_movement_can_split_the_editor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = ["a.txt", "b.txt"].into_iter().map(|name| {
+        let path = tmp.path().join(name);
+        fs::write(&path, name).unwrap();
+        path
+    }).collect();
+    let mut h = open_fixture(vec![paths[0].clone()]);
+    h.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    let body = h.app.panes.body_rects[&0];
+    drop_files(&mut h, center(body), vec![paths[1].clone()]);
+    let (id, tab) = h.app.panes.tab_strips[&0].tabs[1];
+    h.context.input.pointer = Some(center(tab));
+    h.context.input.pressed = true;
+    h.context.input.down = true;
+    h.frame();
+    h.context.input.pointer = Some((body.right() - 30., center(body).1));
+    release_drag(&mut h);
+    let group = h.app.panes.active;
+    assert_ne!(group, 0);
+    assert_eq!(h.app.panes.tabs(group), [id]);
+    assert_eq!(h.app.panes.tabs(0).len(), 1);
+}
+
+#[test]
+fn dragging_the_only_document_to_its_own_edge_opens_a_second_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("reading.md");
+    fs::write(&path, "正文").unwrap();
+    let mut h = open_fixture(vec![path]);
+    h.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    h.frame();
+    let body = h.app.panes.body_rects[&0];
+    let (id, tab) = h.app.panes.tab_strips[&0].tabs[0];
+    drag_to(&mut h, center(tab), (body.x + body.w * 0.71, center(body).1));
+    release_drag(&mut h);
+    assert_eq!(h.app.panes.group_rects.len(), 2);
+    assert_ne!(h.app.panes.active, 0);
+    assert_eq!(h.app.panes.tabs(0), [id]);
+    assert_eq!(h.app.panes.tabs(h.app.panes.active), [id]);
 }
 
 #[test]

@@ -38,13 +38,30 @@ impl Desktop {
         let path = tab.path.as_ref();
         let save =
             tab.ready().is_some() && !tab.parked && !self.files.busy && !self.saving.contains(&id);
-        if self.panes.split()
-            && ui.menu_item("合并分屏").icon(IconName::PanelRight).accent().clicked()
-        {
-            action = Some(Action::Merge);
-        }
+        let bindings = self.preferences.bindings();
         let mut item = |ui: &mut Ui<'_>, label, disabled, choice| {
-            if ui.menu_item(label).disabled(disabled).clicked() {
+            let row = ui.menu_item(label).disabled(disabled);
+            let row = match choice {
+                Action::Pin => row.icon(IconName::Pin),
+                Action::Merge => row.icon(IconName::PanelRightToEditor).accent(),
+                Action::Split(side, _) => row.icon(match side {
+                    Side::Right => IconName::ArrowRight,
+                    Side::Bottom => IconName::ArrowDown,
+                    Side::Left => IconName::ArrowLeft,
+                    Side::Top => IconName::ArrowUp,
+                }),
+                Action::Reference => row.icon(IconName::PanelRight),
+                Action::Separate => row.icon(IconName::ExternalLink),
+                Action::Save => row.icon(IconName::Save).shortcuts(bindings.keys("file.save")),
+                Action::SaveAs => row.shortcuts(bindings.keys("file.saveAs")),
+                Action::Rename => row.icon(IconName::Edit),
+                Action::CopyName => row.icon(IconName::Copy),
+                Action::CopyPath => row.icon(IconName::Link),
+                Action::Reveal => row.icon(IconName::FolderOpen),
+                Action::Close => row.icon(IconName::Close).shortcuts(bindings.keys("tab.close")),
+                Action::Batch(_) => row,
+            };
+            if row.clicked() {
                 action = Some(choice);
             }
         };
@@ -58,12 +75,17 @@ impl Desktop {
             false,
             Action::Pin,
         );
+        ui.menu_separator();
+        if self.panes.split() {
+            item(ui, "合并分屏", false, Action::Merge);
+        }
         let movable = self.can_split_tab(handle, group, false);
         item(ui, "移到右侧", !movable, Action::Split(Side::Right, false));
         item(ui, "移到下方", !movable, Action::Split(Side::Bottom, false));
-        ui.submenu("更多分屏").children(|ui| {
+        ui.submenu("更多分屏").icon(IconName::SplitView).children(|ui| {
             item(ui, "移到左侧", !movable, Action::Split(Side::Left, false));
             item(ui, "移到上方", !movable, Action::Split(Side::Top, false));
+            ui.menu_separator();
             ui.submenu("在另一栏同时查看")
                 .disabled(!self.can_split_tab(handle, group, true))
                 .children(|ui| {
@@ -84,9 +106,10 @@ impl Desktop {
             );
         });
         item(ui, "移到新窗口", !self.can_separate(id), Action::Separate);
+        ui.menu_separator();
         item(ui, "保存", !save, Action::Save);
+        item(ui, "另存为…", !save, Action::SaveAs);
         ui.submenu("文件操作").children(|ui| {
-            item(ui, "另存为…", !save, Action::SaveAs);
             item(
                 ui,
                 "重命名…",
@@ -95,6 +118,7 @@ impl Desktop {
             );
             item(ui, "复制文件名", path.is_none(), Action::CopyName);
             item(ui, "复制完整路径", path.is_none(), Action::CopyPath);
+            ui.menu_separator();
             item(
                 ui,
                 "在文件资源管理器中定位",
@@ -102,8 +126,9 @@ impl Desktop {
                 Action::Reveal,
             );
         });
+        ui.menu_separator();
         item(ui, "关闭", false, Action::Close);
-        ui.submenu("批量关闭").icon(IconName::Close).children(|ui| {
+        ui.submenu("批量关闭").children(|ui| {
             for (label, batch) in [
                 ("关闭其他标签", Batch::Others),
                 ("关闭左侧标签", Batch::Left),

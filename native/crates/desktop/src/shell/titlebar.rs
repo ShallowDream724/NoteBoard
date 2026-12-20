@@ -194,7 +194,7 @@ impl Desktop {
                 let left = 36.0 + documents_width;
                 let right = width - utility_width - waiting_width - caption_width;
                 let (strip_menu_open, drag) = if top_tabs.is_empty() {
-                    let (covered, used) = self.tab_strip(ui, self.panes.active, strip_width, palette);
+                    let (covered, used) = self.tab_strip(ui, self.panes.active, strip_width, HEADER, palette);
                     (covered, Rect::new(left + used, 0.0, (right - left - used).max(0.), HEADER))
                 } else {
                     self.top_tab_strips(ui, top_tabs, left, right, palette)
@@ -296,7 +296,7 @@ impl Desktop {
                 for (group, slot) in top_tab_slots(tabs, left, strip_end) {
                     let (menu, used) = ui.key(("pane-group", group), |ui| {
                         ui.container(Style::row().size(slot.w, HEADER).absolute().offset(slot.x - left, 0.).overflow_hidden())
-                            .children(|ui| self.tab_strip(ui, group, slot.w, palette))
+                            .children(|ui| self.tab_strip(ui, group, slot.w, HEADER, palette))
                     });
                     if slot.x - used_until > drag.w {
                         drag = Rect::new(used_until, 0., slot.x - used_until, HEADER);
@@ -311,7 +311,7 @@ impl Desktop {
         (covered, drag)
     }
 
-    pub(super) fn tab_strip(&mut self, ui: &mut Ui<'_>, group: GroupId, width: f32, palette: Palette) -> (bool, f32) {
+    pub(super) fn tab_strip(&mut self, ui: &mut Ui<'_>, group: GroupId, width: f32, height: f32, palette: Palette) -> (bool, f32) {
         let width = width.max(0.);
         let ids = self.panes.tabs(group).to_vec();
         let tabs: Vec<_> = ids.iter().filter_map(|id| self.tab(*id)).collect();
@@ -369,9 +369,10 @@ impl Desktop {
         let mut command = None;
         let mut drop_tabs = Vec::new();
         let mut drop_track = None;
+        let mut tab_press = None;
         let mut new_action = None;
         let mut menu_open = false;
-        let (_, drop_area) = ui.container(Style::row().h(HEADER)).children_with_response(|ui| {
+        let (_, drop_area) = ui.container(Style::row().size(width, height)).children_with_response(|ui| {
             let mut render_tab = |ui: &mut Ui<'_>, index: usize, width: f32| {
                 let tab = tabs[index];
                 let handle = DragTab(group, tab.id);
@@ -389,13 +390,18 @@ impl Desktop {
                     );
                     if close.clicked() {
                         closed = Some(tab.id);
-                    } else if tap.clicked()
+                    } else if (tap.clicked() && self.panes.released_tab_press(ui) != Some(handle))
                         || (tap.focused()
                             && ui.input().keys.iter().any(|key| {
                                 matches!(key, Key::Enter | Key::Space)
                             }))
                     {
                         activated = Some(tab.id);
+                    }
+                    if ui.input().pressed && tap.pressed() && !ui.input().touch
+                        && let Some(point) = ui.pointer()
+                    {
+                        tab_press = Some((handle, point));
                     }
                     ui.drag_source(&tap, || handle);
                     drop_tabs.push((tab.id, tap.rect()));
@@ -528,6 +534,9 @@ impl Desktop {
             track: drop_track,
             tabs: drop_tabs,
         });
+        if tab_press.is_some() {
+            self.panes.tab_press = tab_press;
+        }
         if let Some(id) = activated {
             self.activate_in_group(group, id, ui);
         }

@@ -359,11 +359,21 @@ impl<'a> Ui<'a> {
     /// Keep a subtree laid out while a drag of type `T` belongs to an enclosing
     /// drop target. Neither widgets nor edge scrolling inside it take the drag.
     pub fn drag_background<T: 'static, R>(&mut self, f: impl FnOnce(&mut Ui<'a>) -> R) -> R {
-        let ctx = &mut *self.ctx;
-        let Some(drag) = ctx.drag.as_ref().filter(|d| d.payload.is::<T>()) else {
+        let Some(drag) = self.ctx.drag.as_ref().filter(|d| d.payload.is::<T>()) else {
             return f(self);
         };
-        let released = drag.dropped;
+        self.pointer_background(!drag.dropped, f)
+    }
+
+    /// Lay out a subtree without routing pointer, button, or wheel input to
+    /// it. While a gesture is still held, keep its widgets passive in the
+    /// next pass's hit test as well.
+    pub fn pointer_background<R>(
+        &mut self,
+        held: bool,
+        f: impl FnOnce(&mut Ui<'a>) -> R,
+    ) -> R {
+        let ctx = &mut *self.ctx;
         let (widgets, scrollers) = (ctx.widgets.len(), ctx.scrollers.len());
         let input = &mut ctx.input;
         let pointer = input.pointer.take();
@@ -381,7 +391,7 @@ impl<'a> Ui<'a> {
         (ctx.hot, ctx.hot_decoration, ctx.hot_tooltip) = hover;
         // Hits are consumed by the next pass. Restore them on release even
         // when the drag ends outside every valid target.
-        if !released {
+        if held {
             ctx.passive.extend(ctx.widgets[widgets..].iter().map(|w| w.0));
             ctx.passive.extend(ctx.scrollers[scrollers..].iter().map(|s| s.0));
         }
@@ -438,11 +448,21 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn take_dropped_outside<T: 'static>(&mut self) -> Option<T> {
+        self.take_window_drop(true)
+    }
+
+    /// Takes a `T` dropped inside the window this frame. Use this for a drop
+    /// surface that resolves its own hit geometry and popup blocking.
+    pub fn take_dropped_inside<T: 'static>(&mut self) -> Option<T> {
+        self.take_window_drop(false)
+    }
+
+    fn take_window_drop<T: 'static>(&mut self, outside: bool) -> Option<T> {
         let ready = self
             .ctx
             .drag
             .as_ref()
-            .is_some_and(|d| d.dropped && d.outside && d.payload.is::<T>());
+            .is_some_and(|d| d.dropped && d.outside == outside && d.payload.is::<T>());
         if !ready {
             return None;
         }

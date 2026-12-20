@@ -558,9 +558,9 @@ impl Desktop {
                         embed = self.editor_panes(ui, initial, height, palette, menu_open);
                     })
                     .second(|ui| {
-                        closed = ui.drag_background::<crate::app::panes::DragTab, _>(|ui| {
-                            self.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {
-                                self.reference.ui(ui, tab, available - initial, height, palette)
+                        closed = self.with_pane_input(ui, |desktop, ui| {
+                            desktop.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {
+                                desktop.reference.ui(ui, tab, available - initial, height, palette)
                             })
                         });
                     });
@@ -580,6 +580,18 @@ impl Desktop {
             ui.request_repaint();
         }
         embed
+    }
+
+    fn with_pane_input<'a, R>(
+        &mut self,
+        ui: &mut Ui<'a>,
+        render: impl FnOnce(&mut Self, &mut Ui<'a>) -> R,
+    ) -> R {
+        if let Some(held) = self.drops.pane_drag(ui) {
+            ui.pointer_background(held, |ui| render(self, ui))
+        } else {
+            ui.drag_background::<crate::app::panes::DragTab, _>(|ui| render(self, ui))
+        }
     }
 
     fn drop_editor_width(&self, width: f32) -> f32 {

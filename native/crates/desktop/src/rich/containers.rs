@@ -72,7 +72,7 @@ impl Draw<'_, '_> {
                         });
                         if self.content.note_layout && !self.path.is_empty() && !has_nested_handle {
                             if self.content.read_only {
-                                ui.row().w(ACTION_SIZE);
+                                ui.row().size(ACTION_SIZE, ACTION_SIZE);
                                 return;
                             }
                             let hovered = ui
@@ -161,6 +161,7 @@ impl Draw<'_, '_> {
                                 color,
                                 size,
                                 self.content.read_only,
+                                self.content.note_layout,
                                 palette,
                             ) {
                                 self.container_edit(ContainerKind::Callout, edit);
@@ -179,7 +180,7 @@ impl Draw<'_, '_> {
                                 // A clipped column has no intrinsic height. Reserve the same
                                 // line box as the icon, including when editing is disabled.
                                 ui.column().w_fill().min_w(0).h(size * 1.5).overflow_hidden().children(|ui| {
-                                    if self.content.read_only {
+                                    if !self.content.note_layout {
                                         ui.text(title)
                                             .text_color(color)
                                             .text_size(size)
@@ -190,24 +191,29 @@ impl Draw<'_, '_> {
                                             .font_weight(cpui::FontWeight(650));
                                     } else {
                                         let clear = background.alpha(0.0);
-                                        let response = ui
-                                            .button(title)
-                                            .ghost()
-                                            .colors(
-                                                clear,
-                                                color.alpha(0.08),
-                                                color.alpha(0.15),
-                                                color,
-                                                color,
-                                            )
-                                            .metrics(size * 1.5, 0.0, 4.0, size, size)
-                                            .font(cpui::FontKind::Custom(0))
-                                            .font_weight(cpui::FontWeight(650))
-                                            .aria_label("编辑提示块标题")
-                                            .tooltip("编辑提示块标题")
-                                            .response();
-                                        if let Some(edit) =
-                                            appearance_popover(ui, &response, node, preset, palette)
+                                        let mut theme = ui.theme();
+                                        theme.disabled_opacity = 1.;
+                                        let response = ui.with_theme(theme, |ui| {
+                                            ui.button(title)
+                                                .ghost()
+                                                .colors(
+                                                    clear,
+                                                    color.alpha(0.08),
+                                                    color.alpha(0.15),
+                                                    color,
+                                                    color,
+                                                )
+                                                .metrics(size * 1.5, 0.0, 4.0, size, size)
+                                                .font(cpui::FontKind::Custom(0))
+                                                .font_weight(cpui::FontWeight(650))
+                                                .aria_label("编辑提示块标题")
+                                                .tooltip("编辑提示块标题")
+                                                .disabled(self.content.read_only)
+                                                .response()
+                                        });
+                                        if !self.content.read_only
+                                            && let Some(edit) =
+                                                appearance_popover(ui, &response, node, preset, palette)
                                         {
                                             self.container_edit(ContainerKind::Callout, edit);
                                         }
@@ -215,12 +221,16 @@ impl Draw<'_, '_> {
                                 });
                             }
                         });
-                    if !self.content.read_only {
+                    if self.content.note_layout {
                         ui.row()
                             .justify_self_end()
                             .self_start()
                             .offset(size - 5.0 - marker_inset, 5.0 - size * 0.8)
                             .children(|ui| {
+                                if self.content.read_only {
+                                    ui.row().size(ACTION_SIZE, ACTION_SIZE);
+                                    return;
+                                }
                                 let anchor = action_button_with_visibility(
                                     ui,
                                     palette,
@@ -348,7 +358,7 @@ impl Draw<'_, '_> {
                         let reserved = FOLD_INSET * 2. + gutter + FOLD_CHEVRON + 6. + 24.
                             + if self.content.note_layout { ACTION_SIZE + 6. } else { 0. };
                         let room = (frame.w - reserved).max(48.);
-                        if self.content.read_only || annotation_body {
+                        if !self.content.note_layout || annotation_body {
                             let font = cpui::Font::new(cpui::FontKind::Custom(0), size * 0.94)
                                 .weight(cpui::FontWeight::SEMIBOLD);
                             let width = (ui.measure_text(font, label).ceil() + 2.).min(room);
@@ -359,7 +369,13 @@ impl Draw<'_, '_> {
                                 .text_size(size * 0.94)
                                 .font_semibold()
                                 .text_color(palette.ink);
-                        } else if let Some(title) = disclosure_title(ui, label, size * 0.94, room) {
+                        } else if let Some(title) = disclosure_title(
+                            ui,
+                            label,
+                            size * 0.94,
+                            room,
+                            self.content.read_only,
+                        ) {
                             self.container_edit(
                                 ContainerKind::Disclosure,
                                 ContainerEdit::Title(Some(title)),
@@ -373,7 +389,11 @@ impl Draw<'_, '_> {
                             ui.set_cursor(CursorIcon::Pointer);
                         }
                         toggle |= rest.clicked();
-                        if !self.content.read_only && !annotation_body {
+                        if self.content.note_layout && !annotation_body {
+                            if self.content.read_only {
+                                ui.row().size(ACTION_SIZE, ACTION_SIZE);
+                                return;
+                            }
                             let anchor = action_button_with_visibility(
                                 ui,
                                 palette,
@@ -463,7 +483,7 @@ impl Draw<'_, '_> {
         if self.content.note_layout && needs_container_tail(node) {
             let height = self.content.presentation.size * 1.5;
             if self.content.read_only {
-                ui.row().h(height);
+                ui.row().w_fill().h(height);
                 return;
             }
             let label = match kind {
@@ -550,11 +570,18 @@ fn action_button_with_visibility(
 }
 
 /// The title, as wide as its text up to `room`, so the rest of the row stays a toggle.
-fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32, room: f32) -> Option<String> {
+fn disclosure_title(
+    ui: &mut Ui<'_>,
+    label: &str,
+    size: f32,
+    room: f32,
+    read_only: bool,
+) -> Option<String> {
     let (mut value, was_focused) =
         ui.local(("disclosure-title", label), || (label.to_owned(), false));
     let mut theme = ui.theme();
     theme.font_size = size;
+    theme.disabled_opacity = 1.;
     let shown = if value.is_empty() { "标题" } else { value.as_str() };
     // The title is document text: measure and edit it in the document's font.
     let font = cpui::Font::new(cpui::FontKind::Custom(0), size).weight(cpui::FontWeight::SEMIBOLD);
@@ -562,20 +589,27 @@ fn disclosure_title(ui: &mut Ui<'_>, label: &str, size: f32, room: f32) -> Optio
     let width = (text.ceil() + 4. + size).clamp(48., room);
     let field = ui.column().w(width).px(2).pt(2).pb(1).children(|ui| {
         let field = ui.with_theme(theme, |ui| {
-            ui.text_input(&mut value)
+            let field = ui.text_input(&mut value)
                 .unframed()
                 .font(cpui::FontKind::Custom(0))
                 .font_weight(cpui::FontWeight::SEMIBOLD)
                 .w_fill()
                 .aria_label("折叠块标题")
                 .placeholder("标题")
-                .max_length(500)
-                .response()
+                .max_length(500);
+            if read_only {
+                field.read_only().disabled(true).response()
+            } else {
+                field.response()
+            }
         });
         let underline = theme.ring.alpha(if field.focused() { 1. } else { 0. });
         ui.column().w_fill().h(1).bg(underline).children(|_| {});
         field
     });
+    if read_only {
+        return None;
+    }
     let escape = super::cancelled_input(ui, &field);
     let submitted = field.submitted();
     if field.focused() && (submitted || escape) {
@@ -642,6 +676,7 @@ fn callout_icon(
     color: Color,
     size: f32,
     read_only: bool,
+    note_layout: bool,
     palette: Palette,
 ) -> Option<ContainerEdit> {
     let icon = attr(node, "icon");
@@ -654,7 +689,7 @@ fn callout_icon(
                 .map(|(_, _, glyph)| *glyph)
         })
         .or_else(|| (icon.is_empty() || icon.is_ascii()).then_some(callout_icon_name(preset)));
-    if read_only {
+    if !note_layout {
         if let Some(glyph) = glyph {
             ui.canvas(size * 1.3, size * 1.5).decorative().paint(|p| {
                 p.bitmap(
@@ -670,18 +705,26 @@ fn callout_icon(
     let color = if glyph.is_some() { color } else { palette.ink };
     let clear = color.alpha(0.0);
     let label = "更换提示块图标";
-    let mut button = ui
-        .button(if glyph.is_some() { label } else { icon })
-        .ghost()
-        .aria_label(label)
-        .tooltip(label)
-        .w(size * 1.3)
-        .metrics(size * 1.5, 0.0, 4.0, size, size * 1.15)
-        .colors(clear, color.alpha(0.09), color.alpha(0.16), color, color);
-    if let Some(glyph) = glyph {
-        button = button.icon(&glyph.stroked_bitmap(color, 22)).icon_only();
+    let mut theme = ui.theme();
+    theme.disabled_opacity = 1.;
+    let anchor = ui.with_theme(theme, |ui| {
+        let mut button = ui
+            .button(if glyph.is_some() { label } else { icon })
+            .ghost()
+            .aria_label(label)
+            .tooltip(label)
+            .w(size * 1.3)
+            .metrics(size * 1.5, 0.0, 4.0, size, size * 1.15)
+            .colors(clear, color.alpha(0.09), color.alpha(0.16), color, color)
+            .disabled(read_only);
+        if let Some(glyph) = glyph {
+            button = button.icon(&glyph.stroked_bitmap(color, 22)).icon_only();
+        }
+        button.response()
+    });
+    if read_only {
+        return None;
     }
-    let anchor = button.response();
     ui.popover(&anchor)
         .children(|ui| {
             let mut edit = None;
@@ -1091,6 +1134,81 @@ mod tests {
         context.input.released = true;
         context.frame(target, pane);
         context.frame(target, pane);
+    }
+
+    #[test]
+    fn passive_pane_preserves_callout_and_disclosure_layout() {
+        let disclosure = noteboard_document::authored_block(&serde_json::json!({
+            "type": "disclosure",
+            "attrs": { "title": "可展开的例题", "open": true },
+            "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "折叠块正文" }] },
+                { "type": "horizontalRule" }
+            ]
+        }));
+        let mut document = Document::open(
+            Format::Markdown,
+            &format!(
+                "> [!NOTE]\n> 带标题的提示块。\n\n> [!TIP]\n> 这段提示足够长，会在窄窗格中换行。\n\n{disclosure}\n\n后续正文。"
+            ),
+        );
+        for edit in [
+            ContainerEdit::Icon(Some("💡".into())),
+            ContainerEdit::Title(Some(String::new())),
+        ] {
+            document
+                .edit_container(1, &[], ContainerKind::Callout, edit)
+                .unwrap();
+        }
+        let theme = ThemeName::ChenGuang;
+        let mut pane = Pane {
+            theme,
+            view: RichView::new(),
+            document,
+            action: None,
+        };
+        let mut context = Context::new(theme.theme());
+        let mut target = Offscreen::new(360., 500., 1.).unwrap();
+        let controls = |context: &Context, disabled: bool| {
+            let tree = context.accessibility();
+            ["更换提示块图标", "编辑提示块标题", "折叠块标题"].map(|label| {
+                let mut bounds: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| {
+                        (node.label() == Some(label) && node.is_disabled() == disabled)
+                            .then(|| node.bounds())
+                            .flatten()
+                    })
+                    .collect();
+                bounds.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+                bounds
+            })
+        };
+        for _ in 0..5 {
+            context.frame(&mut target, &mut pane);
+        }
+        let active_pixels = target.snapshot().pixels.to_vec();
+        let active_controls = controls(&context, false);
+        assert_eq!(active_controls.each_ref().map(Vec::len), [2, 1, 1]);
+        pane.view.set_pane_passive(true);
+        for _ in 0..5 {
+            context.frame(&mut target, &mut pane);
+        }
+        assert_eq!(controls(&context, true), active_controls);
+        let passive = target.snapshot();
+        let difference = active_pixels
+            .iter()
+            .zip(passive.pixels.iter())
+            .position(|(a, b)| a != b);
+        assert_eq!(
+            difference.map(|i| (i % passive.width as usize, i / passive.width as usize)),
+            None,
+            "layout or paint changed when the pane became passive",
+        );
+        context.input.text.push_str("不应修改标题");
+        assert!(!context.frame(&mut target, &mut pane).ime);
+        assert!(pane.action.is_none());
     }
 
     #[test]
