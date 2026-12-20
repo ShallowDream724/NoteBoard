@@ -9,6 +9,8 @@ use super::structure::{directive_partner, in_inline_literal};
 use super::syntax::Syntax;
 
 mod arguments;
+mod icons;
+pub(crate) use icons::Icon;
 
 #[derive(Deserialize)]
 struct Command {
@@ -45,6 +47,7 @@ pub(super) struct Choice {
     pub label: String,
     pub detail: &'static str,
     pub text: String,
+    pub icon: Icon,
     pub select: Range<usize>,
 }
 
@@ -52,6 +55,7 @@ pub(super) struct Suggestions {
     pub replace: Range<usize>,
     pub choices: Vec<Choice>,
     pub selected: usize,
+    scroll: f32,
     block: Option<(usize, usize)>,
 }
 
@@ -132,6 +136,7 @@ impl Suggestions {
                                 _ => &cmd.description,
                             },
                             text,
+                            icon: Icon::command(&cmd.name, false),
                             select,
                         }
                     })
@@ -165,6 +170,7 @@ impl Suggestions {
                         label,
                         detail: "醒目块",
                         text,
+                        icon: Icon::command(name, false),
                         select: at..at,
                     }
                 })
@@ -206,6 +212,7 @@ impl Suggestions {
                         label: cmd.name.clone(),
                         detail: &cmd.description,
                         text,
+                        icon: Icon::command(&cmd.name, true),
                         select,
                     }
                 })
@@ -250,6 +257,13 @@ impl Suggestions {
         };
         if use_existing {
             for choice in &mut choices {
+                if matches!(scope, Scope::Block { .. }) && choice.label == "pic"
+                    && let Some(icon) = rest.split_ascii_whitespace().find_map(|token| {
+                        Icon::grid_from_token(token.strip_prefix("grid=").unwrap_or(token))
+                    })
+                {
+                    choice.icon = icon;
+                }
                 choice.text = match scope {
                     Scope::Block {
                         needs_space: true, ..
@@ -265,6 +279,7 @@ impl Suggestions {
             replace: from..end,
             choices,
             selected: 0,
+            scroll: 0.,
             block: match scope {
                 Scope::Block { width, .. } if !use_existing => Some((indent.len(), width)),
                 _ => None,
@@ -279,6 +294,36 @@ impl Suggestions {
         } else {
             (self.selected + len - 1) % len
         };
+        let first = self.first_visible();
+        let last = first + self.visible_count() - 1;
+        if self.selected < first {
+            self.scroll = self.selected as f32;
+        } else if self.selected > last {
+            self.scroll = (self.selected + 1 - self.visible_count()) as f32;
+        }
+    }
+
+    pub(super) fn visible_count(&self) -> usize {
+        self.choices.len().min(6)
+    }
+
+    pub(super) fn first_visible(&self) -> usize {
+        self.scroll.floor() as usize
+    }
+
+    pub(super) fn scroll_progress(&self) -> f32 {
+        self.scroll / (self.choices.len() - self.visible_count()).max(1) as f32
+    }
+
+    pub(super) fn scroll_rows(&mut self, delta: f32, row: usize) -> bool {
+        let previous = self.scroll;
+        let first = self.first_visible();
+        let end = (self.choices.len() - self.visible_count()) as f32;
+        self.scroll = (self.scroll + delta).clamp(0., end);
+        if self.first_visible() != first {
+            self.selected = self.first_visible() + row.min(self.visible_count() - 1);
+        }
+        self.scroll != previous
     }
 
     pub fn apply(self, buffer: &mut Buffer, syntax: &Syntax) -> bool {
@@ -321,6 +366,7 @@ pub(crate) struct VisualHint {
     pub label: String,
     pub detail: &'static str,
     pub text: String,
+    pub icon: Icon,
 }
 
 /// Ask the source grammar about a bounded, plain-text run only after the
@@ -354,7 +400,7 @@ pub(crate) fn visual_hints(line: &str, at_start: bool) -> Option<(usize, Vec<Vis
             template
         } else { item.text };
         if text != needle {
-            hints.push(VisualHint { label: item.label, detail: item.detail, text });
+            hints.push(VisualHint { label: item.label, detail: item.detail, text, icon: item.icon });
         }
     }
     (!hints.is_empty()).then_some((line.len() - needle.len(), hints))
@@ -373,12 +419,49 @@ fn template_selection(template: &str, indent: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glyphs::Glyph;
+    use noteboard_document::CalloutKind;
 
     fn suggest(buffer: &Buffer) -> Option<Suggestions> {
         let mut syntax = Syntax::new();
         syntax.set_language("noteboard");
         while syntax.advance(buffer.rope(), buffer.line_count()) {}
         Suggestions::suggest(buffer, &syntax)
+    }
+
+    #[test]
+    fn visual_completion_keeps_source_icons_for_commands_and_arguments() {
+        for (line, label, icon) in [
+            (":::", "pic", Icon::Glyph(Glyph::Image)),
+            (":::", "slide", Icon::Glyph(Glyph::GalleryHorizontalEnd)),
+            (":::", "table", Icon::Glyph(Glyph::Table)),
+            (":::", "fold", Icon::Glyph(Glyph::PanelTopClose)),
+            (":::", "tip", Icon::Callout(CalloutKind::Tip)),
+            ("::: pic grid=", "2*3", Icon::Glyph(Glyph::Grid3X2)),
+            ("::: pic grid=", "2*2", Icon::Glyph(Glyph::Grid2X2)),
+            ("::: pic align=", "r", Icon::Glyph(Glyph::AlignRight)),
+            ("::: pic align=", "centre", Icon::Glyph(Glyph::AlignCenter)),
+            ("::: table layout=", "grid", Icon::Glyph(Glyph::Grid3X3)),
+            ("::: table layout=grid cell-align=", "right", Icon::Glyph(Glyph::AlignRight)),
+            ("::: table layout=grid head-rows=", "1", Icon::Glyph(Glyph::HeaderRow)),
+            ("::: note bg=", "#eff6ff", Icon::Swatch(0xeff6ff)),
+            ("\\color[", "red", Icon::Swatch(0xff0000)),
+        ] {
+            let mut buffer = Buffer::new(line);
+            buffer.move_to(buffer.len(), false);
+            let source = suggest(&buffer).unwrap();
+            let (_, visual) = visual_hints(line, true).unwrap();
+            assert!(source.choices.iter().any(|c| c.label == label && c.icon == icon), "{line} {label}");
+            assert!(visual.iter().any(|c| c.label == label && c.icon == icon), "{line} {label}");
+        }
+        let (_, root) = visual_hints(":::", true).unwrap();
+        assert!(root.iter().all(|hint| hint.icon != Icon::Glyph(Glyph::Code)));
+        let mut buffer = Buffer::new("::: pi grid=2×2");
+        buffer.move_to("::: pi".len(), false);
+        assert!(suggest(&buffer).unwrap().choices.iter().any(|c| {
+            c.label == "pic" && c.icon == Icon::Glyph(Glyph::Grid2X2)
+        }));
+        assert!(Icon::argument("widths", Some("[84, auto, 99]")) == Icon::Glyph(Glyph::Columns3));
     }
 
     #[test]
@@ -399,6 +482,12 @@ mod tests {
         assert_eq!(candidates("::: pic r"), ["right", "r"]);
         assert_eq!(candidates("::: fold \"带 空格\" "), ["open"]);
         assert_eq!(candidates("::: slide print-cols="), ["2", "3", "1"]);
+        assert_eq!(candidates("::: table layout="), ["grid"]);
+        assert_eq!(candidates("::: table hea"), ["header"]);
+        assert!(candidates("::: table cell-align=").is_empty());
+        assert!(candidates("::: table layout=grid header=false head-rows=").is_empty());
+        assert!(candidates("::: table layout=grid head-rows=2 header=").is_empty());
+        assert_eq!(candidates("::: table 2*3 layout=grid head-rows="), ["0", "1", "2"]);
         assert_eq!(candidates("::: table\n::: r"), ["row"]);
         assert_eq!(candidates("::: table\n::: row\n::: c"), ["cell"]);
         assert_eq!(
@@ -426,6 +515,16 @@ mod tests {
         b.move_to("::: pic align=r".len(), false);
         assert!(suggest(&b).unwrap().apply(&mut b, &Syntax::new()));
         assert_eq!(b.rope(), "::: pic align=right 50%");
+    }
+
+    #[test]
+    fn grid_parameters_see_layout_to_the_right_of_the_caret() {
+        let prefix = "::: table head-r";
+        let mut buffer = Buffer::new("::: table head-r layout=grid");
+        buffer.move_to(prefix.len(), false);
+        let options = suggest(&buffer).unwrap();
+        assert_eq!(options.choices.len(), 1);
+        assert_eq!(options.choices[0].text, "head-rows=");
     }
 
     #[test]

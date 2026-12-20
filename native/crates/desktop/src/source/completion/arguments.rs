@@ -1,5 +1,5 @@
 use super::super::annotations::Index;
-use super::{Buffer, Choice, Command, Cow, Suggestions};
+use super::{Buffer, Choice, Command, Cow, Icon, Suggestions};
 
 const ALIGN: &[(&str, &str)] = &[
     ("left", "靠左 · l"),
@@ -27,13 +27,20 @@ const WIDTH: &[(&str, &str)] = &[("50%", "半宽"), ("75%", "四分之三宽"), 
 
 fn values(field: &str) -> &'static [(&'static str, &'static str)] {
     match field {
-        "align" => ALIGN,
+        "align" | "cell-align" => ALIGN,
         "grid" | "size" => SIZES,
         "width" => WIDTH,
         "bg" | "border" | "color" => COLORS,
         "print-cols" => &[("2", "打印为两列"), ("3", "打印为三列"), ("1", "单列打印")],
         "open" => &[("true", "默认展开"), ("false", "默认折叠")],
         "header" => &[("true", "设为表头"), ("false", "普通单元格")],
+        "layout" => &[("grid", "支持合并单元格的表格")],
+        "head-rows" => &[
+            ("0", "无表头"),
+            ("1", "首行为表头"),
+            ("2", "前两行为表头"),
+            ("3", "前三行为表头"),
+        ],
         "height" => &[("48", "行高 48 像素"), ("64", "行高 64 像素")],
         "colspan" => &[("2", "横跨两列"), ("3", "横跨三列")],
         "rowspan" => &[("2", "纵跨两行"), ("3", "纵跨三行")],
@@ -70,6 +77,9 @@ fn detail(field: &str) -> &'static str {
         "border" => "边框颜色 · #2563eb",
         "icon" => "图标 · 💡",
         "header" => "表头 · true / false",
+        "layout" => "表格布局 · grid",
+        "head-rows" => "表头行数 · 1",
+        "cell-align" => "单元格文字对齐 · left / center / right",
         "height" => "行高 · 48",
         "colspan" => "跨列数 · 2",
         "rowspan" => "跨行数 · 2",
@@ -150,15 +160,40 @@ pub(super) fn suggest(
         .unwrap_or("");
     let has_equals = named.is_none() && right.contains('=');
     let end = caret + right.split('=').next()?.len();
+    let mut grid_layout = false;
+    let mut table_rows = None;
     let used: Vec<_> = tokens_before
         .into_iter()
         .chain(tokens(&tail[right.len()..]))
         .filter(|s| !s.is_empty())
-        .map(|s| field_of(&cmd.name, s))
+        .map(|token| {
+            let field = field_of(&cmd.name, token);
+            if cmd.name == "table" {
+                match field {
+                    "layout" => grid_layout |= token == "layout=grid",
+                    "size" => {
+                        let size = token.strip_prefix("size=").unwrap_or(token);
+                        table_rows = size.split_once(['*', '×', 'x'])
+                            .and_then(|(rows, _)| rows.parse::<usize>().ok());
+                    }
+                    _ => {}
+                }
+            }
+            field
+        })
         .collect();
-    let allowed = |key: &str| cmd.fields.iter().any(|s| s == key) && !used.contains(&key);
+    let allowed = |key: &str| {
+        cmd.fields.iter().any(|s| s == key)
+            && !used.contains(&key)
+            && match (cmd.name.as_str(), key) {
+                ("table", "head-rows") => grid_layout && !used.contains(&"header"),
+                ("table", "cell-align") => grid_layout,
+                ("table", "header") => !used.contains(&"head-rows"),
+                _ => true,
+            }
+    };
     let mut choices = Vec::new();
-    let mut push = |label: &str, detail: &'static str, equals: bool| {
+    let mut push = |label: &str, detail: &'static str, field: &str, equals: bool| {
         if !label.starts_with(prefix) {
             return;
         }
@@ -171,6 +206,7 @@ pub(super) fn suggest(
             label: label.into(),
             detail,
             text,
+            icon: Icon::argument(field, (!equals).then_some(label)),
             select: at..at,
         });
     };
@@ -180,26 +216,32 @@ pub(super) fn suggest(
         }
         if field == "ref" {
             for name in notes.definitions(prefix) {
-                push(name, "共享说明 · F12 跳转", false);
+                push(name, "共享说明 · F12 跳转", field, false);
             }
         } else {
             for &(label, info) in values(field) {
-                push(label, info, false);
+                if field == "head-rows"
+                    && let Some(rows) = table_rows
+                    && label.parse::<usize>().is_ok_and(|count| count > rows)
+                {
+                    continue;
+                }
+                push(label, info, field, false);
             }
             if field == "align" && cmd.name == "cell" {
-                push("justify", "两端对齐", false);
+                push("justify", "两端对齐", field, false);
             }
         }
     } else {
         let color = matches!(cmd.name.as_str(), "color" | "bg");
         if color && !has_equals {
             for &(label, info) in COLORS {
-                push(label, info, false);
+                push(label, info, &cmd.name, false);
             }
         }
         for field in &cmd.fields {
             if allowed(field) {
-                push(field, detail(field), true);
+                push(field, detail(field), field, true);
             }
         }
         if !inline && !has_equals {
@@ -208,7 +250,7 @@ pub(super) fn suggest(
                     continue;
                 }
                 for &(label, info) in values(key) {
-                    push(label, info, false);
+                    push(label, info, key, false);
                 }
             }
         }
@@ -220,6 +262,7 @@ pub(super) fn suggest(
         replace: caret - prefix.len()..end,
         choices,
         selected: 0,
+        scroll: 0.,
         block: None,
     })
 }

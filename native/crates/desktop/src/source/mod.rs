@@ -32,7 +32,7 @@ use crate::palette::Palette;
 use self::buffer::{Buffer, Edit};
 pub(crate) use self::authoring::supports as supports_shortcut;
 use self::completion::Suggestions;
-pub(crate) use self::completion::{VisualHint, visual_hints};
+pub(crate) use self::completion::{Icon as CompletionIcon, VisualHint, visual_hints};
 pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
@@ -1442,16 +1442,20 @@ impl SourceEditor {
             return false;
         };
         if hovered
-            && input.pressed
-            && let (Some(rect), Some(suggestions)) = (self.suggestion_rect, &self.completion)
+            && let (Some(rect), Some(suggestions)) = (self.suggestion_rect, &mut self.completion)
             && (rect.x..=rect.x + rect.w).contains(&x)
             && (rect.y..rect.y + rect.h).contains(&y)
         {
-            let shown = suggestions.choices.len().min(6);
-            let first = (suggestions.selected + 1).saturating_sub(shown);
-            let choice = first + ((y - rect.y) / SUGGESTION_HEIGHT) as usize;
-            self.accept_suggestion(Some(choice.min(first + shown - 1)));
-            return false;
+            let row = (((y - rect.y) / SUGGESTION_HEIGHT) as usize)
+                .min(suggestions.visible_count() - 1);
+            if input.pressed {
+                let choice = suggestions.first_visible() + row;
+                self.accept_suggestion(Some(choice));
+                return false;
+            }
+            if input.scroll != 0. || input.scroll_x != 0. {
+                return suggestions.scroll_rows(input.scroll / SUGGESTION_HEIGHT, row);
+            }
         }
         if hovered && (input.scroll != 0.0 || input.scroll_x != 0.0) {
             self.view.reveal = false;
@@ -1927,7 +1931,7 @@ fn paint_suggestions(
     caret: Rect,
     suggestions: &Suggestions,
 ) -> Option<Rect> {
-    let shown = suggestions.choices.len().min(6);
+    let shown = suggestions.visible_count();
     let measured = shown as f32 * SUGGESTION_HEIGHT;
     let width = area.text_width().min(336.0);
     if width < 65.0 || measured >= area.height {
@@ -1945,21 +1949,27 @@ fn paint_suggestions(
         palette.border,
     );
     p.rect(rect, palette.paper);
-    let first = (suggestions.selected + 1).saturating_sub(shown);
+    let first = suggestions.first_visible();
+    let overflow = suggestions.choices.len() > shown;
+    let right = width - if overflow { 10. } else { 6. };
     for (row, choice) in suggestions.choices[first..first + shown].iter().enumerate() {
         let y = y + row as f32 * SUGGESTION_HEIGHT;
-        if row + first == suggestions.selected {
+        let selected = row + first == suggestions.selected;
+        if selected {
             p.rect(Rect::new(x, y, width, SUGGESTION_HEIGHT), palette.selected);
         }
+        choice.icon.paint(p, Rect::new(x + 8., y + 5., 16., 16.), palette, selected);
         let font = Font::mono(14.0);
         let mut label = Cow::Borrowed(choice.label.as_str());
-        if p.measure(font, &label) > width - 20.0 {
-            let count = ((width - 28.0) / p.measure(font, "M").max(1.0)) as usize;
+        let label_x = 31.0;
+        let label_width = right - label_x;
+        if p.measure(font, &label) > label_width {
+            let count = ((label_width - p.measure(font, "…")) / p.measure(font, "M").max(1.0)) as usize;
             label = Cow::Owned(format!("{}…", label.chars().take(count).collect::<String>()));
         }
-        p.text(font, (x + 10.0, y + 5.0), &label, palette.ink);
-        let detail_x = (p.measure(font, &label) + 22.0).max(118.0);
-        if detail_x + p.measure(Font::ui(12.0), choice.detail) <= width - 6.0 {
+        p.text(font, (x + label_x, y + 5.0), &label, palette.ink);
+        let detail_x = (p.measure(font, &label) + label_x + 12.0).max(136.0);
+        if detail_x + p.measure(Font::ui(12.0), choice.detail) <= right {
             p.text(
                 Font::ui(12.0),
                 (x + detail_x, y + 6.0),
@@ -1967,6 +1977,11 @@ fn paint_suggestions(
                 palette.muted,
             );
         }
+    }
+    if overflow {
+        let thumb = (measured * shown as f32 / suggestions.choices.len() as f32).max(8.);
+        let top = y + (measured - thumb) * suggestions.scroll_progress();
+        p.rounded(Rect::new(x + width - 5., top, 3., thumb), 1.5, palette.muted.alpha(0.6));
     }
     Some(rect)
 }
@@ -2637,6 +2652,42 @@ mod tests {
         pane.0.select_range(0..0);
         ctx.frame(&mut target, &mut pane);
         assert_eq!(pane.0.view.top, 0.0);
+    }
+
+    #[test]
+    fn syntax_menu_scrolls_under_the_pointer_and_keeps_keyboard_selection() {
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(560., 360., 1.5).unwrap();
+        let mut pane = Pane {
+            editor: SourceEditor::new(&format!(":::\n\n{}", "正文\n".repeat(100))),
+            focus: true,
+        };
+        pane.editor.set_language("markdown");
+        pane.editor.select_range(3..3);
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut pane);
+        }
+        let menu = pane.editor.suggestion_rect.unwrap();
+        let top = pane.editor.view.top;
+        ctx.input.pointer = Some((menu.x + 20., menu.y + 10.));
+        for _ in 0..3 {
+            ctx.input.scroll = 20.;
+            ctx.frame(&mut target, &mut pane);
+        }
+        let completion = pane.editor.completion.as_ref().unwrap();
+        assert_eq!(completion.first_visible(), 2);
+        assert_eq!(completion.choices[completion.selected].label, "table");
+        assert_eq!(pane.editor.view.top, top);
+
+        ctx.input.pointer = Some((500., 260.));
+        ctx.input.scroll = 8.;
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.view.top > top);
+        ctx.input.keys.push(Key::Down);
+        ctx.frame(&mut target, &mut pane);
+        ctx.input.keys.push(Key::Enter);
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.text().starts_with("::: fold "));
     }
 
     #[test]

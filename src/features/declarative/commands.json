@@ -13,7 +13,7 @@
   "block": [
     {"name":"pic","fields":["grid","align","width"],"description":"图片或宫格","example":"::: pic 2*3 center\n- ![图](image.png)\n:::"},
     {"name":"slide","fields":["align","width","print-cols"],"description":"图片轮播","example":"::: slide print-cols=2\n- ![图](image.png)\n:::"},
-    {"name":"table","fields":["size","align","widths"],"desktopFields":["header"],"description":"表格","example":"::: table 2*3\n:::"},
+    {"name":"table","fields":["size","align","widths"],"desktopFields":["header","layout","head-rows","cell-align"],"description":"表格","example":"::: table 2*3\n:::"},
     {"name":"row","fields":["height"],"desktopOnly":true,"description":"表格行","example":"::: row\n::: cell\n内容\n:::\n:::"},
     {"name":"cell","fields":["bg","colspan","rowspan","align","valign","header"],"desktopOnly":true,"description":"单元格","example":"::: cell\n内容\n:::"},
     {"name":"fold","fields":["title","open"],"description":"折叠内容","example":"::: fold \"详情\"\n内容\n:::"},

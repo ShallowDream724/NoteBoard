@@ -10,6 +10,9 @@ use std::{cmp::Reverse, sync::LazyLock};
 const ROW: f32 = 46.;
 const SECTION: f32 = 25.;
 const HEADER: f32 = 30.;
+const PADDING: f32 = 4.;
+const FIRST_SECTION_ROW: usize = 0;
+const SECOND_SECTION_ROW: usize = 7;
 
 struct Group(&'static str, &'static str, &'static str, Glyph);
 const GROUPS: [Group; 8] = [
@@ -61,11 +64,15 @@ const GROUPS: [Group; 8] = [
 #[derive(Clone, Copy)]
 enum Entry {
     Group(usize),
-    Leaf(&'static Item),
+    Leaf(&'static Item, Option<&'static str>),
     Parameterized,
 }
 
 impl Entry {
+    fn leaf(item: &'static Item) -> Self {
+        Self::Leaf(item, None)
+    }
+
     fn group(self) -> Option<&'static str> {
         if let Self::Group(i) = self {
             Some(GROUPS[i].0)
@@ -76,9 +83,20 @@ impl Entry {
 
     fn item(self, parameter: Option<&Item>) -> Option<&Item> {
         match self {
-            Self::Leaf(item) => Some(item),
+            Self::Leaf(item, _) => Some(item),
             Self::Parameterized => parameter,
             Self::Group(_) => None,
+        }
+    }
+
+    fn shortcut(self, parameter: Option<&Item>) -> (&'static str, &str) {
+        match self {
+            Self::Group(i) => ("", GROUPS[i].2),
+            Self::Leaf(_, Some(alias)) => ("/", alias),
+            _ => (
+                "",
+                self.item(parameter).expect("live slash item").hint.as_str(),
+            ),
         }
     }
 }
@@ -118,59 +136,98 @@ struct SearchEntry {
 }
 
 static SEARCH: LazyLock<Vec<SearchEntry>> = LazyLock::new(|| {
-    catalog::items().iter().map(|item| SearchEntry {
-        item,
-        label: item.label.to_lowercase(),
-        aliases: item.aliases.to_lowercase(),
-        group: item.group.to_lowercase(),
-        description: item.description.to_lowercase(),
-    }).collect()
+    catalog::items()
+        .iter()
+        .map(|item| SearchEntry {
+            item,
+            label: item.label.to_lowercase(),
+            aliases: item.aliases.to_lowercase(),
+            group: item.group.to_lowercase(),
+            description: item.description.to_lowercase(),
+        })
+        .collect()
 });
 
 // One typo, including transposed neighbours. This runs on short command names
 // only, without a distance matrix or allocations on each keystroke.
 fn close_spelling(a: &[u8], b: &[u8]) -> bool {
-    if a.len().abs_diff(b.len()) > 1 { return false; }
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
     let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    if i == a.len() { return true; }
-    if a.len() < b.len() { return a[i..] == b[i+1..]; }
-    a[i+1..] == b[i+1..] || (i+1 < a.len() && a[i] == b[i+1] && a[i+1] == b[i]
-        && a[i+2..] == b[i+2..])
+    if i == a.len() {
+        return true;
+    }
+    if a.len() < b.len() {
+        return a[i..] == b[i + 1..];
+    }
+    a[i + 1..] == b[i + 1..]
+        || (i + 1 < a.len() && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..])
 }
 
-fn score(entry: &SearchEntry, q: &str) -> u8 {
-    let SearchEntry { item, label, aliases: names, group, description } = entry;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    Typo,
+    Description,
+    Group,
+    AliasContains,
+    LabelContains(Reverse<usize>),
+    ShortcutPrefix,
+    ExactAlias,
+    LabelPrefix,
+    ExactCommand,
+}
+
+fn score(
+    entry: &'static SearchEntry,
+    q: &str,
+    short: bool,
+    allow_typos: bool,
+) -> Option<(Match, Option<&'static str>)> {
+    let SearchEntry {
+        item,
+        label,
+        aliases: names,
+        group,
+        description,
+    } = entry;
     let aliases = || names.split_ascii_whitespace();
-    if item.hint.trim_start_matches('/').eq_ignore_ascii_case(q) {
-        170
+    Some(if item.hint.trim_start_matches('/') == q {
+        (Match::ExactCommand, None)
     } else if label.starts_with(q) {
-        160
-    } else if aliases().any(|s| s.eq_ignore_ascii_case(q)) {
-        150
-    } else if aliases().any(|s| s.starts_with(q)) {
-        120
+        (Match::LabelPrefix, None)
+    } else if let Some(alias) = aliases().find(|&s| s == q) {
+        (Match::ExactAlias, Some(alias))
+    } else if let Some(alias) = aliases().find(|s| s.starts_with(q)) {
+        (Match::ShortcutPrefix, Some(alias))
+    } else if short {
+        return None;
     } else if let Some(i) = label.find(q) {
-        100 - label[..i].chars().count().min(19) as u8
-    } else if names.contains(q) {
-        80
+        (Match::LabelContains(Reverse(i)), None)
+    } else if let Some(alias) = aliases().find(|s| s.contains(q)) {
+        (Match::AliasContains, Some(alias))
     } else if group.contains(q) {
-        75
+        (Match::Group, None)
     } else if description.contains(q) {
-        50
-    } else if (3..=24).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_alphanumeric())
-        && aliases().any(|s| s.is_ascii() && s.len() >= 3 && close_spelling(s.as_bytes(), q.as_bytes()))
+        (Match::Description, None)
+    } else if allow_typos
+        && let Some(alias) = aliases()
+            .find(|s| s.is_ascii() && s.len() >= 3 && close_spelling(s.as_bytes(), q.as_bytes()))
     {
-        25
+        (Match::Typo, Some(alias))
     } else {
-        0
-    }
+        return None;
+    })
 }
 
 impl Slash {
     pub(in crate::rich) fn accepts(query: &str) -> bool {
-        query.len() <= 240 && !query.contains(['\r', '\n']) && query.chars().count() <= 60
-            && query.split_once(char::is_whitespace)
+        query.len() <= 240
+            && !query.contains(['\r', '\n'])
+            && query.chars().count() <= 60
+            && query
+                .split_once(char::is_whitespace)
                 .is_none_or(|(name, _)| catalog::accepts_parameters(name))
     }
 
@@ -208,7 +265,7 @@ impl Slash {
             // Keep the date and task shortcuts on the first page as well as in their groups.
             for hint in ["/link", "/date", "/todo", "/code", "/fold"] {
                 if let Some(item) = items().find(|i| i.hint == hint) {
-                    rows.push(Entry::Leaf(item));
+                    rows.push(Entry::leaf(item));
                 }
             }
             rows.extend((4..7).map(Entry::Group));
@@ -218,15 +275,15 @@ impl Slash {
                     Command::Container(noteboard_document::ContainerKind::Quote)
                 )
             }) {
-                rows.push(Entry::Leaf(item));
+                rows.push(Entry::leaf(item));
             }
             rows.push(Entry::Group(7));
             for item in items().filter(|i| i.group.is_empty()) {
                 if !rows
                     .iter()
-                    .any(|e| matches!(e, Entry::Leaf(other) if std::ptr::eq(*other, item)))
+                    .any(|e| matches!(e, Entry::Leaf(other, _) if std::ptr::eq(*other, item)))
                 {
-                    rows.push(Entry::Leaf(item));
+                    rows.push(Entry::leaf(item));
                 }
             }
         } else if q.contains(char::is_whitespace) {
@@ -235,19 +292,25 @@ impl Slash {
                 rows.push(Entry::Parameterized);
             }
         } else {
-            let mut scored: Vec<_> = SEARCH.iter()
+            let short = q.is_ascii() && q.len() <= 2;
+            let allow_typos =
+                (3..=24).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_alphanumeric());
+            let mut scored: Vec<_> = SEARCH
+                .iter()
                 .filter(|entry| allowed(&entry.item))
-                .filter_map(|i| {
-                    let rank = score(i, &q);
-                    (rank > 0).then_some((Reverse(rank), Entry::Leaf(i.item)))
+                .filter_map(|entry| {
+                    let (rank, alias) = score(entry, &q, short, allow_typos)?;
+                    Some((Reverse(rank), Entry::Leaf(entry.item, alias)))
                 })
                 .collect();
             scored.sort_by_key(|&(rank, _)| rank);
             let mut approximate = 0;
             for (Reverse(rank), entry) in scored {
-                if rank == 25 {
+                if rank == Match::Typo {
                     approximate += 1;
-                    if approximate > 3 { break; }
+                    if approximate > 3 {
+                        break;
+                    }
                 }
                 rows.push(entry);
             }
@@ -255,18 +318,14 @@ impl Slash {
     }
 
     fn expand(&mut self, focus: bool) {
-        let group = self
-            .main
-            .rows
-            .get(self.main.active)
-            .and_then(|entry| entry.group());
+        let group = self.main.active_group();
         self.sub = Page::default();
         if let Some(name) = group {
             self.sub.rows.extend(
                 catalog::items()
                     .iter()
                     .filter(|item| item.group == name)
-                    .map(Entry::Leaf),
+                    .map(Entry::leaf),
             );
             self.sub.scroll_to_active = true;
         }
@@ -413,7 +472,8 @@ impl Slash {
             self.expand(false);
             ui.request_repaint();
         }
-        if let Some(group) = self.main.rows.get(self.main.active).and_then(|e| e.group())
+        if let Some(group) = self.main.active_group()
+            && let Some(y) = event.active_y
             && !self.sub.rows.is_empty()
         {
             let sh = (self.sub.height(false) + HEADER)
@@ -424,7 +484,6 @@ impl Slash {
             } else {
                 rect.x - sw - 4.
             };
-            let y = event.y.unwrap_or(rect.y);
             let sub = Rect::new(
                 x.clamp(8., (w - sw - 8.).max(8.)),
                 y.clamp(8., (h - sh - 8.).max(8.)),
@@ -452,7 +511,7 @@ impl Slash {
 struct Event {
     changed: bool,
     clicked: bool,
-    y: Option<f32>,
+    active_y: Option<f32>,
 }
 
 #[cfg(test)]
@@ -460,16 +519,91 @@ mod tests {
     use super::*;
     use noteboard_document::SemanticAnchor;
 
+    fn slash(query: &str) -> Slash {
+        let at = SemanticAnchor::block(0);
+        Slash::new((at.clone(), at), true, query)
+    }
+
+    #[test]
+    fn short_queries_show_the_matching_shortcuts_in_catalog_order() {
+        let menu = slash("D");
+        let matches: Vec<_> = menu
+            .main
+            .rows
+            .iter()
+            .map(|row| (row.item(None).unwrap().hint.as_str(), row.shortcut(None)))
+            .collect();
+        assert_eq!(
+            matches[..3],
+            [
+                ("/caution", ("/", "danger")),
+                ("/mermaid", ("/", "diagram")),
+                ("/date", ("/", "date")),
+            ]
+        );
+        assert!(matches.iter().all(|(_, (_, alias))| alias.starts_with('d')));
+        assert_eq!(slash("danger").main.rows[0].shortcut(None), ("/", "danger"));
+        assert_eq!(slash("date").main.rows[0].shortcut(None), ("", "/date"));
+        assert_eq!(menu.main.key_hint(), "↑↓ 选择 · Enter 确认");
+        assert_eq!(slash("").main.key_hint(), "↑↓ 选择 · → 展开");
+        assert_eq!(slash("zz").main.key_hint(), "");
+    }
+
+    #[test]
+    fn keyboard_reveal_places_the_submenu_at_the_scrolled_group_in_the_same_frame() {
+        let mut menu = slash("");
+        let list_height = 330.;
+        let rect = Rect::new(0., 20., 300., HEADER + list_height);
+        let mut offset = 0.;
+        let group_index = menu
+            .main
+            .rows
+            .iter()
+            .enumerate()
+            .skip(SECOND_SECTION_ROW)
+            .find(|(_, row)| row.group().is_some())
+            .unwrap()
+            .0;
+        for _ in 0..group_index {
+            menu.update("", &[Key::Down]);
+            assert!(menu.main.scroll_to_active);
+            offset = menu.main.reveal_offset(true, list_height, offset);
+        }
+        assert_eq!(menu.main.active, group_index);
+        assert!(!menu.sub.rows.is_empty());
+        let y = Some(rect.bottom() - ROW - PADDING);
+        assert_eq!(menu.main.active_y(true, rect, list_height, 0.), None);
+        assert_eq!(menu.main.active_y(true, rect, list_height, offset), y);
+        assert_eq!(menu.main.reveal_offset(true, list_height, offset), offset);
+
+        for _ in group_index..menu.main.rows.len() {
+            menu.update("", &[Key::Down]);
+            offset = menu.main.reveal_offset(true, list_height, offset);
+        }
+        assert_eq!(offset, 0.);
+        assert_eq!(
+            menu.main.active_y(true, rect, list_height, offset),
+            Some(rect.y + HEADER + SECTION + PADDING)
+        );
+    }
+
     #[test]
     fn typo_backspace_and_space_keep_the_query_or_place_the_literal_text() {
-        let at = SemanticAnchor::block(0);
-        let mut menu = Slash::new((at.clone(), at), true, "daet");
+        let mut menu = slash("daet");
         for keys in [&[][..], &[Key::Backspace][..]] {
             menu.update("", keys);
-            assert!(menu.main.rows.iter().any(|row| row.item(None).is_some_and(|i| i.hint == "/date")));
+            assert!(
+                menu.main
+                    .rows
+                    .iter()
+                    .any(|row| row.item(None).is_some_and(|i| i.hint == "/date"))
+            );
         }
         let SlashOutcome::Apply(RichAction::ReplaceSelection { text, .. }) =
-            menu.update(" ", &[Key::Enter]) else { panic!("space must finish literal input") };
+            menu.update(" ", &[Key::Enter])
+        else {
+            panic!("space must finish literal input")
+        };
         assert_eq!(text, "/dae ");
         assert!(!Slash::accepts("date "));
         assert!(Slash::accepts("tbl 2*3 right"));
@@ -483,8 +617,47 @@ enum Header<'a> {
 }
 
 impl Page {
+    fn active_group(&self) -> Option<&'static str> {
+        self.rows.get(self.active).and_then(|entry| entry.group())
+    }
+
     fn height(&self, root: bool) -> f32 {
-        ROW * self.rows.len().max(1) as f32 + if root { 2. * SECTION } else { 0. } + 8.
+        Self::row_top(self.rows.len().max(1), root) + PADDING
+    }
+
+    fn row_top(index: usize, root: bool) -> f32 {
+        let sections = if root {
+            1 + usize::from(index >= SECOND_SECTION_ROW)
+        } else {
+            0
+        };
+        PADDING + ROW * index as f32 + SECTION * sections as f32
+    }
+
+    fn reveal_offset(&self, root: bool, height: f32, offset: f32) -> f32 {
+        if self.active == 0 {
+            return 0.;
+        }
+        let top = Self::row_top(self.active, root);
+        let min = (top + ROW + PADDING - height).clamp(0., top);
+        offset.clamp(min, top).min(self.max_offset(root, height))
+    }
+
+    fn max_offset(&self, root: bool, height: f32) -> f32 {
+        (self.height(root) - height).max(0.)
+    }
+
+    fn active_y(&self, root: bool, rect: Rect, height: f32, offset: f32) -> Option<f32> {
+        let top = Self::row_top(self.active, root) - offset;
+        (top < height && top + ROW > 0.).then(|| rect.y + HEADER + top.max(0.))
+    }
+
+    fn key_hint(&self) -> &'static str {
+        match self.rows.get(self.active) {
+            Some(Entry::Group(_)) => "↑↓ 选择 · → 展开",
+            Some(_) => "↑↓ 选择 · Enter 确认",
+            None => "",
+        }
     }
 
     fn draw(
@@ -523,9 +696,9 @@ impl Page {
                                 if root {
                                     "插入内容".to_owned()
                                 } else {
-                                    format!("搜索 · {q}")
+                                    format!("/{q}")
                                 },
-                                "输入筛选 · ↑↓ 选择 · → 展开".to_owned(),
+                                self.key_hint().to_owned(),
                                 p.muted,
                             ),
                         };
@@ -535,7 +708,7 @@ impl Page {
                             .text_color(color)
                             .truncate()
                             .w_fill();
-                        if rect.w >= 240. && title.chars().count() <= 14 {
+                        if !hint.is_empty() && rect.w >= 240. && title.chars().count() <= 14 {
                             ui.text(hint).text_size(10).text_color(p.muted);
                         }
                     });
@@ -545,7 +718,7 @@ impl Page {
                     ui.scroll()
                         .w_fill()
                         .h(height)
-                        .p(4)
+                        .p(PADDING)
                         .scrollbar(cpui::Scrollbar::Auto)
                         .children_with_response(|ui| {
                             let previous = self.hovered.take();
@@ -555,13 +728,17 @@ impl Page {
                                 });
                             }
                             for (index, &entry) in self.rows.iter().enumerate() {
-                                if root && matches!(index, 0 | 7) {
+                                if root && matches!(index, FIRST_SECTION_ROW | SECOND_SECTION_ROW) {
                                     ui.row().h(SECTION).w_fill().px(10).items_center().children(
                                         |ui| {
-                                            ui.text(if index == 0 { "常用" } else { "更多" })
-                                                .font_semibold()
-                                                .text_size(10)
-                                                .text_color(p.muted);
+                                            ui.text(if index == FIRST_SECTION_ROW {
+                                                "常用"
+                                            } else {
+                                                "更多"
+                                            })
+                                            .font_semibold()
+                                            .text_size(10)
+                                            .text_color(p.muted);
                                         },
                                     );
                                 }
@@ -578,28 +755,25 @@ impl Page {
                                         event.clicked = response.clicked();
                                     }
                                 }
-                                if self.active == index && response.rect().h > 0. {
-                                    event.y = Some(response.rect().y);
-                                }
                             }
                         });
-                if reveal {
-                    let i = self.active;
-                    let top = i as f32 * ROW
-                        + if !root || i == 0 {
-                            0.
-                        } else if i < 7 {
-                            SECTION
-                        } else {
-                            2. * SECTION
-                        };
+                let has_submenu = root && self.active_group().is_some();
+                if reveal || has_submenu {
                     let offset = ui.scroll_offset(&viewport);
-                    let target = if i == 0 {
-                        0.
+                    let offset = if reveal {
+                        let target = self.reveal_offset(root, height, offset);
+                        ui.set_scroll_offset(&viewport, target);
+                        target
                     } else {
-                        offset.clamp((top + ROW + 8. - height).clamp(0., top), top)
+                        offset.min(self.max_offset(root, height))
                     };
-                    ui.set_scroll_offset(&viewport, target);
+                    if has_submenu {
+                        // A reveal changes the scroll offset in this frame. Use that same
+                        // offset instead of the previous frame's row rectangle.
+                        let scale = ui.scale_factor();
+                        let offset = (offset * scale).round() / scale;
+                        event.active_y = self.active_y(root, rect, height, offset);
+                    }
                 }
             });
         event
@@ -614,21 +788,17 @@ fn draw_row(
     active: bool,
     width: f32,
 ) -> cpui::Response {
-    let (label, desc, hint, icon) = match entry {
+    let (label, desc, icon) = match entry {
         Entry::Group(i) => {
             let g = &GROUPS[i];
-            (g.0, g.1, g.2, g.3)
+            (g.0, g.1, g.3)
         }
         _ => {
             let item = entry.item(param).expect("live slash item");
-            (
-                item.label.as_str(),
-                item.description.as_str(),
-                item.hint.as_str(),
-                item.icon,
-            )
+            (item.label.as_str(), item.description.as_str(), item.icon)
         }
     };
+    let (prefix, hint) = entry.shortcut(param);
     let group = entry.group().is_some();
     let ink = match entry.item(param).map(|item| &item.command) {
         Some(Command::Block(node)) if node["type"] == "githubAlert" => node["attrs"]["kind"]
@@ -681,9 +851,12 @@ fn draw_row(
                         .text_size(11.)
                         .text_color(p.muted);
                 });
-                if !hint.is_empty() && width > 230. && hint.chars().count() <= 14 {
+                if !hint.is_empty() && width > 230. && prefix.len() + hint.chars().count() <= 14 {
                     ui.row().px(5).py(2).rounded(4.).bg(p.hover).children(|ui| {
-                        ui.text(hint).mono().text_size(10.5).text_color(p.muted);
+                        ui.text(format_args!("{prefix}{hint}"))
+                            .mono()
+                            .text_size(10.5)
+                            .text_color(p.muted);
                     });
                 }
                 if group {

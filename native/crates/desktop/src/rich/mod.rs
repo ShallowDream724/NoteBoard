@@ -57,6 +57,16 @@ pub(crate) use transactions::handle_rich_action;
 #[cfg(windows)]
 pub(crate) use transactions::switch_block;
 
+pub(crate) fn callout_menu_icon(
+    kind: noteboard_document::CalloutKind,
+    palette: Palette,
+) -> (glyphs::Glyph, Color) {
+    (
+        containers::callout_icon_name(kind),
+        containers::preset_color(kind, palette),
+    )
+}
+
 pub(crate) struct RichView {
     presentation: Presentation,
     top_format_menu_open: std::cell::Cell<bool>,
