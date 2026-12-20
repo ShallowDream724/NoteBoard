@@ -1,7 +1,7 @@
 use super::{Draw, RichAction, attr, children, editing::Form, kind, parse_color};
 use crate::Palette;
 use cpui::{Color, CursorIcon, IconName, Key, Rect, Response, Ui};
-use noteboard_document::{TableArea, TableEdit};
+use noteboard_document::{TableArea, TableAxisMoves, TableEdit};
 use serde_json::Value;
 use std::{ops::Range, sync::Arc};
 
@@ -108,6 +108,7 @@ impl Draw<'_, '_> {
             state.press_cell = None;
             let outside = pointer.is_some_and(|(x, y)| {
                 !state.bounds.contains(x, y) && !state.toolbar.contains(x, y)
+                    && !state.rails.iter().any(|rail| rail.contains(x, y))
             });
             if !state.popup && outside {
                 state.selection = None;
@@ -287,10 +288,9 @@ impl Draw<'_, '_> {
                                                                     &children(&rows[placed.row])
                                                                         [placed.index];
                                                                 let area = placed.area();
-                                                                let selection =
-                                                                    selected_area.as_ref().and_then(|selection| {
-                                                                        selection_fill(selection, &area, row, widths, gap)
-                                                                    });
+                                                                let selected = selected_area
+                                                                    .as_ref()
+                                                                    .is_some_and(|area| placed.is_within(area));
                                                                 let response =
                                                                     ui.key(
                                                                         (placed.row, placed.index),
@@ -324,7 +324,7 @@ impl Draw<'_, '_> {
                                                                         },
                                                                         continuation: placed.row
                                                                             != row,
-                                                                        selection,
+                                                                        selected,
                                                                         surface: row_fill(placed.row),
                                                                     },
                                                                 )
@@ -743,7 +743,7 @@ impl Draw<'_, '_> {
                                 .find(|cell| cell.origin == origin && !cell.continuation)
                                 .map(|cell| cell.response.rect())
                         })
-                        .or_else(|| geometry.selection_anchor(selection, clip, widths, gap));
+                        .or_else(|| geometry.selection_anchor(selection, clip, widths, gap, state.far_edge));
                     (selection.area(), selection.kind(dimensions), anchor)
                 })
                 .or_else(|| {
@@ -775,6 +775,7 @@ impl Draw<'_, '_> {
                         layout: &layout,
                         widths,
                         row_geometry: &geometry.rows,
+                        far_edge: state.far_edge,
                         font_size,
                         style,
                     },
@@ -896,13 +897,10 @@ impl Draw<'_, '_> {
                             self.table_cell(ui, cell, placed, depth, fill);
                         }
                     });
-                    if let Some((left, width)) = frame.selection {
+                    if frame.selected {
                         ui.column()
-                            .w(width)
+                            .w_fill()
                             .h_fill()
-                            .self_start()
-                            .justify_self_start()
-                            .offset(left, 0.0)
                             .bg(palette.selected)
                             .border(1, palette.accent.alpha(0.45))
                             .children(|_| {});
@@ -1025,6 +1023,9 @@ impl CellSelection {
 #[derive(Clone, Default)]
 struct Interaction {
     request_focus: bool,
+    // The selected rail stays on the edge where the gesture began.
+    far_edge: bool,
+    rails: [Rect; 3],
     last_rail_point: Option<((f32, f32), std::time::Instant)>,
     selection: Option<CellSelection>,
     cell_drag: bool,
@@ -1072,16 +1073,28 @@ impl Geometry {
         viewport: Rect,
         widths: &[f32],
         gap: f32,
+        far_edge: bool,
     ) -> Option<Rect> {
-        if matches!(selection.kind, Selection::Row | Selection::Column) {
-            let columns = &selection.head.columns;
-            let x = self.grid.x + gap + widths[..columns.start].iter().sum::<f32>()
-                + gap * columns.start as f32;
-            let width = span_width(widths, columns.clone(), gap);
-            return self.rows.iter().rev().find_map(|(row, rect)| {
-                let rect = Rect::new(x, rect.y, width, rect.h).intersect(viewport);
-                (selection.head.rows.contains(row) && rect.w > 1.0 && rect.h > 1.0).then_some(rect)
+        if selection.kind == Selection::Column {
+            let area = selection.area();
+            let band = self.column_band(area.columns.clone(), widths, gap).intersect(viewport);
+            let mut eligible = self.cells.iter().filter_map(|cell| {
+                let rect = cell.response.rect().intersect(band);
+                (rect.w > 1. && rect.h > 1. && area.contains_cell(&cell.area.rows, &cell.area.columns))
+                    .then_some(Rect::new(band.x, rect.y, band.w, rect.h))
             });
+            // The first editable cell may start below several levels of shared headers.
+            let near = if far_edge { eligible.next_back() } else { eligible.next() };
+            return near.or_else(|| {
+                let y = if far_edge { band.bottom() - 1. } else { band.y };
+                (band.w > 1. && band.h > 1.).then_some(Rect::new(band.x, y, band.w, 1.))
+            });
+        }
+        if selection.kind == Selection::Row {
+            let row = self.row_band(&selection.head.rows, viewport)
+                .or_else(|| self.row_band(&selection.area().rows, viewport))?;
+            let x = if far_edge { row.right() - 1. } else { row.x };
+            return Some(Rect::new(x, row.y, 1., row.h));
         }
         if let Some(rect) = self.cells.iter().rev().find_map(|cell| {
             let rect = cell.response.rect().intersect(viewport);
@@ -1094,6 +1107,23 @@ impl Geometry {
             (selection.head.rows.contains(row) && rect.intersect(viewport).h > 1.0).then_some(*rect)
         })
     }
+
+    fn column_band(&self, span: Range<usize>, widths: &[f32], gap: f32) -> Rect {
+        let x = self.grid.x + gap + widths[..span.start].iter().sum::<f32>()
+            + gap * span.start as f32;
+        Rect::new(x, self.grid.y, span_width(widths, span, gap), self.grid.h)
+    }
+
+    fn row_band(&self, span: &Range<usize>, clip: Rect) -> Option<Rect> {
+        let mut visible = self.rows.iter().filter_map(|(row, bounds)| {
+            let rect = bounds.intersect(clip);
+            (span.contains(row) && rect.h > 0.).then_some(rect)
+        });
+        let first = visible.next()?;
+        let last = visible.next_back().unwrap_or(first);
+        let grid = self.grid.intersect(clip);
+        Some(Rect::new(grid.x, first.y, grid.w, last.bottom() - first.y))
+    }
 }
 
 struct CellFrame {
@@ -1101,7 +1131,7 @@ struct CellFrame {
     min_height: f32,
     top_rule: f32,
     continuation: bool,
-    selection: Option<(f32, f32)>,
+    selected: bool,
     surface: Color,
 }
 
@@ -1216,28 +1246,6 @@ fn full_area((rows, columns): (usize, usize)) -> TableArea {
     }
 }
 
-fn selection_fill(
-    selection: &TableArea,
-    cell: &TableArea,
-    row: usize,
-    widths: &[f32],
-    gap: f32,
-) -> Option<(f32, f32)> {
-    if !selection.rows.contains(&row) {
-        return None;
-    }
-    let start = selection.columns.start.max(cell.columns.start);
-    let end = selection.columns.end.min(cell.columns.end);
-    (start < end).then(|| {
-        let left = if start == cell.columns.start {
-            0.0
-        } else {
-            span_width(widths, cell.columns.start..start, gap) + gap
-        };
-        (left, span_width(widths, start..end, gap))
-    })
-}
-
 #[derive(Clone)]
 struct Placed {
     row: usize,
@@ -1265,6 +1273,8 @@ struct Layout {
     widths: Vec<Option<f32>>,
     row_boundaries: Vec<bool>,
     column_boundaries: Vec<bool>,
+    row_moves: TableAxisMoves,
+    column_moves: TableAxisMoves,
     too_wide: bool,
     first_column_header: bool,
     header_rows: usize,
@@ -1336,6 +1346,7 @@ impl Layout {
         let mut widths: Vec<Option<f32>> = Vec::new();
         let mut row_boundaries = vec![true; rows.len() + 1];
         let mut column_boundaries = vec![true; MAX_COLUMNS + 1];
+        let (mut row_groups, mut column_groups) = (Vec::new(), Vec::new());
         let mut placed = Vec::with_capacity(rows.len());
         let mut too_wide = false;
         let mut first_column_header = true;
@@ -1385,6 +1396,12 @@ impl Layout {
                 }
                 row_boundaries[row + 1..row + row_span].fill(false);
                 column_boundaries[col + 1..col + span].fill(false);
+                if row_span > 1 {
+                    row_groups.push(row..row + row_span);
+                }
+                if span > 1 {
+                    column_groups.push(col..col + span);
+                }
                 active.push(Placed {
                     row,
                     index,
@@ -1414,6 +1431,8 @@ impl Layout {
         }
         column_boundaries.truncate(widths.len() + 1);
         Self {
+            row_moves: TableAxisMoves::new(rows.len(), row_groups),
+            column_moves: TableAxisMoves::new(widths.len(), column_groups),
             rows: placed,
             widths,
             row_boundaries,

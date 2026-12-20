@@ -1,5 +1,5 @@
 use super::super::{RichAction, RichView};
-use crate::palette::ThemeName;
+use crate::{palette::ThemeName, test_support::snapshot};
 use cpui::{App, Context, Offscreen, Rect, Ui};
 use noteboard_document::{Document, Format, RichFormat, TableArea, TableEdit, TableStyle};
 
@@ -35,7 +35,7 @@ impl App for Pane {
             0,
             0,
             self.theme.palette(),
-            340.0,
+            ui.window_size().1 - 20.,
             None,
         );
         if let Some(RichAction::Table {
@@ -89,8 +89,12 @@ fn controls(context: &Context, label: &str) -> Vec<Rect> {
     matches
 }
 
+fn center(rect: Rect) -> (f32, f32) {
+    (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
 fn click(context: &mut Context, target: &mut Offscreen, pane: &mut Pane, rect: Rect) {
-    context.input.pointer = Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+    context.input.pointer = Some(center(rect));
     context.input.pressed = true;
     context.input.down = true;
     context.frame(target, pane);
@@ -100,6 +104,31 @@ fn click(context: &mut Context, target: &mut Offscreen, pane: &mut Pane, rect: R
     for _ in 0..3 {
         context.frame(target, pane);
     }
+}
+
+fn start_drag(
+    context: &mut Context,
+    target: &mut Offscreen,
+    pane: &mut Pane,
+    from: Rect,
+    to: (f32, f32),
+) {
+    context.input.pointer = Some(center(from));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(target, pane);
+    context.input.pointer = Some(to);
+    context.frame(target, pane);
+    assert!(
+        pane.action.is_none(),
+        "drag should only edit the document on release"
+    );
+}
+
+fn release_drag(context: &mut Context, target: &mut Offscreen, pane: &mut Pane) {
+    context.input.down = false;
+    context.input.released = true;
+    context.frame(target, pane);
 }
 
 fn point_in_cell(context: &Context, row: usize, column: usize) -> (f32, f32) {
@@ -132,6 +161,10 @@ fn rail(
 }
 
 fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen, Pane) {
+    sized_harness(theme, width, 360., format)
+}
+
+fn sized_harness(theme: ThemeName, width: f32, height: f32, format: Format) -> (Context, Offscreen, Pane) {
     let disk = Document::empty(format).serialize_source(SOURCE).unwrap();
     let mut pane = Pane {
         view: RichView::new(),
@@ -142,7 +175,7 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         find: None,
     };
     let mut context = Context::new(theme.theme());
-    let mut target = Offscreen::new(width, 360.0, 1.0).unwrap();
+    let mut target = Offscreen::new(width, height, 1.0).unwrap();
     for _ in 0..4 {
         context.frame(&mut target, &mut pane);
     }
@@ -217,7 +250,6 @@ fn continuous_scroll_passes_table_handles_and_toolbar_but_stops_at_the_menu() {
     for _ in 0..4 {
         context.frame(&mut target, &mut pane);
     }
-    let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
     for label in ["选择整行", "选择整列"] {
         let handle = rail(&mut context, &mut target, &mut pane, 1, 0, label);
         let (x, y) = center(handle);
@@ -384,15 +416,22 @@ fn column_handle_and_cell_drag_dispatch_the_correct_delete_scope() {
 }
 
 #[test]
-fn axis_handles_clip_the_selection_to_one_row_or_column_through_merges() {
-    let source = "样点\n\n| 河段 | 晨间 | |\n| --- | --- | --- |\n| 湿地 | 19.2 | 107 |\n| | 12.6 | 32 |\n| 高地 | 18.0 | 22 |";
+fn axis_selection_highlights_and_formats_only_complete_cells() {
+    let source = concat!(
+        "样点\n\n模拟观测\n\n记录如下\n\n",
+        "| 河段 | 晨间 | |\n",
+        "| --- | --- | --- |\n",
+        "| 湿地 | 19.2 | 107 |\n",
+        "| | 12.6 | 32 |\n",
+        "| 高地 | 18.0 | 22 |",
+    );
     for column in [true, false] {
         let (mut context, mut target, mut pane) =
-            harness(ThemeName::ChenGuang, 900.0, Format::Markdown);
+            sized_harness(ThemeName::ChenGuang, 900., 568., Format::Markdown);
         pane.document.set_source(source).unwrap();
         for (rows, columns) in [(0..1, 1..3), (1..3, 0..1)] {
             pane.document
-                .edit_table(1, &[], TableEdit::Merge { rows, columns })
+                .edit_table(3, &[], TableEdit::Merge { rows, columns })
                 .unwrap();
         }
         for _ in 0..4 {
@@ -413,17 +452,21 @@ fn axis_handles_clip_the_selection_to_one_row_or_column_through_merges() {
                 TableEdit::DeleteRows(2..3),
             )
         };
-        let heading_left = point_in_cell(&context, 0, 1);
-        let heading_right = point_in_cell(&context, 0, 2);
-        let pixel_index = |(x, y): (f32, f32)| y as usize * 900 + x as usize;
-        let before = target.snapshot().pixels.clone();
+        let (partly_selected_merge, fully_selected_cell) = if column {
+            (point_in_cell(&context, 0, 2), point_in_cell(&context, 3, 2))
+        } else {
+            (point_in_cell(&context, 2, 0), point_in_cell(&context, 2, 1))
+        };
+        let pixel = |target: &Offscreen, (x, y): (f32, f32)| {
+            let frame = target.snapshot();
+            frame.pixels[y as usize * frame.width as usize + x as usize]
+        };
+        let before_merge = pixel(&target, partly_selected_merge);
+        let before_cell = pixel(&target, fully_selected_cell);
 
         click(&mut context, &mut target, &mut pane, handle);
-        if column {
-            let selected = &target.snapshot().pixels;
-            assert_eq!(before[pixel_index(heading_left)], selected[pixel_index(heading_left)]);
-            assert_ne!(before[pixel_index(heading_right)], selected[pixel_index(heading_right)]);
-        }
+        assert_eq!(before_merge, pixel(&target, partly_selected_merge));
+        assert_ne!(before_cell, pixel(&target, fully_selected_cell));
         let bold = controls(&context, "粗体")[0];
         click(&mut context, &mut target, &mut pane, bold);
         assert!(matches!(pane.action.as_ref(), Some(TableEdit::FormatCells {
@@ -489,17 +532,14 @@ fn dragging_a_column_rail_reorders_without_resizing_or_losing_content() {
         .into_iter()
         .max_by(|a, b| a.x.total_cmp(&b.x))
         .unwrap();
-    let y = handle.y + handle.h * 0.5;
-    context.input.pointer = Some((handle.x + handle.w * 0.5, y));
-    context.input.pressed = true;
-    context.input.down = true;
-    context.frame(&mut target, &mut pane);
-    context.input.pointer = Some((right.x - 8.0, y));
-    context.frame(&mut target, &mut pane);
-    assert!(pane.action.is_none());
-    context.input.down = false;
-    context.input.released = true;
-    context.frame(&mut target, &mut pane);
+    start_drag(
+        &mut context,
+        &mut target,
+        &mut pane,
+        handle,
+        (right.x - 8.0, center(handle).1),
+    );
+    release_drag(&mut context, &mut target, &mut pane);
     assert_eq!(
         pane.action,
         Some(TableEdit::MoveColumns {
@@ -510,6 +550,131 @@ fn dragging_a_column_rail_reorders_without_resizing_or_losing_content() {
     assert!(pane.document.source().contains("| 第二列 | 第一列 |"));
     assert!(pane.document.undo());
     assert_eq!(pane.document.source(), SOURCE);
+}
+
+#[test]
+fn dragged_axis_selection_remains_available_for_moving_the_range() {
+    let source = concat!(
+        "样点\n\n模拟观测\n\n记录如下\n\n",
+        "| 观测 | | | | | 备注 | 批次 |\n",
+        "| --- | --- | --- | --- | --- | --- | --- |\n",
+        "| 读数 | | 估值 | | | 标记 | 标签 |\n",
+        "| a1 | a2 | a3 | a4 | a5 | a6 | a7 |\n",
+        "| b1 | b2 | b3 | b4 | b5 | b6 | b7 |\n",
+        "| c1 | c2 | c3 | c4 | c5 | c6 | c7 |",
+    );
+    for column in [true, false] {
+        let (mut context, mut target, mut pane) =
+            sized_harness(ThemeName::ChenGuang, 900., 568., Format::Markdown);
+        pane.document.set_source(source).unwrap();
+        for (rows, columns) in [(0..1, 0..5), (1..2, 0..2), (1..2, 2..5)] {
+            pane.document
+                .edit_table(3, &[], TableEdit::Merge { rows, columns })
+                .unwrap();
+        }
+        let original = pane.document.source().to_owned();
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+
+        let (label, first, second) = if column {
+            ("选择整列", (0, 0), (0, 1))
+        } else {
+            ("选择整行", (2, 0), (3, 0))
+        };
+        let second = rail(
+            &mut context,
+            &mut target,
+            &mut pane,
+            second.0,
+            second.1,
+            label,
+        );
+        let first = rail(
+            &mut context,
+            &mut target,
+            &mut pane,
+            first.0,
+            first.1,
+            label,
+        );
+        context.input.shift = true;
+        start_drag(&mut context, &mut target, &mut pane, first, center(second));
+        release_drag(&mut context, &mut target, &mut pane);
+        context.input.shift = false;
+        assert_eq!(pane.document.source(), original);
+
+        context.input.pointer = Some((5.0, 5.0));
+        for _ in 0..3 {
+            context.frame(&mut target, &mut pane);
+        }
+        let covers_selection = |handle: &Rect| {
+            let ((first_x, first_y), (second_x, second_y)) = (center(first), center(second));
+            if column {
+                handle.x < first_x && handle.right() > second_x
+            } else {
+                handle.y < first_y && handle.bottom() > second_y
+            }
+        };
+        let handles = controls(&context, label);
+        let combined = *handles
+            .iter()
+            .find(|handle| covers_selection(handle))
+            .unwrap_or_else(|| {
+                panic!("the selected range retains a combined {label} handle: {handles:?}")
+            });
+        let to = if column {
+            let toolbar = controls(&context, "粗体")[0];
+            assert!(toolbar.bottom() <= combined.y);
+            snapshot(&target, "table-axis-selection.png");
+            let mut boundaries = controls(&context, "拖动调整列宽");
+            boundaries.sort_by(|a, b| a.x.total_cmp(&b.x));
+            (center(boundaries[4]).0 - 9.0, center(combined).1)
+        } else {
+            let last = controls(&context, "拖动调整行高")[4];
+            (center(combined).0, last.y - 6.0)
+        };
+        start_drag(&mut context, &mut target, &mut pane, combined, to);
+        if column {
+            snapshot(&target, "table-axis-drag.png");
+        }
+        release_drag(&mut context, &mut target, &mut pane);
+
+        let (operation, expected): (_, &[&str]) = if column {
+            (
+                TableEdit::MoveColumns {
+                    columns: 0..2,
+                    boundary: 5,
+                },
+                &["a3", "a4", "a5", "a1", "a2"],
+            )
+        } else {
+            (
+                TableEdit::MoveRows {
+                    rows: 2..4,
+                    boundary: 5,
+                },
+                &["c1", "a1", "b1"],
+            )
+        };
+        assert_eq!(pane.action, Some(operation));
+        let blocks = pane.document.blocks();
+        let rows = blocks[3].node.as_ref().unwrap()["content"]
+            .as_array()
+            .unwrap();
+        let cells: Vec<_> = if column {
+            rows[2]["content"].as_array().unwrap()[..5].iter().collect()
+        } else {
+            rows[2..].iter().map(|row| &row["content"][0]).collect()
+        };
+        let values: Vec<_> = cells
+            .into_iter()
+            .map(|cell| cell["content"][0]["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(values.as_slice(), expected);
+        assert!(pane.document.undo());
+        assert_eq!(pane.document.source(), original);
+    }
 }
 
 #[test]

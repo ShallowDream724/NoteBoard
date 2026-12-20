@@ -38,6 +38,7 @@ pub(super) struct Target<'a> {
     pub layout: &'a Layout,
     pub widths: &'a [f32],
     pub row_geometry: &'a [(usize, Rect)],
+    pub far_edge: bool,
     pub font_size: f32,
     pub style: TableStyle,
 }
@@ -111,9 +112,15 @@ pub(super) fn show(
     let outer = grid.y - height - 28.0;
     let above = anchor.y - height - 6.0;
     let below = anchor.bottom() + 6.0;
-    let top = if anchor.y - grid.y < height * 2.0 && outer >= frame.y + 6.0 {
+    let from_bottom = target.kind == Selection::Column && target.far_edge;
+    let covers_top_rail = target.kind == Selection::Column && !target.far_edge
+        && above + height > grid.y - super::RAIL && above < grid.y + 6.;
+    let under_grid = grid.bottom() + 20.;
+    let top = if from_bottom && under_grid + height <= frame.bottom() - 6. {
+        under_grid
+    } else if !from_bottom && anchor.y - grid.y < height * 2.0 && outer >= frame.y + 6.0 {
         outer
-    } else if above >= frame.y + 6.0 {
+    } else if above >= frame.y + 6.0 && !covers_top_rail {
         above
     } else {
         below.clamp(
