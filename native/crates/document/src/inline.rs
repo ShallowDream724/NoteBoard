@@ -8,12 +8,12 @@ use serde_json::{Value, json};
 use std::{borrow::Cow, ops::Range};
 
 pub(super) struct Command {
-    range: Range<usize>,
+    pub(super) range: Range<usize>,
     name: String,
     parameter: String,
     groups: Vec<Range<usize>>,
 }
-fn escaped(s: &[u8], mut p: usize) -> bool {
+pub(super) fn escaped(s: &[u8], mut p: usize) -> bool {
     let end = p;
     while p > 0 && s[p - 1] == b'\\' {
         p -= 1;

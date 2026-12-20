@@ -42,9 +42,7 @@ pub enum TableEdit {
         height: u16,
     },
     ResetDimensions,
-    SetDocumentStyle {
-        three_line: bool,
-    },
+    SetDocumentStyle(TableStyle),
     SetTableAlignment(TextAlignment),
     ToggleHeader {
         column: bool,
@@ -90,6 +88,41 @@ pub enum TableVerticalAlignment {
     Bottom,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TableStyle {
+    #[default]
+    Standard,
+    ThreeLine,
+    ThreeLineFill,
+}
+
+impl TableStyle {
+    pub fn from_attr(value: &str) -> Option<Self> {
+        Some(match value {
+            "standard" => Self::Standard,
+            "three-line" => Self::ThreeLine,
+            "three-line-fill" => Self::ThreeLineFill,
+            _ => return None,
+        })
+    }
+
+    pub fn as_attr(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::ThreeLine => "three-line",
+            Self::ThreeLineFill => "three-line-fill",
+        }
+    }
+
+    pub fn three_line(self) -> bool {
+        self != Self::Standard
+    }
+
+    pub fn shows_fill(self) -> bool {
+        self != Self::ThreeLine
+    }
+}
+
 impl Document {
     /// Validate the grid, apply the operation, then commit one undoable patch.
     /// `table_path` is the path from the top-level block to a nested table.
@@ -109,7 +142,7 @@ impl Document {
             .filter(|n| ty(n) == "table")
             .ok_or_else(table_error)?;
         match operation {
-            TableEdit::SetDocumentStyle { three_line } => return self.set_table_style(three_line),
+            TableEdit::SetDocumentStyle(style) => return self.set_table_style(style),
             TableEdit::SetTableAlignment(alignment) if alignment != TextAlignment::Justify => {
                 table["attrs"]["tableAlign"] = alignment.as_attr().into();
                 return crate::rich_edit::project_change(self, range, &[root])?.commit(self);
@@ -154,7 +187,7 @@ impl Document {
         crate::rich_edit::project_change(self, range, &[root])?.commit(self)
     }
 
-    fn set_table_style(&mut self, three_line: bool) -> Result<(), EditError> {
+    fn set_table_style(&mut self, style: TableStyle) -> Result<(), EditError> {
         let source = self.source();
         let existing = self.block_slice().iter().find(|block| {
             block
@@ -165,18 +198,18 @@ impl Document {
         let presentation = || {
             json!({
                 "type": "documentPresentation",
-                "attrs": {"tableStyle": "three-line"}
+                "attrs": {"tableStyle": style.as_attr()}
             })
         };
-        match (existing, three_line) {
+        match (existing, style.three_line()) {
             (Some(block), true)
                 if block
                     .node
                     .as_ref()
-                    .is_some_and(|node| node["attrs"]["tableStyle"] != "three-line") =>
+                    .is_some_and(|node| node["attrs"]["tableStyle"] != style.as_attr()) =>
             {
                 let mut node = block.node.clone().ok_or_else(table_error)?;
-                node["attrs"]["tableStyle"] = "three-line".into();
+                node["attrs"]["tableStyle"] = style.as_attr().into();
                 crate::rich_edit::project_change(self, block.edit_range(), &[node])?.commit(self)
             }
             (Some(block), false) => {

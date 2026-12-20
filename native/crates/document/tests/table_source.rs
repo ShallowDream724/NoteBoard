@@ -23,15 +23,16 @@ fn welcome_tables_project_as_rows_and_keep_their_column_widths_after_an_edit() {
     let mut doc = Document::open(Format::NoteBoard, disk);
     assert!(
         doc.source()
-            .contains("::: table center widths=[130,160,160]")
+            .contains("::: table center widths=[68,60,47,47,46,46,46,47,47,46,46,46]")
     );
     assert!(doc.source().contains("::: table right widths=[220,180]"));
     assert!(doc.source().contains("| Ctrl+S | 保存 |"));
     assert_eq!(doc.serialize(), disk);
-    let start = doc.source().find("Ctrl+S | 保存").unwrap();
-    doc.replace(start..start + 6, "Ctrl+Shift+S").unwrap();
+    let start = doc.source().find("**39**").unwrap();
+    doc.replace(start..start + 6, "**41**").unwrap();
     let reopened = Document::open(Format::NoteBoard, &doc.serialize());
-    assert!(reopened.source().contains("| Ctrl+Shift+S | 保存 |"));
+    assert!(reopened.source().contains("::: cell bg=#dceee1 align=center\n**41**"));
+    assert!(reopened.source().contains("tableStyle\":\"three-line-fill"));
     let blocks = reopened.blocks();
     let tables = blocks
         .iter()
@@ -47,10 +48,9 @@ fn welcome_tables_project_as_rows_and_keep_their_column_widths_after_an_edit() {
             Document::open(Format::NoteBoard, &disk_table(block.node.as_ref().unwrap()));
         assert_eq!(projected.source(), &reopened.source()[block.range.clone()]);
     }
-    assert_eq!(
-        tables[0]["attrs"]["caption"],
-        "居中的表格：按内容选择记录方式。"
-    );
+    assert!(tables[0]["attrs"]["caption"].as_str().unwrap().contains("模拟数据"));
+    assert_eq!(tables[0]["content"][0]["content"][0]["attrs"]["rowspan"], 3);
+    assert_eq!(tables[0]["content"][0]["content"][2]["attrs"]["colspan"], 5);
     assert_eq!(tables[1]["attrs"]["tableAlign"], "right");
     assert_eq!(
         tables[1]["content"][0]["content"][0]["attrs"]["colwidth"][0].as_f64(),

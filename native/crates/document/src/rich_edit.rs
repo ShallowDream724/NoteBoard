@@ -33,6 +33,10 @@ mod rich_boundary;
 #[path = "rich_range.rs"]
 mod rich_range;
 
+#[path = "writing_input.rs"]
+mod writing_input;
+pub use writing_input::{WritingFocus, WritingOutcome, WritingText};
+
 impl Document {
     /// Rewrite a previously selected block and its authored extensions as one edit.
     pub fn rewrite_rich_block(

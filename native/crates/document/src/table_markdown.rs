@@ -1,5 +1,5 @@
 //! The Markdown extensions shared with the 1.0.5 editor.
-use super::Grid;
+use super::{Grid, TableStyle};
 use crate::{attr, children, markdown, positions, set_children, ty};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,15 +95,13 @@ pub(crate) fn parse_style(source: &str) -> Option<Value> {
     }
     let value: Value = serde_json::from_str(comment(source, STYLE)?).ok()?;
     let style = value["tableStyle"].as_str()?;
-    (value["version"] == 1 && matches!(style, "standard" | "three-line"))
+    (value["version"] == 1 && TableStyle::from_attr(style).is_some())
         .then(|| json!({"type":"documentPresentation", "attrs":{"tableStyle":style}}))
 }
 
 pub(crate) fn project_style(node: &Value) -> Option<String> {
     let style = attr(node, "tableStyle");
-    if !matches!(style, "standard" | "three-line") {
-        return None;
-    }
+    TableStyle::from_attr(style)?;
     write_comment(STYLE, json!({"version":1, "tableStyle":style}))
 }
 

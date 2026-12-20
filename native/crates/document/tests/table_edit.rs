@@ -1,5 +1,5 @@
 use noteboard_document::{
-    Document, Format, RichFormat, TableArea, TableEdit, TextAlignment, authored_block,
+    Document, Format, RichFormat, TableArea, TableEdit, TableStyle, TextAlignment, authored_block,
 };
 use serde_json::json;
 
@@ -10,7 +10,7 @@ fn table_style_preserves_authored_text_and_is_undoable() {
     let source = format!("第一段\r\n\r\n{}", TABLE.replace('\n', "\r\n"));
     let mut document = Document::open(Format::Markdown, &source);
     document
-        .edit_table(1, &[], TableEdit::SetDocumentStyle { three_line: true })
+        .edit_table(1, &[], TableEdit::SetDocumentStyle(TableStyle::ThreeLine))
         .unwrap();
     assert_eq!(
         document.blocks()[0].node.as_ref().unwrap()["attrs"]["tableStyle"],
@@ -19,7 +19,7 @@ fn table_style_preserves_authored_text_and_is_undoable() {
     assert!(document.source().ends_with(&source));
     let styled = document.source().to_owned();
     document
-        .edit_table(2, &[], TableEdit::SetDocumentStyle { three_line: false })
+        .edit_table(2, &[], TableEdit::SetDocumentStyle(TableStyle::Standard))
         .unwrap();
     assert_eq!(document.source(), source);
     assert!(document.undo());
@@ -284,7 +284,7 @@ fn legacy_markdown_metadata_roundtrips_through_style_span_and_dimension_edits() 
     assert_eq!(document.source_byte_at(&anchor), Some(preview));
     assert_eq!(table["content"][1]["attrs"]["height"], 57);
     document
-        .edit_table(1, &[], TableEdit::SetDocumentStyle { three_line: false })
+        .edit_table(1, &[], TableEdit::SetDocumentStyle(TableStyle::Standard))
         .unwrap();
     assert!(!document.source().contains("noteboard-document"));
     let standard = document.source().to_owned();

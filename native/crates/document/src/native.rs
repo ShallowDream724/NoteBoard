@@ -208,6 +208,26 @@ pub(super) struct NativeFile {
     eol: &'static str,
 }
 
+impl super::Document {
+    /// Locate an on-disk change in an immutable, freshly opened document.
+    /// NB group origins include the child records of multi-line containers.
+    pub fn blocks_for_file_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if self.is_dirty() { return None; }
+        let blocks = self.block_slice();
+        let (start, end) = if let Some(file) = &self.native {
+            if file.origins.len() != blocks.len() || range.end <= file.prefix_end {
+                return None;
+            }
+            (file.origins.partition_point(|r| r.disk.end <= range.start),
+             file.origins.partition_point(|r| r.disk.start < range.end))
+        } else {
+            (blocks.partition_point(|b| b.range.end <= range.start),
+             blocks.partition_point(|b| b.range.start < range.end))
+        };
+        Some(start..if range.is_empty() { start } else { end.max(start) })
+    }
+}
+
 fn payload(line: &str, prefix: &str) -> Option<Value> {
     serde_json::from_str(line.strip_prefix(prefix)?)
         .ok()
