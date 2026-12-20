@@ -57,6 +57,7 @@ pub(super) struct Editor {
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
+    pane_passive: bool,
     pub(super) restoring_focus: bool,
     keyboard_block: Option<usize>,
     selection_canvas: Option<cpui::Id>,
@@ -495,7 +496,7 @@ impl Editor {
     }
 
     pub(super) fn focus_block(&self) -> Option<usize> {
-        if self.focus {
+        if self.focus && !self.pane_passive {
             self.selected_boundary_path().or_else(|| self.selection.as_ref().map(|(_, head)| head))
                 .map(|at| at.block_index)
         } else {
@@ -505,6 +506,13 @@ impl Editor {
 
     pub(super) fn keyboard_block(&self) -> Option<usize> {
         self.keyboard_block
+    }
+
+    pub(super) fn set_pane_passive(&mut self, passive: bool) {
+        if passive {
+            self.dragging = None;
+        }
+        self.pane_passive = passive;
     }
 
     pub(super) fn set_band(&mut self, band: usize) {
@@ -610,21 +618,27 @@ impl Editor {
         let presses = ui.press_count();
         let mut click = None;
         let mut owns_input = false;
-        self.caret_motion.begin(ui);
+        if !self.pane_passive {
+            self.caret_motion.begin(ui);
+        }
         layout.draw_formulas(ui, &formulas, nodes);
-        let canvas = ui
-            .canvas(Sizing::FILL, height)
-            .ime()
-            .shared_history()
-            .keys(&[Key::Escape])
-            .aria_role(cpui::accesskit::Role::MultilineTextInput)
-            .aria_label(if let Some(label) = self.caption_label {
-                label
-            } else if source.is_some() {
-                "行内公式源码"
-            } else {
-                "正文段落"
-            });
+        let canvas = ui.canvas(Sizing::FILL, height);
+        let canvas = if self.pane_passive {
+            // The press that activates this pane uses the previous frame's hit target.
+            canvas
+        } else {
+            canvas.ime()
+                .shared_history()
+                .keys(&[Key::Escape])
+                .aria_role(cpui::accesskit::Role::MultilineTextInput)
+                .aria_label(if let Some(label) = self.caption_label {
+                    label
+                } else if source.is_some() {
+                    "行内公式源码"
+                } else {
+                    "正文段落"
+                })
+        };
         let canvas = if let Some((draft, _)) = &draft {
             canvas.aria_value(&draft.text)
         } else {
@@ -642,6 +656,15 @@ impl Editor {
                 rect,
                 layout,
             };
+            if self.pane_passive {
+                // Marker anchors still need the painted line boxes in a passive pane.
+                region.paint(
+                    p, nodes, style, palette, &formulas, None, None, false, false, None,
+                    &mut self.caret_motion,
+                );
+                self.regions.push(region);
+                return;
+            }
             if let Some((source, (draft, _))) = source.as_ref().zip(draft.as_mut()) {
                 let edit = draft.inline.as_mut().unwrap();
                 if let Some((x, y)) = pointer.filter(|_| p.response().hovered() || down) {
@@ -703,6 +726,9 @@ impl Editor {
             region.paint(p, nodes, style, palette, &formulas, found.or(selection), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash), &mut self.caret_motion);
             self.regions.push(region);
         });
+        if self.pane_passive {
+            return None;
+        }
         if response.focused() {
             self.caret_motion.finish(ui);
         }
@@ -1845,41 +1871,44 @@ pub(super) fn caption_preview(
     label: &str,
     style: TextStyle<'_>,
     palette: Palette,
+    interactive: bool,
 ) -> Option<String> {
     let layout = Layout::for_canvas(ui, version, nodes, style, palette, &[], Vec::new(), None);
     let height = layout.lines.len() as f32 * layout.line_height;
-    let pointer = ui.input().pointer;
+    let pointer = if interactive { ui.input().pointer } else { None };
     let mut span = None;
-    let response = ui
-        .canvas(Sizing::FILL, height)
-        .aria_role(cpui::accesskit::Role::Label)
-        .aria_label(label)
-        .paint(|p| {
-            let region = Region {
-                block: 0,
-                band: 0,
-                path: Vec::new(),
-                rect: p.response().rect(),
-                layout,
-            };
-            if let Some((x, y)) = pointer.filter(|_| p.response().hovered()) {
-                span = region.span_at(x, y);
-            }
-            region.paint(
-                p,
-                nodes,
-                style,
-                palette,
-                &[],
-                None,
-                pointer,
-                false,
-                false,
-                None,
-                &mut crate::caret::Motion::default(),
-            );
-        });
-    if response.hovered() {
+    let canvas = ui.canvas(Sizing::FILL, height);
+    let canvas = if interactive {
+        canvas.aria_role(cpui::accesskit::Role::Label).aria_label(label)
+    } else {
+        canvas
+    };
+    let response = canvas.paint(|p| {
+        let region = Region {
+            block: 0,
+            band: 0,
+            path: Vec::new(),
+            rect: p.response().rect(),
+            layout,
+        };
+        if let Some((x, y)) = pointer.filter(|_| p.response().hovered()) {
+            span = region.span_at(x, y);
+        }
+        region.paint(
+            p,
+            nodes,
+            style,
+            palette,
+            &[],
+            None,
+            pointer,
+            false,
+            false,
+            None,
+            &mut crate::caret::Motion::default(),
+        );
+    });
+    if interactive && response.hovered() {
         ui.hover_region(&response, span.map_or_else(Rect::default, |(_, rect)| rect));
         if let Some(link) =
             span.and_then(|(child, _)| style.base.with_marks(&nodes[child], palette).link)

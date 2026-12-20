@@ -112,21 +112,7 @@ fn capture(target: &Offscreen, name: &str) {
     let Some(directory) = std::env::var_os("NOTEBOARD_PANE_SCREENSHOTS") else {
         return;
     };
-    let directory = std::path::PathBuf::from(directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    let frame = target.snapshot();
-    let rgba = frame
-        .pixels
-        .iter()
-        .flat_map(|pixel| {
-            let [b, g, r, a] = pixel.to_le_bytes();
-            [r, g, b, a]
-        })
-        .collect();
-    image::RgbaImage::from_raw(frame.width, frame.height, rgba)
-        .unwrap()
-        .save(directory.join(format!("{name}.png")))
-        .unwrap();
+    crate::test_support::save_snapshot(target, directory.into(), &format!("{name}.png"));
 }
 
 #[test]
@@ -330,9 +316,131 @@ fn ctrl_locates_the_editing_pane_even_when_the_pointer_is_in_its_neighbor() {
                 "ctrl-two-documents"
             },
         );
-        app.next = Some(Box::new(|desktop, ui| desktop.activate_in_group(0, 1, ui)));
-        frames(&mut cx, &mut target, &mut app);
+        let tab = assert_in_pane(&cx, "Field notes.md", Rect::new(left.x, 0., left.w, HEADER));
+        click(&mut cx, &mut target, &mut app, tab);
         assert!((reading(&app) - left_offset).abs() < 2.);
+        cx.input.pointer = Some(center(right));
+        for ms in [1200, 1380] {
+            cx.input.time = Some(now + Duration::from_millis(ms));
+            cx.input.control_released_alone = true;
+            frames(&mut cx, &mut target, &mut app);
+        }
+        let caret = cx.frame(&mut target, &mut app).ime_area.expect("reactivated tab caret");
+        assert!(left.contains(caret.x, caret.y) && reading(&app) < 330.);
+    }
+}
+
+#[test]
+fn ctrl_locates_the_caret_in_a_mixed_note_and_plain_text_split() {
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let mut app = workspace();
+    app.desktop.caret_tip = crate::caret::Tip::Done;
+    // The editable source of an NB tab is the projection used by its rich view.
+    let note_text = "可编辑的笔记段落。\n\n".repeat(180);
+    let plain_text = "0123456789  plain text\n".repeat(250);
+    for (index, (title, text)) in [("Notebook.nb", note_text), ("Log.txt", plain_text)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut tab = Tab::draft(index as u64 + 1, FileFormat::for_path(Path::new(title)));
+        tab.title = title.to_owned();
+        let source = &mut tab.ready_mut().unwrap().source;
+        assert!(source.replace(0..0, &text));
+        source.select_range(0..0);
+        app.desktop.tabs[index] = tab;
+    }
+    app.next = Some(Box::new(|desktop, ui| {
+        desktop.split_tab(DragTab(0, 2), 0, Side::Right, false, ui);
+        desktop.activate_in_group(0, 1, ui);
+    }));
+    let mut theme = ThemeName::ChenGuang.theme();
+    theme.motion = 0.;
+    let mut cx = Context::new(theme);
+    let mut target = Offscreen::new(1280., 740., 1.).unwrap();
+    frames(&mut cx, &mut target, &mut app);
+    let left = app.desktop.panes.body_rects[&0];
+    let right = app.desktop.panes.body_rects[&1];
+    let paragraph = assert_in_pane(&cx, "正文段落", Rect::new(left.x, 200., left.w, 100.));
+    let plain = assert_in_pane(&cx, "源码编辑器", right);
+    let pick = |x, y| Rect::new(x - 1., y - 1., 2., 2.);
+    let caret = |cx: &mut Context, target: &mut Offscreen, app: &mut Workspace| {
+        cx.frame(target, app).ime_area.filter(|area| area.w <= 6.)
+    };
+    let now = Instant::now();
+    let tick = |cx: &mut Context, target: &mut Offscreen, app: &mut Workspace, ms, ctrl| {
+        cx.input.time = Some(now + Duration::from_millis(ms));
+        cx.input.control_released_alone = ctrl;
+        cx.frame(target, app);
+    };
+
+    for (group, pane, neighbor, at) in [
+        (1, right, left, pick(plain.x + 100., plain.y + 240.)),
+        (0, left, right, pick(paragraph.x + 35., center(paragraph).1)),
+    ] {
+        click(&mut cx, &mut target, &mut app, at);
+        assert_eq!(app.desktop.panes.active, group);
+        let original = caret(&mut cx, &mut target, &mut app).expect("first body click focuses text");
+        assert!(
+            pane.contains(original.x, original.y) && (center(original).1 - center(at).1).abs() < 18.,
+            "the first click should put the caret on the clicked line, got {original:?} for {at:?}"
+        );
+        let active_byte = |app: &Workspace| {
+            app.desktop.active_tab().unwrap().ready().unwrap().source.caret()
+        };
+        let original_byte = active_byte(&app);
+        assert!(original_byte > 0);
+
+        cx.input.pointer = Some(center(neighbor));
+        let start = if group == 1 { 0 } else { 2400 };
+        tick(&mut cx, &mut target, &mut app, start, false);
+        let before = target.snapshot().pixels.clone();
+        tick(&mut cx, &mut target, &mut app, start + 50, true);
+        let pulse = target.snapshot();
+        let (x, y) = center(original);
+        let stride = pulse.width as usize;
+        let changed = before
+            .iter()
+            .zip(&pulse.pixels)
+            .enumerate()
+            .filter(|(i, (a, b))| {
+                let px = (i % stride) as f32;
+                let py = (i / stride) as f32;
+                (px - x).abs() <= 55. && (py - y).abs() <= 55. && a != b
+            })
+            .count();
+        assert!(changed > 80, "the pulse should mark the caret in pane {group}");
+        assert_eq!(active_byte(&app), original_byte);
+
+        // A selection still has an active end. Ctrl must locate that end
+        // without collapsing the selection or activating the hovered pane.
+        cx.input.shift = true;
+        cx.input.keys.push(cpui::Key::Right);
+        tick(&mut cx, &mut target, &mut app, start + 700, false);
+        cx.input.shift = false;
+        frames(&mut cx, &mut target, &mut app);
+        let selected = |app: &Workspace| {
+            app.desktop.active_tab().unwrap().ready().unwrap().source.selection()
+        };
+        let range = selected(&app);
+        assert!(range.start == original_byte && range.end > original_byte);
+        cx.input.pointer = Some(center(pane));
+        cx.input.scroll = 1520.;
+        frames(&mut cx, &mut target, &mut app);
+        assert!(caret(&mut cx, &mut target, &mut app).is_none());
+        cx.input.pointer = Some(center(neighbor));
+        tick(&mut cx, &mut target, &mut app, start + 800, true);
+        assert!(caret(&mut cx, &mut target, &mut app).is_none());
+        tick(&mut cx, &mut target, &mut app, start + 990, true);
+        frames(&mut cx, &mut target, &mut app);
+        let returned = caret(&mut cx, &mut target, &mut app).expect("double Ctrl returns to text");
+        assert!(pane.contains(returned.x, returned.y));
+        assert_eq!(app.desktop.panes.active, group);
+        assert_eq!(selected(&app), range);
+        assert_eq!(active_byte(&app), range.end);
     }
 }
 

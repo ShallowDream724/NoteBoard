@@ -152,7 +152,7 @@ impl Draw<'_, '_> {
                         );
                         ui.request_repaint();
                     }
-                    if !self.content.read_only {
+                    if self.content.note_layout {
                         let (_, controls) = ui.row()
                             .w_fill()
                             .h(32)
@@ -160,6 +160,9 @@ impl Draw<'_, '_> {
                             .items_center()
                             .gap(10)
                             .children_with_response(|ui| {
+                                if self.content.read_only {
+                                    return;
+                                }
                                 if open
                                     && ui
                                         .button("+ 加列")
@@ -529,7 +532,7 @@ impl Draw<'_, '_> {
                             draw.caption(ui, node);
                         }
                         "paragraph" => {
-                            if pending_caption == Some(i) {
+                            if !draw.content.read_only && pending_caption == Some(i) {
                                 draw.editor.set_caret(SemanticAnchor {
                                     block_index: draw.index,
                                     path: draw.path.clone(),
@@ -544,13 +547,16 @@ impl Draw<'_, '_> {
                     })
                 });
             }
-            if has_image && !has_caption && !self.content.read_only {
+            if has_image && !has_caption && self.content.note_layout {
                 // Keep the caption's line whether or not the pointer is over
                 // the cell, so that neither showing the button nor opening the
                 // editor in its place changes the row's height.
                 let line = self.caption_line();
                 let palette = self.content.palette;
                 ui.row().w_fill().h(line).items_center().justify_center().children(|ui| {
+                    if self.content.read_only {
+                        return;
+                    }
                     let clear = Color::hex(0).alpha(0.);
                     let add = ui
                         .button("添加图注")

@@ -108,6 +108,8 @@ struct Content<'a> {
     #[cfg(windows)]
     edit_images: bool,
     presentation: Presentation,
+    /// Use the note's editing layout even when this pane is passive.
+    note_layout: bool,
     read_only: bool,
     dpi: u16,
     palette: Palette,
@@ -210,6 +212,7 @@ impl RichView {
 
     pub(crate) fn set_pane_passive(&mut self, passive: bool) {
         self.pane_passive = passive;
+        self.editor.set_pane_passive(passive);
     }
 
     fn annotation_body() -> Self {
@@ -485,7 +488,7 @@ impl RichView {
         self.placement.zones.clear();
         let replay = changed && self.history_revision.take() == Some(source_version);
         let keep_open = changed && (replay || self.editor.keyboard_block().is_some());
-        let previous_focus = if changed {
+        let previous_focus = if changed || !editing {
             None
         } else {
             // A restored offscreen canvas gets the keyboard on the next layout
@@ -555,6 +558,7 @@ impl RichView {
             #[cfg(windows)]
             edit_images: editing && !self.annotation_body,
             presentation,
+            note_layout: !self.read_only,
             read_only: !editing,
             dpi: self.device_dpi(),
             palette,
@@ -573,13 +577,12 @@ impl RichView {
         if landing.is_some() {
             self.editor.restoring_focus = true;
         }
-        let retained = self
-            .source_draft
-            .as_ref()
-            .map(|draft| draft.block)
-            .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
-            .or(previous_focus)
-            .and_then(|block| shown.binary_search(&block).ok())
+        let retained = editing.then(|| {
+            self.source_draft.as_ref().map(|draft| draft.block)
+                .or_else(|| self.caption_draft.as_ref().map(|draft| draft.block()))
+                .or(previous_focus)
+                .and_then(|block| shown.binary_search(&block).ok())
+        }).flatten()
             .or(landing);
         let focus_block = self.editor.focus_block();
         let focus = focus_block.and_then(|block| shown.binary_search(&block).ok());
@@ -702,7 +705,7 @@ impl RichView {
                                 if reflow {
                                     ui.request_repaint();
                                 }
-                                if editing && blocks.is_empty() {
+                                if content.note_layout && blocks.is_empty() {
                                     self.editor.set_band(0);
                                     let (_, row) = ui.column().w_fill().children_with_response(|ui| {
                                         self.editor.draw(
@@ -923,10 +926,11 @@ impl RichView {
             && self.form.is_none() && self.annotation.is_none() && self.insert.is_none()
         {
             let at = self.editor.selection()
-                .filter(|(a, b)| a == b && self.editor.keyboard_block() == Some(b.block_index))
+                .filter(|(_, head)| self.editor.keyboard_block() == Some(head.block_index))
                 .map(|(_, head)| head);
-            let y = at.and_then(|head| self.editor.caret_rect(head)).map(|rect| rect.y + rect.h * 0.5);
-            if crate::caret::guide(ui, palette, body.rect(), y)
+            let insertion = at.and_then(|head| self.editor.caret_rect(head))
+                .map(|rect| (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+            if crate::caret::guide(ui, palette, body.rect(), insertion)
                 && let Some(at) = at
                 && let Ok(slot) = self.visible_blocks.binary_search(&at.block_index)
             {
@@ -1151,7 +1155,7 @@ impl Draw<'_, '_> {
                 block
                     .node
                     .as_ref()
-                    .filter(|_| !self.content.read_only)
+                    .filter(|_| self.content.note_layout)
                     .map_or_else(Vec::new, |node| annotations::markers(node, self.index)),
             )
         });
@@ -1236,8 +1240,10 @@ impl Draw<'_, '_> {
                         let previous = annotations[..slot].iter().filter(|a| a.endpoint == badge.endpoint).count();
                         x + previous as f32 * markers::NOTE_GAP + (markers::NOTE_GAP - kind.size()) * 0.5
                     } else { x };
-                    let (response, clicked) = markers::show(ui, kind, x, y, self.content.palette);
-                    if response.hovered() || clicked {
+                    let (response, clicked) = markers::show(
+                        ui, kind, x, y, self.content.palette, !self.content.read_only,
+                    );
+                    if !self.content.read_only && (response.hovered() || clicked) {
                         self.editor.readers.trigger(&badge.id, response, response.rect(), clicked, clicked && !response.clicked());
                     }
                 });
@@ -1254,7 +1260,10 @@ impl Draw<'_, '_> {
                     } else {
                         0.0
                     };
-                    if markers::show(ui, kind, x, y, Palette { accent: badge.color, ..self.content.palette }).1 {
+                    if markers::show(
+                        ui, kind, x, y, Palette { accent: badge.color, ..self.content.palette },
+                        !self.content.read_only,
+                    ).1 {
                         *self.action = Some(RichAction::Navigate(
                             navigation::NavigationAction::OpenBookmark(badge.index),
                         ));
@@ -1287,7 +1296,9 @@ impl Draw<'_, '_> {
                 false
             }
         });
-        self.bookmark_context_menu(ui, &response);
+        if !self.content.read_only {
+            self.bookmark_context_menu(ui, &response);
+        }
         let rect = response.rect();
         if bounds != rect {
             ui.local_mut("block-bounds", Rect::default, |bounds| *bounds = rect);
@@ -1576,7 +1587,7 @@ impl Draw<'_, '_> {
 
     fn nested(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
         // Placement also needs the children of containers without block handles.
-        let register_children = self.nested_regions.is_some()
+        let register_children = self.content.bookmarks.is_some()
             && matches!(kind(node), "blockquote" | "githubAlert" | "disclosure");
         let scoped = matches!(kind(node), "blockquote" | "githubAlert" | "disclosure" | "annotationBody");
         for (i, child) in children(node).iter().enumerate() {
@@ -1601,10 +1612,10 @@ impl Draw<'_, '_> {
         let presentation = self.content.presentation;
         let gap = match (left, right) {
             (Some(a), Some(b)) if paragraph_spacing => scroll::Flow::node(a).gap(Some(scroll::Flow::node(b)),
-                presentation.size, presentation.line_height, !self.content.read_only),
+                presentation.size, presentation.line_height, self.content.note_layout),
             _ => 0.0,
         };
-        if self.content.read_only || nodes.is_empty() || left.is_some_and(|n| !Block::is_structural_node(n))
+        if !self.content.note_layout || nodes.is_empty() || left.is_some_and(|n| !Block::is_structural_node(n))
             || right.is_some_and(|n| !Block::is_structural_node(n)) {
             if gap > 0.0 { ui.column().h(gap); }
             return;

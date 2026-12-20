@@ -189,7 +189,7 @@ impl Draw<'_, '_> {
             use std::hash::{Hash, Hasher};
             let mut hash = std::hash::DefaultHasher::new();
             three_line.hash(&mut hash);
-            editable.hash(&mut hash);
+            self.content.note_layout.hash(&mut hash);
             for width in &base_widths {
                 width.to_bits().hash(&mut hash);
             }
@@ -475,7 +475,7 @@ impl Draw<'_, '_> {
             }
             // The placeholder sits where the caption will: clicking it opens
             // the editor without moving the rows below.
-            let caption_gap = if editable { 14. } else { 6. };
+            let caption_gap = if self.content.note_layout { 14. } else { 6. };
             geometry.add_caption = super::aligned(
                 ui.column().w(width.min(available)).pt(caption_gap),
                 alignment,
@@ -959,7 +959,7 @@ impl Draw<'_, '_> {
                     } else {
                         "编辑单元格所在块的源码"
                     };
-                    if !self.content.read_only
+                    if self.content.note_layout
                         && !super::selection::supported(children(content))
                         && ui
                             .button(edit_label)
@@ -967,8 +967,10 @@ impl Draw<'_, '_> {
                             .icon_only()
                             .ghost()
                             .small()
+                            .disabled(self.content.read_only)
                             .tooltip(edit_label)
                             .clicked()
+                        && !self.content.read_only
                     {
                         self.open_form(
                             ui,

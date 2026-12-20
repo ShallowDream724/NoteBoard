@@ -133,22 +133,7 @@ impl Harness {
     }
 
     fn snapshot(&self, name: &str) {
-        let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") else {
-            return;
-        };
-        let snapshot = self.target.snapshot();
-        let rgba = snapshot
-            .pixels
-            .iter()
-            .flat_map(|pixel| {
-                let [alpha, red, green, blue] = pixel.to_be_bytes();
-                [red, green, blue, alpha]
-            })
-            .collect();
-        let image = image::RgbaImage::from_raw(snapshot.width, snapshot.height, rgba).unwrap();
-        image
-            .save(std::path::PathBuf::from(dir).join(name))
-            .unwrap();
+        crate::test_support::snapshot(&self.target, name);
     }
 }
 

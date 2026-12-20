@@ -701,7 +701,7 @@ impl SourceEditor {
         let mut repaint = false;
         let mut cursor = None;
         let mut text_region = Rect::default();
-        let mut insertion_y = None;
+        let mut insertion = None;
         let mut hovered_diagnostic = None;
         let pending_focus = !self.pane_passive && std::mem::take(&mut self.view.refocus_after_tab);
         if !self.pane_passive {
@@ -844,19 +844,25 @@ impl SourceEditor {
                     let byte = self.caret();
                     let line = self.buffer.line(byte);
                     let bounds = response.rect();
-                    let y = if line < first {
-                        bounds.y - 1.
+                    let (x, y) = if line < first {
+                        (area.text_left, bounds.y - 1.)
                     } else if line > last {
-                        bounds.y + bounds.h + 1.
+                        (area.text_left, bounds.bottom() + 1.)
                     } else {
                         let offset = byte - self.buffer.line_start(line);
-                        let row = self.display.first(line) + self.lines.get(&self.buffer, line, p).part_at(offset);
-                        bounds.y + area.y(row, self.view.top) + area.row_height * 0.5
+                        let wraps = self.wraps();
+                        let layout = self.lines.get(&self.buffer, line, p);
+                        let row = self.display.first(line) + layout.part_at(offset);
+                        let x = if wraps { area.text_left } else {
+                            area.text_left + layout.x(offset) - self.view.left
+                        };
+                        (x, bounds.y + area.y(row, self.view.top) + area.row_height * 0.5)
                     };
                     self.view.screen_top = bounds.y;
                     self.view.visible_caret = (y >= bounds.y && y < bounds.bottom()).then_some((byte, y));
-                    if ime.is_some() && !self.read_only && self.selection().is_empty() {
-                        insertion_y = Some(y);
+                    if ime.is_some() && !self.read_only {
+                        let lane = Rect::new(bounds.x + area.text_left, bounds.y, area.text_width(), bounds.h);
+                        insertion = Some((lane, (bounds.x + x, y)));
                     }
                 }
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
@@ -911,9 +917,12 @@ impl SourceEditor {
         if !self.pane_passive {
             self.caret_motion.finish(ui);
         }
-        if !self.pane_passive && !self.presentation.embedded && crate::caret::guide(ui, palette, response.rect(), insertion_y) {
-            self.view.center_caret = true;
-            self.view.reveal = true;
+        if !self.presentation.embedded {
+            let (viewport, center) = insertion.map_or((response.rect(), None), |(lane, at)| (lane, Some(at)));
+            if crate::caret::guide(ui, palette, viewport, center) {
+                self.view.center_caret = true;
+                self.view.reveal = true;
+            }
         }
         if focus || pending_focus {
             ui.focus(&response);
@@ -1117,7 +1126,8 @@ impl SourceEditor {
         let bottom_inset = (area.height - row_height - top_pad).max(top_pad);
         let top_of = |row: usize| f64::from(top_pad) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
-        if std::mem::take(&mut self.view.center_caret) || mode.is_some() {
+        let center = std::mem::take(&mut self.view.center_caret);
+        if center || mode.is_some() {
             if self.wraps() {
                 let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
                 self.ensure_preceding_rows(p, first, before);
@@ -1146,9 +1156,13 @@ impl SourceEditor {
             self.view.left = 0.0;
             return;
         }
-        let x = self.lines.get(&self.buffer, line, p).x(offset);
+        let layout = self.lines.get(&self.buffer, line, p);
+        let x = layout.x(offset);
         let width = area.text_width();
-        if x < self.view.left {
+        if center && !(self.view.left..=self.view.left + width).contains(&x) {
+            let max_left = (layout.width() + TEXT_PAD - width).max(0.);
+            self.view.left = (x - width * 0.5).clamp(0., max_left);
+        } else if x < self.view.left {
             self.view.left = (x - TEXT_PAD).max(0.0);
         } else if x + TEXT_PAD > self.view.left + width {
             self.view.left = (x + TEXT_PAD - width).max(0.0);
@@ -1818,10 +1832,13 @@ impl SourceEditor {
                     }
                 }
             }
-            if ime.is_some() && let Some(x) = caret_x {
+            if ime.is_some()
+                && let Some(x) = caret_x
+                && (composition.is_some() || (area.text_left..=area.text_right).contains(&x))
+            {
                 let rect = crate::caret::rect(p, font, x, y, area.row_height, area.text_left..area.text_right);
                 p.ime_caret(rect);
-                if composition.is_some() || selection.is_empty() && x >= area.text_left && x <= area.text_right {
+                if composition.is_some() || selection.is_empty() {
                     self.caret_motion.draw(p, rect, area.row_height, area.text_left..area.text_right, palette, moved);
                 }
                 if composition.is_none() {
@@ -2106,6 +2123,59 @@ mod tests {
         }
         assert!(app.editor.view.top > 2000.);
         assert_eq!(app.editor.caret(), byte);
+    }
+
+    #[test]
+    fn ctrl_locates_a_caret_beyond_either_horizontal_edge() {
+        use std::time::{Duration, Instant};
+
+        for (byte, scroll) in [(5, 700.), (160, -700.)] {
+            let text = "0123456789".repeat(40);
+            let mut app = Pane { editor: SourceEditor::new(&text), focus: true };
+            app.editor.set_soft_wrap(false);
+            app.editor.select_range(byte..byte);
+            let mut theme = Theme::light();
+            theme.motion = 0.;
+            let mut cx = Context::new(theme);
+            let mut target = Offscreen::new(540., 330., 1.).unwrap();
+            cx.input.pointer = Some((270., 70.));
+            for _ in 0..4 {
+                cx.frame(&mut target, &mut app);
+            }
+            let visible = |area: Option<cpui::Rect>| area.filter(|rect| rect.w <= 6.);
+            assert!(visible(cx.frame(&mut target, &mut app).ime_area).is_some());
+            cx.input.scroll_x = scroll;
+            assert!(visible(cx.frame(&mut target, &mut app).ime_area).is_none());
+            let reading_left = app.editor.view.left;
+            let before = target.snapshot().pixels.clone();
+
+            let start = Instant::now();
+            cx.input.time = Some(start);
+            cx.input.control_released_alone = true;
+            assert!(visible(cx.frame(&mut target, &mut app).ime_area).is_none());
+            assert_eq!(app.editor.view.left, reading_left);
+            let after = target.snapshot();
+            let stride = after.width as usize;
+            let changed_at_edge = before
+                .iter()
+                .zip(&after.pixels)
+                .enumerate()
+                .filter(|(i, (a, b))| a != b && if scroll > 0. {
+                    i % stride < 100
+                } else {
+                    i % stride > stride - 100
+                })
+                .count();
+            assert!(changed_at_edge > 80, "the side with the hidden caret should show an arrow");
+
+            cx.input.time = Some(start + Duration::from_millis(170));
+            cx.input.control_released_alone = true;
+            cx.frame(&mut target, &mut app);
+            let rect = visible(cx.frame(&mut target, &mut app).ime_area).expect("original caret visible");
+            assert!(rect.x > 0. && rect.x < 530.);
+            assert!((reading_left - app.editor.view.left) * scroll > 0.);
+            assert_eq!(app.editor.caret(), byte);
+        }
     }
 
     #[test]

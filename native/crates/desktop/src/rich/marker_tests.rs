@@ -1,6 +1,7 @@
 use crate::{
     palette::ThemeName,
     rich::{RichAction, RichView, assets, navigation::NavigationAction},
+    test_support::snapshot,
 };
 use cpui::{App, Context, Offscreen, Rect, Ui};
 use noteboard_document::{Document, Format, authored_block};
@@ -78,24 +79,6 @@ fn bounds(cx: &Context, label: &str) -> Vec<Rect> {
     rects
 }
 
-fn snapshot(target: &Offscreen, name: &str) {
-    if let Some(dir) = std::env::var_os("NOTEBOARD_TEST_SNAPSHOT_DIR") {
-        let frame = target.snapshot();
-        let data = frame
-            .pixels
-            .iter()
-            .flat_map(|pixel| {
-                let [a, r, g, b] = pixel.to_be_bytes();
-                [r, g, b, a]
-            })
-            .collect();
-        image::RgbaImage::from_raw(frame.width, frame.height, data)
-            .unwrap()
-            .save(std::path::PathBuf::from(dir).join(name))
-            .unwrap();
-    }
-}
-
 #[test]
 fn bookmarks_follow_content_edges_and_the_selected_text() {
     let disclosure = authored_block(&json!({
@@ -160,6 +143,58 @@ fn bookmarks_follow_content_edges_and_the_selected_text() {
         note.action,
         Some(RichAction::Navigate(NavigationAction::OpenBookmark(_)))
     ));
+}
+
+#[test]
+fn passive_pane_preserves_annotated_text_blur_and_table_caption_layout() {
+    let source = r"前半段文字会随窗口宽度自然换行，接下来是\note{这里的批注}{补充例题的条件。}。例题答案是\blur{三十六}，这里还有同一段里的普通文字。
+
+::: table center layout=grid
+| 甲 | 乙 |
+| 5 | 9 |
+
+表格说明
+:::
+
+后面的段落。";
+    let mut document = Document::empty(Format::NoteBoard);
+    document.set_source(source).unwrap();
+    let mut note = Note { view: RichView::new(), document, action: None };
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(420., 780., 1.).unwrap();
+    note.frames(&mut cx, &mut target);
+
+    let paragraphs = bounds(&cx, "正文段落");
+    let tail_rect = paragraphs.last().unwrap();
+    assert!(paragraphs[0].h > tail_rect.h);
+    assert!(bounds(&cx, "表格说明")[0].bottom() < tail_rect.y);
+    assert_eq!(bounds(&cx, "补充说明").len(), 1);
+    let body_pixels = |target: &Offscreen| {
+        let image = target.snapshot();
+        let width = image.width as usize;
+        let top = paragraphs[0].y.floor() as usize;
+        let bottom = tail_rect.bottom().ceil() as usize;
+        image.pixels[top * width..bottom * width].to_vec()
+    };
+    let active = body_pixels(&target);
+
+    note.view.set_pane_passive(true);
+    let tail = source.find("后面的段落").unwrap();
+    let block = note.document.semantic_anchor_at(tail).unwrap().block_index;
+    note.view.focus_at_source(&note.document, tail);
+    note.frames(&mut cx, &mut target);
+    assert!(bounds(&cx, "正文段落").is_empty());
+    assert!(bounds(&cx, "补充说明").is_empty());
+    assert!(body_pixels(&target) == active, "passive rendering changed the document body");
+    cx.input.text.push_str("不应落进被动窗格");
+    assert!(!cx.frame(&mut target, &mut note).ime);
+    assert!(note.view.editor.keyboard_block().is_none());
+    assert!(note.action.is_none());
+
+    note.view.set_pane_passive(false);
+    note.frames(&mut cx, &mut target);
+    assert_eq!(note.view.editor.keyboard_block(), Some(block));
+    assert_eq!(bounds(&cx, "正文段落"), paragraphs);
 }
 
 #[test]

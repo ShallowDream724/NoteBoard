@@ -56,7 +56,7 @@ impl Editor {
         rect: Rect,
         palette: Palette,
     ) {
-        if let Some(node) = &mut self.boundary_node && &node.at == at && rect.h > 0.0 {
+        if !self.pane_passive && let Some(node) = &mut self.boundary_node && &node.at == at && rect.h > 0.0 {
             node.highlight_rect = Some(rect);
             if node.confirmation.is_none() {
                 Self::paint_boundary_rect(ui, rect, palette, false);
@@ -111,12 +111,16 @@ impl Editor {
     ) {
         let index = at.block_index;
         let boundary = (at, after);
-        self.boundaries.push(boundary.clone());
         ui.key(
             ("block-boundary", index, boundary.0.path.clone(), after),
             |ui| {
-                let response = ui
-                    .canvas(Sizing::FILL, height)
+                let canvas = ui.canvas(Sizing::FILL, height);
+                if self.pane_passive {
+                    canvas.paint(|_| {});
+                    return;
+                }
+                self.boundaries.push(boundary.clone());
+                let response = canvas
                     .ime()
                     .shared_history()
                     .aria_label(if boundary.0.path.is_empty() {

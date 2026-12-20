@@ -174,10 +174,11 @@ impl Draw<'_, '_> {
         alignment: &str,
     ) {
         let palette = self.content.palette;
-        if !self.content.read_only && super::selection::supported(nodes) {
+        if self.content.note_layout && super::selection::supported(nodes) {
             ui.column().w_fill().children(|ui| {
                 let active = self.source_draft.as_mut().filter(|draft| {
-                    draft.block == self.index
+                    !self.content.read_only
+                        && draft.block == self.index
                         && draft
                             .path
                             .split_last()
@@ -340,12 +341,12 @@ impl Draw<'_, '_> {
                                         "text" => {
                                             if let Some(href) = render_style.link {
                                                 if inline_text(ui, text, render_style, measured) {
-                                                    if self.content.read_only
+                                                    if !self.content.note_layout
                                                         && let Ok(links::Target::External(url)) =
                                                             links::target(href, None)
                                                     {
                                                         links::open_external(&url);
-                                                    } else {
+                                                    } else if !self.content.note_layout || !self.content.read_only {
                                                         *self.action = Some(
                                                             RichAction::FollowLink(href.into()),
                                                         );

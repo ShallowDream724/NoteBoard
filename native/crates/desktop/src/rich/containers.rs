@@ -26,7 +26,7 @@ impl Draw<'_, '_> {
     pub(super) fn quote(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
         let palette = self.content.palette;
         let has_nested_handle = self.path.len() == 1
-            && self.nested_regions.is_some()
+            && self.content.bookmarks.is_some()
             && self
                 .block
                 .node
@@ -70,7 +70,11 @@ impl Draw<'_, '_> {
                                 Palette { ink, heading: ink, ..palette },
                             );
                         });
-                        if !self.content.read_only && !self.path.is_empty() && !has_nested_handle {
+                        if self.content.note_layout && !self.path.is_empty() && !has_nested_handle {
+                            if self.content.read_only {
+                                ui.row().w(ACTION_SIZE);
+                                return;
+                            }
                             let hovered = ui
                                 .container_rect()
                                 .zip(ui.input().pointer)
@@ -126,7 +130,7 @@ impl Draw<'_, '_> {
         let size = self.content.presentation.size;
         let bounds = ui.local("callout-bounds", Rect::default);
         let marker_inset = self.container_corner_inset(bounds);
-        let controls = marker_inset + if self.content.read_only { 0. } else { 5. + ACTION_SIZE + 4. };
+        let controls = marker_inset + if self.content.note_layout { 5. + ACTION_SIZE + 4. } else { 0. };
         let visible = ui
             .input()
             .pointer
@@ -342,7 +346,7 @@ impl Draw<'_, '_> {
                             toggle |= self.placement_hover(chevron.id(), rect);
                         }
                         let reserved = FOLD_INSET * 2. + gutter + FOLD_CHEVRON + 6. + 24.
-                            + if self.content.read_only { 0. } else { ACTION_SIZE + 6. };
+                            + if self.content.note_layout { ACTION_SIZE + 6. } else { 0. };
                         let room = (frame.w - reserved).max(48.);
                         if self.content.read_only || annotation_body {
                             let font = cpui::Font::new(cpui::FontKind::Custom(0), size * 0.94)
@@ -456,7 +460,12 @@ impl Draw<'_, '_> {
         let palette = std::mem::replace(&mut self.content.palette, body);
         self.nested(ui, node, depth);
         self.content.palette = palette;
-        if !self.content.read_only && needs_container_tail(node) {
+        if self.content.note_layout && needs_container_tail(node) {
+            let height = self.content.presentation.size * 1.5;
+            if self.content.read_only {
+                ui.row().h(height);
+                return;
+            }
             let label = match kind {
                 ContainerKind::Quote => "在引用块末尾继续输入",
                 ContainerKind::Callout => "在提示块末尾继续输入",
@@ -468,7 +477,7 @@ impl Draw<'_, '_> {
                 .aria_label(label)
                 .ghost()
                 .w_fill()
-                .metrics(self.content.presentation.size * 1.5, 0.0, 3.0, 12.0, 12.0)
+                .metrics(height, 0.0, 3.0, 12.0, 12.0)
                 .colors(clear, clear, clear, clear, clear)
                 .clicked()
             {

@@ -34,6 +34,8 @@ mod source;
 #[cfg(windows)]
 mod specialty;
 mod tab;
+#[cfg(test)]
+mod test_support;
 mod text_diff;
 mod tree;
 mod ui_size;

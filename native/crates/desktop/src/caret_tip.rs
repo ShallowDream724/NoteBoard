@@ -1,5 +1,5 @@
 //! A one-time, non-modal demonstration. No demo events enter the document.
-use super::{direction, ink, interrupted, marker};
+use super::{Direction, direction, ink, interrupted, marker};
 use crate::Palette;
 use cpui::{Font, FontKind, Painter, Place, Rect, Ui};
 use std::{fs::File, io, path::PathBuf, time::Instant};
@@ -254,7 +254,7 @@ fn demo(p: &mut Painter<'_>, palette: Palette, t: f32, second: bool) {
             );
         }
     } else if second || t >= 2.17 {
-        direction(p, palette, (cx, 18.), true, 1.);
+        direction(p, palette, (cx, 18.), Direction::Up, 1.);
     }
 }
 

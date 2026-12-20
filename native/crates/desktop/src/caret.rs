@@ -254,11 +254,11 @@ pub(crate) fn guide(
     ui: &mut Ui<'_>,
     palette: crate::Palette,
     viewport: Rect,
-    center_y: Option<f32>,
+    insertion: Option<(f32, f32)>,
 ) -> bool {
     let now = ui.input().time.unwrap_or_else(Instant::now);
     let released = ui.input().control_released_alone;
-    let cancel = interrupted(ui) || center_y.is_none();
+    let cancel = interrupted(ui) || insertion.is_none();
     let (elapsed, again) = ui.local_mut("offscreen-insertion", Locator::default, |state| {
         let again = released
             && state.pulse.is_some_and(|t| {
@@ -267,31 +267,39 @@ pub(crate) fn guide(
             });
         (state.update(now, released, cancel), again)
     });
-    let (Some(elapsed), Some(cy)) = (elapsed, center_y) else {
+    let (Some(elapsed), Some((cx, cy))) = (elapsed, insertion) else {
         return false;
     };
-    let above = cy < viewport.y;
-    if !above && cy < viewport.y + viewport.h {
+    let edge = if cy < viewport.y {
+        Direction::Up
+    } else if cy >= viewport.bottom() {
+        Direction::Down
+    } else if cx < viewport.x {
+        Direction::Left
+    } else if cx > viewport.right() {
+        Direction::Right
+    } else {
         return false;
-    }
+    };
     if again {
         ui.request_repaint();
         return true;
     }
-    // The left margin (or line-number gutter) keeps the text readable and
-    // stays clear of the right-hand outline and the first-use tip.
-    let x = viewport.x + 7.;
-    let y = if above {
-        viewport.y + 6.
-    } else {
-        viewport.y + viewport.h - 34.
+    let top = viewport.y + 6.;
+    let bottom = (viewport.bottom() - 34.).max(top);
+    let left = viewport.x + 7.;
+    let (x, y) = match edge {
+        Direction::Up => (left, top),
+        Direction::Down => (left, bottom),
+        Direction::Left => (left, (cy - 14.).clamp(top, bottom)),
+        Direction::Right => ((viewport.right() - 34.).max(left), (cy - 14.).clamp(top, bottom)),
     };
     let moving = ui.theme().motion > 0.;
     let t = elapsed.as_secs_f32() / PULSE.as_secs_f32();
     let alpha = if moving { 1. - t.powi(3) } else { 1. };
     ui.decorative_overlay_with(Place::At(x, y), Style::column().size(28., 28.), |ui| {
         ui.canvas(28., 28.).decorative().paint(|p| {
-            direction(p, palette, (14., 14.), above, alpha);
+            direction(p, palette, (14., 14.), edge, alpha);
         });
     });
     if moving {
@@ -302,23 +310,38 @@ pub(crate) fn guide(
     false
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 fn direction(
     p: &mut Painter<'_>,
     palette: crate::Palette,
     (x, y): (f32, f32),
-    above: bool,
+    direction: Direction,
     alpha: f32,
 ) {
     let color = ink(palette).alpha(alpha);
-    let dy = if above { 1. } else { -1. };
+    let (dx, dy) = match direction {
+        Direction::Up => (0., -1.),
+        Direction::Down => (0., 1.),
+        Direction::Left => (-1., 0.),
+        Direction::Right => (1., 0.),
+    };
     p.rounded(
         Rect::new(x - 13., y - 13., 26., 26.),
         13.,
         palette.paper.alpha(alpha * 0.94),
     );
     p.circle((x, y), 12., 1.5, color);
-    p.line((x - 5., y + dy * 2.), (x, y - dy * 3.), 2., color);
-    p.line((x + 5., y + dy * 2.), (x, y - dy * 3.), 2., color);
+    let (ax, ay) = (x - dx * 2., y - dy * 2.);
+    let tip = (x + dx * 3., y + dy * 3.);
+    p.line((ax - dy * 5., ay + dx * 5.), tip, 2., color);
+    p.line((ax + dy * 5., ay - dx * 5.), tip, 2., color);
 }
 
 /// A transient overlay follows the active editor's measured insertion point.

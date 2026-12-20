@@ -203,7 +203,7 @@ impl Draft {
 
 impl Draw<'_, '_> {
     pub(super) fn needs_caption_button(&self, node: &Value) -> bool {
-        !self.content.read_only
+        self.content.note_layout
             && !self.editing_caption()
             && attr(node, "caption").is_empty()
             && !node["attrs"]["captionContent"]
@@ -230,7 +230,7 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn draw_caption_preview(&mut self, ui: &mut Ui<'_>, node: &Value) -> bool {
-        if self.content.read_only {
+        if !self.content.note_layout {
             return false;
         }
         let Some(runs) = caption_runs(node) else {
@@ -243,6 +243,7 @@ impl Draw<'_, '_> {
             &caption_text(&runs),
             self.caption_style(),
             self.content.palette,
+            !self.content.read_only,
         );
         if let Some(href) = link {
             *self.action = Some(RichAction::FollowLink(href));
@@ -256,6 +257,11 @@ impl Draw<'_, '_> {
             self.caption(ui, node);
             return Rect::default();
         }
+        let line = self.caption_line();
+        if self.content.read_only {
+            ui.column().w_fill().h(line);
+            return Rect::default();
+        }
         let label = if kind(node) == "table" {
             "添加表注"
         } else {
@@ -265,7 +271,6 @@ impl Draw<'_, '_> {
         let show = !self.content.placing && ui.input().pointer.is_some_and(|(x, y)| {
             x >= owner.x && x < owner.right() && y >= owner.y && y < owner.bottom() + 38.
         });
-        let line = self.caption_line();
         ui.column().w_fill().h(line).items_center().justify_center().children(|ui| {
             let clear = Color::hex(0).alpha(0.);
             let button = ui
@@ -298,7 +303,7 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn editing_caption(&self) -> bool {
-        self.caption_draft
+        !self.content.read_only && self.caption_draft
             .as_ref()
             .is_some_and(|draft| draft.at.block_index == self.index && draft.at.path == self.path)
     }

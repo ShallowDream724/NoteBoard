@@ -200,6 +200,7 @@ pub(super) fn show(
     x: f32,
     y: f32,
     palette: Palette,
+    interactive: bool,
 ) -> (Response, bool) {
     let size = kind.size();
     let label = match kind {
@@ -213,15 +214,18 @@ pub(super) fn show(
         .justify_self_start()
         .offset(x, y)
         .children(|ui| {
-            let response = ui
-                .canvas(size, size)
-                .keys(&[Key::Enter, Key::Space])
-                .aria_role(cpui::accesskit::Role::Button)
-                .aria_label(label)
-                .paint(|p| {
+            let canvas = ui.canvas(size, size);
+            let canvas = if interactive {
+                canvas.keys(&[Key::Enter, Key::Space])
+                    .aria_role(cpui::accesskit::Role::Button)
+                    .aria_label(label)
+            } else {
+                canvas
+            };
+            let response = canvas.paint(|p| {
                     let bounds = Rect::new(0.0, 0.0, size, size);
-                    let focus = p.response().focus_ring() > 0.0;
-                    let active = p.response().hovered() || focus;
+                    let focus = interactive && p.response().focus_ring() > 0.0;
+                    let active = interactive && (p.response().hovered() || focus);
                     match kind {
                         Kind::Annotation { .. } => {
                             let radius = size / 2.;
@@ -249,7 +253,7 @@ pub(super) fn show(
                         Kind::Bookmark { inline } => ribbon(p, palette, inline, active, focus),
                     }
                 });
-            if response.hovered() {
+            if interactive && response.hovered() {
                 if matches!(kind, Kind::Bookmark { .. }) {
                     ui.set_cursor(CursorIcon::Pointer);
                     ui.tooltip(&response, label);
@@ -259,9 +263,9 @@ pub(super) fn show(
             }
             (
                 response,
-                response.clicked()
+                interactive && (response.clicked()
                     || ui.key_pressed_on(&response, Key::Enter)
-                    || ui.key_pressed_on(&response, Key::Space),
+                    || ui.key_pressed_on(&response, Key::Space)),
             )
         })
 }
