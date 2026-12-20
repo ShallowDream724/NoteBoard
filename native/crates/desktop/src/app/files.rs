@@ -5,6 +5,7 @@ use crate::{
     file_actions::{self, Action, Batch, Changes, Effect, FileHistory, Plan, Receipt},
     format::{FileFormat, FileKind},
     history::next_order,
+    tab::{Tab, TabContent, TabId},
 };
 use cpui::{FileDialog, Ui};
 use noteboard_workspace::{file_key, fsops::copy_entry::contains_directory};
@@ -182,6 +183,22 @@ impl Desktop {
         {
             return;
         }
+        self.open_rename_input(path);
+    }
+
+    pub(crate) fn can_rename_tab(&self, tab: &Tab) -> bool {
+        tab.path.is_some() && !tab.parked && tab.format.kind != FileKind::Specialty
+            && !matches!(tab.content, TabContent::Loading)
+            && !self.files.busy && self.saving.is_empty() && self.save_dialog.is_none() && !self.quitting
+    }
+
+    pub(crate) fn start_tab_rename(&mut self, id: TabId) {
+        if let Some(path) = self.tab(id).filter(|tab| self.can_rename_tab(tab)).and_then(|tab| tab.path.clone()) {
+            self.open_rename_input(path);
+        }
+    }
+
+    fn open_rename_input(&mut self, path: PathBuf) {
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -199,7 +216,19 @@ impl Desktop {
     pub fn rename_file(&mut self, from: PathBuf, name: &str, ui: &Ui<'_>) -> Result<(), String> {
         let to = file_actions::rename_target(&from, name)?;
         if from != to {
-            self.submit_file_task(Action::Rename, vec![Plan::Move { from, to }], None, ui)?;
+            let plans = vec![Plan::Move { from: from.clone(), to }];
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.path.as_ref() == Some(&from)) {
+                self.check_file_operation_ready(ui)?;
+                if !self.can_rename_tab(tab) {
+                    return Err("请先关闭此文件的编辑器。".into());
+                }
+                let root = self.tree.root.as_ref().filter(|root| contains_directory(root, &from))
+                    .map(PathBuf::as_path).or_else(|| from.parent())
+                    .ok_or_else(|| "无法定位文件的上级目录。".to_owned())?.to_path_buf();
+                self.queue_file_task(root, Action::Rename, plans, None, ui)?;
+            } else {
+                self.submit_file_task(Action::Rename, plans, None, ui)?;
+            }
         }
         Ok(())
     }
@@ -372,6 +401,11 @@ impl Desktop {
     }
 
     pub(super) fn can_change_files(&self, ui: &Ui<'_>) -> Result<PathBuf, String> {
+        self.check_file_operation_ready(ui)?;
+        self.tree.root.clone().ok_or_else(|| "请先打开工作区文件夹。".into())
+    }
+
+    fn check_file_operation_ready(&self, ui: &Ui<'_>) -> Result<(), String> {
         if self.files.busy || !self.saving.is_empty() || self.save_dialog.is_some() || self.quitting
         {
             return Err("请等待当前文件操作完成。".into());
@@ -379,10 +413,7 @@ impl Desktop {
         if ui.is_dialog_open(super::CLOSE_DIALOG) {
             return Err("请先处理当前对话框。".into());
         }
-        self.tree
-            .root
-            .clone()
-            .ok_or_else(|| "请先打开工作区文件夹。".into())
+        Ok(())
     }
 
     pub fn trash_files(&mut self, paths: Vec<PathBuf>, ui: &Ui<'_>) -> Result<(), String> {
@@ -428,6 +459,17 @@ impl Desktop {
         ui: &Ui<'_>,
     ) -> Result<(), String> {
         let root = self.can_change_files(ui)?;
+        self.queue_file_task(root, action, plans, cut, ui)
+    }
+
+    fn queue_file_task(
+        &mut self,
+        root: PathBuf,
+        action: Action,
+        plans: Vec<Plan>,
+        cut: Option<Cut>,
+        ui: &Ui<'_>,
+    ) -> Result<(), String> {
         for plan in &plans {
             if let Plan::Move { from, to } = plan {
                 let from = file_key(from).map_err(|error| error.to_string())?;

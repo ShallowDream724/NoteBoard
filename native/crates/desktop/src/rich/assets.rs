@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
-#[cfg(test)]
-use std::time::Duration;
+
+mod local;
+pub(crate) use local::ImageDependencies;
 
 const IMAGE_BYTES: usize = noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE_BYTES;
 const SVG_BYTES: usize = 2 * 1024 * 1024;
@@ -133,6 +134,7 @@ struct Entry {
     preview: Preview,
     used: u64,
     bytes: usize,
+    file: Option<local::CachedFile>,
 }
 
 #[derive(Default)]
@@ -154,12 +156,17 @@ impl Cache {
         self.remove(&key);
         self.clock += 1;
         self.bytes += bytes;
+        let file = match &key {
+            Key::File(path) => Some(local::CachedFile::new(path)),
+            _ => None,
+        };
         self.entries.insert(
             key,
             Entry {
                 preview,
                 bytes,
                 used: self.clock,
+                file,
             },
         );
         while self.bytes > CACHE_BYTES || self.entries.len() > CACHE_ENTRIES {
@@ -167,7 +174,8 @@ impl Cache {
                 .entries
                 .iter()
                 .filter(|(_, entry)| {
-                    !matches!(entry.preview, Preview::Pending) && entry.used != self.clock
+                    (entry.file.is_some() || !matches!(entry.preview, Preview::Pending))
+                        && entry.used != self.clock
                 })
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone());
@@ -224,6 +232,13 @@ fn pool(size: usize) -> mpsc::SyncSender<Job> {
         });
     }
     send
+}
+
+pub(super) fn request_photo(ui: &mut Ui<'_>, key: Key) -> Preview {
+    match key {
+        Key::File(_) => local::request(ui, key),
+        _ => request(ui, key, true),
+    }
 }
 
 pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
@@ -315,6 +330,15 @@ pub(super) fn retry(key: &Key) {
     {
         cache.remove(key);
     }
+}
+
+pub(super) fn reveal_file_location(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return crate::platform::reveal_external(path);
+    }
+    let directory = path.ancestors().skip(1).find(|path| path.is_dir())
+        .ok_or("找不到图片所在的文件夹")?;
+    crate::platform::open_external(directory)
 }
 
 pub(super) fn ready(key: &Key) -> bool {
@@ -506,6 +530,7 @@ fn plantuml_url(source: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn exporting_a_dark_mermaid_diagram_reuses_the_light_image_and_keeps_the_preview() {

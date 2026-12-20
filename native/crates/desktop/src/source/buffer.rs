@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ mod buffer_edit;
 
 const HISTORY_LIMIT: usize = 500;
 const TYPE_INTERVAL: Duration = Duration::from_millis(650);
+const POSITION_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection {
@@ -42,6 +44,40 @@ struct HistoryEntry {
     snapshot: Snapshot,
     first_line: usize,
     order: u64,
+    edits: Option<Vec<PositionEdit>>,
+}
+
+/// A replacement in the buffer coordinates immediately before it ran.
+#[derive(Clone, Copy)]
+struct PositionEdit {
+    start: usize,
+    removed: usize,
+    inserted: usize,
+}
+
+impl PositionEdit {
+    fn new(range: &Range<usize>, inserted: usize) -> Self {
+        Self { start: range.start, removed: range.len(), inserted }
+    }
+
+    fn inverse(self) -> Self {
+        Self { start: self.start, removed: self.inserted, inserted: self.removed }
+    }
+
+    fn map(self, byte: usize) -> (usize, bool) {
+        if byte < self.start {
+            (byte, true)
+        } else if byte >= self.start + self.removed {
+            (byte - self.removed + self.inserted, true)
+        } else {
+            (self.start + self.inserted, byte == self.start)
+        }
+    }
+}
+
+struct PositionChange {
+    revision: u64,
+    edits: Option<Vec<PositionEdit>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,17 +97,17 @@ struct Group {
 struct AutoPair {
     open: usize,
     close: usize,
-    closing: u8,
+    closing: char,
 }
 
 pub(super) struct Buffer {
     current: Snapshot,
     selection_history: buffer_edit::SelectionHistory,
-    undo: std::collections::VecDeque<HistoryEntry>,
+    undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
+    position_changes: VecDeque<PositionChange>,
     group: Option<Group>,
     saved_id: Option<u64>,
-    disk_missing: bool,
     revision: u64,
     last_edit_order: Option<u64>,
     dirty_from: Option<usize>,
@@ -100,9 +136,9 @@ impl Buffer {
             selection_history: buffer_edit::SelectionHistory::default(),
             undo: Default::default(),
             redo: Vec::new(),
+            position_changes: VecDeque::new(),
             group: None,
             saved_id: Some(0),
-            disk_missing: false,
             revision: 0,
             last_edit_order: None,
             dirty_from: None,
@@ -120,6 +156,15 @@ impl Buffer {
         self.current.selection
     }
 
+    pub(super) fn pane_selections(&self) -> Vec<Selection> {
+        std::iter::once(self.current.selection).chain(self.current.extra_selections.iter().copied()).collect()
+    }
+
+    pub(super) fn set_pane_selections(&mut self, mut selections: Vec<Selection>) {
+        self.current.selection = selections.remove(0);
+        self.current.extra_selections = selections;
+    }
+
     pub fn caret(&self) -> usize {
         self.current.selection.head
     }
@@ -130,6 +175,28 @@ impl Buffer {
 
     pub fn advance_revision_after(&mut self, previous: u64) {
         self.revision = previous + 1;
+    }
+
+    pub(super) fn map_pane_byte(&self, since: u64, mut byte: usize) -> Option<(usize, bool)> {
+        let mut exact = true;
+        if since == self.revision {
+            return Some((byte, exact));
+        }
+        let count = usize::try_from(self.revision.checked_sub(since)?).ok()?;
+        let start = self.position_changes.len().checked_sub(count)?;
+        if self.position_changes.get(start)?.revision != since + 1
+            || self.position_changes.back()?.revision != self.revision
+        {
+            return None;
+        }
+        for change in self.position_changes.iter().skip(start) {
+            for edit in change.edits.as_ref()? {
+                let (mapped, known) = edit.map(byte);
+                byte = mapped;
+                exact &= known;
+            }
+        }
+        Some((byte, exact))
     }
 
     pub fn last_edit_order(&self) -> Option<u64> {
@@ -146,11 +213,7 @@ impl Buffer {
     }
 
     pub fn is_saved(&self) -> bool {
-        !self.disk_missing && self.saved_id == Some(self.current.id)
-    }
-
-    pub fn set_disk_missing(&mut self, missing: bool) {
-        self.disk_missing = missing;
+        self.saved_id == Some(self.current.id)
     }
 
     pub fn line_ending(&self) -> LineEnding {
@@ -180,7 +243,7 @@ impl Buffer {
         }
         self.current.eol = ending;
         self.current.output_eol = Some(ending);
-        self.mark_changed(0);
+        self.mark_authored_change(0, (text == converted).then(Vec::new));
         self.current.id = self.revision;
         self.auto_pairs.clear();
         self.select(
@@ -192,7 +255,6 @@ impl Buffer {
 
     pub fn mark_saved(&mut self) {
         self.saved_id = Some(self.current.id);
-        self.disk_missing = false;
         self.group = None;
     }
 
@@ -211,7 +273,7 @@ impl Buffer {
         }
         if !with_text {
             self.record_edit(0, false);
-            self.mark_changed(0);
+            self.mark_authored_change(0, Some(Vec::new()));
             self.current.id = self.revision;
             self.group = None;
         }
@@ -246,9 +308,7 @@ impl Buffer {
         self.current.text = Rope::from_str(text);
         let selection = self.current.selection;
         self.select(selection.anchor, selection.head);
-        self.dirty_from = Some(0);
-        self.revision += 1;
-        self.selection_history = Default::default();
+        self.mark_changed(0, None);
         self.group = None;
         self.auto_pairs.clear();
     }
@@ -340,10 +400,24 @@ impl Buffer {
         self.dirty_from.take()
     }
 
-    fn mark_changed(&mut self, line: usize) {
+    fn mark_changed(&mut self, line: usize, edits: Option<Vec<PositionEdit>>) {
         self.selection_history = Default::default();
         self.dirty_from = Some(self.dirty_from.map_or(line, |prior| prior.min(line)));
         self.revision += 1;
+        if self.position_changes.len() == POSITION_LIMIT {
+            self.position_changes.pop_front();
+        }
+        self.position_changes.push_back(PositionChange { revision: self.revision, edits });
+    }
+
+    fn mark_authored_change(&mut self, line: usize, edits: Option<Vec<PositionEdit>>) {
+        if let Some(entry) = self.undo.back_mut() {
+            match (entry.edits.as_mut(), edits.as_ref()) {
+                (Some(group), Some(edits)) => group.extend(edits),
+                _ => entry.edits = None,
+            }
+        }
+        self.mark_changed(line, edits);
     }
 
     fn record_edit(&mut self, first_line: usize, joining: bool) {
@@ -362,6 +436,7 @@ impl Buffer {
                 snapshot: self.current.clone(),
                 first_line,
                 order,
+                edits: Some(Vec::new()),
             });
         }
         self.redo.clear();
@@ -399,7 +474,7 @@ impl Buffer {
         self.current.text.remove(start..end);
         self.current.text.insert(start, text);
         self.move_auto_pairs(&range, text.len());
-        self.mark_changed(first_line);
+        self.mark_authored_change(first_line, Some(vec![PositionEdit::new(&range, text.len())]));
         self.current.id = self.revision;
         let head = self.clamp_boundary(range.start + text.len());
         self.current.selection = Selection { anchor: head, head };
@@ -420,15 +495,20 @@ impl Buffer {
             self.undo.push_back(entry);
             return false;
         };
+        if rebased {
+            entry.edits = None;
+        }
+        let edits = entry.edits.as_ref().map(|edits| edits.iter().rev().map(|edit| edit.inverse()).collect());
         self.redo.push(HistoryEntry {
             snapshot: std::mem::replace(&mut self.current, entry.snapshot),
             first_line: entry.first_line,
             order: crate::history::next_order(),
+            edits: entry.edits,
         });
         self.auto_pairs.clear();
         self.group = None;
         self.normalize_selections();
-        self.mark_changed(if rebased { 0 } else { entry.first_line });
+        self.mark_changed(if rebased { 0 } else { entry.first_line }, edits);
         true
     }
 
@@ -440,15 +520,20 @@ impl Buffer {
             self.redo.push(entry);
             return false;
         };
+        if rebased {
+            entry.edits = None;
+        }
+        let edits = entry.edits.clone();
         self.undo.push_back(HistoryEntry {
             snapshot: std::mem::replace(&mut self.current, entry.snapshot),
             first_line: entry.first_line,
             order: crate::history::next_order(),
+            edits: entry.edits,
         });
         self.auto_pairs.clear();
         self.group = None;
         self.normalize_selections();
-        self.mark_changed(if rebased { 0 } else { entry.first_line });
+        self.mark_changed(if rebased { 0 } else { entry.first_line }, edits);
         true
     }
 
@@ -514,12 +599,23 @@ impl Buffer {
         self.auto_pairs.push(AutoPair {
             open: range.start,
             close: range.end + 1,
-            closing: close,
+            closing: char::from(close),
         });
         true
     }
 
-    pub fn skip_closer(&mut self, closing: u8) -> bool {
+    /// A manually typed pair now surrounds the caret. Both delimiters occupy
+    /// one character of the same UTF-8 width, including full-width brackets.
+    pub(super) fn track_typed_pair(&mut self, closing: char) {
+        let close = self.caret();
+        self.auto_pairs.push(AutoPair {
+            open: close - closing.len_utf8(),
+            close,
+            closing,
+        });
+    }
+
+    pub fn skip_closer(&mut self, closing: char) -> bool {
         let at = self.caret();
         if self.selection().range().is_empty()
             && self
@@ -527,7 +623,7 @@ impl Buffer {
                 .iter()
                 .any(|pair| pair.close == at && pair.closing == closing)
         {
-            self.move_to(at + 1, false);
+            self.move_to(at + closing.len_utf8(), false);
             true
         } else {
             false
@@ -536,16 +632,11 @@ impl Buffer {
 
     pub fn delete_pair(&mut self) -> bool {
         let at = self.caret();
-        if self.selection().range().is_empty()
-            && self
-                .auto_pairs
-                .iter()
-                .any(|pair| pair.open + 1 == at && pair.close == at)
-        {
-            self.replace(at - 1..at + 1, "", Edit::Separate)
-        } else {
-            false
-        }
+        let Some(pair) = self.auto_pairs.iter().find(|pair| {
+            pair.close == at && pair.open + pair.closing.len_utf8() == at
+        }) else { return false };
+        self.selection().range().is_empty()
+            && self.replace(pair.open..at + pair.closing.len_utf8(), "", Edit::Separate)
     }
 
     pub fn enter(&mut self) -> bool {
@@ -884,6 +975,8 @@ mod tests {
         assert!(buffer.insert("d", true));
         let order = buffer.history_order(false).unwrap();
         assert!(buffer.insert("e", true));
+        let typed = buffer.revision();
+        assert_eq!(buffer.map_pane_byte(0, 3), Some((5, true)));
         assert!(buffer.history_order(false).unwrap() > order);
         buffer.mark_saved();
         assert!(buffer.insert("f", true));
@@ -897,7 +990,10 @@ mod tests {
         assert_eq!(buffer.rope(), "abcde");
         assert!(buffer.undo());
         assert_eq!(buffer.rope(), "abc");
+        let undone = buffer.revision();
+        assert_eq!(buffer.map_pane_byte(typed, 5), Some((3, true)));
         assert!(buffer.redo());
+        assert_eq!(buffer.map_pane_byte(undone, 3), Some((5, true)));
         assert!(buffer.history_order(false).unwrap() > latest_edit);
         assert_eq!(buffer.last_edit_order(), Some(latest_edit));
         assert!(buffer.is_saved());

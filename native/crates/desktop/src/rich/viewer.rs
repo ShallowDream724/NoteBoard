@@ -99,7 +99,7 @@ impl Viewer {
                     .aria_label("大图预览")
                     .paint(|_| {})
             });
-        if self.input(ui, canvas) {
+        if diagram_input(ui, &canvas, &mut self.viewport, &mut self.drag, true) {
             ui.request_repaint();
         }
         close
@@ -114,43 +114,50 @@ impl Viewer {
             self.stem = stem.into();
         }
     }
+}
 
-    fn input(&mut self, ui: &mut Ui<'_>, canvas: Response) -> bool {
-        let input = ui.input();
-        let mut changed = false;
-        let pointer = input.pointer;
-        if canvas.hovered() {
-            if input.pressed {
-                self.drag = pointer;
-            }
-            if input.scroll != 0.0 && !input.shift {
-                let anchor = pointer.map_or(self.viewport.center(), |(x, y)| {
-                    (x - canvas.rect().x, y - canvas.rect().y)
-                });
-                self.viewport.zoom_at((-input.scroll * 0.004).exp(), anchor);
-                changed = true;
-            } else if input.scroll != 0.0 || input.scroll_x != 0.0 {
-                self.viewport.pan(-input.scroll - input.scroll_x, 0.0);
-                changed = true;
-            }
-        }
-        if input.cancel || !input.down {
-            self.drag = None;
-        } else if let (Some(previous), Some(now)) = (self.drag, pointer)
-            && now != previous
-        {
-            self.viewport.pan(now.0 - previous.0, now.1 - previous.1);
-            self.drag = Some(now);
+pub(super) fn diagram_input(
+    ui: &mut Ui<'_>,
+    canvas: &Response,
+    viewport: &mut Viewport,
+    drag: &mut Option<(f32, f32)>,
+    enlarged: bool,
+) -> bool {
+    let pinch = ui.pinch_on(canvas);
+    let input = ui.input();
+    let mut changed = false;
+    if enlarged && canvas.double_clicked() {
+        viewport.reset();
+        changed = true;
+    } else if let Some(pinch) = pinch {
+        viewport.zoom_at(pinch.factor, pinch.center);
+        changed = true;
+    } else if enlarged && canvas.hovered() {
+        if input.scroll_notches && input.scroll != 0.0 {
+            let anchor = input.pointer.map_or(viewport.center(), |(x, y)| {
+                (x - canvas.rect().x, y - canvas.rect().y)
+            });
+            viewport.zoom_at((-input.scroll * 0.004).exp(), anchor);
+            changed = true;
+        } else if viewport.can_pan() && (input.scroll_x != 0.0 || input.scroll != 0.0) {
+            // The canvas follows both axes of a precise scroll, including momentum.
+            viewport.pan(-input.scroll_x, -input.scroll);
             changed = true;
         }
-        if canvas.double_clicked() {
-            self.viewport.reset();
-            changed = true;
-        }
-        self.viewport
-            .pan_cursor(ui, canvas.hovered(), self.drag.is_some());
-        changed
     }
+    if input.cancel || !input.down || !viewport.can_pan() {
+        *drag = None;
+    } else if canvas.pressed() && input.pressed && !input.touch {
+        *drag = input.pointer;
+    } else if let (Some(previous), Some(now)) = (*drag, input.pointer)
+        && now != previous
+    {
+        viewport.pan(now.0 - previous.0, now.1 - previous.1);
+        *drag = Some(now);
+        changed = true;
+    }
+    viewport.pan_cursor(ui, canvas.hovered(), drag.is_some());
+    changed
 }
 
 pub(super) fn enlarge(ui: &mut Ui<'_>) -> bool {
@@ -389,6 +396,95 @@ fn output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct GestureProbe {
+        viewport: Viewport,
+        drag: Option<(f32, f32)>,
+        enlarged: bool,
+        document_scroll: f32,
+    }
+
+    impl cpui::App for GestureProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.viewport.set_geometry((300., 180.), (800., 500.));
+            let mut draw = |ui: &mut Ui<'_>| {
+                let canvas = ui.canvas(300., 180.).paint(|_| {});
+                diagram_input(ui, &canvas, &mut self.viewport, &mut self.drag, self.enlarged);
+            };
+            if self.enlarged {
+                draw(ui);
+            } else {
+                let (_, area) = ui.scroll().size(360., 260.).children_with_response(|ui| {
+                    draw(ui);
+                    ui.column().h(1000.).children(|_| {});
+                });
+                self.document_scroll = ui.scroll_offset(&area);
+            }
+        }
+    }
+
+    #[test]
+    fn diagram_gestures_preserve_document_scroll_and_pan_only_the_enlarged_canvas() {
+        let mut app = GestureProbe::default();
+        let mut cx = cpui::Context::new(cpui::Theme::light());
+        let mut surface = cpui::Offscreen::new(400., 300., 1.).unwrap();
+        let point = (150., 90.);
+        cx.input.pointer = Some(point);
+        cx.frame(&mut surface, &mut app);
+        let fit = app.viewport.scale();
+
+        cx.input.scroll = 20.;
+        cx.frame(&mut surface, &mut app);
+        assert_eq!(app.viewport.scale(), fit);
+        assert!(app.document_scroll > 0.);
+        let scrolled = app.document_scroll;
+
+        cx.input.command = true;
+        cx.input.scroll = -40.;
+        cx.frame(&mut surface, &mut app);
+        assert!(app.viewport.scale() > fit);
+        assert_eq!(app.document_scroll, scrolled);
+
+        // The same real pinch routing works in both viewing modes.
+        cx.input.command = false;
+        cx.input.pinch = Some(cpui::Pinch { factor: 0.75, center: point });
+        let zoom = app.viewport.scale();
+        cx.frame(&mut surface, &mut app);
+        assert!(app.viewport.scale() < zoom);
+
+        app.enlarged = true;
+        app.viewport.reset();
+        cx.frame(&mut surface, &mut app);
+        let fitted = app.viewport.rect();
+        cx.input.scroll = 15.;
+        cx.input.scroll_x = 15.;
+        cx.frame(&mut surface, &mut app);
+        assert_eq!(app.viewport.rect(), fitted);
+
+        cx.input.pinch = Some(cpui::Pinch { factor: 2.5, center: point });
+        cx.frame(&mut surface, &mut app);
+        let zoom = app.viewport.scale();
+        let before = app.viewport.rect();
+        cx.input.scroll = 20.;
+        cx.input.scroll_x = 15.;
+        cx.frame(&mut surface, &mut app);
+        let after = app.viewport.rect();
+        assert_eq!(app.viewport.scale(), zoom);
+        assert!(after.x < before.x && after.y < before.y);
+
+        cx.input.scroll_notches = true;
+        cx.input.scroll = -40.;
+        cx.frame(&mut surface, &mut app);
+        assert!(app.viewport.scale() > zoom);
+
+        app.viewport.set_geometry((300., 180.), (800., 9000.));
+        app.viewport.reset();
+        let tiny_fit = app.viewport.scale();
+        app.viewport.zoom_at(10., app.viewport.center());
+        app.viewport.zoom_at(0.01, app.viewport.center());
+        assert_eq!(app.viewport.scale(), tiny_fit);
+    }
 
     #[test]
     fn mermaid_writes_matching_png_and_static_svg_without_touching_source() {

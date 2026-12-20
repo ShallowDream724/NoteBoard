@@ -51,9 +51,9 @@ struct Photo {
 }
 
 impl Photo {
-    fn load(ui: &Ui<'_>, node: &Value, path: Option<&std::path::Path>) -> Self {
+    fn load(ui: &mut Ui<'_>, node: &Value, path: Option<&std::path::Path>) -> Self {
         match assets::Key::photo(attr(node, "src"), path) {
-            Ok(key) => Self { preview: assets::request(ui, key.clone(), true), key: Some(key) },
+            Ok(key) => Self { preview: assets::request_photo(ui, key.clone()), key: Some(key) },
             Err(message) => Self { preview: assets::Preview::Error(message.into()), key: None },
         }
     }
@@ -338,7 +338,7 @@ impl Draw<'_, '_> {
                     .find(|node| kind(node) == "image")
                 && let Ok(key) = assets::Key::photo(attr(photo, "src"), self.content.path)
             {
-                assets::request(ui, key, true);
+                assets::request_photo(ui, key);
             }
         }
         if let Some(response) = focused.as_ref() {
@@ -693,16 +693,29 @@ impl Draw<'_, '_> {
                         .bg(palette.save_error.alpha(0.045))
                         .border(1, palette.save_error.alpha(0.55))
                         .children(|ui| {
-                            ui.text("图片加载失败")
+                            let local = match &key {
+                                Some(assets::Key::File(path)) => Some(path),
+                                _ => None,
+                            };
+                            let filename = local.and_then(|path| path.file_name()).map(|name| name.to_string_lossy());
+                            ui.text(filename.as_deref().unwrap_or("图片加载失败"))
                                 .text_size(13)
                                 .text_color(palette.ink);
                             ui.text(message.as_ref()).text_size(11).text_color(palette.muted);
-                            if let Some(key) = &key
-                                && ui.button("重新加载").small().outline().clicked()
-                            {
-                                assets::retry(key);
-                                ui.request_repaint();
-                            }
+                            ui.row().gap(4).center().children(|ui| {
+                                if let Some(key) = &key
+                                    && ui.button("重新加载").small().outline().clicked()
+                                {
+                                    assets::retry(key);
+                                    ui.request_repaint();
+                                }
+                                if let Some(path) = local
+                                    && ui.button("在文件夹中显示").small().ghost().clicked()
+                                    && let Err(error) = assets::reveal_file_location(path)
+                                {
+                                    ui.toast(error).danger();
+                                }
+                            });
                         });
                 } else if ready.is_none() {
                     ui.column()

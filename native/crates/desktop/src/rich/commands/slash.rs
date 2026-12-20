@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{Palette, glyphs::Glyph};
 use cpui::{CursorIcon, Key, Place, Rect, Ui};
-use std::cmp::Reverse;
+use std::{cmp::Reverse, sync::LazyLock};
 
 const ROW: f32 = 46.;
 const SECTION: f32 = 25.;
@@ -109,31 +109,71 @@ pub(in crate::rich) enum SlashOutcome {
     Apply(RichAction),
 }
 
-fn score(item: &Item, q: &str) -> u8 {
-    let label = item.label.to_lowercase();
-    let aliases = || item.aliases.split_ascii_whitespace();
+struct SearchEntry {
+    item: &'static Item,
+    label: String,
+    aliases: String,
+    group: String,
+    description: String,
+}
+
+static SEARCH: LazyLock<Vec<SearchEntry>> = LazyLock::new(|| {
+    catalog::items().iter().map(|item| SearchEntry {
+        item,
+        label: item.label.to_lowercase(),
+        aliases: item.aliases.to_lowercase(),
+        group: item.group.to_lowercase(),
+        description: item.description.to_lowercase(),
+    }).collect()
+});
+
+// One typo, including transposed neighbours. This runs on short command names
+// only, without a distance matrix or allocations on each keystroke.
+fn close_spelling(a: &[u8], b: &[u8]) -> bool {
+    if a.len().abs_diff(b.len()) > 1 { return false; }
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if i == a.len() { return true; }
+    if a.len() < b.len() { return a[i..] == b[i+1..]; }
+    a[i+1..] == b[i+1..] || (i+1 < a.len() && a[i] == b[i+1] && a[i+1] == b[i]
+        && a[i+2..] == b[i+2..])
+}
+
+fn score(entry: &SearchEntry, q: &str) -> u8 {
+    let SearchEntry { item, label, aliases: names, group, description } = entry;
+    let aliases = || names.split_ascii_whitespace();
     if item.hint.trim_start_matches('/').eq_ignore_ascii_case(q) {
         170
     } else if label.starts_with(q) {
         160
     } else if aliases().any(|s| s.eq_ignore_ascii_case(q)) {
         150
-    } else if aliases().any(|s| s.to_lowercase().starts_with(q)) {
+    } else if aliases().any(|s| s.starts_with(q)) {
         120
     } else if let Some(i) = label.find(q) {
         100 - label[..i].chars().count().min(19) as u8
-    } else if item.aliases.to_lowercase().contains(q) {
+    } else if names.contains(q) {
         80
-    } else if item.group.to_lowercase().contains(q) {
+    } else if group.contains(q) {
         75
-    } else if item.description.to_lowercase().contains(q) {
+    } else if description.contains(q) {
         50
+    } else if (3..=24).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_alphanumeric())
+        && aliases().any(|s| s.is_ascii() && s.len() >= 3 && close_spelling(s.as_bytes(), q.as_bytes()))
+    {
+        25
     } else {
         0
     }
 }
 
 impl Slash {
+    pub(in crate::rich) fn accepts(query: &str) -> bool {
+        query.len() <= 240 && !query.contains(['\r', '\n']) && query.chars().count() <= 60
+            && query.split_once(char::is_whitespace)
+                .is_none_or(|(name, _)| catalog::accepts_parameters(name))
+    }
+
     pub(in crate::rich) fn new(target: Selection, allow_annotations: bool, query: &str) -> Self {
         let mut this = Self {
             target,
@@ -195,14 +235,22 @@ impl Slash {
                 rows.push(Entry::Parameterized);
             }
         } else {
-            let mut scored: Vec<_> = items()
+            let mut scored: Vec<_> = SEARCH.iter()
+                .filter(|entry| allowed(&entry.item))
                 .filter_map(|i| {
                     let rank = score(i, &q);
-                    (rank > 0).then_some((Reverse(rank), Entry::Leaf(i)))
+                    (rank > 0).then_some((Reverse(rank), Entry::Leaf(i.item)))
                 })
                 .collect();
             scored.sort_by_key(|&(rank, _)| rank);
-            rows.extend(scored.into_iter().map(|(_, item)| item));
+            let mut approximate = 0;
+            for (Reverse(rank), entry) in scored {
+                if rank == 25 {
+                    approximate += 1;
+                    if approximate > 3 { break; }
+                }
+                rows.push(entry);
+            }
         }
     }
 
@@ -258,7 +306,7 @@ impl Slash {
         }
         if !text.is_empty() {
             self.query.push_str(text);
-            if text.contains(['\r', '\n']) || self.query.chars().count() > 60 {
+            if !Self::accepts(&self.query) {
                 return SlashOutcome::Apply(self.literal());
             }
             self.filter();
@@ -405,6 +453,27 @@ struct Event {
     changed: bool,
     clicked: bool,
     y: Option<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noteboard_document::SemanticAnchor;
+
+    #[test]
+    fn typo_backspace_and_space_keep_the_query_or_place_the_literal_text() {
+        let at = SemanticAnchor::block(0);
+        let mut menu = Slash::new((at.clone(), at), true, "daet");
+        for keys in [&[][..], &[Key::Backspace][..]] {
+            menu.update("", keys);
+            assert!(menu.main.rows.iter().any(|row| row.item(None).is_some_and(|i| i.hint == "/date")));
+        }
+        let SlashOutcome::Apply(RichAction::ReplaceSelection { text, .. }) =
+            menu.update(" ", &[Key::Enter]) else { panic!("space must finish literal input") };
+        assert_eq!(text, "/dae ");
+        assert!(!Slash::accepts("date "));
+        assert!(Slash::accepts("tbl 2*3 right"));
+    }
 }
 
 #[derive(Clone, Copy)]

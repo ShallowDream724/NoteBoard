@@ -17,6 +17,7 @@ mod viewport;
 mod zones;
 
 pub(crate) use viewport::PlacementAnchor;
+pub(super) use viewport::{media_count, pasted_image};
 pub(super) use options::Options;
 pub(crate) use plan::{Origin, Plan, Via};
 use plan::plan;

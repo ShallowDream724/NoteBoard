@@ -20,6 +20,52 @@ fn fixture(source: &str) -> (tempfile::TempDir, Harness) {
 }
 
 #[test]
+fn switching_back_keeps_the_reading_line_until_double_ctrl() {
+    let temp = tempfile::tempdir().unwrap();
+    let note = temp.path().join("长文.md");
+    let other = temp.path().join("短文.md");
+    fs::write(&note, "一行可编辑的段落。\n\n".repeat(180)).unwrap();
+    fs::write(&other, "另一篇笔记").unwrap();
+    let mut h = Harness {
+        app: Desktop::new(vec![other, note], false),
+        context: Context::new(ThemeName::ChenGuang.theme()),
+        target: Offscreen::new(1100., 740., 1.).unwrap(),
+    };
+    h.app.sidebar_hidden = true;
+    h.wait_until(|a| a.active_tab().and_then(Tab::ready).is_some());
+    h.click_tab("长文.md");
+    h.wait_until(|a| a.active_tab().and_then(Tab::ready).is_some());
+    for _ in 0..6 { h.frame(); }
+    let paragraph = h.context.accessibility().nodes.iter()
+        .filter(|(_, node)| node.label() == Some("正文段落"))
+        .filter_map(|(_, node)| node.bounds()).find(|r| r.y0 > 180. && r.y1 < 410.).unwrap();
+    h.click(paragraph.x0 as f32 + 37., paragraph.y0 as f32 + 9.);
+    let offset = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap().view.reading_offset();
+    h.context.input.pointer = Some((560., 330.));
+    h.context.input.scroll = 1800.;
+    for _ in 0..8 { h.frame(); }
+    let read = offset(&h);
+    assert!(read > 1200.);
+    h.click_tab("短文.md");
+    h.wait_until(|a| a.active_tab().and_then(Tab::ready).is_some());
+    h.click_tab("长文.md");
+    for _ in 0..8 { h.frame(); }
+    assert!((offset(&h) - read).abs() < 2., "read {read}, returned to {}", offset(&h));
+    let now = Instant::now();
+    for ms in [0, 180] {
+        h.context.input.control_released_alone = true;
+        for frame in 0..6 {
+            h.context.input.time = Some(now + Duration::from_millis(ms + frame * 16));
+            h.frame();
+        }
+        if ms == 0 { assert!((offset(&h) - read).abs() < 2.); }
+    }
+    let caret = h.frame().ime_area;
+    assert!(offset(&h) < 250. && caret.is_some(), "offset {}, caret {caret:?}", offset(&h));
+    assert!(!h.app.active_tab().unwrap().dirty());
+}
+
+#[test]
 fn rich_caret_survives_color_menu_over_a_table() {
     let source = "The body paragraph.\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
     let (_dir, mut h) = fixture(source);

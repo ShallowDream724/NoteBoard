@@ -652,6 +652,12 @@ impl<'a> Ui<'a> {
         self.ctx.request_widget_focus(response.id);
     }
 
+    /// Restores keyboard focus without scrolling a returning tab to its insertion point.
+    /// The same target and modal checks apply as for [`Self::focus`].
+    pub fn focus_without_scroll(&mut self, response: &Response) {
+        self.ctx.request_focus_with_reveal(response.id, false);
+    }
+
     /// Nominates the initial keyboard focus of the regular dialog being built.
     ///
     /// Call from [`Dialog::children`] or [`Dialog::children_with_viewport`] with a response from

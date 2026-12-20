@@ -67,6 +67,7 @@ pub(crate) struct Viewport {
     image: (f32, f32),
     focus: (f32, f32),
     zoom: Option<f32>,
+    fit_inset: f32,
 }
 
 impl Default for Viewport {
@@ -76,24 +77,34 @@ impl Default for Viewport {
             image: (1., 1.),
             focus: (0.5, 0.5),
             zoom: None,
+            fit_inset: 24.,
         }
     }
 }
 
 impl Viewport {
+    pub(crate) fn with_fit_inset(fit_inset: f32) -> Self {
+        Self {
+            fit_inset,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_geometry(&mut self, area: (f32, f32), image: (f32, f32)) {
         self.area = area;
         self.image = image;
     }
 
     pub(crate) fn scale(self) -> f32 {
-        self.zoom.unwrap_or_else(|| {
-            let fit_width = (self.area.0 - 48.).max(1.);
-            let fit_height = (self.area.1 - 48.).max(1.);
-            (fit_width / self.image.0)
-                .min(fit_height / self.image.1)
-                .min(1.)
-        })
+        self.zoom.unwrap_or_else(|| self.fit_scale())
+    }
+
+    fn fit_scale(self) -> f32 {
+        let fit_width = (self.area.0 - 2. * self.fit_inset).max(1.);
+        let fit_height = (self.area.1 - 2. * self.fit_inset).max(1.);
+        (fit_width / self.image.0)
+            .min(fit_height / self.image.1)
+            .min(1.)
     }
 
     pub(crate) fn rect(self) -> Rect {
@@ -116,8 +127,7 @@ impl Viewport {
     }
 
     pub(crate) fn pan_cursor(self, ui: &mut Ui<'_>, hovered: bool, dragging: bool) {
-        let rect = self.rect();
-        if rect.w > self.area.0 || rect.h > self.area.1 {
+        if self.can_pan() {
             if dragging {
                 ui.set_drag_cursor(CursorIcon::Grabbing);
             } else if hovered {
@@ -126,11 +136,16 @@ impl Viewport {
         }
     }
 
+    pub(crate) fn can_pan(self) -> bool {
+        let rect = self.rect();
+        rect.w > self.area.0 || rect.h > self.area.1
+    }
+
     pub(crate) fn zoom_at(&mut self, factor: f32, (x, y): (f32, f32)) {
         let old = self.rect();
         let point = ((x - old.x) / old.w, (y - old.y) / old.h);
         let scale = self.scale();
-        self.zoom = Some((scale * factor).clamp(scale.min(0.05), 20.));
+        self.zoom = Some((scale * factor).clamp(self.fit_scale().min(0.05), 20.));
         let new = self.rect();
         self.focus = (
             point.0 - (x - self.area.0 / 2.) / new.w,

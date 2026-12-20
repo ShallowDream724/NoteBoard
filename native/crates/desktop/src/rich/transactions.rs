@@ -1,6 +1,6 @@
 use super::{AnnotationTarget, RichAction, placement::Options};
 use crate::tab::{LoadedTab, Note};
-use noteboard_document::{Document, EditError, PlaceTarget, SemanticAnchor};
+use noteboard_document::{Document, EditError, PlaceTarget, SemanticAnchor, WritingFocus, WritingOutcome};
 use serde_json::Value;
 use std::ops::Range;
 
@@ -210,12 +210,15 @@ fn apply_semantic_edit(loaded: &mut LoadedTab, mut action: RichAction) -> Result
         finish_source(loaded)?;
     } else if loaded.block.is_some()
         && let RichAction::ReplaceSelection { from, to, .. }
+            | RichAction::WriteText { from, to, .. }
             | RichAction::BreakSelection { from, to, .. }
             | RichAction::PasteSelection { from, to, .. } = &mut action
         && from.block_index == to.block_index
     {
         switch_block(loaded, from)?;
         to.block_index = from.block_index;
+    } else if loaded.block.is_some() && let RichAction::WritingEnter(at) = &mut action {
+        switch_block(loaded, at)?;
     } else if loaded.apply_block().is_some() {
         loaded.sync_note()?;
         return Err("块源码修改已应用。请重新选择正文编辑位置。".into());
@@ -336,6 +339,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         RichAction::NestedBlockEdit { selection: Some((from, to)), .. }
         | RichAction::ToggleOrderedBlocks { selection: (from, to), .. } => note.document.source_byte_at(from).zip(note.document.source_byte_at(to)),
         RichAction::ReplaceSelection { from, to, .. }
+        | RichAction::WriteText { from, to, .. }
         | RichAction::BreakSelection { from, to, .. }
         | RichAction::InsertCommandBlock { from, to, .. }
         | RichAction::PasteSelection { from, to, .. }
@@ -348,7 +352,9 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .document
             .source_byte_at(from)
             .zip(note.document.source_byte_at(to)),
-        RichAction::JoinPreviousList(at) => note.document.source_byte_at(at).map(|byte| (byte, byte)),
+        RichAction::JoinPreviousList(at) | RichAction::WritingEnter(at) => {
+            note.document.source_byte_at(at).map(|byte| (byte, byte))
+        }
         RichAction::DeleteBoundaryNode { from: Some(from), .. } => {
             note.document.source_byte_at(from).map(|byte| (byte, byte))
         }
@@ -357,8 +363,11 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     };
     // A file can finish downloading after the reader has moved on. Keep
     // their current selection through the edit instead of following the drop.
+    let media_count = super::placement::media_count(&action);
+    let paste_origin = if media_count > 0 { note.view.placement.paste_origin.take() } else { None };
     let background_drop = matches!(&action, RichAction::Place { anchor: Some(anchor), .. }
-        if !note.view.placement.still_at_drop(*anchor));
+        if !note.view.placement.still_at_drop(*anchor))
+        || paste_origin.is_some_and(|at| !note.view.placement.still_at_drop(at));
     let placement = match &action {
         RichAction::Place { source, target, anchor: Some(anchor) }
             if !background_drop && Options::available(&note.document, source, target) =>
@@ -368,6 +377,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         _ => None,
     };
     let mut dropped = None;
+    let mut focus = WritingFocus::Text;
     let mut caret = match action {
         RichAction::DeleteBoundaryNode { at, .. } | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
             note.document.remove_nested_boundary_child(&at).map(|(near, after)| {
@@ -468,6 +478,35 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             selected = note.document.source_byte_at(&typed).map(|byte| (byte, byte));
             note.document.complete_rich_list_marker(&typed).map(collapse)
         }
+        RichAction::WriteText { from, to, text, continuing } => {
+            let typed = note.document.replace_rich_selection(&from, &to, &text)
+                .map_err(|error| error.to_string())?;
+            if let Some((range, replacement)) = note.document.take_latest_edit(revision) {
+                if let Some((from, to)) = selected {
+                    loaded.source.select_range(from..to);
+                }
+                loaded.source.replace(range, &replacement);
+            }
+            revision = note.document.revision();
+            selected = note.document.source_byte_at(&typed).map(|byte| (byte, byte));
+            if let Ok(Some(WritingOutcome { caret, focus: target })) = note.document.complete_writing_text(&typed, &text) {
+                note.view.editor.writing.clear();
+                focus = target;
+                Ok(collapse(caret))
+            } else {
+                let caret = note.view.editor.writing.record(&note.document, typed, &text, continuing);
+                Ok(collapse(caret))
+            }
+        }
+        RichAction::WritingEnter(at) => {
+            note.view.editor.writing.clear();
+            if let Ok(Some(WritingOutcome { caret, focus: target })) = note.document.complete_writing_block(&at) {
+                focus = target;
+                Ok(collapse(caret))
+            } else {
+                note.document.break_rich_selection(&at, &at, false).map(collapse)
+            }
+        }
         RichAction::BreakSelection { from, to, soft } => note
             .document
             .break_rich_selection(&from, &to, soft)
@@ -491,10 +530,13 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 dropped = anchor.map(|anchor| (anchor, image));
                 None
             }),
-        RichAction::ConfirmPlace { source, target, .. } => note
-            .document
-            .place_rich_media(source, target)
-            .map(|_| None),
+        RichAction::ConfirmPlace { source, target, .. } => {
+            let anchor = note.view.media_target_anchor(&target);
+            note.document.place_rich_media(source, target).map(|image| {
+                dropped = anchor.map(|anchor| (anchor, image));
+                None
+            })
+        }
         RichAction::RewriteBlock {
             range,
             expected,
@@ -590,6 +632,14 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
         _ => unreachable!("only semantic operations are routed here"),
     }
     .map_err(|error| error.to_string())?;
+    if let Some(origin) = paste_origin && let Some((_, head)) = &caret
+        && let Some(image) = super::placement::pasted_image(&note.document, head, media_count) {
+        dropped = Some((origin, image));
+    }
+    if background_drop {
+        selected = None;
+        caret = None;
+    }
     if let Some((range, text)) = note.document.take_latest_edit(revision) {
         if let Some((from, to)) = selected {
             loaded.source.select_range(from..to);
@@ -624,6 +674,36 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .zip(note.document.source_byte_at(&head))
         {
             loaded.source.select_range(anchor..head);
+        }
+        match focus {
+            WritingFocus::Code => {
+                note.view.editor.clear_selection();
+                note.view.editor.writing.code_focus = Some(head);
+                return Ok(());
+            }
+            WritingFocus::Boundary => {
+                note.view.editor.restore_boundary((head, true));
+                return Ok(());
+            }
+            WritingFocus::BlockMath | WritingFocus::InlineMath(_) => {
+                let mut draft = super::rendered_blocks::Draft::open(&note.document, &head);
+                if focus == WritingFocus::BlockMath && let Some(draft) = &mut draft {
+                    draft.input_handoff = true;
+                    note.view.editor.clear_selection();
+                }
+                if let WritingFocus::InlineMath(delimiter) = focus
+                    && let Some(editor) = draft.as_mut().and_then(|draft| draft.inline.as_mut())
+                {
+                    editor.close_on(delimiter);
+                }
+                note.view.leaving_source = false;
+                note.view.source_draft = draft;
+                if focus == WritingFocus::BlockMath {
+                    return Ok(());
+                }
+            }
+            WritingFocus::AfterInline => note.view.editor.writing.leave_inline(&note.document, &head),
+            WritingFocus::Text => {}
         }
         // A live formula, caption or code editor owns its own keyboard focus.
         // Keep the document history local without taking focus from that editor.

@@ -847,6 +847,35 @@ fn placement_options_turn_a_swap_into_a_replacement_and_back() {
 }
 
 #[test]
+fn pasting_near_the_bottom_reveals_the_image_and_keeps_typing_after_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("note.md");
+    let text = "正文内容\n\n".repeat(60);
+    fs::write(&path, &text).unwrap();
+    let mut h = open_fixture(vec![path]);
+    h.app.drops.image_staging = Some(tmp.path().join("drafts"));
+    settle(&mut h);
+    let p = label_bounds(&h, "正文段落").into_iter()
+        .find(|r| r.y > 620. && r.bottom() < 740.).unwrap();
+    let point = (p.x + 16., p.y + p.h / 2.);
+    h.click(point.0, point.1);
+    h.key(Key::End);
+    let mut h = paste_at(h, point, None, false);
+    wait_for_photo(&mut h, "图片");
+    settle(&mut h);
+    let image = label_bounds(&h, "图片").into_iter().max_by(|a, b| a.h.total_cmp(&b.h)).unwrap();
+    let area = h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap().view.reading_viewport();
+    assert!(image.y >= area.y - 1. && image.y <= area.y + 9., "image: {image:?}, area: {area:?}");
+    h.context.input.text.push_str("继续");
+    settle(&mut h);
+    let pasted = note_source(&h);
+    assert!(pasted.find("继续").unwrap() > pasted.find(".noteboard-assets").unwrap());
+    h.shortcut('z');
+    h.shortcut('z');
+    assert_eq!(note_source(&h), text);
+}
+
+#[test]
 fn moving_a_photo_between_paragraphs_reveals_the_whole_photo() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("photo.png"), test_image_png()).unwrap();

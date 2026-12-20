@@ -7,55 +7,59 @@ const LINKED_DIALOG: &str = "linked-markdown-conflict";
 
 enum Action {
     Review,
-    Overwrite,
     Unlink,
     Close,
 }
 
 impl Desktop {
+    pub(super) fn linked_peer_busy(&self, id: TabId, path: &std::path::Path) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.id != id && tab.path.as_deref().is_some_and(|peer| super::external::same_path(path, peer))
+                && (tab.dirty() || self.saving.contains(&tab.id) || tab.ready().is_some_and(|loaded| {
+                    loaded.source.is_composing() || loaded.note.as_ref().is_some_and(|note| note.view.external_input_pending())
+                }))
+        })
+    }
+
     pub(super) fn finish_linked_open(
         &mut self,
         id: TabId,
         update: io::Result<Option<LinkedUpdate>>,
-    ) {
+    ) -> bool {
         match update {
             Ok(Some(update)) => {
-                if update.path().is_some_and(|path| {
-                    self.tabs.iter().any(|tab| {
-                        tab.path.as_deref() == Some(path)
-                            && (tab.dirty()
-                                || self.saving.contains(&tab.id)
-                                || tab
-                                    .ready()
-                                    .is_some_and(|loaded| loaded.source.is_composing()))
-                    })
-                }) {
-                    self.report("关联 Markdown 有未保存的修改，请先处理该标签。", true);
-                    return;
+                if let Some(path) = update.path().filter(|path| self.linked_peer_busy(id, path)) {
+                    self.linked_issues.insert(id, LinkedIssue {
+                        path: path.to_owned(),
+                        message: "请先处理关联 Markdown 标签中未保存的修改。".into(),
+                    });
+                    self.external.recheck(id);
+                    return false;
                 }
                 let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) else {
-                    return;
+                    return false;
                 };
-                let changed = update.changed_blocks;
+                let position = loaded.source.pane_position();
                 let state = update.state.clone();
                 loaded.source.apply_linked_update(update);
-                self.observed_link_update.insert(id, state);
-                if changed > 0 {
-                    self.report(
-                        format!("已合并关联 Markdown 的 {changed} 处修改，保存后将更新两份文件。"),
-                        false,
-                    );
+                loaded.source.restore_pane_position(&position);
+                if let Err(error) = loaded.sync_note() {
+                    loaded.save_error = Some(error);
+                    return false;
                 }
+                loaded.mark_saved();
+                self.observed_link_update.insert(id, state);
+                true
             }
-            Ok(None) => {}
+            Ok(None) => true,
             Err(error) => {
-                self.report(error.to_string(), true);
-                self.report_link_error(id, &error);
+                self.observe_link_error(id, &error);
+                false
             }
         }
     }
 
-    pub(super) fn report_link_error(&mut self, id: TabId, error: &io::Error) {
+    pub(super) fn observe_link_error(&mut self, id: TabId, error: &io::Error) {
         let Some(issue) = error
             .get_ref()
             .and_then(|err| err.downcast_ref::<LinkedIssue>())
@@ -63,9 +67,6 @@ impl Desktop {
             return;
         };
         self.linked_issues.insert(id, issue.clone());
-        if self.active == Some(id) {
-            self.linked_prompt = Some(id);
-        }
     }
 
     pub(super) fn clear_link_issue(&mut self, id: TabId) {
@@ -105,14 +106,6 @@ impl Desktop {
                     if ui.button("解除关联").outline().clicked() {
                         action = Some(Action::Unlink);
                     }
-                    if ui
-                        .button("保留 NB，更新 Markdown")
-                        .primary()
-                        .disabled(issue.hash.is_none())
-                        .clicked()
-                    {
-                        action = Some(Action::Overwrite);
-                    }
                 });
             });
         if action.is_none() && ui.is_dialog_open(LINKED_DIALOG) {
@@ -123,12 +116,6 @@ impl Desktop {
         ui.close_dialog(LINKED_DIALOG);
         match action.unwrap_or(Action::Close) {
             Action::Review => self.open_file(&issue.path, ui),
-            Action::Overwrite => {
-                if let Some(state) = issue.overwrite() {
-                    self.apply_link_choice(id, state);
-                    self.save(id, None, ui);
-                }
-            }
             Action::Unlink => {
                 self.apply_link_choice(id, LinkState::Unlinked);
                 self.clear_link_issue(id);
@@ -147,5 +134,9 @@ impl Desktop {
                 changed_blocks: 0,
             });
         }
+    }
+
+    pub(super) fn confirm_linked_overwrite(&mut self, id: TabId, version: noteboard_workspace::TextFile, source: &ropey::Rope) {
+        self.apply_link_choice(id, LinkState::confirm_overwrite(version, &source.to_string()));
     }
 }

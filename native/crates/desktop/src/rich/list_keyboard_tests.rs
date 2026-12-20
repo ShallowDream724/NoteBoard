@@ -261,3 +261,75 @@ fn list_keyboard_empty_container_backspace_preserves_neighbors_and_undo() {
         assert_eq!(pane.note().document.block_slice().len(), 2);
     }
 }
+
+fn input_frame(cx: &mut Context, surface: &mut Offscreen, pane: &mut Pane, text: &str) {
+    cx.input.text.push_str(text);
+    cx.frame(surface, pane);
+}
+
+#[test]
+fn writing_input_bold_orders_ime_and_literal_history() {
+    for kind in [FileKind::Markdown, FileKind::NoteBoard] {
+        for symbols_first in [false, true] {
+            let mut pane = Pane::new(kind, "", 0);
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+            for _ in 0..3 { cx.frame(&mut surface, &mut pane); }
+            for _ in 0..if symbols_first { 4 } else { 2 } {
+                input_frame(&mut cx, &mut surface, &mut pane, "*");
+            }
+            input_frame(&mut cx, &mut surface, &mut pane, "中文");
+            if !symbols_first {
+                input_frame(&mut cx, &mut surface, &mut pane, "*");
+                assert_eq!(pane.note().document.block_slice()[0].text, "**中文*");
+                input_frame(&mut cx, &mut surface, &mut pane, "*");
+            }
+            let node = || pane.note().document.block_slice()[0].node.as_ref().unwrap();
+            assert_eq!(node()["content"][0]["marks"][0]["type"], "bold", "{kind:?} symbols first: {symbols_first}, {}", node());
+            assert_eq!(node()["content"][0]["text"], "中文");
+            let formatted = pane.note().document.source().to_owned();
+            pane.history(false);
+            assert_eq!(pane.note().document.block_slice()[0].text, "**中文**");
+            pane.history(true);
+            assert_eq!(pane.note().document.source(), formatted);
+        }
+    }
+}
+
+#[test]
+fn writing_input_fences_transfer_the_first_key_and_undo_the_literal() {
+    for kind in [FileKind::Markdown, FileKind::NoteBoard] {
+        for (opener, block_kind, body) in [
+            ("```rust", "codeBlock", "x"), ("···js", "codeBlock", "x"),
+            ("$$", "mathBlock", "x"), ("￥￥", "mathBlock", "x"), ("¥¥", "mathBlock", "x"),
+        ] {
+            let mut pane = Pane::new(kind, "", 0);
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(640., 440., 1.).unwrap();
+            for _ in 0..3 { cx.frame(&mut surface, &mut pane); }
+            for ch in opener.chars() {
+                input_frame(&mut cx, &mut surface, &mut pane, ch.encode_utf8(&mut [0; 4]));
+            }
+            assert_eq!(pane.note().document.block_slice()[0].text, opener);
+            let literal = pane.note().document.source().to_owned();
+            cx.input.keys.push(Key::Enter);
+            cx.frame(&mut surface, &mut pane);
+            assert_eq!(pane.note().document.block_slice()[0].node.as_ref().unwrap()["type"], block_kind, "{opener}");
+            pane.history(false);
+            assert_eq!(pane.note().document.source(), literal);
+            pane.history(true);
+            // Confirm again through the keyboard to exercise the new editor's focus.
+            pane.history(false);
+            cx.frame(&mut surface, &mut pane);
+            cx.input.keys.push(Key::Enter);
+            cx.frame(&mut surface, &mut pane);
+            if block_kind == "mathBlock" {
+                assert!(pane.note().view.source_draft.is_some(), "{kind:?} {opener} draft after Enter");
+            }
+            input_frame(&mut cx, &mut surface, &mut pane, body);
+            pane.0.ready_mut().unwrap().sync_note().unwrap();
+            cx.frame(&mut surface, &mut pane);
+            assert_eq!(pane.note().document.block_slice()[0].text, body, "{kind:?} {opener}, draft: {:?}", pane.note().view.source_draft.as_ref().map(|d| (&d.text, d.was_focused)));
+        }
+    }
+}

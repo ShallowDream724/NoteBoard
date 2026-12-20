@@ -188,7 +188,7 @@ fn thumbnail(ui: &mut Ui<'_>, p: Palette, src: &str, path: Option<&Path>, label:
     let size = THUMB;
     ui.column().w(size).gap(6).items_center().children(|ui| {
         ui.stack().size(size, size).rounded(8).border(1, p.border).bg(p.bar).overflow_hidden().children(|ui| {
-            let ready = assets::Key::photo(src, path).ok().map(|key| assets::request(ui, key, true));
+            let ready = assets::Key::photo(src, path).ok().map(|key| assets::request_photo(ui, key));
             if let Some(assets::Preview::Ready(image)) = ready {
                 let (w, h) = image.logical_size;
                 let scale = (size / w).min(size / h);

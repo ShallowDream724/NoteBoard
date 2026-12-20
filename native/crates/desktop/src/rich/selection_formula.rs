@@ -10,6 +10,7 @@ pub(in crate::rich) struct FormulaEditor {
     anchor: usize,
     head: usize,
     dragging: bool,
+    closing_delimiter: Option<char>,
     colors: Decorations,
     pub(super) blur_to: Option<SemanticAnchor>,
 }
@@ -256,9 +257,14 @@ impl FormulaEditor {
             anchor: text.len(),
             head: text.len(),
             dragging: false,
+            closing_delimiter: None,
             colors: Decorations::default(),
             blur_to: None,
         }
+    }
+
+    pub(in crate::rich) fn close_on(&mut self, delimiter: char) {
+        self.closing_delimiter = matches!(delimiter, '$' | '￥' | '¥').then_some(delimiter);
     }
 
     pub(super) fn selection(&self, source: &InlineSource, region: &Region) -> super::Selection {
@@ -315,6 +321,15 @@ impl FormulaEditor {
         let command = input.command;
         let finish = input.shortcuts.contains(&Shortcut::command(Key::Enter));
         let keys = input.keys.clone();
+        if !composing && self.head == value.len() && self.range().is_empty()
+            && !input.shortcuts.contains(&Shortcut::command('v'))
+            && self.closing_delimiter.is_some_and(|delimiter| {
+                let mut chars = input.text.chars();
+                chars.next() == Some(delimiter) && chars.next().is_none()
+            })
+        {
+            return Outcome::Finish;
+        }
         if !input.text.is_empty() {
             self.insert(value, &input.text.replace("\r\n", "\n").replace('\r', "\n"));
             ui.request_repaint();

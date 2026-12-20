@@ -99,11 +99,12 @@ fn selects_across_marks_on_press_and_drags_whole_words_in_both_directions() {
     assert!(page.editor().selection_rect(body).is_some());
     page.cx.input.text.push_str("paper");
     page.frame();
-    let Some(RichAction::ReplaceSelection { from, to, .. }) = page.pane.action else {
+    let Some(RichAction::WriteText { from, to, text, .. }) = page.pane.action else {
         panic!("typing must replace the selected word");
     };
     assert_eq!((from.path, from.byte_in_value), (vec![1], 0));
     assert_eq!((to.path, to.byte_in_value), (vec![2], 5));
+    assert_eq!(text, "paper");
 }
 
 #[test]

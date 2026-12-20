@@ -275,6 +275,8 @@ impl Buffer {
             return false;
         };
         let dirty = self.line(first.range.start).saturating_sub(1);
+        let changes = std::iter::once(first).chain(changed).rev()
+            .map(|edit| super::PositionEdit::new(&edit.range, edit.text.len())).collect();
         self.record_edit(dirty, false);
         for edit in plan.iter().rev() {
             let start = self.rope().byte_to_char(edit.range.start);
@@ -300,7 +302,7 @@ impl Buffer {
         self.normalize_selections();
         self.auto_pairs.clear();
         self.group = None;
-        self.mark_changed(dirty);
+        self.mark_authored_change(dirty, Some(changes));
         self.current.id = self.revision;
         true
     }

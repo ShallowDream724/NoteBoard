@@ -506,6 +506,7 @@ impl Desktop {
 
     pub(crate) fn can_separate(&self, id: TabId) -> bool {
         self.window.is_some()
+            && self.panes.copies(id) < 2
             && !self.files.busy
             && !self.quitting
             && self.pending_close.is_none()
@@ -561,14 +562,13 @@ impl Desktop {
             target.observed_link_update.insert(id, issue);
         }
         self.reference.forget(id);
+        self.panes.forget(id);
         self.preferences.forget_autosave(id);
         if self.active == Some(id) {
             self.active = None;
-            let next = self
-                .tabs
-                .get(index)
-                .or_else(|| self.tabs.last())
-                .map(|tab| tab.id);
+            let next = self.panes.selected(self.panes.active).or_else(|| {
+                self.tabs.get(index).or_else(|| self.tabs.last()).map(|tab| tab.id)
+            });
             if let Some(window) = &self.window {
                 window
                     .registry
@@ -650,7 +650,7 @@ mod tests {
                 .accessibility()
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("在独立新窗口中打开"))
+                .any(|(_, node)| node.label() == Some("移到新窗口"))
         );
     }
 

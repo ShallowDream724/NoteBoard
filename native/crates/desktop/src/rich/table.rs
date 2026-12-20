@@ -110,7 +110,8 @@ impl Draw<'_, '_> {
             }
         }
 
-        let three_line = self.content.three_line_tables;
+        let style = self.content.table_style;
+        let three_line = style.three_line();
         let gap = if three_line { 0.0 } else { 1.0 };
         let outline = palette
             .border
@@ -120,7 +121,7 @@ impl Draw<'_, '_> {
             .mix(palette.code, if palette.dark { 0.4 } else { 0.65 });
         let row_fill = |origin: usize| {
             // A cell spanning several rows keeps the tint of its first row.
-            let body_index = origin.saturating_sub(usize::from(header_rule));
+            let body_index = origin.saturating_sub(layout.header_rows.max(usize::from(header_rule)));
             if !three_line && rows.len() >= 4 && body_index % 2 == 1 {
                 stripe
             } else {
@@ -159,12 +160,18 @@ impl Draw<'_, '_> {
                 .map(|path| (path[0], path[1]))
         });
         let mut geometry = Geometry::default();
-        let top_rule = |row| {
+        let top_rule = |row: usize| {
             if !three_line {
                 1.0
             } else if row == 0 {
                 2.0
-            } else if row == 1 && header_rule {
+            } else if row == layout.header_rows {
+                1.0
+            } else if row < layout.header_rows
+                && layout.rows[row - 1]
+                    .iter()
+                    .any(|cell| cell.span > 1 && cell.row_end == row)
+            {
                 1.0
             } else {
                 0.0
@@ -231,7 +238,10 @@ impl Draw<'_, '_> {
                                                     |(drag, (_, y))| drag.height_at(y),
                                                 );
                                             let top_rule = top_rule(row);
-                                            let line_color = if three_line {
+                                            let group_rule = three_line && row > 0 && row < layout.header_rows;
+                                            let line_color = if group_rule {
+                                                palette.border
+                                            } else if three_line {
                                                 palette.muted
                                             } else if row <= 1 && header_rule {
                                                 outline
@@ -294,10 +304,17 @@ impl Draw<'_, '_> {
                                                                             gap,
                                                                         ),
                                                                         min_height,
-                                                                        top_rule: if placed.row
-                                                                            == row
-                                                                            || three_line
-                                                                        {
+                                                                        top_rule: if group_rule {
+                                                                            if placed.row == row && layout.rows[row - 1].iter().any(|previous| {
+                                                                                previous.span > 1 && previous.row_end == row
+                                                                                    && placed.col < previous.col + previous.span
+                                                                                    && previous.col < placed.col + placed.span
+                                                                            }) {
+                                                                                top_rule
+                                                                            } else {
+                                                                                0.0
+                                                                            }
+                                                                        } else if placed.row == row || three_line {
                                                                             top_rule
                                                                         } else {
                                                                             0.0
@@ -763,7 +780,7 @@ impl Draw<'_, '_> {
                         widths,
                         row_geometry: &geometry.rows,
                         font_size,
-                        three_line,
+                        style,
                     },
                 );
                 state.toolbar = toolbar.rect;
@@ -845,13 +862,13 @@ impl Draw<'_, '_> {
     ) -> Response {
         let palette = self.content.palette;
         let header = kind(cell) == "tableHeader";
-        let standard = !self.content.three_line_tables;
-        let fill = (!header && standard)
+        let style = self.content.table_style;
+        let fill = (!header && style.shows_fill())
             .then(|| parse_color(attr(cell, "background")))
             .flatten()
             .map(|color| super::toolbar::screen_fill(color, palette));
         let surface = fill.unwrap_or_else(|| {
-            if standard && header {
+            if !style.three_line() && header {
                 palette
                     .code
                     .mix(palette.accent, if palette.dark { 0.08 } else { 0.05 })
@@ -869,7 +886,7 @@ impl Draw<'_, '_> {
                         .w_fill()
                         .h_fill()
                         .min_h(frame.min_height)
-                        .px(12)
+                        .px(if frame.width < 64.0 { 7.0 } else { 12.0 })
                         .py(8)
                         .gap(6)
                         .bg(surface);
@@ -1207,6 +1224,7 @@ struct Layout {
     column_boundaries: Vec<bool>,
     too_wide: bool,
     first_column_header: bool,
+    header_rows: usize,
 }
 
 impl Layout {
@@ -1253,6 +1271,8 @@ impl Layout {
         let mut placed = Vec::with_capacity(rows.len());
         let mut too_wide = false;
         let mut first_column_header = true;
+        let mut leading_headers = true;
+        let mut header_rows = 0;
         for (row, value) in rows.iter().enumerate() {
             active.retain(|cell| cell.row_end > row);
             let mut occupied = [false; MAX_COLUMNS];
@@ -1311,6 +1331,14 @@ impl Layout {
             }
             let mut cells = active.clone();
             cells.sort_unstable_by_key(|cell| cell.col);
+            if leading_headers {
+                leading_headers = !cells.is_empty() && cells.iter().all(|cell| {
+                    kind(&children(&rows[cell.row])[cell.index]) == "tableHeader"
+                });
+                if leading_headers && cells.iter().all(|cell| cell.row_end == row + 1) {
+                    header_rows = row + 1;
+                }
+            }
             placed.push(cells);
         }
         if widths.is_empty() {
@@ -1324,6 +1352,7 @@ impl Layout {
             column_boundaries,
             too_wide,
             first_column_header,
+            header_rows,
         }
     }
 

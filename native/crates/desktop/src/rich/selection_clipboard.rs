@@ -84,6 +84,7 @@ pub(in crate::rich) struct TableTarget {
 }
 
 pub(crate) struct PreparedPaste {
+    pub media_count: usize,
     pub revision: u64,
     pub document: Document,
     pub selection: Option<(usize, usize)>,
@@ -303,6 +304,7 @@ fn prepare_at(
     let Some(action) = target.action(from.clone(), to.clone(), decoded, scope) else {
         return Ok(None);
     };
+    let media_count = super::super::placement::media_count(&action);
     let mut document = Document::from_markdown_source(source);
     let selection = document
         .source_byte_at(&from)
@@ -335,6 +337,7 @@ fn prepare_at(
     }
     .map_err(|error| error.to_string())?;
     Ok(Some(PreparedPaste {
+        media_count,
         revision,
         document,
         selection,

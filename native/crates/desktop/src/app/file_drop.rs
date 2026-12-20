@@ -628,10 +628,11 @@ impl Desktop {
             self.report("一次最多插入 256 张图片，请分批插入。", true);
             return;
         }
-        let Some(revision) = self
+        let Some((revision, anchor)) = self
             .tab(id)
             .and_then(|tab| tab.ready())
-            .map(|loaded| loaded.source.revision())
+            .map(|loaded| (loaded.source.revision(),
+                loaded.note.as_ref().and_then(|note| note.view.media_target_anchor(&target))))
         else {
             return;
         };
@@ -640,7 +641,7 @@ impl Desktop {
                 id,
                 revision,
                 target,
-                anchor: None,
+                anchor,
                 confirm,
             },
             items,

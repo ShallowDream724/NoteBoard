@@ -7,7 +7,7 @@ use crate::{
 };
 use cpui::{IconName, Sizing, Style, Ui};
 use ropey::Rope;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +57,12 @@ impl ReferencePane {
 
     pub(crate) fn active(&self) -> Option<TabId> {
         self.target
+    }
+
+    pub(crate) fn check_image_change(&mut self, paths: &HashSet<String>, rescan: bool) {
+        if let Some(preview) = &mut self.media {
+            preview.check_image_change(paths, rescan);
+        }
     }
 
     pub(crate) fn open(&mut self, id: TabId) {

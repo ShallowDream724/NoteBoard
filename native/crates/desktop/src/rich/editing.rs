@@ -21,6 +21,8 @@ pub(crate) enum RichAction {
     InsertBelow(SemanticAnchor),
     JoinPreviousList(SemanticAnchor),
     TypeListMarker { at: SemanticAnchor, text: String },
+    WriteText { from: SemanticAnchor, to: SemanticAnchor, text: String, continuing: bool },
+    WritingEnter(SemanticAnchor),
     BreakSelection { from: SemanticAnchor, to: SemanticAnchor, soft: bool },
     RemoveBoundaryParagraph(SemanticAnchor),
     DeleteBoundaryNode { at: SemanticAnchor, from: Option<SemanticAnchor> },

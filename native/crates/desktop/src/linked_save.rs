@@ -52,13 +52,28 @@ pub(crate) enum LinkState {
     Unlinked,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Receipt {
     path: PathBuf,
     baseline: Option<String>,
     hash: String,
     patches: Vec<LinkedTextPatch>,
+    expected: Option<TextFile>,
 }
+
+impl PartialEq for Receipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.baseline == other.baseline && self.hash == other.hash
+            && self.patches == other.patches
+            && match (&self.expected, &other.expected) {
+                (Some(a), Some(b)) => a.same_saved_version(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Receipt {}
 
 pub(crate) struct LinkedUpdate {
     pub patch: Option<(Range<usize>, String)>,
@@ -66,10 +81,18 @@ pub(crate) struct LinkedUpdate {
     pub changed_blocks: usize,
 }
 
+impl LinkedUpdate {
+    pub fn path(&self) -> Option<&Path> {
+        match &self.state {
+            LinkState::Accepted(receipt) => Some(&receipt.path),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LinkedIssue {
     pub path: PathBuf,
-    pub hash: Option<String>,
     pub message: String,
 }
 
@@ -81,18 +104,17 @@ impl fmt::Display for LinkedIssue {
 
 impl std::error::Error for LinkedIssue {}
 
-impl LinkedIssue {
-    pub fn overwrite(&self) -> Option<LinkState> {
-        Some(LinkState::Accepted(Arc::new(Receipt {
-            path: self.path.clone(),
-            baseline: None,
-            hash: self.hash.clone()?,
-            patches: vec![],
-        })))
-    }
-}
-
 impl LinkState {
+    pub fn confirm_overwrite(file: TextFile, markdown: &str) -> Self {
+        Self::Accepted(Arc::new(Receipt {
+            path: file.path.clone(),
+            baseline: None,
+            hash: hash_text(markdown),
+            patches: Vec::new(),
+            expected: Some(file),
+        }))
+    }
+
     fn receipt(&self, path: &Path, baseline: &str) -> Option<&Receipt> {
         let Self::Accepted(receipt) = self else {
             return None;
@@ -115,18 +137,9 @@ impl LinkState {
     }
 }
 
-impl LinkedUpdate {
-    pub fn path(&self) -> Option<&Path> {
-        match &self.state {
-            LinkState::Accepted(receipt) => Some(&receipt.path),
-            _ => None,
-        }
-    }
-}
-
-struct Sidecar {
-    file: TextFile,
-    text: String,
+pub(crate) struct Sidecar {
+    pub file: TextFile,
+    pub text: String,
     hash: String,
 }
 
@@ -136,7 +149,6 @@ impl Sidecar {
             let message = format!("无法读取关联 Markdown：{error}");
             io::Error::other(LinkedIssue {
                 path: link.path.clone(),
-                hash: None,
                 message,
             })
         })?;
@@ -144,17 +156,63 @@ impl Sidecar {
         Ok(Self { file, text, hash })
     }
 
-    fn issue(&self, message: impl Into<String>) -> io::Error {
+    pub fn issue(&self, message: impl Into<String>) -> io::Error {
         io::Error::other(LinkedIssue {
             path: self.file.path.clone(),
-            hash: Some(self.hash.clone()),
             message: message.into(),
         })
     }
 }
 
+pub(crate) struct LinkObservation {
+    pub sidecar: Sidecar,
+    pub update: io::Result<Option<LinkedUpdate>>,
+    pub matches_baseline: bool,
+}
+
 pub(crate) fn linked_path(owner: &Path, native: &str) -> Result<Option<PathBuf>, String> {
     Ok(resolve_markdown_link(owner, native)?.map(|link| file_key(&link.path).unwrap_or(link.path)))
+}
+
+pub(crate) fn portable_source(owner: &Path, native: &str, target: &Path) -> Result<String, String> {
+    Document::open(Format::NoteBoard, native)
+        .portable_markdown(target.parent().filter(|parent| Some(*parent) != owner.parent()))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn adopt_sidecar(owner: &Path, native: &str, sidecar: &Sidecar) -> io::Result<LinkedUpdate> {
+    let mut markdown = Document::open(Format::Markdown, &sidecar.text);
+    markdown.rebase_file_references(&sidecar.file.path, owner).map_err(io::Error::other)?;
+    let current = Document::open(Format::NoteBoard, native);
+    Ok(LinkedUpdate {
+        patch: Some((0..current.source().len(), markdown.source().to_owned())),
+        state: LinkState::confirm_overwrite(sidecar.file.clone(), &sidecar.text),
+        changed_blocks: 0,
+    })
+}
+
+pub(crate) fn detached_copy(
+    format: Format,
+    owner: &Path,
+    target: &Path,
+    source: &str,
+    folder: &str,
+) -> io::Result<String> {
+    let rebased;
+    let mut source = source;
+    if owner.parent() != target.parent() {
+        let mut document = Document::open(format, source);
+        document.rebase_file_references(owner, target).map_err(io::Error::other)?;
+        rebased = document.try_serialize().map_err(io::Error::other)?;
+        source = &rebased;
+    }
+    let detached = if format == Format::NoteBoard {
+        unlink_markdown(source).map_err(io::Error::other)?
+    } else {
+        source.to_owned()
+    };
+    Ok(document_images::prepare(format, &detached, target, folder)?
+        .map_or(detached, |prepared| prepared.content))
 }
 
 pub(crate) fn save(
@@ -296,6 +354,11 @@ fn save_bundle(
         ));
     }
     let receipt = state.and_then(|state| state.receipt(&sidecar.file.path, &link.baseline_hash));
+    if receipt.and_then(|receipt| receipt.expected.as_ref()).is_some_and(|expected| {
+        !expected.same_saved_version(&sidecar.file)
+    }) {
+        return Err(sidecar.issue("确认之后，关联 Markdown 又发生了变化。"));
+    }
     let mut document = Document::open(Format::NoteBoard, source);
     let mut update = None;
     if !sidecar.hash.eq_ignore_ascii_case(&link.baseline_hash)
@@ -378,7 +441,6 @@ fn save_bundle(
         {
             io::Error::other(LinkedIssue {
                 path: sidecar.file.path.clone(),
-                hash: None,
                 message: error.message,
             })
         }
@@ -399,15 +461,22 @@ fn save_bundle(
 }
 
 pub(crate) fn inspect(owner: &Path, native: &str) -> io::Result<Option<LinkedUpdate>> {
+    observe(owner, native)?.map_or(Ok(None), |observation| observation.update)
+}
+
+pub(crate) fn observe(owner: &Path, native: &str) -> io::Result<Option<LinkObservation>> {
     let Some(link) = resolve_markdown_link(owner, native).map_err(io::Error::other)? else {
         return Ok(None);
     };
     let sidecar = Sidecar::read(&link)?;
-    if sidecar.hash.eq_ignore_ascii_case(&link.baseline_hash) {
-        return Ok(None);
-    }
-    let mut document = Document::open(Format::NoteBoard, native);
-    merge(owner, native, &link, &sidecar, &mut document, None).map(Some)
+    let matches_baseline = sidecar.hash.eq_ignore_ascii_case(&link.baseline_hash);
+    let update = if matches_baseline {
+        Ok(None)
+    } else {
+        let mut document = Document::open(Format::NoteBoard, native);
+        merge(owner, native, &link, &sidecar, &mut document, None).map(Some)
+    };
+    Ok(Some(LinkObservation { sidecar, update, matches_baseline }))
 }
 
 fn merge(
@@ -471,6 +540,7 @@ fn merge(
             baseline: Some(link.baseline_hash.clone()),
             hash: sidecar.hash.clone(),
             patches: merged.patches,
+            expected: None,
         })),
         changed_blocks: merged.changed_blocks,
     })
@@ -481,6 +551,36 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn conflict_copy_is_independent_and_keeps_images_resolving_from_its_new_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("note.nb");
+        let sidecar = temp.path().join("note.md");
+        let image = temp.path().join("plot.png");
+        let target = temp.path().join("copies").join("note-version.nb");
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&sidecar, "external Markdown").unwrap();
+        fs::write(&image, b"original image fixture").unwrap();
+        let source = "#!noteboard 1\n@meta {\"markdown\":{\"path\":\"note.md\",\"baselineHash\":\"\",\"projectionVersion\":1}}\n";
+        let mut note = Document::open(Format::NoteBoard, source);
+        note.sync_source("![本地图](./plot.png)\n").unwrap();
+        let source = note.try_serialize().unwrap();
+        let copy = detached_copy(Format::NoteBoard, &owner, &target, &source, "img").unwrap();
+        assert!(resolve_markdown_link(&target, &copy).unwrap().is_none());
+        let copied_note = Document::open(Format::NoteBoard, &copy);
+        let directory = noteboard_document::document_directory(&target).unwrap();
+        let mut paths = Vec::new();
+        for mut node in copied_note.blocks().into_iter().filter_map(|block| block.node) {
+            noteboard_document::image_assets::visit::<std::convert::Infallible>(&mut node, &mut |source| {
+                let path = directory.join(source).unwrap().to_file_path().unwrap();
+                paths.push(file_key(&path).unwrap());
+                Ok(None)
+            }).unwrap();
+        }
+        assert_eq!(paths, [file_key(&image).unwrap()]);
+        assert_eq!(fs::read_to_string(sidecar).unwrap(), "external Markdown");
+    }
 
     #[test]
     fn linked_save_updates_both_versions_and_detects_in_memory_and_external_edits() {

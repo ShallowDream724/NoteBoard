@@ -145,7 +145,7 @@ pub(super) struct Disclosure {
     pub code_wrap: Option<bool>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Disclosures {
     revision: u64,
     states: HashMap<usize, HashMap<Vec<usize>, Disclosure>>,
@@ -265,6 +265,7 @@ pub(super) fn merge_ranges(
 
 #[derive(Default)]
 pub(super) struct Scroll {
+    pending_read: Option<ReadingPosition>,
     layout: Option<Layout>,
     revision: Option<u64>,
     row_visibility_changed: bool,
@@ -279,6 +280,61 @@ pub(super) struct Scroll {
     block_drag_speed: f32,
 }
 
+#[derive(Clone, Copy)]
+struct ReadingPosition {
+    block: usize,
+    within: f32,
+}
+
+impl super::RichView {
+    #[cfg(test)]
+    pub(crate) fn reading_offset(&self) -> f32 { self.scroll.offset }
+
+    #[cfg(test)]
+    pub(crate) fn reading_viewport(&self) -> Rect { self.scroll.viewport }
+
+    fn current_reading(&self) -> Option<ReadingPosition> {
+        if let Some(pending) = self.scroll.pending_read { return Some(pending); }
+        let scroll = &self.scroll;
+        let top = scroll.layout?.top;
+        let relative = scroll.offset - top;
+        let slot = scroll.heights.slot(relative as f64);
+        Some(ReadingPosition {
+            block: *self.visible_blocks.get(slot)?,
+            within: relative - scroll.heights.before(slot) as f32,
+        })
+    }
+
+    pub(crate) fn copy_pane_reading_from(&mut self, other: &Self) {
+        self.scroll.pending_read = other.current_reading();
+        self.scroll.disclosures = other.scroll.disclosures.clone();
+        self.heading_folds = other.heading_folds.clone();
+        self.scroll.invalidate_visibility();
+    }
+
+    pub(crate) fn inherit_reading(&mut self, old: &Self, previous: &Document, next: &Document) {
+        let Some(mut at) = old.current_reading() else { return };
+        let before = previous.block_slice();
+        let after = next.block_slice();
+        if after.is_empty() { return; }
+        if at.block != 0 || old.scroll.offset > 0. {
+            // Prefer unchanged adjacent text when an external writer inserted or
+            // removed whole paragraphs. Search once per reload, never per frame.
+            let guess = at.block.min(after.len()-1);
+            let candidates = [Some(at.block), at.block.checked_add(1), at.block.checked_sub(1)];
+            at.block = candidates.into_iter().flatten().find_map(|old_index| {
+                let original = before.get(old_index)?;
+                if original.text.is_empty() { return None; }
+                let (index, _) = after.iter().enumerate()
+                    .filter(|(_, block)| block.kind == original.kind && block.text == original.text)
+                    .min_by_key(|(i, _)| i.abs_diff(guess))?;
+                Some(index.saturating_add_signed(at.block as isize - old_index as isize))
+            }).unwrap_or(guess).min(after.len()-1);
+        }
+        self.scroll.pending_read = Some(at);
+    }
+}
+
 pub(super) struct Window {
     pub rows: Range<usize>,
     anchor: usize,
@@ -286,6 +342,10 @@ pub(super) struct Window {
 }
 
 impl Scroll {
+    pub(super) fn has_reading_position(&self) -> bool {
+        self.pending_read.is_some()
+    }
+
     pub(super) fn invalidate_visibility(&mut self) {
         self.row_visibility_changed = true;
     }
@@ -300,7 +360,7 @@ impl Scroll {
         source_len: usize,
     ) -> (f32, bool) {
         let offset = (f64::from(offset) + std::mem::take(&mut self.correction)).max(0.0);
-        if !std::mem::take(&mut self.row_visibility_changed)
+        if !std::mem::take(&mut self.row_visibility_changed) && self.pending_read.is_none()
             && self.layout == Some(layout)
             && self.revision == Some(revision)
         {
@@ -362,6 +422,11 @@ impl Scroll {
         self.revision = Some(revision);
         self.stamps = stamps;
         self.source_len = source_len;
+        if let Some(position) = self.pending_read.take().filter(|_| !shown.is_empty()) {
+            let slot = shown.partition_point(|&index| index < position.block).min(shown.len() - 1);
+            let within = position.within.min(self.heights.rows[slot] as f32 - 1.);
+            return ((layout.top + self.heights.before(slot) as f32 + within).max(0.), true);
+        }
         if self.heights.rows.is_empty() || offset == 0.0 {
             return (0.0, true);
         }

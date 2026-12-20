@@ -19,6 +19,7 @@ pub(in crate::rich) struct State {
     pub(super) confirm: Option<super::paste::Confirm>,
     pub(in crate::rich) options: Option<super::Options>,
     pub(in crate::rich) landing: Option<super::viewport::Landing>,
+    pub(in crate::rich) paste_origin: Option<super::PlacementAnchor>,
     pub(super) interaction: u64,
 }
 

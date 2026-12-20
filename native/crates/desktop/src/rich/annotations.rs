@@ -328,6 +328,10 @@ impl Draft {
 }
 
 impl RichView {
+    pub(crate) fn annotation_open(&self, ui: &Ui<'_>) -> bool {
+        self.annotation.as_ref().is_some_and(|draft| draft.showing(ui))
+    }
+
     pub(crate) fn annotation_revision(&self) -> Option<EditorRevision> {
         let draft = self.annotation.as_ref().filter(|draft| draft.dirty())?;
         Some(EditorRevision::of(&draft.body))

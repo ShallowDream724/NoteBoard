@@ -1,7 +1,7 @@
 //! Keep a drop in view across source removal, virtual layout and image decoding.
 use crate::rich::{Draw, RichView};
 use cpui::{Input, Response, Ui};
-use noteboard_document::SemanticAnchor;
+use noteboard_document::{Document, PlaceTarget, SemanticAnchor};
 
 /// The pointer and the receiving surface, relative to the viewport at release.
 #[derive(Clone, Copy)]
@@ -21,6 +21,22 @@ pub(in crate::rich) struct Landing {
 }
 
 impl RichView {
+    pub(crate) fn media_target_anchor(&self, target: &PlaceTarget) -> Option<PlacementAnchor> {
+        let (rect, top) = self.placement.zones.destination(target)?;
+        Some(self.placement_anchor((rect.x + rect.w / 2., rect.y), top))
+    }
+
+    pub(in crate::rich) fn capture_paste_position(&mut self) {
+        if self.editor.pasting() && self.editor.pending_paste.is_none() {
+            let rect = self.editor.selection().and_then(|(a, b)| {
+                self.editor.caret_rect(a).or_else(|| self.editor.caret_rect(b))
+            }).unwrap_or(self.scroll.viewport);
+            self.placement.paste_origin = Some(self.placement_anchor((rect.x, rect.y), rect.y));
+        } else if self.editor.pending_paste.is_none() {
+            self.placement.paste_origin = None;
+        }
+    }
+
     pub(crate) fn placement_anchor(&self, (x, y): (f32, f32), top: f32) -> PlacementAnchor {
         let viewport = self.scroll.viewport;
         PlacementAnchor {
@@ -39,6 +55,43 @@ impl RichView {
         self.placement.landing = Some(Landing {
             image, revision, top: anchor.top, widget: None,
         });
+    }
+}
+
+/// A block paste leaves a writable paragraph immediately after the media.
+/// Resolve in that paragraph's own parent, including nested lists and callouts.
+pub(in crate::rich) fn pasted_image(
+    document: &Document, caret: &SemanticAnchor, count: usize,
+) -> Option<SemanticAnchor> {
+    let mut tail = caret.clone();
+    tail.byte_in_value = 0;
+    while !matches!(crate::rich::kind(document.rich_subtree_node(&tail)?), "paragraph" | "heading") {
+        tail.path.pop()?;
+    }
+    let mut image = tail.sibling(-(count as isize))?;
+    let node = document.rich_subtree_node(&image)?;
+    if crate::rich::kind(node) == "imageCollection" {
+        let slot = node["content"].as_array()?.iter().position(|slot|
+            slot["content"][0]["type"] == "image")?;
+        image.path.extend([slot, 0]);
+    } else if crate::rich::kind(node) != "image" {
+        return None;
+    }
+    Some(image)
+}
+
+pub(in crate::rich) fn media_count(action: &crate::rich::RichAction) -> usize {
+    use crate::rich::RichAction;
+    let nodes = match action {
+        RichAction::PasteSelection { nodes, .. } | RichAction::PasteAtBoundary { nodes, .. } => nodes,
+        RichAction::PreparedPaste(paste) => return paste.media_count,
+        _ => return 0,
+    };
+    let visible = nodes.iter().filter(|n| crate::rich::kind(n) != "annotationStore");
+    if visible.clone().all(|n| matches!(crate::rich::kind(n), "image" | "imageCollection")) {
+        visible.count()
+    } else {
+        0
     }
 }
 

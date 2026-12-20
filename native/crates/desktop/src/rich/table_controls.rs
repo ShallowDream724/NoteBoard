@@ -2,7 +2,7 @@ use super::{Layout, RichAction, Selection, full_area, persisted_width, row_min_h
 use crate::Palette;
 use cpui::{Align, Color, Font, Place, Rect, Response, Ui};
 use noteboard_document::{
-    RichFormat, TableArea, TableEdit, TableVerticalAlignment, TextAlignment, TextMark,
+    RichFormat, TableArea, TableEdit, TableStyle, TableVerticalAlignment, TextAlignment, TextMark,
 };
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ pub(super) struct Target<'a> {
     pub widths: &'a [f32],
     pub row_geometry: &'a [(usize, Rect)],
     pub font_size: f32,
-    pub three_line: bool,
+    pub style: TableStyle,
 }
 
 #[derive(Default)]
@@ -162,7 +162,7 @@ pub(super) fn show(
                                         .copied()
                                         .map(|width| {
                                             persisted_width(
-                                                width + if target.three_line { 0.0 } else { 1.0 },
+                                                width + if target.style.three_line() { 0.0 } else { 1.0 },
                                             )
                                         })
                                         .collect();
@@ -616,12 +616,12 @@ fn alignment(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mu
 }
 
 fn fill(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
-    let label = if target.three_line {
-        "三线表不使用底色"
-    } else {
+    let label = if target.style.shows_fill() {
         "表格底色"
+    } else {
+        "三线表不使用底色"
     };
-    let trigger = menu_button(ui, palette, Glyph::PaintBucket, label, target.three_line);
+    let trigger = menu_button(ui, palette, Glyph::PaintBucket, label, !target.style.shows_fill());
     let mut scope = ui.local("table-fill-scope", || 0);
     let open = ui
         .dropdown_menu(&trigger)
@@ -767,30 +767,31 @@ fn insert(ui: &mut Ui<'_>, palette: Palette, area: &TableArea, result: &mut Resu
 }
 
 fn appearance(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result: &mut Result) {
-    let icon = if target.three_line {
+    let icon = if target.style.three_line() {
         Glyph::ThreeLine
     } else {
         Glyph::Grid3X3
     };
     let label = "表格样式";
     let trigger = menu_button(ui, palette, icon, label, false);
-    result.popup |= table_menu(ui, &trigger, label, Align::End, 150., 35., |ui| {
+    result.popup |= table_menu(ui, &trigger, label, Align::End, 205., 35., |ui| {
         ui.column().px(9).py(6).children(|ui| {
             ui.text("全文表格样式")
                 .text_size(12)
                 .text_color(palette.muted);
         });
-        style_menu(ui, target.three_line, &mut result.operation);
+        style_menu(ui, target.style, &mut result.operation);
     });
 }
 
-fn style_menu(ui: &mut Ui<'_>, current: bool, operation: &mut Option<TableEdit>) {
-    for (three_line, label, icon) in [
-        (false, "标准表", Glyph::Grid3X3),
-        (true, "三线表", Glyph::ThreeLine),
+fn style_menu(ui: &mut Ui<'_>, current: TableStyle, operation: &mut Option<TableEdit>) {
+    for (style, label, icon) in [
+        (TableStyle::Standard, "标准表", Glyph::Grid3X3),
+        (TableStyle::ThreeLine, "三线表", Glyph::ThreeLine),
+        (TableStyle::ThreeLineFill, "三线表（保留底色）", Glyph::ThreeLine),
     ] {
-        if choice(ui, label, icon, current == three_line) {
-            *operation = Some(TableEdit::SetDocumentStyle { three_line });
+        if choice(ui, label, icon, current == style) {
+            *operation = Some(TableEdit::SetDocumentStyle(style));
         }
     }
     ui.menu_separator();
@@ -808,7 +809,7 @@ pub(in crate::rich) fn block_actions(
     ui: &mut Ui<'_>,
     node: &Value,
     index: usize,
-    three_line: bool,
+    style: TableStyle,
 ) -> Option<RichAction> {
     let mut operation = None;
     let current = node["attrs"]["tableAlign"].as_str().unwrap_or("left");
@@ -822,7 +823,7 @@ pub(in crate::rich) fn block_actions(
         }
     }
     ui.menu_separator();
-    style_menu(ui, three_line, &mut operation);
+    style_menu(ui, style, &mut operation);
     operation.map(|operation| RichAction::Table {
         index,
         path: Vec::new(),

@@ -18,9 +18,11 @@ mod quick_navigation;
 mod reading;
 mod structure;
 mod syntax;
+mod writing;
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cpui::{Color, CursorIcon, Font, Ime, Key, Painter, Rect, Shortcut, Ui, accesskit};
@@ -30,6 +32,7 @@ use crate::palette::Palette;
 use self::buffer::{Buffer, Edit};
 pub(crate) use self::authoring::supports as supports_shortcut;
 use self::completion::Suggestions;
+pub(crate) use self::completion::{VisualHint, visual_hints};
 pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
@@ -52,7 +55,7 @@ enum Drag {
     Scrollbar { grip: f32 },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct View {
     context_selection: Option<Range<usize>>,
     top: f64,
@@ -63,10 +66,37 @@ struct View {
     reveal: bool,
     center_caret: bool,
     reading_anchor: Option<usize>,
+    pane_anchor: Option<(usize, f64)>,
     composing: bool,
     escape_tab: bool,
     refocus_after_tab: bool,
     tab_navigation: bool,
+}
+
+pub(crate) struct PanePosition {
+    text: ropey::Rope,
+    buffer: Arc<()>,
+    revision: u64,
+    selections: Vec<buffer::Selection>,
+    first: usize,
+    within: f64,
+    view: View,
+}
+
+fn nearby_pane_byte(old: &ropey::Rope, new: &ropey::Rope, byte: usize) -> usize {
+    let line = old.byte_to_line(byte.min(old.len_bytes()));
+    let column = byte.saturating_sub(old.line_to_byte(line));
+    let original = old.line(line);
+    let expected = line.min(new.len_lines() - 1);
+    let line = if (1..=4096).contains(&original.len_bytes()) {
+        (0..=16).flat_map(|distance| [expected.checked_sub(distance), expected.checked_add(distance)])
+            .flatten().find(|&candidate| new.get_line(candidate).is_some_and(|row| row == original))
+            .unwrap_or(expected)
+    } else {
+        expected
+    };
+    let byte = new.line_to_byte(line) + column.min(new.line(line).len_bytes());
+    new.char_to_byte(new.byte_to_char(byte))
 }
 
 struct Input {
@@ -120,12 +150,14 @@ pub(crate) struct SourceEditor {
     comparison: Option<(Vec<Range<usize>>, cpui::Color)>,
     comparison_focused: bool,
     buffer: Buffer,
+    pane_buffer: Arc<()>,
     bindings: crate::preferences::Bindings,
     code_shortcuts: bool,
     markdown_shortcuts: bool,
     presentation: Presentation,
     custom_indentation: bool,
     read_only: bool,
+    pane_passive: bool,
     lines: Lines,
     syntax: Syntax,
     language: String,
@@ -162,12 +194,14 @@ impl SourceEditor {
             comparison_focused: false,
             display: Display::new(buffer.line_count()),
             buffer,
+            pane_buffer: Arc::new(()),
             bindings: crate::preferences::Bindings::default(),
             code_shortcuts: true,
             markdown_shortcuts: false,
             presentation: Presentation::default(),
             custom_indentation: false,
             read_only: false,
+            pane_passive: false,
             lines: Lines::default(),
             syntax: Syntax::new(),
             language: "markdown".into(),
@@ -392,6 +426,52 @@ impl SourceEditor {
             .min(self.buffer.line_end(line))
     }
 
+    pub(crate) fn pane_position(&self) -> PanePosition {
+        let (first, within) = self.view.pane_anchor.unwrap_or_else(|| {
+            let row = f64::from(self.presentation.row_height);
+            let top = self.view.top;
+            let pad = f64::from(self.presentation.top_pad());
+            (self.reading_top_byte(), top - ((top - pad).max(0.) / row).floor() * row)
+        });
+        PanePosition {
+            text: self.buffer.rope().clone(),
+            buffer: self.pane_buffer.clone(),
+            revision: self.buffer.revision(),
+            selections: self.buffer.pane_selections(),
+            first,
+            within,
+            view: self.view.clone(),
+        }
+    }
+
+    pub(crate) fn restore_pane_position(&mut self, position: &PanePosition) {
+        let text = self.buffer.rope();
+        let same_buffer = Arc::ptr_eq(&position.buffer, &self.pane_buffer);
+        let mapping = (!same_buffer).then(|| crate::tab::ExternalPositions::new(&position.text, text));
+        let map = |byte: usize| {
+            if let Some(mapping) = &mapping {
+                mapping.exact(byte).map_or_else(|| (mapping.map(byte), false), |byte| (byte, true))
+            } else {
+                self.buffer.map_pane_byte(position.revision, byte)
+                    .unwrap_or_else(|| (nearby_pane_byte(&position.text, text, byte), false))
+            }
+        };
+        let selections: Vec<_> = position.selections.iter().map(|selection| {
+            let (anchor, anchor_exact) = map(selection.anchor);
+            let (head, head_exact) = map(selection.head);
+            buffer::Selection { anchor: if anchor_exact && head_exact { anchor } else { head }, head }
+        }).collect();
+        let first = map(position.first).0;
+        self.buffer.set_pane_selections(selections);
+        self.view = if same_buffer { position.view.clone() } else { View::default() };
+        self.view.pane_anchor = Some((first, position.within));
+        self.view.left = position.view.left;
+    }
+
+    pub(crate) fn set_pane_passive(&mut self, passive: bool) {
+        self.pane_passive = passive;
+    }
+
     fn reset_reading_rows(&mut self, anchor: usize) {
         self.display.reset_rows();
         self.view.reading_anchor = Some(anchor);
@@ -478,10 +558,6 @@ impl SourceEditor {
         if self.buffer.revision() != revision {
             self.reveal();
         }
-    }
-
-    pub(crate) fn set_disk_missing(&mut self, missing: bool) {
-        self.buffer.set_disk_missing(missing);
     }
 
     #[cfg(windows)]
@@ -571,7 +647,7 @@ impl SourceEditor {
         #[cfg(windows)]
         let mut chose_image_paste = false;
         #[cfg(windows)]
-        if self.image_paste.allowed && !self.read_only && !self.view.composing
+        if self.image_paste.allowed && !self.read_only && !self.pane_passive && !self.view.composing
             && let Some((selection, text)) = self.image_paste.finish(self.buffer.revision())
         {
             self.replace(selection, &text);
@@ -580,6 +656,11 @@ impl SourceEditor {
         let press_count = ui.press_count();
         let raw = ui.input();
         let mut input = Input::from(raw);
+        if self.pane_passive {
+            input.down = false;
+            input.pressed = false;
+            input.released = false;
+        }
         input.authoring = if self.markdown_shortcuts {
             markdown_style::shortcut(&self.bindings, raw).map(authoring::Action::Markdown)
         } else {
@@ -591,8 +672,10 @@ impl SourceEditor {
         let mut text_region = Rect::default();
         let mut insertion_y = None;
         let mut hovered_diagnostic = None;
-        let pending_focus = std::mem::take(&mut self.view.refocus_after_tab);
-        self.caret_motion.begin(ui);
+        let pending_focus = !self.pane_passive && std::mem::take(&mut self.view.refocus_after_tab);
+        if !self.pane_passive {
+            self.caret_motion.begin(ui);
+        }
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
         // A fence shares a scroll chain with the document. Only apply the movement
@@ -610,10 +693,10 @@ impl SourceEditor {
         } else {
             canvas
         };
+        let canvas = if self.pane_passive { canvas } else {
+            canvas.ime().shared_history().keys(&[Key::PageUp, Key::PageDown, Key::Tab])
+        };
         let response = canvas
-            .ime()
-            .shared_history()
-            .keys(&[Key::PageUp, Key::PageDown, Key::Tab])
             .aria_role(accesskit::Role::MultilineTextInput)
             .aria_label(if self.presentation.embedded { "代码内容" } else { "源码编辑器" })
             .paint(|p| {
@@ -626,12 +709,23 @@ impl SourceEditor {
                 };
                 let font = Font::mono(self.presentation.font_size);
                 let cell = p.measure(font, "0").max(1.0);
+                let reveal_before_layout = self.view.reveal;
                 if self.lines.set_metrics(self.presentation.font_size, cell, font_revision) {
                     self.display.reset_rows();
                     self.view.reveal = true;
                 }
                 self.invalidate_lines();
                 let mut area = self.configure_area(p, size);
+                if let Some((anchor, within)) = self.view.pane_anchor.take() {
+                    let line = self.buffer.line(anchor);
+                    self.ensure_line(p, line);
+                    let offset = anchor - self.buffer.line_start(line);
+                    let part = self.lines.get(&self.buffer, line, p).part_at(offset);
+                    let row = self.display.first(line) + part;
+                    self.view.top = row as f64 * f64::from(area.row_height) + within;
+                    area.rows = self.display.len();
+                    self.view.reveal = reveal_before_layout;
+                }
                 if self.presentation.embedded {
                     self.view.top = self.view.top.clamp(0., area.max_top());
                 }
@@ -648,7 +742,7 @@ impl SourceEditor {
                         press_count,
                     );
                 }
-                let ime = p.ime();
+                let ime = p.ime().filter(|_| !self.pane_passive);
                 if let Some(ime) = ime {
                     #[cfg(windows)]
                     {
@@ -725,7 +819,9 @@ impl SourceEditor {
                     });
                 }
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
-                self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
+                if !self.pane_passive {
+                    self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
+                }
                 if indexing && references { self.completion_for = None; }
                 hovered_diagnostic = self.paint(
                     p,
@@ -771,8 +867,10 @@ impl SourceEditor {
                 self.lines
                     .keep(first.saturating_sub(16)..last.saturating_add(17));
             });
-        self.caret_motion.finish(ui);
-        if !self.presentation.embedded && crate::caret::guide(ui, palette, response.rect(), insertion_y) {
+        if !self.pane_passive {
+            self.caret_motion.finish(ui);
+        }
+        if !self.pane_passive && !self.presentation.embedded && crate::caret::guide(ui, palette, response.rect(), insertion_y) {
             self.view.center_caret = true;
             self.view.reveal = true;
         }
@@ -1025,7 +1123,9 @@ impl SourceEditor {
         if !self.read_only && (composing || committing) {
             self.view.escape_tab = false;
             if !ime.text().is_empty() {
-                self.buffer.insert(ime.text(), false);
+                if composing || !self.markdown_symbol(ime.text()) {
+                    self.buffer.insert(ime.text(), false);
+                }
                 self.reveal();
             }
             self.view.composing = composing;
@@ -1117,7 +1217,7 @@ impl SourceEditor {
                 Key::Enter => {
                     if self.buffer.has_extra_selections() {
                         self.buffer.enter_at_selections();
-                    } else {
+                    } else if input.shift || input.command || !self.enter_markdown_block() {
                         self.buffer.enter();
                     }
                     self.reveal();
@@ -1230,8 +1330,9 @@ impl SourceEditor {
     }
 
     fn type_text(&mut self, text: &str, paste: bool) {
+        if !paste && self.markdown_symbol(text) { return; }
         if !self.buffer.has_extra_selections() && !paste && let [byte] = text.as_bytes() {
-            if matches!(byte, b')' | b']' | b'}') && self.buffer.skip_closer(*byte) {
+            if matches!(byte, b')' | b']' | b'}') && self.buffer.skip_closer(char::from(*byte)) {
                 return;
             }
             let close = match byte {
@@ -2429,10 +2530,14 @@ mod tests {
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(540.0, 360.0, 1.0).unwrap();
         let mut pane = Pane { editor: SourceEditor::new(""), focus: true };
+        pane.editor.set_language("text");
         ctx.frame(&mut target, &mut pane);
         ctx.input.text.push_str("::: pic al");
         ctx.frame(&mut target, &mut pane);
         assert!(pane.editor.completion.is_none());
+        pane.editor.set_language("markdown");
+        ctx.frame(&mut target, &mut pane);
+        assert!(pane.editor.completion.is_some());
         pane.editor.set_language("nb");
         ctx.frame(&mut target, &mut pane);
         ctx.input.keys.push(Key::Tab);

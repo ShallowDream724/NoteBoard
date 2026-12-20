@@ -386,17 +386,9 @@ fn build() -> Vec<Item> {
     entries
 }
 
-/// Parse the same block header as authored Markdown. Only complete, supported
-/// declarations may become a command. A malformed query stays literal.
-pub fn parameterized(query: &str) -> Option<Item> {
-    let query = query.trim();
-    if query.contains(['\r', '\n']) {
-        return None;
-    }
-    let (command, parameters) = query.split_once(char::is_whitespace)?;
-    let parameters = parameters.trim();
-    let name = command.to_ascii_lowercase();
-    let (name, label, expected, icon) = match name.as_str() {
+/// Only aliases understood by the block parser can start a parameter list.
+fn parameter_kind(name: &str) -> Option<(&str, &'static str, &'static str, Glyph)> {
+    Some(match name {
         "table" | "tbl" => ("table", "表格", "table", Glyph::Table),
         "img" | "grid" | "pic" => ("pic", "图片或宫格", "imageCollection", Glyph::Grid2X2),
         "slide" | "carousel" => (
@@ -412,7 +404,23 @@ pub fn parameterized(query: &str) -> Option<Item> {
             "githubAlert",
             super::super::containers::callout_icon_name(CalloutKind::from_name(name)?),
         ),
-    };
+    })
+}
+
+pub fn accepts_parameters(name: &str) -> bool {
+    parameter_kind(&name.to_ascii_lowercase()).is_some()
+}
+
+/// Only complete declarations may become a command. A malformed query stays literal.
+pub fn parameterized(query: &str) -> Option<Item> {
+    let query = query.trim();
+    if query.contains(['\r', '\n']) {
+        return None;
+    }
+    let (command, parameters) = query.split_once(char::is_whitespace)?;
+    let parameters = parameters.trim();
+    let command = command.to_ascii_lowercase();
+    let (name, label, expected, icon) = parameter_kind(&command)?;
     let doc = Document::open(Format::Markdown, &format!("::: {name} {parameters}\n\n:::"));
     let [block] = doc.block_slice() else {
         return None;

@@ -209,14 +209,27 @@ impl Draw<'_, '_> {
                     colors.sidebar = p.code_surface;
                     colors.faint = p.faint.mix(p.muted, 0.55);
                     let width = ui.available_width();
+                    let focus = self.editor.writing.code_focus.as_ref().is_some_and(|at| {
+                        at.block_index == self.index && at.path == self.path
+                    });
+                    if focus {
+                        self.editor.writing.code_focus = None;
+                    }
                     ui.row()
                         .w_fill()
                         .h(height)
                         .rounded_b(9)
                         .overflow_hidden()
                         .children(|ui| {
-                            source.show(ui, colors, width, height, false);
+                            source.show(ui, colors, width, height, focus);
                         });
+                    // The canvas receives focus after the frame is built. A
+                    // commit arriving in its first frame belongs to this editor.
+                    if focus && !readonly && before == source.revision()
+                        && !ui.input().text.is_empty() && !ui.input().pressed
+                    {
+                        source.replace(source.selection(), &ui.input().text);
+                    }
                     if !readonly && let Some(range) = source.context_selection() {
                         self.editor.code_context = if let Some(fence) = &fence {
                             let start = self.block.range.start + fence.body.start;

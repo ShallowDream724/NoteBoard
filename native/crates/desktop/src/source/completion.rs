@@ -317,6 +317,49 @@ fn available(command: &Command, parent: Option<&str>) -> bool {
         }
 }
 
+pub(crate) struct VisualHint {
+    pub label: String,
+    pub detail: &'static str,
+    pub text: String,
+}
+
+/// Ask the source grammar about a bounded, plain-text run only after the
+/// trigger has been typed. Visual mode inserts a header, never example data.
+pub(crate) fn visual_hints(line: &str, at_start: bool) -> Option<(usize, Vec<VisualHint>)> {
+    let block = at_start && (line.starts_with(":::") || line.starts_with("：：："));
+    if !block && !line.contains('\\') { return None; }
+    let text = line.strip_prefix("：：：").filter(|_| block)
+        .map(|suffix| format!(":::{suffix}"));
+    let source = text.as_deref().unwrap_or(line);
+    let mut buffer = Buffer::new(source);
+    buffer.move_to(buffer.len(), false);
+    let mut syntax = Syntax::new();
+    syntax.set_language("markdown");
+    syntax.advance(buffer.rope(), 1);
+    let list = Suggestions::suggest(&buffer, &syntax)?;
+    let start = list.replace.start;
+    let needle = &source[start..];
+    let inline_name = source[..start].ends_with('\\');
+    let header = list.block.is_some();
+    if header && list.choices.iter().any(|c| c.label == needle) { return None; }
+    let mut hints = Vec::with_capacity(list.choices.len());
+    for item in list.choices {
+        let text = if header {
+            item.text.lines().next()?.to_owned()
+        } else if inline_name {
+            let mut template = item.text;
+            if let Some((prefix, _)) = template.split_once('{') {
+                template = format!("{prefix}{{}}");
+            }
+            template
+        } else { item.text };
+        if text != needle {
+            hints.push(VisualHint { label: item.label, detail: item.detail, text });
+        }
+    }
+    (!hints.is_empty()).then_some((line.len() - needle.len(), hints))
+}
+
 fn template_selection(template: &str, indent: usize) -> Range<usize> {
     if let Some(from) = template.find("内容") {
         return from..from + "内容".len();

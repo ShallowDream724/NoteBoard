@@ -12,6 +12,9 @@ use super::{
     commands::{Slash, SlashOutcome},
 };
 
+#[path = "selection_writing.rs"]
+pub(super) mod writing;
+
 type Selection = (SemanticAnchor, SemanticAnchor);
 
 #[path = "selection_boundary.rs"]
@@ -52,12 +55,14 @@ pub(super) struct Editor {
     restore: Option<(u64, Selection)>,
     selection_changed: bool,
     focus: bool,
+    pub(super) restoring_focus: bool,
     keyboard_block: Option<usize>,
     selection_canvas: Option<cpui::Id>,
     band: usize,
     dragging: Option<pointer::Drag>,
     regions: Vec<Region>,
     input: Option<Input>,
+    pub(super) writing: writing::Session,
     slash: Option<Slash>,
     callout_completion: Completion,
     pending_marks: Option<Vec<Value>>,
@@ -124,7 +129,7 @@ impl Input {
         if self.paste || self.composing || self.text.contains(['\r', '\n']) {
             return None;
         }
-        self.text.strip_prefix('/').filter(|q| q.chars().count() <= 60)
+        self.text.strip_prefix('/').filter(|q| Slash::accepts(q))
     }
 }
 
@@ -218,6 +223,7 @@ impl Editor {
 
     pub(super) fn defer_focus(&mut self) {
         self.focus = false;
+        self.restoring_focus = false;
     }
 
     pub(super) fn leave_block_formula(&mut self, block_index: usize, path: Vec<usize>) {
@@ -372,6 +378,7 @@ impl Editor {
     }
 
     pub(super) fn clear_selection(&mut self) {
+        self.writing.clear();
         self.boundary = None;
         self.boundary_node = None;
         self.selection = None;
@@ -425,6 +432,9 @@ impl Editor {
     pub(super) fn marks<'a>(&'a self, document: &'a Document, head: &SemanticAnchor) -> &'a [Value] {
         if let Some(marks) = &self.pending_marks {
             return marks;
+        }
+        if self.writing.plain_after_inline(document, head) {
+            return &[];
         }
         node_at(document, head)
             .and_then(|node| node["marks"].as_array())
@@ -723,7 +733,11 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|(_, head)| in_paragraph(head, block, path))
         {
-            ui.focus(&response);
+            if std::mem::take(&mut self.restoring_focus) {
+                ui.focus_without_scroll(&response);
+            } else {
+                ui.focus(&response);
+            }
             self.focus = false;
             ui.request_repaint();
         }
@@ -1011,6 +1025,9 @@ impl Editor {
         }
         let (anchor, head) = self.selection.clone()?;
         let (from, to) = ordered(&anchor, &head);
+        if ui.input().pressed || ui.input().secondary || input.paste || from != to {
+            self.writing.clear();
+        }
         let text = if self.slash.is_none() && self.caption_label.is_none() && from == to
             && let Some(query) = input.slash_query() && slash_boundary(document, from)
         {
@@ -1084,7 +1101,8 @@ impl Editor {
             {
                 return Some(RichAction::TypeListMarker { at: head, text: input.text });
             }
-            if from == to && (self.pending_marks.is_some() || !marks.is_empty()) {
+            let same_run = from.block_index == to.block_index && from.path == to.path;
+            if (from == to && self.pending_marks.is_some()) || (same_run && !marks.is_empty()) {
                 let nodes = input
                     .text
                     .split('\n')
@@ -1102,6 +1120,22 @@ impl Editor {
                     nodes,
                     fallback: input.text,
                 });
+            }
+            if !input.composing && !input.paste && self.caption_label.is_none() && !self.annotation_body {
+                let continuing = from == to && self.writing.continues(document, from);
+                if let Some(pair) = self.writing.pair(document, from)
+                    && input.text == pair.right
+                {
+                    let end = pair.end.clone();
+                    if pair.symmetric {
+                        // Extending a delimiter run must remain possible, especially a code fence.
+                        return Some(RichAction::WriteText { from: end.clone(), to: end, text: input.text, continuing: false });
+                    }
+                    self.move_to(end, false);
+                    ui.request_repaint();
+                    return None;
+                }
+                return Some(RichAction::WriteText { from: from.clone(), to: to.clone(), text: input.text, continuing });
             }
             return Some(replace(from, to, &input.text));
         }
@@ -1139,6 +1173,7 @@ impl Editor {
             }
             let next = match key {
                 Key::Escape => {
+                    self.writing.clear();
                     self.dismiss_selection_toolbar = true;
                     ui.request_repaint();
                     continue;
@@ -1155,6 +1190,9 @@ impl Editor {
                 Key::Backspace | Key::Delete => {
                     if from != to {
                         return Some(replace(from, to, ""));
+                    }
+                    if key == Key::Backspace && let Some(pair) = self.writing.pair(document, &head) {
+                        return Some(replace(&pair.start, &pair.end, ""));
                     }
                     if key == Key::Backspace && document.at_rich_list_item_start(&head) {
                         return Some(RichAction::FormatSelection {
@@ -1202,6 +1240,9 @@ impl Editor {
                     if !input.shift && from == to && let Some(kind) = document.completed_callout_marker(&head) {
                         return Some(RichAction::CompleteCallout { anchor: head.clone(), kind });
                     }
+                    if !input.shift && from == to {
+                        return Some(RichAction::WritingEnter(head));
+                    }
                     return Some(RichAction::BreakSelection {
                         from: anchor, to: head, soft: input.shift,
                     });
@@ -1240,6 +1281,7 @@ impl Editor {
     }
 
     fn move_to(&mut self, caret: SemanticAnchor, extend: bool) {
+        self.writing.clear();
         self.boundary_node = None;
         self.dismiss_selection_toolbar = false;
         if self
@@ -2281,7 +2323,7 @@ mod tests {
         assert!(pane.view.editor.keyboard_block().is_some());
         cx.input.text.push_str("合并");
         cx.frame(&mut target, &mut pane);
-        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+        let Some(RichAction::WriteText { from, to, text, .. }) = pane.action.take() else {
             panic!("selected text across former page must be editable");
         };
         assert_eq!((from.clone(), to.clone()), (first, last));
@@ -2354,14 +2396,17 @@ mod tests {
         context.input.preedit_cursor = None;
         context.input.text.push_str("中");
         context.frame(&mut target, &mut pane);
-        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+        let Some(RichAction::WriteText { from, to, text, .. }) = pane.action.take() else {
             panic!("IME commit must produce one replacement");
         };
         assert_eq!((from.clone(), to.clone()), (start, end));
         pane.document.replace_rich_selection(&from, &to, &text).unwrap();
         assert_eq!(pane.document.source(), "左中右");
         context.frame(&mut target, &mut pane);
-        assert!(!matches!(pane.action, Some(RichAction::ReplaceSelection { .. })));
+        assert!(!matches!(
+            pane.action,
+            Some(RichAction::WriteText { .. } | RichAction::ReplaceSelection { .. })
+        ));
         assert!(pane.document.undo());
         assert_eq!(pane.document.source(), source);
     }
@@ -2586,7 +2631,7 @@ mod tests {
         cx.input.text.push('新');
         cx.frame(&mut target, &mut pane);
         assert!(pane.view.editor.selected_boundary_node().is_none());
-        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+        let Some(RichAction::WriteText { from, to, text, .. }) = pane.action.take() else {
             panic!("typing must continue in the original paragraph");
         };
         assert_eq!((from, to, text), (caret.clone(), caret, "新".into()));
@@ -2847,7 +2892,7 @@ mod tests {
         assert_eq!(output.clipboard.as_deref(), Some("乙\n丙"));
         context.input.text = "一\n二".to_owned();
         context.frame(&mut target, &mut pane);
-        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+        let Some(RichAction::WriteText { from, to, text, .. }) = pane.action.take() else {
             panic!("the selection must be replaced in one action");
         };
         assert_eq!((from.block_index, to.block_index), (0, 1));

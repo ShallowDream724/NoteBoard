@@ -33,6 +33,7 @@ mod files;
 pub(crate) mod file_drop;
 pub(crate) mod home;
 pub(crate) mod path_picker;
+pub(crate) mod panes;
 #[cfg(all(windows, test))]
 #[path = "instance_app_tests.rs"]
 mod instance_app_tests;
@@ -40,7 +41,7 @@ mod instance_app_tests;
 mod large_text_tests;
 mod linked;
 mod external;
-pub(crate) use external::same_path;
+pub(crate) use external::{ConflictTarget, path_key, same_path};
 mod source_status;
 pub(crate) mod windows;
 pub(crate) use files::{EntryNameIntent, MOVE_FOLDER, RenameInput};
@@ -73,6 +74,7 @@ pub(crate) struct Desktop {
     pub home: home::Home,
     pub favorites: crate::favorites::Manager,
     pub reference: crate::reference::ReferencePane,
+    pub panes: panes::Panes,
     soft_wrap: bool,
     pub tabs: Vec<Tab>,
     pub active: Option<TabId>,
@@ -242,7 +244,6 @@ impl Work {
                 return;
             }
             Self::Save(id, original, source, encoding, state, approved, image_folder) => {
-                let primary_overwrite = approved.is_some();
                 let mut file = approved.unwrap_or_else(|| original.clone());
                 let result = (|| {
                     let kind = FileFormat::for_path(&file.path).kind;
@@ -250,7 +251,7 @@ impl Work {
                     let source = prepared.as_ref().map_or(source.as_str(), |prepared| prepared.content.as_str());
                     if kind == FileKind::NoteBoard
                         && let Some(paired) =
-                            linked_save::save(&mut file, source, &[], state.as_ref(), !primary_overwrite)?
+                            linked_save::save(&mut file, source, &[], state.as_ref(), false)?
                     {
                         return Ok(LinkedSaved::add_images(Some(paired), prepared));
                     }
@@ -396,6 +397,7 @@ impl Desktop {
             home: home::Home::new(restore),
             favorites: crate::favorites::Manager::default(),
             reference: crate::reference::ReferencePane::default(),
+            panes: panes::Panes::default(),
             soft_wrap,
             tabs,
             active,
@@ -459,6 +461,8 @@ impl Desktop {
     }
 
     pub fn begin_frame(&mut self, ui: &mut Ui<'_>) {
+        self.synchronize_panes();
+        self.continue_pane_close(ui);
         self.update_editor_preferences();
         for completion in self.recovery.poll() {
             self.finish_recovery_write(completion, ui);
@@ -629,10 +633,12 @@ impl Desktop {
             let create_only = std::mem::take(&mut self.save_dialog_create_only);
             let target = paths.first().cloned();
             if let Some(path) = target {
-                if !self.save_text_to(id, Some(path), encoding, create_only, ui) {
+                if !self.external_copy_selected(id, &path, ui)
+                    && !self.save_text_to(id, Some(path), encoding, create_only, ui) {
                     self.cancel_close_save();
                 }
             } else {
+                self.cancel_external_copy(id);
                 self.cancel_close_save();
             }
         }
@@ -832,15 +838,25 @@ impl Desktop {
 
     pub(crate) fn open_external_text_comparison(
         &mut self,
+        target: ConflictTarget,
         title: &str,
         disk: ropey::Rope,
         current: ropey::Rope,
         ui: &Ui<'_>,
     ) {
         let comparison = crate::text_diff::Comparison::frozen(
-            disk, current, self.preferences.values().editor.soft_wrap,
+            target, self.external_comparison_path(target), disk, current,
+            self.preferences.values().editor.soft_wrap,
         );
-        self.push_comparison(format!("文本对比 · {title}"), comparison, ui);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab|
+            matches!(&tab.content, TabContent::Comparison(c) if c.external_target() == Some(target)))
+        {
+            let id = tab.id;
+            tab.content = TabContent::Comparison(Box::new(comparison));
+            self.activate(id, ui);
+        } else {
+            self.push_comparison(format!("查看变化 · {title}"), comparison, ui);
+        }
     }
 
     fn push_comparison(&mut self, title: String, comparison: crate::text_diff::Comparison, ui: &Ui<'_>) {
@@ -850,6 +866,14 @@ impl Desktop {
     }
 
     pub fn activate(&mut self, id: TabId, ui: &Ui<'_>) {
+        self.synchronize_panes();
+        self.activate_in_group(self.activation_group(id), id, ui);
+    }
+
+    pub(crate) fn activate_in_group(&mut self, group: panes::GroupId, id: TabId, ui: &Ui<'_>) {
+        if self.tab(id).is_none() {
+            return;
+        }
         #[cfg(windows)]
         if self.specialties.closing_window
             && self
@@ -860,8 +884,9 @@ impl Desktop {
             self.specialties.closing_window = false;
             self.specialties.waiting_for = None;
         }
-        if self.active != Some(id) {
-            if let Some(previous) = self.active && !self.commit_editor_input(previous) {
+        let switching_group = self.panes.active != group;
+        if self.active != Some(id) || switching_group {
+            if !self.prepare_pane_change() {
                 return;
             }
             let previous = self.active;
@@ -870,6 +895,9 @@ impl Desktop {
             }
             self.suspend_active_preview();
             self.search.found = None;
+            if switching_group {
+                self.search = Search::default();
+            }
             self.status = None;
             let path = self.tab(id).and_then(|tab| tab.path.clone());
             if path != self.files.selected || self.files.multiple() {
@@ -885,6 +913,7 @@ impl Desktop {
                 }
             }
         }
+        self.select_pane_tab(group, id);
         self.active = Some(id);
         self.focus_editor = !self.search.open;
         if self
@@ -896,16 +925,14 @@ impl Desktop {
     }
 
     pub fn activate_next(&mut self, reverse: bool, ui: &Ui<'_>) {
-        if let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) {
-            let count = self.tabs.len();
+        let group = self.panes.active;
+        let tabs = self.panes.tabs(group);
+        if let Some(index) = tabs.iter().position(|id| Some(*id) == self.active) {
+            let count = tabs.len();
             let offset = if reverse { count - 1 } else { 1 };
-            self.activate(self.tabs[(index + offset) % count].id, ui);
-        } else if let Some(tab) = if reverse {
-            self.tabs.last()
-        } else {
-            self.tabs.first()
-        } {
-            self.activate(tab.id, ui);
+            self.activate_in_group(group, tabs[(index + offset) % count], ui);
+        } else if let Some(id) = if reverse { tabs.last() } else { tabs.first() }.copied() {
+            self.activate_in_group(group, id, ui);
         }
     }
 
@@ -1306,8 +1333,10 @@ impl Desktop {
         if target.is_none() && (tab.path.is_none() || deleted) {
             return self.prompt_save_as_encoded(id, encoding, ui);
         }
-        if target.is_none() && self.external.blocks_save(id) {
-            self.report("请先处理此文档的磁盘变化。", true);
+        if target.is_none() && (self.external.blocks_save(id) || self.linked_issues.contains_key(&id)) {
+            if !self.review_external_conflict(id, ui) {
+                self.report("文件已被外部修改，请先查看变化。", true);
+            }
             return false;
         }
         let title = tab.title.clone();
@@ -1455,6 +1484,9 @@ impl Desktop {
                 self.external.saved(id);
                 self.clear_link_issue(id);
                 self.observed_link_update.remove(&id);
+                if let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
+                    loaded.linked_path = linked.as_ref().and_then(|saved| saved.markdown_path.clone());
+                }
                 let mut merged_blocks = 0;
                 if unchanged && let Some(loaded) = self.tab_mut(id).and_then(Tab::ready_mut) {
                     if let Some(saved) = &mut linked {
@@ -1495,7 +1527,7 @@ impl Desktop {
                         })
                         .map(|tab| tab.id)
                 {
-                    self.load_tab(sibling, None, ui);
+                    self.external.refresh_saved_peer(sibling);
                 }
                 if let Some(error) = cleanup_error {
                     self.report(format!("已保存，无法清理恢复副本：{error}"), true);
@@ -1514,7 +1546,7 @@ impl Desktop {
                 self.external.save_failed(id, &error);
                 let name = self.tab(id).map_or("", |tab| tab.title.as_str());
                 self.report(format!("无法保存 {name}：{error}"), true);
-                self.report_link_error(id, &error);
+                self.observe_link_error(id, &error);
                 self.cancel_close_save();
             }
         }
@@ -1545,15 +1577,17 @@ impl Desktop {
                     self.clear_link_issue(id);
                     self.observed_link_update.remove(&id);
                     self.reference.forget(id);
+                    self.panes.forget(id);
                     self.preferences.forget_autosave(id);
                     if self.active == Some(id) {
                         self.active = None;
                         let next = match tab.content {
-                            TabContent::Release(page) => page.previous.and_then(|id| self.tab(id)),
-                            _ => self.tabs.get(index).or_else(|| self.tabs.last()),
+                            TabContent::Release(page) => page.previous,
+                            _ => self.panes.selected(self.panes.active)
+                                .or_else(|| self.tabs.get(index).or_else(|| self.tabs.last()).map(|tab| tab.id)),
                         };
                         if let Some(next) = next {
-                            self.activate(next.id, ui);
+                            self.activate(next, ui);
                         }
                     }
                 }

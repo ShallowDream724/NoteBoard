@@ -23,11 +23,15 @@ impl Context {
 
     /// Focuses a widget and builds again to apply it this frame. Key-driven focus shows the ring.
     pub(crate) fn request_focus(&mut self, id: Id, keyboard: bool) {
+        self.transfer_focus(id, keyboard, true);
+    }
+
+    fn transfer_focus(&mut self, id: Id, keyboard: bool, reveal: bool) {
         // Skip if focused, else per-frame callers never idle or scroll away.
         if self.has_focus(id) {
             return;
         }
-        (self.focus, self.reveal_focus) = (Some(id), true);
+        (self.focus, self.reveal_focus) = (Some(id), reveal);
         self.focus_visible = keyboard;
         self.settle = true;
     }
@@ -85,6 +89,10 @@ impl Context {
 
     /// Validate against this pass's controls, even when the response comes from a previous frame.
     pub(crate) fn request_widget_focus(&mut self, id: Id) {
+        self.request_focus_with_reveal(id, true);
+    }
+
+    pub(crate) fn request_focus_with_reveal(&mut self, id: Id, reveal: bool) {
         let keyboard = self.input.keyboard_origin();
         let modal = self.modal_before || self.modal.is_some();
         let target = self.focus_target(id);
@@ -92,7 +100,7 @@ impl Context {
             && !modal
         {
             self.focus_requests.clear();
-            self.request_focus(target, keyboard);
+            self.transfer_focus(target, keyboard, reveal);
             return;
         }
         if target.is_none() && self.access.iter().any(|a| a.id == id) {
@@ -103,7 +111,7 @@ impl Context {
             self.settle = true;
         }
         self.focus_requests.retain(|request| request.id != id);
-        self.focus_requests.push(FocusRequest { id, keyboard });
+        self.focus_requests.push(FocusRequest { id, keyboard, reveal });
     }
 
     /// An enabled input can take keys as it is first built, unless a modal owns the focus.
@@ -140,7 +148,7 @@ impl Context {
                 self.sought_focus = None;
                 self.focus_requests.clear();
                 if self.layers[node as usize] >= self.modal_floor() {
-                    self.request_focus(target, request.keyboard);
+                    self.transfer_focus(target, request.keyboard, request.reveal);
                     // A successful focus request wins over the dialog's default.
                     self.entry_focus = None;
                 } else {

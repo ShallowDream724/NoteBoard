@@ -3,7 +3,51 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use reqwest::{Url, blocking::Client, redirect::Policy};
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{LazyLock, mpsc},
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let metadata = path.metadata().ok()?;
+        Some(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+            created: metadata.created().ok(),
+        })
+    }
+
+    pub(crate) fn background(
+        path: PathBuf,
+        wake: cpui::Waker,
+    ) -> Option<mpsc::Receiver<Option<Self>>> {
+        type Request = (PathBuf, cpui::Waker, mpsc::Sender<Option<FileStamp>>);
+        static QUEUE: LazyLock<mpsc::SyncSender<Request>> = LazyLock::new(|| {
+            let (send, receive) = mpsc::sync_channel::<Request>(8);
+            std::thread::spawn(move || {
+                while let Ok((path, wake, send)) = receive.recv() {
+                    if send.send(FileStamp::read(&path)).is_ok() {
+                        wake.wake();
+                    }
+                }
+            });
+            send
+        });
+        let (send, receive) = mpsc::channel();
+        QUEUE.try_send((path, wake, send)).ok()?;
+        Some(receive)
+    }
+}
 
 pub(crate) fn client(slot: &mut Option<Client>, redirect: Policy) -> Result<&Client, String> {
     if slot.is_none() {

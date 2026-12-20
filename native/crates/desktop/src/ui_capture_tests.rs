@@ -273,6 +273,7 @@ fn fold_header_toggles_beside_the_title_and_the_title_edits_in_place() {
     h.click((title.x1 + 160.) as f32, y);
     settle(&mut h, 0.3);
     assert!(label_bounds(&h, "收起内容").is_some(), "clicking beside the title opens it");
+    assert!(!h.app.active_tab().unwrap().dirty(), "expanding a fold is a reading action");
     let title = label_bounds(&h, "折叠块标题").unwrap();
     h.click(((title.x0 + title.x1) / 2.) as f32, y);
     settle(&mut h, 0.3);

@@ -19,6 +19,8 @@ mod explorer_menu;
 mod explorer_scroll;
 mod home;
 mod navigation;
+mod pane_layout;
+mod pane_menu;
 mod source_format;
 mod source_status;
 mod statusbar;
@@ -124,7 +126,7 @@ impl App for Desktop {
                 PreviewAction::ShowSource => self.set_view(View::Source),
                 PreviewAction::CloseTab => {
                     if let Some(id) = self.active {
-                        self.request_close(CloseTarget::Tab(id), ui);
+                        self.close_pane_tab(crate::app::panes::DragTab(self.panes.active, id), ui);
                     }
                 }
                 PreviewAction::PreviousTab => self.activate_next(true, ui),
@@ -319,6 +321,9 @@ impl App for Desktop {
             }
         });
 
+        if let Some(rect) = self.panes.body_rects.get(&self.panes.active).filter(|rect| rect.w > 0. && rect.h > 0.) {
+            editor_rect = *rect;
+        }
         self.observe_editor_history(ui);
         self.preferences.ui(ui, self.theme);
         if !self.files.busy
@@ -356,13 +361,14 @@ impl App for Desktop {
         if presentation.is_some() {
             drop_layout.blocked = true;
         }
+        self.panes.body_blocked = drop_layout.blocked;
         self.route_file_drops(ui, drop_layout);
         if !closing && rich_dialog
             && self.active_tab().is_some_and(Tab::pending_annotation)
             && self.preferences.shortcut(ui, "tab.close")
             && let Some(id) = self.active
         {
-            self.request_close(CloseTarget::Tab(id), ui);
+            self.close_pane_tab(crate::app::panes::DragTab(self.panes.active, id), ui);
         } else if !closing && !menu_open && !rich_dialog {
             self.shortcuts(ui);
         }
@@ -508,7 +514,7 @@ impl Desktop {
                         Command::SaveAs => {
                             self.prompt_save_as(id, ui);
                         }
-                        Command::Close => self.request_close(CloseTarget::Tab(id), ui),
+                        Command::Close => self.close_pane_tab(crate::app::panes::DragTab(self.panes.active, id), ui),
                         _ => {}
                     }
                 }
@@ -525,7 +531,7 @@ impl Desktop {
         menu_open: &mut bool,
     ) -> Option<EmbeddedPane> {
         let Some(id) = self.reference.active() else {
-            return self.editor_area(ui, width, height, palette, menu_open);
+            return self.editor_panes(ui, width, height, palette, menu_open);
         };
         if let Some(loaded) = self.tab_mut(id).and_then(crate::tab::Tab::ready_mut) {
             let _ = loaded.sync_note();
@@ -544,7 +550,7 @@ impl Desktop {
                     .min(minimum)
                     .max(maximum)
                     .first(|ui| {
-                        embed = self.editor_area(ui, initial, height, palette, menu_open);
+                        embed = self.editor_panes(ui, initial, height, palette, menu_open);
                     })
                     .second(|ui| {
                         closed = self.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {

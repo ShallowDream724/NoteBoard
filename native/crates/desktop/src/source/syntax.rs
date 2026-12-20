@@ -122,18 +122,13 @@ impl Syntax {
     pub fn new() -> Self {
         Self {
             mode: Mode::Markdown,
-            notes: None,
+            notes: Some(Default::default()),
             states: Vec::new(),
             next: 0,
         }
     }
 
     pub fn set_language(&mut self, label: &str) {
-        let nb = matches!(label, "nb" | "noteboard");
-        if nb != self.notes.is_some() {
-            self.notes = nb.then(Default::default);
-            self.invalidate_from(0);
-        }
         self.set_mode(Mode::from_label(label));
     }
 
@@ -144,6 +139,7 @@ impl Syntax {
     fn set_mode(&mut self, mode: Mode) {
         if mode != self.mode {
             self.mode = mode;
+            self.notes = (mode == Mode::Markdown).then(Default::default);
             self.invalidate_from(0);
         }
     }

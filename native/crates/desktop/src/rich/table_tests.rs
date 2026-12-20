@@ -1,7 +1,7 @@
 use super::super::{RichAction, RichView};
 use crate::palette::ThemeName;
 use cpui::{App, Context, Offscreen, Rect, Ui};
-use noteboard_document::{Document, Format, RichFormat, TableArea, TableEdit};
+use noteboard_document::{Document, Format, RichFormat, TableArea, TableEdit, TableStyle};
 
 const SOURCE: &str = "正文\n\n| 第一列 | 第二列 |\n| --- | --- |\n| 第一格 | 第二格 |";
 
@@ -50,6 +50,18 @@ impl App for Pane {
             ui.request_repaint();
         } else if matches!(action, Some(RichAction::BeginCaption(_))) {
             self.caption_requested = true;
+        } else if let Some(action) = action {
+            let caret = match action {
+                RichAction::ReplaceSelection { from, to, text }
+                | RichAction::WriteText { from, to, text, .. } =>
+                    self.document.replace_rich_selection(&from, &to, &text),
+                RichAction::PasteSelection { from, to, nodes, .. } =>
+                    self.document.replace_rich_selection_with_nodes(&from, &to, &nodes),
+                _ => return,
+            }.unwrap();
+            self.view
+                .restore_selection(self.document.revision(), (caret.clone(), caret));
+            ui.request_repaint();
         }
     }
 }
@@ -135,6 +147,65 @@ fn harness(theme: ThemeName, width: f32, format: Format) -> (Context, Offscreen,
         context.frame(&mut target, &mut pane);
     }
     (context, target, pane)
+}
+
+#[test]
+fn academic_table_edits_a_highlighted_cell_and_reopens_with_spans() {
+    let sample = include_str!("../../../../../src/features/welcome/showcase.nb");
+    let style = sample
+        .lines()
+        .find(|line| line.contains("three-line-fill"))
+        .unwrap();
+    let mut table = sample
+        .lines()
+        .skip_while(|line| !line.starts_with("@block {\"type\":\"table\""));
+    let root = table.next().unwrap();
+    let rows = table.take_while(|line| line.starts_with("@child "));
+    let disk = ["#!noteboard 1", style, root]
+        .into_iter()
+        .chain(rows)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let theme = ThemeName::ChenGuang;
+    let mut context = Context::new(theme.theme());
+    let mut target = Offscreen::new(900.0, 560.0, 1.0).unwrap();
+    let mut pane = Pane {
+        view: RichView::new(),
+        document: Document::open(Format::NoteBoard, &disk),
+        theme,
+        action: None,
+        caption_requested: false,
+        find: None,
+    };
+    for _ in 0..4 {
+        context.frame(&mut target, &mut pane);
+    }
+    let start = pane.document.source().find("**39**").unwrap() + 2;
+    let from = pane.document.semantic_anchor_at(start).unwrap();
+    let to = pane.document.semantic_anchor_at(start + 2).unwrap();
+    assert_eq!(from.path, [4, 10, 0, 0]);
+    pane.view
+        .restore_selection(pane.document.revision(), (from, to));
+    for _ in 0..3 {
+        context.frame(&mut target, &mut pane);
+    }
+    context.input.text.push_str("41");
+    context.frame(&mut target, &mut pane);
+    assert!(pane.document.source().contains("**41**"));
+
+    let saved = pane.document.try_serialize().unwrap();
+    let reopened = Document::open(Format::NoteBoard, &saved);
+    let blocks = reopened.blocks();
+    assert_eq!(
+        blocks[0].node.as_ref().unwrap()["attrs"]["tableStyle"],
+        "three-line-fill"
+    );
+    let tree = blocks[1].node.as_ref().unwrap();
+    assert_eq!(tree["content"][0]["content"][0]["attrs"]["rowspan"], 3);
+    assert_eq!(tree["content"][0]["content"][2]["attrs"]["colspan"], 5);
+    assert_eq!(tree["content"][4]["content"][10]["attrs"]["background"], "#dceee1");
+    assert!(reopened.source().contains("**41**"));
 }
 
 #[test]
@@ -260,7 +331,7 @@ fn table_controls_select_rows_and_apply_document_style_in_a_narrow_pane() {
         click(&mut context, &mut target, &mut pane, preset);
         assert_eq!(
             pane.action,
-            Some(TableEdit::SetDocumentStyle { three_line: true })
+            Some(TableEdit::SetDocumentStyle(TableStyle::ThreeLine))
         );
         assert!(
             pane.document

@@ -379,7 +379,7 @@ impl Desktop {
             );
             add(
                 "",
-                "在右侧打开",
+                "在右侧打开只读视图",
                 Command::OpenReference(tab.id),
                 crate::reference::ReferencePane::supports(tab),
             );

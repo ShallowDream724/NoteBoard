@@ -964,7 +964,7 @@ fn desktop_save_updates_and_reloads_the_linked_markdown_tab() {
 }
 
 #[test]
-fn merges_external_sidecar_on_open_and_resolves_a_later_conflict_by_explicit_choice() {
+fn refreshes_clean_linked_markdown_and_protects_both_versions_of_a_dirty_note() {
     use noteboard_document::{Document, Format};
     use noteboard_workspace::native_bundle::hash_text;
 
@@ -996,44 +996,31 @@ fn merges_external_sidecar_on_open_and_resolves_a_later_conflict_by_explicit_cho
             .is_some_and(|loaded| loaded.source.text().contains("OMEGA"))
     });
     assert_eq!(fs::read_to_string(&native).unwrap(), native_disk);
-    assert!(harness.app.active_tab().unwrap().dirty());
+    assert!(!harness.app.active_tab().unwrap().dirty());
     let id = harness.app.active.unwrap();
-    replace_text(&mut harness, id, "alpha", "ALPHA");
     fs::write(&markdown, base.replace("omega", "末尾")).unwrap();
-    harness.shortcut('s');
-    harness.wait_until(|app| app.saving.is_empty());
-    let saved = fs::read_to_string(&native).unwrap();
-    assert_eq!(
-        Document::open(Format::NoteBoard, &saved).block_slice()[0].text,
-        "ALPHA middle 末尾",
-        "save status: {:?}",
-        harness.app.status
-    );
-    assert!(saved.contains(diagram));
-    assert!(saved.contains("\"textAlign\":\"right\""));
-    let markdown_saved = fs::read_to_string(&markdown).unwrap();
-    assert!(markdown_saved.contains("ALPHA middle 末尾"));
+    harness.wait_until(|app| external_source(app).contains("末尾"));
+    assert!(!harness.app.tab(id).unwrap().dirty());
+    assert_eq!(fs::read_to_string(&native).unwrap(), native_disk);
 
-    replace_text(&mut harness, id, "ALPHA", "本地");
-    let external = markdown_saved.replace("ALPHA", "外部");
+    replace_text(&mut harness, id, "alpha", "本地");
+    let external = base.replace("alpha", "外部");
     fs::write(&markdown, &external).unwrap();
     harness.shortcut('s');
-    harness.wait_until(|app| app.saving.is_empty());
-    assert_eq!(fs::read_to_string(&native).unwrap(), saved);
+    wait_for_external_choice(&mut harness, "查看变化");
+    assert_eq!(fs::read_to_string(&native).unwrap(), native_disk);
     assert_eq!(fs::read_to_string(&markdown).unwrap(), external);
+    harness.click_label("查看变化");
+    wait_for_external_choice(&mut harness, "用当前 NB 内容覆盖关联 Markdown");
     let newer = external.replace("middle", "NEWER");
     fs::write(&markdown, &newer).unwrap();
-    let confirm = |harness: &mut Harness| {
-        let choice = harness.context.accessibility().nodes.iter()
-            .find(|(_, node)| node.label() == Some("保留 NB，更新 Markdown"))
-            .and_then(|(_, node)| node.bounds()).expect("linked conflict action");
-        harness.click(((choice.x0 + choice.x1) * 0.5) as f32, ((choice.y0 + choice.y1) * 0.5) as f32);
-        harness.wait_until(|app| app.saving.is_empty());
-    };
-    confirm(&mut harness);
-    assert_eq!(fs::read_to_string(&native).unwrap(), saved);
+    wait_for_external_choice(&mut harness, "重新查看变化");
+    assert_eq!(fs::read_to_string(&native).unwrap(), native_disk);
     assert_eq!(fs::read_to_string(&markdown).unwrap(), newer);
-    confirm(&mut harness);
+    harness.click_label("重新查看变化");
+    wait_for_external_choice(&mut harness, "用当前 NB 内容覆盖关联 Markdown");
+    harness.click_label("用当前 NB 内容覆盖关联 Markdown");
+    harness.wait_until(|app| !app.tab(id).unwrap().dirty());
     assert!(
         fs::read_to_string(&markdown)
             .unwrap()
@@ -1421,11 +1408,40 @@ fn external_source(app: &Desktop) -> String {
 
 fn wait_for_external_choice(harness: &mut Harness, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(12);
-    while !harness.context.accessibility().nodes.iter().any(|(_, node)| node.label() == Some(label)) {
+    while !harness.context.accessibility().nodes.iter().any(|(_, node)| {
+        node.label().or_else(|| node.value()) == Some(label) && !node.is_disabled()
+    }) {
         assert!(Instant::now() < deadline, "missing external change action {label}");
         harness.frame();
         thread::sleep(Duration::from_millis(3));
     }
+}
+
+#[test]
+fn conflict_review_shows_rendered_changes_and_preserves_both_inputs_on_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("路线.md");
+    let original = "## 行程\n\n周六出发\n\n- 检查车票\n- 收拾行李\n";
+    fs::write(&path, original).unwrap();
+    let mut h = open_external_fixture(&path);
+    h.app.sidebar_hidden = true;
+    let id = h.app.active.unwrap();
+    replace_text(&mut h, id, "周六", "**下周一**");
+    let updated = original.replace("周六", "**周五**");
+    fs::write(&path, &updated).unwrap();
+    wait_for_external_choice(&mut h, "查看变化");
+    h.click_label("查看变化");
+    wait_for_external_choice(&mut h, "查看源码");
+    wait_for_external_choice(&mut h, "外部更新后的内容");
+    for _ in 0..4 { h.frame(); }
+    h.snapshot("compare-notes.png");
+    h.click_label("查看源码");
+    wait_for_external_choice(&mut h, "查看排版");
+    h.click_label("查看排版");
+    h.shortcut('w');
+    assert_eq!(external_source(&h.app), original.replace("周六", "**下周一**"));
+    assert!(h.app.active_tab().unwrap().dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), updated);
 }
 
 #[test]
@@ -1442,20 +1458,23 @@ fn watches_source_file_and_requires_an_explicit_resolution_for_dirty_edits() {
 
     replace_text(&mut harness, id, "2;", "3;");
     fs::write(&path, "const N: u8 = 4;\n").unwrap();
-    wait_for_external_choice(&mut harness, "覆盖磁盘文件");
+    wait_for_external_choice(&mut harness, "查看变化");
     assert!(external_source(&harness.app).contains("3;"));
     harness.shortcut('s');
     assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 4;\n");
-    harness.click_label("覆盖磁盘文件");
-    harness.wait_until(|app| !app.active_tab().unwrap().dirty());
+    wait_for_external_choice(&mut harness, "用当前编辑内容覆盖文件");
+    harness.click_label("用当前编辑内容覆盖文件");
+    harness.wait_until(|app| app.active == Some(id) && !app.active_tab().unwrap().dirty());
     assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 3;\n");
 
     replace_text(&mut harness, id, "3;", "5;");
     fs::write(&path, "const N: u8 = 6;\n").unwrap();
-    wait_for_external_choice(&mut harness, "重新加载");
+    wait_for_external_choice(&mut harness, "查看变化");
     assert!(external_source(&harness.app).contains("5;"));
-    harness.click_label("重新加载");
-    harness.wait_until(|app| external_source(app).contains("6;"));
+    harness.click_label("查看变化");
+    wait_for_external_choice(&mut harness, "采用外部更新");
+    harness.click_label("采用外部更新");
+    harness.wait_until(|app| app.active == Some(id) && external_source(app).contains("6;"));
     assert!(!harness.app.active_tab().unwrap().dirty());
     assert_eq!(fs::read_to_string(&path).unwrap(), "const N: u8 = 6;\n");
 }
@@ -1469,7 +1488,7 @@ fn a_deleted_markdown_can_be_saved_as_without_replacing_a_recreated_original() {
     let mut harness = open_external_fixture(&path);
     fs::remove_file(&path).unwrap();
     wait_for_external_choice(&mut harness, "另存为");
-    assert!(harness.app.active_tab().unwrap().dirty());
+    assert!(!harness.app.active_tab().unwrap().dirty());
 
     let dialog = harness.save_dialog();
     fs::write(&path, "# 另一个程序重新创建的文件\n").unwrap();
@@ -1507,11 +1526,13 @@ fn primary_linked_nb_external_overwrite_keeps_the_pair_in_sync() {
     replace_text(&mut harness, id, "opened", "local");
 
     fs::write(&native, original.replace("opened", "external")).unwrap();
-    wait_for_external_choice(&mut harness, "重新加载");
+    wait_for_external_choice(&mut harness, "查看变化");
     assert!(external_source(&harness.app).contains("local text"));
     assert_eq!(fs::read_to_string(&markdown).unwrap(), projected);
-    harness.click_label("覆盖磁盘文件");
-    harness.wait_until(|app| !app.active_tab().unwrap().dirty());
+    harness.click_label("查看变化");
+    wait_for_external_choice(&mut harness, "用当前编辑内容覆盖文件");
+    harness.click_label("用当前编辑内容覆盖文件");
+    harness.wait_until(|app| app.active == Some(id) && !app.active_tab().unwrap().dirty());
     assert!(fs::read_to_string(&native).unwrap().contains("local text"));
     assert!(fs::read_to_string(&markdown).unwrap().contains("local text"));
 }

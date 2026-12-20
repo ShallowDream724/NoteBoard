@@ -59,6 +59,17 @@ pub(crate) struct Zones {
 }
 
 impl Zones {
+    pub(super) fn destination(&self, target: &noteboard_document::PlaceTarget) -> Option<(Rect, f32)> {
+        use noteboard_document::PlaceTarget;
+        self.areas.iter().rev().find_map(|(area, r)| match (area, target) {
+            (Area::Cell { slot, .. }, PlaceTarget::Cell { slot: at, .. }) if slot == at => Some((*r, r.y)),
+            (Area::Photo(image), PlaceTarget::Image { image: at, .. }) if image == at => Some((*r, r.y)),
+            (Area::Append { collection, top, .. }, PlaceTarget::Append { collection: at })
+                if collection == at => Some((*r, *top)),
+            _ => None,
+        })
+    }
+
     pub(crate) fn clear(&mut self) {
         self.areas.clear();
         self.hover.clear_areas();

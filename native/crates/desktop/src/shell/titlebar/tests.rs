@@ -9,8 +9,9 @@ struct Strip(Desktop);
 
 impl App for Strip {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.synchronize_panes();
         self.0
-            .tab_strip(ui, ui.window_size().0, ThemeName::ChenGuang.palette());
+            .tab_strip(ui, self.0.panes.active, ui.window_size().0, ThemeName::ChenGuang.palette());
     }
 }
 

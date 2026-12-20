@@ -5,8 +5,8 @@ use super::{
     diagram_look::{self, Look},
     diagrams, editing, infographic, parse_color, theme, viewer,
 };
-use crate::{Palette, diagram_templates, source::embedded::Decorations};
-use cpui::{CursorIcon, IconName, Key as InputKey, Ui};
+use crate::{Palette, diagram_templates, file_preview::Viewport, source::embedded::Decorations};
+use cpui::{CursorIcon, IconName, Key as InputKey, Style, Ui};
 use noteboard_document::{Document, SemanticAnchor};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ pub(super) struct Draft {
     pub(super) text: String,
     pub(super) inline: Option<super::selection::FormulaEditor>,
     pub(super) was_focused: bool,
+    pub(super) input_handoff: bool,
     kind: Source,
     pending: Option<(usize, bool)>,
     height: f32,
@@ -38,6 +39,7 @@ impl Draft {
             text: source.into(),
             inline: None,
             was_focused: false,
+            input_handoff: false,
             kind,
             pending: Some((start, false)),
             height: 0.0,
@@ -403,9 +405,11 @@ impl Draw<'_, '_> {
                 .items_center()
                 .justify_center()
                 .children_with_response(|ui| {
-                    diagram_body(ui, kind, title, source, &key, &preview, palette)
+                    diagram_body(ui, kind, title, source, &key, &preview, palette, !self.content.read_only)
                 });
-            if !self.content.read_only && body.hovered() {
+            if !self.content.read_only && body.hovered()
+                && !(kind == Source::Mermaid && matches!(preview, Preview::Ready(_)))
+            {
                 ui.set_cursor(CursorIcon::Pointer);
             }
             edit || body.double_clicked() || image_edit
@@ -539,6 +543,16 @@ impl Draw<'_, '_> {
             });
             response
         });
+        let acquire_focus = std::mem::take(&mut draft.input_handoff);
+        if acquire_focus {
+            ui.focus(&editor);
+        }
+        let handed_off = acquire_focus
+            && !editor.changed() && !ui.input().pressed
+            && !ui.input().text.is_empty();
+        if handed_off {
+            draft.text.push_str(&ui.input().text);
+        }
         let resize = !diagram && formula_resize(ui, draft, &editor, palette, viewport);
         let escape = super::cancelled_input(ui, &editor);
         let apply = editor.focused() && editor.submitted();
@@ -555,7 +569,7 @@ impl Draw<'_, '_> {
                     || ui.input().keys.contains(&InputKey::Delete));
             if let Some(action) = if remove {
                 editing::remove_node(self.block, &draft.path)
-            } else if editor.changed() {
+            } else if editor.changed() || handed_off {
                 draft.publish(self.block)
             } else {
                 if editor.focused() && self.editor.formula_history_pressed(ui) {
@@ -703,6 +717,7 @@ fn diagram_body(
     key: &Key,
     preview: &Preview,
     palette: Palette,
+    editable: bool,
 ) -> bool {
     if source.trim().is_empty() {
         ui.text(format_args!("空{title}"))
@@ -724,6 +739,7 @@ fn diagram_body(
         return false;
     }
     match preview {
+        Preview::Ready(bitmap) if kind == Source::Mermaid => inline_mermaid(ui, bitmap, title, editable),
         Preview::Ready(bitmap) => image(ui, bitmap, title, 520.0, 1.0).double_clicked(),
         Preview::Pending => {
             ui.text("渲染中").muted().text_sm();
@@ -742,6 +758,34 @@ fn diagram_body(
             false
         }
     }
+}
+
+fn inline_mermaid(ui: &mut Ui<'_>, image: &Rendition, title: &str, editable: bool) -> bool {
+    let width = ui.available_width().max(1.0);
+    let (image_width, image_height) = image.logical_size;
+    // Tall flowcharts can use the normal document scroll. Limit their footprint
+    // to roughly a portrait sheet, even on a very wide monitor.
+    let height_limit = (width * 1.6).clamp(520., 1120.);
+    let height = ((width / image_width).min(1.) * image_height).min(height_limit);
+    // This local viewing transform leaves the document's block height and its source alone.
+    let (mut viewport, mut drag) = ui.local("mermaid-viewport", || (Viewport::with_fit_inset(0.), None));
+    viewport.set_geometry((width, height), image.logical_size);
+    let rect = viewport.rect();
+    let canvas = ui
+        .container(Style::stack().size(width, height).overflow_hidden())
+        .children(|ui| {
+            ui.image(&image.bitmap).size(rect.w, rect.h).offset(rect.x, rect.y);
+            ui.canvas(width, height).aria_label(title).paint(|_| {})
+        });
+    if editable && canvas.hovered() && !viewport.can_pan() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let changed = viewer::diagram_input(ui, &canvas, &mut viewport, &mut drag, false);
+    ui.local_mut("mermaid-viewport", || (viewport, drag), |state| *state = (viewport, drag));
+    if changed {
+        ui.request_repaint();
+    }
+    canvas.double_clicked()
 }
 
 fn diagram_error(ui: &mut Ui<'_>, source: &str, error: &str, palette: Palette) {

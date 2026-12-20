@@ -55,6 +55,7 @@ pub(crate) enum TabContent {
 
 pub(crate) struct LoadedTab {
     pub file: Option<TextFile>,
+    pub linked_path: Option<PathBuf>,
     pub source: SourceEditor,
     pub note: Option<Note>,
     pub block: Option<BlockDraft>,
@@ -67,6 +68,7 @@ pub(crate) struct LoadedTab {
 
 pub(crate) struct OpenedTab {
     file: TextFile,
+    linked_path: Option<PathBuf>,
     source: Rope,
     original_ending: LineEnding,
     document: Option<Document>,
@@ -197,6 +199,7 @@ impl Tab {
             legacy_utf16: None,
             content: TabContent::Ready(Box::new(LoadedTab {
                 file: None,
+                linked_path: None,
                 source,
                 note,
                 block: None,
@@ -224,6 +227,7 @@ impl Tab {
         self.delimited = self.format.delimiter.map(DelimitedPreview::new);
         let OpenedTab {
             file,
+            linked_path,
             source,
             original_ending,
             document,
@@ -260,6 +264,7 @@ impl Tab {
         }
         self.content = TabContent::Ready(Box::new(LoadedTab {
             file: self.restored_draft.is_none().then_some(file),
+            linked_path,
             source,
             note,
             block: None,
@@ -269,6 +274,21 @@ impl Tab {
             deferred_markdown,
             requested_markdown: None,
         }));
+    }
+
+    pub(crate) fn install_external(&mut self, opened: OpenedTab, wrap: bool) {
+        let Some(loaded) = self.ready() else { return };
+        let position = loaded.source.pane_position();
+        self.caret = loaded.source.caret();
+        let old_note = self.ready_mut().and_then(|loaded| loaded.note.take());
+        self.install(opened);
+        if let Some(loaded) = self.ready_mut() {
+            loaded.source.set_soft_wrap(wrap);
+            loaded.source.restore_pane_position(&position);
+            if let (Some(old), Some(new)) = (old_note, &mut loaded.note) {
+                new.view.inherit_reading(&old.view, &old.document, &new.document);
+            }
+        }
     }
 
     pub fn rename_from_save(&mut self, path: PathBuf, file: TextFile) {
@@ -305,6 +325,7 @@ impl Tab {
     pub fn relocate(&mut self, path: PathBuf) {
         let format = FileFormat::for_path(&path);
         let format_changed = self.format.kind != format.kind;
+        let parent_changed = path.parent() != self.path.as_deref().and_then(Path::parent);
         self.title = path
             .file_name()
             .unwrap_or_default()
@@ -320,6 +341,11 @@ impl Tab {
         } else if let Some(loaded) = self.ready_mut() {
             loaded.adapt_diagram(format);
             loaded.source.set_language(format.source_language());
+            if parent_changed && format.kind == FileKind::NoteBoard {
+                loaded.linked_path = loaded.note.as_ref()
+                    .and_then(|note| note.document.recovery_origin())
+                    .and_then(|native| crate::linked_save::linked_path(&path, &native).ok().flatten());
+            }
             if let Some(file) = &mut loaded.file {
                 file.path = path;
             }
@@ -389,6 +415,69 @@ impl Tab {
     }
 }
 
+pub(crate) struct ExternalPositions<'a> {
+    old: &'a Rope,
+    new: &'a Rope,
+    prefix: usize,
+    suffix: usize,
+}
+
+impl<'a> ExternalPositions<'a> {
+    pub(crate) fn new(old: &'a Rope, new: &'a Rope) -> Self {
+        let prefix = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let remaining = old.len_bytes().min(new.len_bytes()) - prefix;
+        let suffix = old.chars_at(old.len_chars()).reversed()
+            .zip(new.chars_at(new.len_chars()).reversed())
+            .take_while(|(a, b)| a == b)
+            .scan(0_usize, |used, (ch, _)| {
+                *used += ch.len_utf8();
+                (*used <= remaining).then_some(ch.len_utf8())
+            })
+            .sum();
+        Self { old, new, prefix, suffix }
+    }
+
+    pub(crate) fn exact(&self, byte: usize) -> Option<usize> {
+        let byte = byte.min(self.old.len_bytes());
+        if byte < self.prefix || byte == self.prefix && byte == self.old.len_bytes() {
+            return Some(byte);
+        }
+        if self.suffix > 0 && byte >= self.old.len_bytes() - self.suffix {
+            return Some(self.new.len_bytes() - (self.old.len_bytes() - byte));
+        }
+        let line = self.old.byte_to_line(byte);
+        let column = byte - self.old.line_to_byte(line);
+        let expected = line.min(self.new.len_lines() - 1);
+        let anchor = self.old.line(line);
+        (0..=120)
+            .flat_map(|distance| [expected.checked_sub(distance), expected.checked_add(distance)])
+            .flatten()
+            .filter(|line| *line < self.new.len_lines())
+            .find(|line| self.new.line(*line) == anchor)
+            .map(|matched| self.new.line_to_byte(matched) + column)
+    }
+
+    pub(crate) fn map(&self, byte: usize) -> usize {
+        self.exact(byte).unwrap_or_else(|| {
+            let line = self.old.byte_to_line(byte.min(self.old.len_bytes()));
+            for distance in 1..=8 {
+                for neighbor in [line.checked_sub(distance), line.checked_add(distance)].into_iter().flatten() {
+                    if neighbor < self.old.len_lines()
+                        && let Some(anchor) = self.exact(self.old.line_to_byte(neighbor))
+                    {
+                        return anchor;
+                    }
+                }
+            }
+            self.new.line_to_byte(line.min(self.new.len_lines() - 1))
+        })
+    }
+}
+
 impl OpenedTab {
     pub fn file_version(&self) -> &TextFile {
         &self.file
@@ -421,6 +510,7 @@ impl OpenedTab {
         let original_ending = LineEnding::detect(&text);
         Ok(Self {
             file,
+            linked_path: None,
             source: Rope::from_str(&text),
             original_ending,
             document: Some(document),
@@ -468,6 +558,7 @@ impl OpenedTab {
         let original_ending = LineEnding::detect_rope(&text);
         Ok(Self {
             file,
+            linked_path: None,
             source: text,
             original_ending,
             document: None,
@@ -483,10 +574,14 @@ impl OpenedTab {
         deferred_markdown: bool,
     ) -> Self {
         let original_ending = LineEnding::detect(&text);
+        let linked_path = (format == Some(Format::NoteBoard))
+            .then(|| crate::linked_save::linked_path(&file.path, &text).ok().flatten())
+            .flatten();
         let document = format.map(|format| Document::open(format, &text));
         let source = Rope::from_str(document.as_ref().map_or(text.as_str(), Document::source));
         Self {
             file,
+            linked_path,
             source,
             original_ending,
             document,

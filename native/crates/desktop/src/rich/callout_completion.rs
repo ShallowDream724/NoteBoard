@@ -3,18 +3,25 @@ use super::{
     containers::{callout_icon_name, preset_color},
 };
 use crate::palette::Palette;
+use crate::source::{VisualHint, visual_hints};
 use cpui::{CursorIcon, Font, Key, Place, Rect, Ui};
 use noteboard_document::{CalloutKind, Document, SemanticAnchor};
 
 #[derive(Default)]
 pub(super) struct Completion {
     marker: Option<Marker>,
+    checked: Option<(u64, SemanticAnchor)>,
+}
+
+enum Candidate {
+    Callout(CalloutKind),
+    Declaration(VisualHint),
 }
 
 struct Marker {
-    revision: u64,
     caret: SemanticAnchor,
-    choices: Vec<CalloutKind>,
+    from: Option<SemanticAnchor>,
+    choices: Vec<Candidate>,
     selected: Option<usize>,
     last_hover: Option<usize>,
     popup: Rect,
@@ -35,19 +42,25 @@ impl Completion {
     pub(super) fn sync(&mut self, document: &Document, caret: Option<&SemanticAnchor>) {
         let Some(caret) = caret else {
             self.marker = None;
+            self.checked = None;
             return;
         };
         let revision = document.revision();
-        if self
-            .marker
-            .as_ref()
-            .is_some_and(|marker| marker.revision == revision && marker.caret == *caret)
-        {
+        if self.checked.as_ref().is_some_and(|(v, at)| *v == revision && at == caret) {
             return;
         }
-        let choices = document.callout_marker_choices(caret);
+        self.checked = Some((revision, caret.clone()));
+        let mut choices: Vec<_> = document.callout_marker_choices(caret)
+            .into_iter().map(Candidate::Callout).collect();
+        let mut from = None;
+        if choices.is_empty() && let Some(run) = document.writing_text(caret, 1024, 0)
+            && let Some((offset, hints)) = visual_hints(&run.text[..run.cursor], run.starts_paragraph())
+        {
+            from = Some(run.anchor(offset));
+            choices.extend(hints.into_iter().map(Candidate::Declaration));
+        }
         self.marker = (!choices.is_empty()).then(|| Marker {
-            revision,
+            from,
             caret: caret.clone(),
             choices,
             selected: Some(0),
@@ -82,6 +95,9 @@ impl Completion {
         let mut hover = None;
         let mut clicked = None;
         let mut popup = Rect::default();
+        let count = marker.choices.len();
+        let available = ((ui.window_size().1 - 78.) / 42.).floor().clamp(1., 6.) as usize;
+        let first = selected.saturating_sub(available - 1);
         ui.key("callout-completion", |ui| {
             ui.overlay(Place::Below(caret))
                 .w(280)
@@ -91,9 +107,17 @@ impl Completion {
                 .rounded(10)
                 .children(|ui| {
                     let (_, response) = ui.column().w_fill().gap(2).children_with_response(|ui| {
-                        ui.text("提示块").text_sm().text_color(palette.muted);
-                        for (index, &kind) in marker.choices.iter().enumerate() {
-                            let label = kind.title();
+                        let header = if marker.from.is_some() { "语法补全" } else { "提示块" };
+                        ui.text(if count > available {
+                            format!("{header}    {} / {count}", selected+1)
+                        } else { header.to_owned() }).text_sm().text_color(palette.muted);
+                        for (index, choice) in marker.choices.iter().enumerate().skip(first).take(available) {
+                            let (label, detail, icon, accent) = match choice {
+                                Candidate::Callout(kind) => (kind.title(), description(*kind),
+                                    callout_icon_name(*kind), preset_color(*kind, palette)),
+                                Candidate::Declaration(hint) => (hint.label.as_str(), hint.detail,
+                                    crate::glyphs::Glyph::Code, palette.accent),
+                            };
                             let response = ui
                                 .canvas(266.0, 40.0)
                                 .aria_role(cpui::accesskit::Role::Button)
@@ -106,16 +130,15 @@ impl Completion {
                                             palette.hover,
                                         );
                                     }
-                                    let accent = preset_color(kind, palette);
                                     p.bitmap(
-                                        &callout_icon_name(kind).stroked_bitmap(accent, 22),
+                                        &icon.stroked_bitmap(accent, 22),
                                         Rect::new(8., 10., 20., 20.),
                                     );
                                     p.text(Font::ui(13.0).bold(), (38.0, 4.0), label, accent);
                                     p.text(
                                         Font::ui(12.0),
                                         (38.0, 21.0),
-                                        description(kind),
+                                        detail,
                                         palette.muted,
                                     );
                                 });
@@ -147,9 +170,16 @@ impl Completion {
 impl Marker {
     fn choose(&mut self, index: usize) -> RichAction {
         self.selected = None;
-        RichAction::CompleteCallout {
-            anchor: self.caret.clone(),
-            kind: self.choices[index],
+        match &self.choices[index] {
+            Candidate::Callout(kind) => RichAction::CompleteCallout {
+                anchor: self.caret.clone(), kind: *kind,
+            },
+            Candidate::Declaration(hint) => RichAction::WriteText {
+                from: self.from.clone().unwrap_or_else(|| self.caret.clone()),
+                to: self.caret.clone(),
+                text: hint.text.clone(),
+                continuing: false,
+            },
         }
     }
 }

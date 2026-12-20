@@ -18,6 +18,8 @@ impl Desktop {
     pub(super) fn editor_area(
         &mut self,
         ui: &mut Ui<'_>,
+        id: Option<TabId>,
+        active: bool,
         width: f32,
         height: f32,
         palette: Palette,
@@ -31,13 +33,15 @@ impl Desktop {
         )
         // Register the editor bounds for the floating toolbar handle, behind its children.
         .children_with_response(|ui| {
-            let Some(id) = self.active else {
+            let Some(id) = id else {
                 self.welcome(ui, width, height, palette);
                 return None;
             };
             let kind = self.tab(id).map(|tab| tab.format.kind);
             if self.tab(id).is_some_and(|tab| tab.parked) {
-                self.search.focused = false;
+                if active {
+                    self.search.focused = false;
+                }
                 let can_redo = self
                     .tab(id)
                     .and_then(|tab| tab.path.as_deref())
@@ -61,9 +65,18 @@ impl Desktop {
             let ready = self.tab(id).is_some_and(|tab| tab.ready().is_some());
             let rich_presentation = crate::rich::Presentation::new(self.preferences.values());
             let saving = self.files.busy || self.saving.contains(&id);
-            let banner_height = self.external_banner(ui, id);
+            let banner_height = if active { self.external_banner(ui, id) } else { 0. };
+            let banner_height = if let Some(target) = self.tab(id).and_then(|t| match &t.content {
+                TabContent::Comparison(c) => c.external_target(),
+                _ => None,
+            }) {
+                self.external_compare_actions(ui, target);
+                banner_height + 38.
+            } else {
+                banner_height
+            };
             let height = (height - banner_height).max(1.0);
-            let tool_height = match self.tab(id).filter(|_| ready).map(|tab| tab.view) {
+            let tool_height = match self.tab(id).filter(|_| ready && active).map(|tab| tab.view) {
                 Some(view) if self.format_bar_collapsed && (view == View::Note
                     || view == View::Source && kind == Some(FileKind::Markdown)) => {
                     if format_bar_handle(ui, banner_height, palette) {
@@ -83,7 +96,7 @@ impl Desktop {
                 _ => 0.0,
             };
 
-            let search_height = if self.search.open
+            let search_height = if active && self.search.open
                 && ready
                 && self.tab(id).is_some_and(|tab| tab.view == View::Source)
             {
@@ -94,7 +107,7 @@ impl Desktop {
                 0.0
             };
             let height = (height - tool_height - search_height).max(1.0);
-            let focus = std::mem::take(&mut self.focus_editor);
+            let focus = active && std::mem::take(&mut self.focus_editor);
             let bindings = self.preferences.bindings().clone();
             let source_presentation = crate::source::Presentation::new(self.preferences.values());
             let mut embedded = None;
@@ -113,6 +126,12 @@ impl Desktop {
             let mut edit_document_image = None;
             #[cfg(windows)]
             if kind == Some(FileKind::Specialty) {
+                if !active {
+                    ui.container(Style::column().size(width, height).center()).children(|ui| {
+                        ui.text("点击继续编辑图片").muted();
+                    });
+                    return None;
+                }
                 if let Some(error) = self.specialties.errors.get(&id) {
                     let retry = ui
                         .container(Style::column().size(width, height).center().gap(10))
@@ -160,7 +179,7 @@ impl Desktop {
                 if let Some(preview) = &mut tab.preview {
                     #[cfg(windows)]
                     {
-                        edit_image = preview.ui_with_image_edit(ui, width, height, !saving);
+                        edit_image = preview.ui_with_image_edit(ui, width, height, active && !saving);
                     }
                     #[cfg(not(windows))]
                     preview.ui_in(ui, width, height);
@@ -246,17 +265,25 @@ impl Desktop {
                                     loaded.source.set_markdown_shortcuts(kind.is_some_and(|kind| kind.note().is_some()));
                                     #[cfg(windows)]
                                     loaded.source.allow_image_paste(!saving && kind.is_some_and(|kind| kind.note().is_some()));
+                                    loaded.source.set_pane_passive(!active);
                                     if let (Some(diagram), Some(language)) = (&mut loaded.diagram, diagram_kind) {
                                         diagram.show(ui, &mut loaded.source, language, palette, width, height, focus && !saving, path.as_deref());
                                     } else {
                                         loaded.source.show(ui, palette, width, height, focus && !saving);
                                     }
+                                    loaded.source.set_pane_passive(false);
                                     #[cfg(windows)]
                                     if let Some(error) = loaded.source.take_image_paste_error() {
                                         issue = Some(error);
                                     }
                                 }
                                 View::Html => {
+                                    if !active {
+                                        loaded.source.set_pane_passive(true);
+                                        loaded.source.show(ui, palette, width, height, false);
+                                        loaded.source.set_pane_passive(false);
+                                        return;
+                                    }
                                     #[cfg(windows)]
                                     let height = if let Some(message) = html_notice {
                                         const NOTICE_HEIGHT: f32 = 38.0;
@@ -314,7 +341,7 @@ impl Desktop {
                                             });
                                         return;
                                     }
-                                    let panel = if loaded.block.is_some() {
+                                    let panel = if active && loaded.block.is_some() {
                                         block_panel(ui, loaded, width, height, palette)
                                     } else {
                                         0.0
@@ -333,15 +360,16 @@ impl Desktop {
                                     if let Some(note) = &mut loaded.note {
                                         note.view.configure(rich_presentation);
                                         note.view.set_shortcuts(&bindings);
+                                        note.view.set_pane_passive(!active);
                                     }
                                     if focus
                                         && loaded.block.is_none()
                                         && let Some(note) = &mut loaded.note
                                     {
-                                        note.view.focus_at_source(&note.document, caret);
+                                        note.view.restore_keyboard_focus(&note.document, caret);
                                     }
-                                    if let Some(note) = &mut loaded.note
-                                        && let Some(action) = note.view.show(
+                                    let action = loaded.note.as_mut().and_then(|note| {
+                                        let action = note.view.show(
                                             ui,
                                             &note.document,
                                             loaded.source.revision(),
@@ -350,8 +378,11 @@ impl Desktop {
                                             palette,
                                             (height - panel).max(1.0),
                                             path.as_deref(),
-                                        )
-                                    {
+                                        );
+                                        note.view.set_pane_passive(false);
+                                        action
+                                    });
+                                    if active && let Some(action) = action {
                                         match action {
                                             crate::rich::RichAction::FollowLink(href) => {
                                                 rich_link = Some(href);
@@ -375,7 +406,7 @@ impl Desktop {
                                         }
                                         ui.request_repaint();
                                     }
-                                    if let Some(note) = &loaded.note {
+                                    if active && let Some(note) = &loaded.note {
                                         *menu_open |= note.view.dialog_open(ui);
                                     }
                                 }
@@ -389,7 +420,7 @@ impl Desktop {
             {
                 self.report(format!("打开 HTML 失败：{error}"), true);
             }
-            if let Some(error) = issue {
+            if active && let Some(error) = issue {
                 self.report_edit_issue(id, format!("无法更新正文：{error}"));
             }
             if let Some((items, target, confirm)) = place_items {

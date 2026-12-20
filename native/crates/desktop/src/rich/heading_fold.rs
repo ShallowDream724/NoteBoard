@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 pub(super) const BUTTON_WIDTH: f32 = 22.0;
 
+#[derive(Clone)]
 struct Section {
     source_start: usize,
     end: usize,
@@ -13,7 +14,7 @@ struct Section {
 
 /// Per-view state for top-level heading sections. Section bounds always refer
 /// to the complete document, including descendants that are not mounted.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Folds {
     revision: u64,
     sections: BTreeMap<usize, Section>,

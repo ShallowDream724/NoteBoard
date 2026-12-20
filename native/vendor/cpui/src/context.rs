@@ -125,6 +125,7 @@ const END_SLACK: f32 = 1.0;
 struct FocusRequest {
     id: Id,
     keyboard: bool,
+    reveal: bool,
 }
 
 pub(crate) struct DialogState {

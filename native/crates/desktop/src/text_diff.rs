@@ -1,4 +1,5 @@
 mod diff;
+mod formatted;
 
 use crate::{
     Palette,
@@ -99,6 +100,9 @@ pub(crate) struct Comparison {
     error: Option<String>,
     dark: Option<bool>,
     frozen: bool,
+    target: Option<crate::app::ConflictTarget>,
+    formatted: Option<Box<formatted::Preview>>,
+    show_formatted: bool,
     reveal_loaded_difference: bool,
 }
 
@@ -118,17 +122,31 @@ impl Comparison {
             error: None,
             dark: None,
             frozen: false,
+            target: None,
+            formatted: None,
+            show_formatted: false,
             reveal_loaded_difference: false,
         }
     }
 
-    pub(crate) fn frozen(disk: ropey::Rope, current: ropey::Rope, soft_wrap: bool) -> Self {
+    pub(crate) fn external_target(&self) -> Option<crate::app::ConflictTarget> {
+        self.target
+    }
+
+    pub(crate) fn frozen(
+        target: crate::app::ConflictTarget, path: Option<PathBuf>,
+        disk: ropey::Rope, current: ropey::Rope, soft_wrap: bool,
+    ) -> Self {
         let mut comparison = Self::new(soft_wrap);
+        comparison.target = Some(target);
+        comparison.reveal_loaded_difference = true;
+        comparison.formatted = path.and_then(|path| formatted::Preview::new(path, [&disk, &current]));
+        comparison.show_formatted = comparison.formatted.is_some();
         for ((side, source), name) in comparison
             .sides
             .iter_mut()
             .zip([disk, current])
-            .zip(["磁盘版本", "当前编辑"])
+            .zip(["外部更新后的内容", "当前编辑内容"])
         {
             side.editor = SourceEditor::read_only_rope(source, "text");
             side.editor.set_soft_wrap(soft_wrap);
@@ -189,7 +207,7 @@ impl Comparison {
             .items_center()
             .bg(palette.bar)
             .children(|ui| {
-                if icon(ui, IconName::ArrowLeftRight, "交换两侧内容", self.frozen) {
+                if !self.frozen && icon(ui, IconName::ArrowLeftRight, "交换两侧内容", false) {
                     self.sides.swap(0, 1);
                     self.revision = None;
                     self.pending = None;
@@ -222,7 +240,15 @@ impl Comparison {
                 };
                 ui.text(count).text_sm().muted();
                 ui.spacer();
-                if icon(
+                if self.formatted.is_some() {
+                    if ui.button(if self.show_formatted { "查看源码" } else { "查看排版" })
+                        .outline().small().clicked() {
+                        self.show_formatted = !self.show_formatted;
+                        self.reveal();
+                    }
+                    if self.show_formatted { return; }
+                }
+                if !self.frozen && icon(
                     ui,
                     IconName::ArrowLeft,
                     "左侧采用右侧差异",
@@ -230,7 +256,7 @@ impl Comparison {
                 ) {
                     self.adopt(0);
                 }
-                if icon(
+                if !self.frozen && icon(
                     ui,
                     IconName::ArrowRight,
                     "右侧采用左侧差异",
@@ -259,6 +285,15 @@ impl Comparison {
         let focus_side = self.focus.take().or(focus.then_some(self.active));
         let max = (width - 110.0).max(112.0);
         let mut split = self.split.unwrap_or(width * 0.5).clamp(110.0, max);
+        if self.show_formatted && let Some(preview) = &mut self.formatted {
+            if !preview.show(ui, palette, viewport, &mut split, max, self.hunks.get(self.current)) {
+                self.show_formatted = false;
+                self.formatted = None;
+                ui.request_repaint();
+            }
+            self.split = Some(split);
+            return;
+        }
         let left_width = split;
         let right_width = (width - left_width - 5.0).max(1.0);
         let frozen = self.frozen;

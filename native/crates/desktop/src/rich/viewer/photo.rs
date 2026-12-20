@@ -1,7 +1,7 @@
 use super::{Actions, Viewer};
-use crate::rich::RichAction;
+use crate::rich::{RichAction, assets};
 use cpui::{Bitmap, Color, CursorIcon, IconName, Rect, Response, Style, Ui};
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 const DIALOG: &str = "rich-photo-preview";
 
@@ -23,6 +23,17 @@ impl Viewer {
         document: Option<&Path>,
     ) -> (bool, Option<RichAction>) {
         let photo = self.photo.as_mut().expect("document photo");
+        let key = photo.local.as_ref().map(|path| assets::Key::File(path.clone()));
+        let preview = key.as_ref().map(|key| assets::request_photo(ui, key.clone()));
+        if let Some(assets::Preview::Ready(image)) = &preview
+            && !Arc::ptr_eq(image, &self.image)
+        {
+            self.image = image.clone();
+            photo.rotated = None;
+            for _ in 0..photo.turns {
+                photo.rotated = Some(quarter_turn(photo.rotated.as_ref().unwrap_or(&image.bitmap)));
+            }
+        }
         let original = ui.theme();
         let mut overlay = original;
         overlay.scrim = Color::hex(0).alpha(0.82);
@@ -46,6 +57,26 @@ impl Viewer {
                             .size(width, height)
                             .overflow_hidden()
                             .children(|ui| {
+                                if let Some(assets::Preview::Error(message)) = &preview {
+                                    ui.column().size(width, height).center().gap(8).children(|ui| {
+                                        ui.text(photo.local.as_deref().and_then(Path::file_name)
+                                            .unwrap_or_default().to_string_lossy())
+                                            .text_color(Color::hex(0xffffff));
+                                        ui.text(message.as_ref()).text_color(Color::hex(0xffffff));
+                                        if ui.button("重新加载").small().clicked() {
+                                            assets::retry(key.as_ref().expect("local photo key"));
+                                            ui.request_repaint();
+                                        }
+                                        if let Some(path) = &photo.local
+                                            && ui.button("在文件夹中显示").small().clicked()
+                                            && let Err(error) = assets::reveal_file_location(path)
+                                        {
+                                            ui.toast(error).danger();
+                                        }
+                                        close |= ui.button("关闭预览").small().clicked();
+                                    });
+                                    return;
+                                }
                                 let rect = photo.rect((w, h), self.image.logical_size);
                                 ui.stack()
                                     .size(rect.w, rect.h)

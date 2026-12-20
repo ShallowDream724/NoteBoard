@@ -148,8 +148,10 @@ fn check_edit_offsets(mut context: Context, mut target: Offscreen, mut pane: Pan
             context.input.keys.push(cpui::Key::Backspace);
         }
         context.frame(&mut target, &mut pane);
-        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
-            panic!("expected a text edit");
+        let (from, to, text) = match (insert, pane.action.take()) {
+            (true, Some(RichAction::WriteText { from, to, text, .. }))
+            | (false, Some(RichAction::ReplaceSelection { from, to, text })) => (from, to, text),
+            _ => panic!("expected a text edit"),
         };
         assert_eq!(text, if insert { "中" } else { "" });
         let caret = pane

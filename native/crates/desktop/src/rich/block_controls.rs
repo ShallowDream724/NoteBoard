@@ -560,7 +560,7 @@ fn menu(
                 super::media::collection_actions(ui, block, content.palette)
             }
             (true, "table") => {
-                super::table::block_actions(ui, node, index, content.three_line_tables)
+                super::table::block_actions(ui, node, index, content.table_style)
             }
             _ => None,
         };

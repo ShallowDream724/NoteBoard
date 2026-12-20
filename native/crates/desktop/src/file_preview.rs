@@ -1,7 +1,10 @@
+use crate::{app::{Desktop, path_key}, image_io::FileStamp};
 use cpui::{IconName, Style, Ui};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::mpsc,
+    time::Duration,
 };
 
 mod image;
@@ -131,6 +134,51 @@ pub(crate) struct FilePreview {
     format: String,
     content: Content,
     svg: Option<svg::SvgSource>,
+    image_probe: ImageProbe,
+}
+
+struct ImageProbe {
+    check: bool,
+    baseline: Option<Option<FileStamp>>,
+    pending: Option<mpsc::Receiver<Option<FileStamp>>>,
+}
+
+impl ImageProbe {
+    fn new() -> Self {
+        Self { check: true, baseline: None, pending: None }
+    }
+
+    fn changed(&mut self, ui: &mut Ui<'_>, path: &Path) -> bool {
+        let next = self.pending.as_ref().and_then(|pending| match pending.try_recv() {
+            Ok(stamp) => Some(stamp),
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
+        let changed = next.is_some_and(|stamp| {
+            self.pending = None;
+            self.baseline.replace(stamp).is_some_and(|previous| previous != stamp)
+        });
+        if self.check && self.pending.is_none() {
+            self.pending = FileStamp::background(path.to_owned(), ui.waker());
+            self.check = self.pending.is_none();
+            if self.check {
+                ui.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        changed
+    }
+}
+
+impl Desktop {
+    pub(super) fn check_file_image_previews(&mut self, paths: &HashSet<String>, rescan: bool) {
+        if paths.is_empty() && !rescan {
+            return;
+        }
+        for preview in self.tabs.iter_mut().filter_map(|tab| tab.preview.as_mut()) {
+            preview.check_image_change(paths, rescan);
+        }
+        self.reference.check_image_change(paths, rescan);
+    }
 }
 
 enum Content {
@@ -189,13 +237,38 @@ impl FilePreview {
         &self.path
     }
 
+    pub(crate) fn is_image_path(path: &Path) -> bool {
+        path.extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| is_image_format(&extension.to_ascii_uppercase()))
+    }
+
+    pub(crate) fn check_image_change(&mut self, paths: &HashSet<String>, rescan: bool) {
+        if !matches!(self.content, Content::Image(_)) {
+            return;
+        }
+        if paths.contains(&path_key(&self.path)) {
+            self.reset_image();
+            self.image_probe = ImageProbe::new();
+        } else if rescan || self.path.ancestors().skip(1).any(|path| paths.contains(&path_key(path))) {
+            self.image_probe.check = true;
+        }
+    }
+
+    fn reset_image(&mut self) {
+        if let Content::Image(image) = &mut self.content {
+            image.suspend();
+        }
+        if let Some(svg) = &mut self.svg {
+            let visible = svg.visible;
+            *svg = svg::SvgSource::default();
+            svg.visible = visible;
+        }
+    }
+
     pub fn open(path: &Path) -> Option<Self> {
         let format = path.extension()?.to_str()?.to_ascii_uppercase();
         let content = match format.as_str() {
-            "PNG" | "APNG" | "JPG" | "JPEG" | "JPE" | "JFIF" | "GIF" | "WEBP" | "BMP" | "DIB"
-            | "ICO" | "CUR" | "AVIF" | "TIF" | "TIFF" | "SVG" => {
-                Content::Image(ImageView::default())
-            }
+            format if is_image_format(format) => Content::Image(ImageView::default()),
             #[cfg(windows)]
             "PDF" => Content::Pdf(PdfView::default()),
             _ => return None,
@@ -205,6 +278,7 @@ impl FilePreview {
             svg: (format == "SVG").then(svg::SvgSource::default),
             format,
             content,
+            image_probe: ImageProbe::new(),
         })
     }
 
@@ -243,6 +317,9 @@ impl FilePreview {
     }
 
     fn draw(&mut self, ui: &mut Ui<'_>, width: f32, height: f32, edit: Option<bool>) -> bool {
+        if matches!(self.content, Content::Image(_)) && self.image_probe.changed(ui, &self.path) {
+            self.reset_image();
+        }
         let width = width.max(1.0);
         let height = height.max(1.0);
         if let Some(svg) = self.svg.as_mut().filter(|s| s.visible) {
@@ -257,5 +334,55 @@ impl FilePreview {
                 false
             }
         }
+    }
+}
+
+fn is_image_format(format: &str) -> bool {
+    matches!(format, "PNG" | "APNG" | "JPG" | "JPEG" | "JPE" | "JFIF" | "GIF" | "WEBP" | "BMP" | "DIB"
+        | "ICO" | "CUR" | "AVIF" | "TIF" | "TIFF" | "SVG")
+}
+
+#[cfg(all(test, windows))]
+mod image_freshness_tests {
+    use super::*;
+    use ::image::{Rgba, RgbaImage};
+    use cpui::{App, Context, Offscreen, Theme};
+    use std::{thread, time::Instant};
+
+    struct Probe(FilePreview);
+
+    impl App for Probe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.ui_in(ui, 160., 160.);
+        }
+    }
+
+    #[test]
+    fn local_photo_file_preview_reloads_in_place_after_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.png");
+        let staged = directory.path().join("replacement.png");
+        let original = [255, 0, 0, 255];
+        let updated = [0, 255, 0, 255];
+        RgbaImage::from_pixel(2, 2, Rgba(original)).save(&path).unwrap();
+        let mut probe = Probe(FilePreview::open(&path).unwrap());
+        let mut context = Context::new(Theme::light());
+        let mut target = Offscreen::new(160., 160., 1.).unwrap();
+        let mut wait = |probe: &mut Probe, pixel: [u8; 4]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                context.frame(&mut target, probe);
+                if probe.0.image_frame().is_some_and(|bitmap| bitmap.rgba()[..4] == pixel) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "preview did not display {pixel:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut probe, original);
+        RgbaImage::from_pixel(2, 2, Rgba(updated)).save(&staged).unwrap();
+        std::fs::rename(staged, &path).unwrap();
+        probe.0.check_image_change(&HashSet::from([path_key(&path)]), false);
+        wait(&mut probe, updated);
     }
 }

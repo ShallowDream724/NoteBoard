@@ -41,12 +41,12 @@ pub(crate) use welcome::first_run_showcase;
 
 use crate::palette::Palette;
 pub(crate) use annotations::Target as AnnotationTarget;
-pub(crate) use assets::PENDING_BYTES as DIAGRAM_QUEUE_BYTES;
+pub(crate) use assets::{ImageDependencies, PENDING_BYTES as DIAGRAM_QUEUE_BYTES};
 use cpui::{Color, IconName, Rect, Ui};
 pub(crate) use diagrams::{DiagramView, standalone_diagram};
 pub(crate) use editing::RichAction;
 use editing::{FORM_DIALOG, Form};
-use noteboard_document::{Block, BlockKind, Document, SemanticAnchor};
+use noteboard_document::{Block, BlockKind, Document, SemanticAnchor, TableStyle};
 pub(crate) use presentation::Presentation;
 use serde_json::Value;
 use std::{
@@ -61,6 +61,7 @@ pub(crate) struct RichView {
     presentation: Presentation,
     top_format_menu_open: std::cell::Cell<bool>,
     read_only: bool,
+    pane_passive: bool,
     annotation_body: bool,
     #[cfg(test)]
     test_dpi: Option<u16>,
@@ -68,7 +69,7 @@ pub(crate) struct RichView {
     history_revision: Option<u64>,
     visible_blocks: Vec<usize>,
     heading_folds: heading_fold::Folds,
-    three_line_tables: bool,
+    table_style: TableStyle,
     scroll: scroll::Scroll,
     virtual_rows: virtual_rows::Cache,
     table_cell_drag: bool,
@@ -82,6 +83,7 @@ pub(crate) struct RichView {
     target_end: Option<usize>,
     center: Option<Center>,
     revealed_focus: Option<usize>,
+    comparison: Option<(std::ops::Range<usize>, cpui::Color)>,
     editor: selection::Editor,
     block_controls: block_controls::Controls,
     placement: placement::State,
@@ -111,7 +113,7 @@ struct Content<'a> {
     palette: Palette,
     path: Option<&'a Path>,
     bookmarks: Option<&'a std::collections::BTreeMap<usize, Vec<navigation::BookmarkMarker>>>,
-    three_line_tables: bool,
+    table_style: TableStyle,
     active_block_control: Option<usize>,
     numbering_preview: &'a numbering::Preview,
     viewport: Rect,
@@ -162,6 +164,7 @@ impl RichView {
             presentation: Presentation::default(),
             top_format_menu_open: std::cell::Cell::new(false),
             read_only: false,
+            pane_passive: false,
             annotation_body: false,
             #[cfg(test)]
             test_dpi: None,
@@ -169,7 +172,7 @@ impl RichView {
             history_revision: None,
             visible_blocks: Vec::new(),
             heading_folds: heading_fold::Folds::default(),
-            three_line_tables: false,
+            table_style: TableStyle::Standard,
             scroll: scroll::Scroll::default(),
             virtual_rows: virtual_rows::Cache::default(),
             table_cell_drag: false,
@@ -183,6 +186,7 @@ impl RichView {
             target_end: None,
             center: None,
             revealed_focus: None,
+            comparison: None,
             editor: selection::Editor::default(),
             block_controls: block_controls::Controls::default(),
             placement: placement::State::default(),
@@ -202,6 +206,10 @@ impl RichView {
             read_only: true,
             ..Self::new()
         }
+    }
+
+    pub(crate) fn set_pane_passive(&mut self, passive: bool) {
+        self.pane_passive = passive;
     }
 
     fn annotation_body() -> Self {
@@ -245,6 +253,10 @@ impl RichView {
         self.viewer = None;
     }
 
+    pub(crate) fn compare_blocks(&mut self, blocks: std::ops::Range<usize>, fill: cpui::Color) {
+        self.comparison = Some((blocks, fill));
+    }
+
     pub(crate) fn statistics_selection(&self) -> Option<&(SemanticAnchor, SemanticAnchor)> {
         self.editor.selection().filter(|(from, to)| from != to)
     }
@@ -254,6 +266,10 @@ impl RichView {
             || self.form.is_some()
             || self.insert.is_some()
             || self.annotation.is_some()
+    }
+
+    pub(crate) fn external_input_pending(&self) -> bool {
+        self.editor.transfer_blocked() || self.form.is_some() || self.insert.is_some() || self.caption_draft.is_some()
     }
 
     pub(crate) fn open_find(&mut self) {
@@ -325,19 +341,29 @@ impl RichView {
         self.editor.focus_at_source(document, byte);
     }
 
+    pub(crate) fn restore_keyboard_focus(&mut self, document: &Document, byte: usize) {
+        self.editor.focus_at_source(document, byte);
+        self.editor.restoring_focus = self.editor.focus_block().is_some()
+            && (self.version.is_some() || self.scroll.has_reading_position());
+    }
+
     pub(super) fn rebase_heading_move(&mut self, document: &Document, mapping: &[(usize, usize)]) {
         self.heading_folds.rebase_move(document, mapping);
     }
 
     fn refresh_visible_blocks(&mut self, blocks: &[Block]) {
         self.visible_blocks.clear();
-        self.three_line_tables = false;
+        self.table_style = TableStyle::Standard;
         let mut hidden = self.heading_folds.hidden_ranges().iter().peekable();
         for (index, block) in blocks.iter().enumerate() {
             hidden.next_if(|range| range.end <= index);
             let name = block.node.as_ref().map(kind);
             if name == Some("documentPresentation") {
-                self.three_line_tables = block.node.as_ref().is_some_and(|node| attr(node, "tableStyle") == "three-line");
+                self.table_style = block
+                    .node
+                    .as_ref()
+                    .and_then(|node| TableStyle::from_attr(attr(node, "tableStyle")))
+                    .unwrap_or_default();
             } else if (self.read_only || name != Some("annotationStore")) && !hidden.peek().is_some_and(|range| range.contains(&index)) {
                 self.visible_blocks.push(index);
             }
@@ -356,14 +382,15 @@ impl RichView {
         area_height: f32,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        if !self.read_only && !self.annotation_body {
+        let editing = !self.read_only && !self.pane_passive;
+        if editing && !self.annotation_body {
             self.navigation.attach(document_path);
         }
-        let docked = !self.read_only && !self.annotation_body && self.presentation.docked_navigation && self.navigation.pinned();
+        let docked = editing && !self.annotation_body && self.presentation.docked_navigation && self.navigation.pinned();
         if !docked {
             // Document navigation floats over prose. Selection tools and their
             // menus are declared later so they retain hit priority on overlap.
-            let navigation = if self.annotation_body || self.read_only || self.viewer.is_some() || self.dialog_open(ui) || self.navigation.find_open {
+            let navigation = if self.annotation_body || !editing || self.viewer.is_some() || self.dialog_open(ui) || self.navigation.find_open {
                 None
             } else {
                 ui.key("floating-document-navigation", |ui| self.draw_document_navigation(ui, document, source_version, source_caret, palette, false, area_height))
@@ -408,7 +435,8 @@ impl RichView {
         area_height: f32,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        if self.navigation.find_open && !self.read_only && !self.annotation_body
+        let editing = !self.read_only && !self.pane_passive;
+        if self.navigation.find_open && editing && !self.annotation_body
             && self.viewer.is_none() && !self.dialog_open(ui)
         {
             self.draw_document_find(ui, document, source_version, source_caret, palette);
@@ -417,7 +445,7 @@ impl RichView {
         let changed = self.version != Some(source_version);
         self.numbering_preview.invalidate(document.revision());
         // Block rectangles serve both handle drags and media drops.
-        let regions = !self.read_only && !self.annotation_body;
+        let regions = editing && !self.annotation_body;
         let block_controls = regions && self.presentation.block_handle;
         if changed || !block_controls || self.dialog_open(ui) || self.viewer.is_some() {
             self.block_controls.reset();
@@ -432,7 +460,9 @@ impl RichView {
         let previous_focus = if changed {
             None
         } else {
-            self.editor.keyboard_block()
+            // A restored offscreen canvas gets the keyboard on the next layout
+            // pass. Keep it mounted until it has observed that focus transfer.
+            self.editor.keyboard_block().or(self.revealed_focus)
         };
         if let Some(caption) = &mut self.caption_draft {
             caption.mounted = false;
@@ -495,15 +525,15 @@ impl RichView {
         let content = Content {
             document,
             #[cfg(windows)]
-            edit_images: !self.read_only && !self.annotation_body,
+            edit_images: editing && !self.annotation_body,
             presentation,
-            read_only: self.read_only,
+            read_only: !editing,
             dpi: self.device_dpi(),
             palette,
             path: document_path,
             bookmarks: (!self.read_only && !self.annotation_body)
                 .then(|| self.navigation.markers(document, source_version)),
-            three_line_tables: self.three_line_tables,
+            table_style: self.table_style,
             active_block_control: self.block_controls.active_index(),
             numbering_preview: &self.numbering_preview,
             viewport: self.scroll.viewport,
@@ -512,6 +542,9 @@ impl RichView {
         };
         let shown = &self.visible_blocks;
         let landing = self.placement.begin_frame(ui.input(), source_version, shown, self.center.is_some());
+        if landing.is_some() {
+            self.editor.restoring_focus = true;
+        }
         let retained = self
             .source_draft
             .as_ref()
@@ -526,7 +559,7 @@ impl RichView {
         // a node with no visible text (an empty carousel page, a new grid row)
         // keeps `focus` set, and revealing it every frame would pull the view
         // back whenever the user scrolls away.
-        let reveal = focus.filter(|_| focus_block != self.revealed_focus);
+        let reveal = focus.filter(|_| !self.editor.restoring_focus && focus_block != self.revealed_focus);
         self.revealed_focus = focus_block;
         let focus_path = focus
             .filter(|_| keep_open)
@@ -583,7 +616,7 @@ impl RichView {
                         flags: (
                             presentation.math,
                             presentation.mermaid,
-                            self.three_line_tables,
+                            self.table_style.three_line(),
                         ),
                     };
                     let mut viewport = ui.scroll().w_fill().h(height).pr(gutter);
@@ -618,7 +651,7 @@ impl RichView {
                     let position = if landing.is_some() { position } else { self.scroll.clamp(position, height) };
                     self.scroll.offset = position;
                     let window = self.scroll.window(position, height);
-                    let mounted = self.scroll.mounted(&window, retained);
+                    let mounted = self.scroll.mounted(&window, retained.or(focus));
                     if previous.is_none_or(|old| (old - position).abs() > 0.25) {
                         viewport = viewport.scroll_to_offset(position);
                     }
@@ -637,7 +670,7 @@ impl RichView {
                                 if reflow {
                                     ui.request_repaint();
                                 }
-                                if !self.read_only && blocks.is_empty() {
+                                if editing && blocks.is_empty() {
                                     self.editor.set_band(0);
                                     let (_, row) = ui.column().w_fill().children_with_response(|ui| {
                                         self.editor.draw(
@@ -664,7 +697,7 @@ impl RichView {
                                     if regions && row.rect().h > 0.0 {
                                         self.block_controls.mounted.push((0, row.rect()));
                                     }
-                                } else if !self.read_only
+                                } else if editing
                                     && shown.is_empty()
                                     && ui.button("开始写作").outline().clicked()
                                 {
@@ -750,9 +783,12 @@ impl RichView {
                                                 gap.min(presentation.size * 0.7)
                                             } else { gap };
                                             let boundary = has_boundary(slot) && has_boundary(slot + 1);
-                                            let rect = ui
-                                                .column()
-                                                .w_fill()
+                                            let row = ui.column().w_fill();
+                                            let row = match &self.comparison {
+                                                Some((blocks, fill)) if blocks.contains(&index) => row.bg(*fill),
+                                                _ => row,
+                                            };
+                                            let rect = row
                                                 .pb(if boundary { 0.0 } else { gap })
                                                 .children(|ui| {
                                                     let fold = (!self.read_only && !self.annotation_body)
@@ -845,6 +881,10 @@ impl RichView {
                 });
             });
         self.scroll.viewport = body.rect();
+        self.editor.restoring_focus = false;
+        if self.pane_passive {
+            return None;
+        }
         let mut returning_to_caret = false;
         if !self.read_only && !self.annotation_body && self.source_draft.is_none()
             && self.caption_draft.is_none() && self.viewer.is_none()
@@ -917,6 +957,7 @@ impl RichView {
                 action = self.drag_image(ui, document, palette);
             }
             if action.is_none() && self.form.is_none() {
+                self.capture_paste_position();
                 action = self
                     .hover_paste(ui)
                     .or_else(|| self.editor.finish(ui, document, palette, document_path, body.rect()));
