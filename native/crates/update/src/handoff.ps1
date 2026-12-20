@@ -30,7 +30,8 @@ try {
     $installer = [Diagnostics.ProcessStartInfo]::new()
     $installer.FileName = $env:NOTEBOARD_UPDATE_INSTALLER
     $installer.WorkingDirectory = $directory
-    $installer.Arguments = '/S /UPDATE'
+    # Keep the user's current desktop and Start menu shortcut choices.
+    $installer.Arguments = '/S /UPDATE /NS'
     if ($restartRequested) { $installer.Arguments += ' /R' }
     # NSIS consumes /D= through the end of the raw command line, including spaces.
     $installer.Arguments += ' /D=' + $directory

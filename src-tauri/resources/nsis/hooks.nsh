@@ -3,6 +3,49 @@
 
 Var NBExistingInstall
 
+; The modern updater already runs silently. Older clients can launch this
+; same package with no arguments, just like opening it from Downloads.
+; MUI calls this after Tauri resolves $INSTDIR, before any maintenance page.
+!define MUI_CUSTOMFUNCTION_GUIINIT NBUpgradeExistingInstall
+Function NBUpgradeExistingInstall
+  ReadRegStr $0 HKCU "Software\crazyfigure\NoteBoard" ""
+  StrCmp $0 "" done
+  StrCmp $0 $INSTDIR 0 done
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NoteBoard" "UninstallString"
+  StrCmp $1 '"$INSTDIR\uninstall.exe"' 0 done
+  IfFileExists "$INSTDIR\uninstall.exe" 0 done
+
+  ; Retain the normal UI for first install, repair, downgrade and unknown
+  ; versions. Compare numeric Windows versions, not localized display strings.
+  ClearErrors
+  ${GetFileVersion} "$INSTDIR\noteboard.exe" $1
+  IfErrors done
+  ${GetFileVersion} "$EXEPATH" $2
+  IfErrors done
+  ${VersionCompare} $2 $1 $3
+  StrCmp $3 1 0 done
+
+  ; Reuse the silent update entry point, including its running-app guard.
+  ; /S bypasses .onGUIInit and /D must be last, without surrounding quotes.
+  retry:
+    Banner::show /NOUNLOAD "正在更新 NoteBoard…"
+    ClearErrors
+    ExecWait '"$EXEPATH" /S /UPDATE /NS /R /D=$INSTDIR' $0
+    IfErrors 0 +2
+      StrCpy $0 1
+    Banner::destroy
+    StrCmp $0 0 finish
+    StrCmp $0 1618 0 failed
+    MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "请先保存文档并关闭 NoteBoard，然后重试更新。" IDRETRY retry
+    Goto finish
+  failed:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "NoteBoard 更新未完成（错误 $0）。" IDRETRY retry
+  finish:
+    SetErrorLevel $0
+    Quit
+  done:
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
   ; A freshly opened NoteBoard session takes precedence over an unattended
   ; upgrade. The stock silent installer would terminate it by process name.
