@@ -50,7 +50,7 @@ impl Guide {
                 .title("NoteBoard · AI 编写指南")
                 .children(|ui| {
                     let width = ui.available_width().clamp(80., 464.);
-                    self.guide(ui, theme, width);
+                    self.guide(ui, theme, width, false);
                     ui.row()
                         .w_fill()
                         .justify_end()
@@ -82,19 +82,23 @@ impl Guide {
 
     pub(super) fn content(&mut self, ui: &mut Ui<'_>, theme: ThemeName) {
         let width = layout::content_width(ui);
-        self.guide(ui, theme, width);
+        self.guide(ui, theme, width, true);
     }
 
-    fn guide(&mut self, ui: &mut Ui<'_>, theme: ThemeName, width: f32) {
+    fn guide(&mut self, ui: &mut Ui<'_>, theme: ThemeName, width: f32, nested: bool) {
         ui.column().w_fill().gap(12).children(|ui| {
             layout::hint(ui, "把指南交给 AI，即可生成适合粘贴到源码模式的正文，或直接读写 NB 文档。");
             self.actions(ui);
         });
         let height = (ui.window_size().1 * 0.42).clamp(90., 340.);
         layout::section(ui, "指南预览", |ui| {
-            self.editor
-                .get_or_insert_with(|| SourceEditor::read_only(GUIDE, "markdown"))
-                .show(ui, theme.palette(), width, height, false);
+            let editor = self.editor
+                .get_or_insert_with(|| SourceEditor::read_only(GUIDE, "markdown"));
+            if nested {
+                editor.show_nested_preview(ui, theme.palette(), width, height);
+            } else {
+                editor.show(ui, theme.palette(), width, height, false);
+            }
         });
     }
 

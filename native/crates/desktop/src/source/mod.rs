@@ -88,6 +88,7 @@ struct View {
     escape_tab: bool,
     refocus_after_tab: bool,
     tab_navigation: bool,
+    preview_scroll: bool,
 }
 
 pub(crate) struct PanePosition {
@@ -687,6 +688,29 @@ impl SourceEditor {
         height: f32,
         focus: bool,
     ) {
+        self.show_surface(ui, palette, width, height, focus, false);
+    }
+
+    /// A preview inside another scroll area opts in only for the current pointer visit.
+    pub(crate) fn show_nested_preview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        width: f32,
+        height: f32,
+    ) {
+        self.show_surface(ui, palette, width, height, false, true);
+    }
+
+    fn show_surface(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        width: f32,
+        height: f32,
+        focus: bool,
+        preview: bool,
+    ) {
         #[cfg(windows)]
         let mut chose_image_paste = false;
         #[cfg(windows)]
@@ -722,16 +746,14 @@ impl SourceEditor {
         }
         let font_revision = ui.font_revision();
         let canvas = ui.canvas(width.max(1.0), height.max(1.0));
-        // A fence shares a scroll chain with the document. Only apply the movement
-        // routed to this canvas, including glide frames after the wheel stops.
-        if self.presentation.embedded {
+        // Nested canvases must never also apply the parent area's raw wheel input.
+        let routed_delta = if self.presentation.embedded || preview {
             input.scroll = 0.;
-            let delta = canvas.scroll_delta_y();
-            if delta != 0. {
-                self.view.reveal = false;
-                self.view.top += f64::from(delta);
+            if preview {
+                input.scroll_x = 0.;
             }
-        }
+            canvas.scroll_delta_y()
+        } else { 0. };
         let canvas = if self.completion.is_some() {
             canvas.keys(&[Key::Escape])
         } else {
@@ -745,6 +767,13 @@ impl SourceEditor {
             .aria_label(if self.presentation.embedded { "代码内容" } else { "源码编辑器" })
             .paint(|p| {
                 let response = p.response();
+                self.view.preview_scroll = preview && response.hovered() && !input.cancel
+                    && (input.pressed || (self.view.preview_scroll && response.focused()));
+                let nested_scroll = self.presentation.embedded || self.view.preview_scroll;
+                if nested_scroll && routed_delta != 0. {
+                    self.view.reveal = false;
+                    self.view.top += f64::from(routed_delta);
+                }
                 let actual = p.size();
                 let size = if actual.0 > 0.0 && actual.1 > 0.0 {
                     actual
@@ -848,7 +877,7 @@ impl SourceEditor {
                     }
                 }
                 let visible = self.ensure_visible(p, &mut area);
-                if self.presentation.embedded && area.max_top() > 0. {
+                if nested_scroll && area.max_top() > 0. {
                     p.set_scroll_y(self.view.top as f32, area.extent() as f32);
                 }
                 let first = self.display.at(visible.start).line;
@@ -983,6 +1012,9 @@ impl SourceEditor {
             self.image_paste.error = Some(format!("无法读取剪贴板图片：{error}"));
         }
         ui.hover_region(&response, text_region);
+        if preview {
+            ui.watch_hover(response.rect());
+        }
         if self.view.drag.is_some() {
             ui.set_drag_cursor(cursor.unwrap_or_default());
         } else if let Some(cursor) = cursor {
@@ -2337,6 +2369,46 @@ mod tests {
                 assert_eq!(pane.editor.selection(), expected);
             }
         }
+    }
+
+    #[test]
+    fn preview_scroll_requires_a_new_click_after_leaving() {
+        struct Page(SourceEditor, f32);
+        impl App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (_, page) = ui.scroll().w(480.).h(340.).children_with_response(|ui| {
+                    ui.column().h(90.);
+                    self.0.show_nested_preview(ui, ThemeName::ChenGuang.palette(), 460., 160.);
+                    ui.column().h(500.);
+                });
+                self.1 = ui.scroll_offset(&page);
+            }
+        }
+        let mut page = Page(SourceEditor::read_only(&"指南正文\n".repeat(80), "markdown"), 0.);
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(480., 340., 1.).unwrap();
+        for _ in 0..4 { ctx.frame(&mut target, &mut page); }
+        let mut step = |y, press, scroll| {
+            ctx.input.pointer = Some((100., y));
+            ctx.input.pressed = press;
+            ctx.input.down = press;
+            ctx.input.scroll = scroll;
+            ctx.input.scroll_began = scroll != 0.;
+            ctx.frame(&mut target, &mut page);
+            if press {
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut target, &mut page);
+            }
+            (page.1, page.0.view.top)
+        };
+        assert_eq!(step(120., false, 20.), (20., 0.));
+        step(120., true, 0.);
+        assert_eq!(step(120., false, 52.), (20., 52.));
+        assert_eq!(step(300., false, 12.), (32., 52.));
+        assert_eq!(step(120., false, 20.), (52., 52.));
+        step(120., true, 0.);
+        assert_eq!(step(120., false, -12.), (52., 40.));
     }
 
     #[test]
