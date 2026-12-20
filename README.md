@@ -10,7 +10,7 @@
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/ShallowDream724/NoteBoard/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-[下载安装](https://github.com/ShallowDream724/NoteBoard/releases/latest) · [更新说明](docs/releases/1.1.1.md) · [反馈问题](https://github.com/ShallowDream724/NoteBoard/issues)
+[下载安装](https://github.com/ShallowDream724/NoteBoard/releases/latest) · [更新说明](docs/releases/1.1.2.md) · [反馈问题](https://github.com/ShallowDream724/NoteBoard/issues)
 
 </div>
 
