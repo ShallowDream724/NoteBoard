@@ -601,7 +601,9 @@ mod tests {
                     "@startuml\nalice -> bob: cached in test\n@enduml".into(),
                     192,
                 );
-                self.0 = Some(request(ui, key, false));
+                // A frame may lay out the widget twice. Observe the first
+                // response even if the worker finishes between those passes.
+                self.0.get_or_insert_with(|| request(ui, key, false));
             }
         }
         let mut context = cpui::Context::new(cpui::Theme::light());
@@ -620,6 +622,7 @@ mod tests {
                 "cached SVG did not re-rasterize"
             );
             std::thread::sleep(Duration::from_millis(5));
+            probe.0 = None;
             context.frame(&mut frame, &mut probe);
         }
     }
