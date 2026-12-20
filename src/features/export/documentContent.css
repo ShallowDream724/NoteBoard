@@ -161,7 +161,7 @@ th { color: var(--editor-heading); background: #edf3fa; font-weight: 650; }
 [data-table-style="standard"] :is(th,td)[data-export-edge~="bottom"][data-export-edge~="right"] { border-bottom-right-radius: var(--export-table-radius); }
 td p,th p { margin: 0; }
 td p + p,th p + p { margin-top: .35em; }
-thead { display: table-header-group; break-after: avoid; } tfoot { display: table-footer-group; }
+thead { display: table-header-group; break-inside: avoid; break-after: avoid; } tfoot { display: table-footer-group; }
 tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 .table-wrap { width: var(--export-table-width, 100%); table-layout: fixed; } .table-wrap th,.table-wrap td { overflow-wrap: anywhere; }
 .export-table-measure :is(th,td,p,a) { white-space: nowrap; overflow-wrap: normal; }
@@ -171,10 +171,13 @@ tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 .export-row-continues > :is(th,td) { border-bottom-style: dashed; }
 .export-row-continuation > :is(th,td) { border-top: 1px dashed #a3adba; }
 .export-row-marker { display: block; color: #637084; font-size: .85em; line-height: 1.25; }
-[data-table-style="three-line"] table { border: 0; }
-[data-table-style="three-line"] :is(th,td)[data-export-edge~="top"] { border-top: 2px solid var(--editor-text-secondary, #526174); }
-[data-table-style="three-line"] :is(th,td)[data-export-edge~="bottom"] { border-bottom: 2px solid var(--editor-text-secondary, #526174); }
-[data-table-style="three-line"] .export-row-continues > :is(th,td) { border-bottom-color: #a3adba; }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) table { border: 0; }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) :is(th,td) { padding-inline: .5em; }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) th[data-export-edge~="group"] { border-bottom-color: var(--editor-border, #a3adba); }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) th[data-export-edge~="header"] { border-bottom-color: var(--editor-text-secondary, #526174); }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) :is(th,td)[data-export-edge~="top"] { border-top: 2px solid var(--editor-text-secondary, #526174); }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) :is(th,td)[data-export-edge~="bottom"] { border-bottom: 2px solid var(--editor-text-secondary, #526174); }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) .export-row-continues > :is(th,td) { border-bottom-color: #a3adba; }
 .table-continuation { color: #637084; font-size: .85em; margin-top: 1em; break-after: avoid; }
 .export-math { color: inherit; } .export-math.inline { display: inline; }
 .export-math.display { display: block; margin: .65em 0; text-align: center; break-inside: avoid; }
@@ -189,6 +192,7 @@ tr { break-inside: avoid; } tr.export-tall-row { break-inside: auto; }
 .export-item-link { color: inherit; text-decoration: none; overflow-wrap: normal; }
 .export-location-host { position: relative; }
 .export-math-location { position: absolute; inset: 0; display: block; color: transparent; font-size: 1px; line-height: 1px; }
+.export-diagram > .export-item-link { width: min(100%, var(--export-diagram-width, 100%)); margin-inline: auto; }
 .export-table-location { display: block; height: 1px; line-height: 1px; font-size: 1px; color: transparent; overflow: hidden; }
 /* Browser printing can keep a small container without a layout session too;
  * over-page content still fragments. PDF layout refines this by actual height

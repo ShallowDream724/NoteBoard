@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { build } from 'vite';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 const require = createRequire(import.meta.url);
-const { chromium } = require('C:/Users/dell/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root=process.cwd(), dir=path.join(root,'.tmp/table-export-check');
 await fs.mkdir(dir,{recursive:true});
 await fs.cp(path.join(root,'src'),path.join(dir,'src'),{recursive:true});
@@ -17,9 +17,22 @@ import {renderDocument} from './src/features/export/renderDocument';
 import {createLayoutSession} from './src/features/export/layout';
 import {markTableEdges} from './src/features/export/tableLayout';
 import {DEFAULT_PDF} from './src/features/export/model';
+import {documentParser} from './src/features/editor-md/documentExtensions';
+import {parseNativeNode} from './src/features/editor-md/editorDocumentCodec';
 import './src/features/export/document.css';
 import './src/features/export/standalonePage.css';
 window.tablePdf={async render(markdown){const root=document.querySelector('#document');root.classList.remove('export-reader');const result=await renderDocument(markdown,'表格排版检查','');root.innerHTML=result.html;document.documentElement.style.cssText='--export-font:10.5pt;--export-line:1.4;--export-width:186mm';await document.fonts.ready;window.layout=createLayoutSession(root);return window.layout.update(DEFAULT_PDF);},async html(html,standalone=false){const root=document.querySelector('#document');root.classList.toggle('export-reader',standalone);root.innerHTML=html;if(standalone)root.querySelectorAll('table').forEach(markTableEdges);document.documentElement.style.cssText='--export-font:10.5pt;--export-line:1.4;--export-width:186mm';await document.fonts.ready;window.layout=createLayoutSession(root);return standalone?null:window.layout.update(DEFAULT_PDF);},update(mode){return window.layout.update({...DEFAULT_PDF,items:{'table-manual':mode}})}};
+window.academicTable = async (source, mode) => {
+  const schema = documentParser().schema;
+  const content = parseNativeNode(source, schema).toJSON().content;
+  const table = content.find(node => node.type === 'table');
+  // Extend the original rows to exercise repeating all three real header tiers.
+  const [first, second, third, ...rows] = table.content;
+  table.content = mode === 'print' ? [first, second, third, ...Array.from({length: 8}, () => rows).flat()] : table.content;
+  const snapshot = schema.nodeFromJSON({type: 'doc', content: [content[0], table]});
+  const result = await renderDocument('', '河湾样点定时观测', '', undefined, snapshot, undefined, undefined, mode);
+  return window.tablePdf.html(result.html, mode === 'html');
+};
 `);
 if(!process.argv.includes('--reuse-build')) await build({configFile:false,root:dir,base:'./',worker:{format:'es'},build:{outDir:path.join(dir,'dist'),emptyOutDir:false,minify:true},logLevel:'warn'});
 const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.woff2':'font/woff2'};
@@ -69,12 +82,62 @@ try{
  assert.equal(await page.locator('table[data-export-item="table-manual"]').evaluate(table=>table.style.width),'1800px');
  const continuedAgain=await page.evaluate(()=>window.tablePdf.update('auto'));assert.deepEqual(continuedAgain.issues.filter(i=>i.blocking),[]);
  assert.equal(await page.locator('table[data-export-item="table-manual"]').count(),1);
+ const sample = await fs.readFile(path.join(root, 'src/features/welcome/showcase.nb'), 'utf8');
+ const academicReport = await page.evaluate(source => window.academicTable(source, 'print'), sample);
+ assert.deepEqual(academicReport.issues.filter(issue => issue.blocking), []);
+ const academic = page.locator('table[data-export-item="table-1"]');
+ const inspectAcademic = () => academic.evaluate(table => {
+   const header = table.tHead;
+   const outer = getComputedStyle(header.rows[0].cells[0]);
+   const group = header.rows[0].cells[2];
+   const groupRule = getComputedStyle(group);
+   const emphasis = table.querySelector('td[data-cell-background] strong');
+   const temperature = table.tBodies[0].rows[0].cells[2].querySelector('p').firstChild;
+   const numericText = document.createRange();
+   numericText.selectNodeContents(temperature);
+   return {headerRows: header.rows.length, rowspan: header.rows[0].cells[0].rowSpan,
+     colspan: group.colSpan, groupRule: groupRule.borderBottomColor, headerRule: outer.borderBottomColor,
+     topRule: outer.borderTopWidth, fill: getComputedStyle(emphasis.closest('td')).backgroundColor,
+     gapRule: getComputedStyle(table.tBodies[0].rows[0].cells[0]).borderRightColor,
+     numericLines: numericText.getClientRects().length,
+     lastNumber: table.tBodies[0].rows[table.tBodies[0].rows.length - 1].cells[10].textContent,
+     caption: table.caption.textContent};
+ });
+ const studyPrint = await inspectAcademic();
+ assert.deepEqual([studyPrint.headerRows, studyPrint.rowspan, studyPrint.colspan], [3,3,5]);
+ assert.notEqual(studyPrint.groupRule, 'rgba(0, 0, 0, 0)');
+ assert.notEqual(studyPrint.groupRule, studyPrint.headerRule);
+ assert.equal(studyPrint.topRule, '2px');
+ assert.equal(studyPrint.fill, 'rgb(220, 238, 225)');
+ assert.equal(studyPrint.gapRule, 'rgba(0, 0, 0, 0)');
+ assert.equal(studyPrint.numericLines, 1);
+ assert.equal(studyPrint.lastNumber, '162');
+ assert.ok(studyPrint.caption.includes('模拟数据'));
+ const studyPdf = await page.pdf({path:path.join(dir,'academic-table.pdf'),format:'A4',printBackground:true,margin:{top:'12mm',bottom:'12mm',left:'12mm',right:'12mm'}});
+ const academicTask = getDocument({data:new Uint8Array(studyPdf),useSystemFonts:true});
+ const academicPdf = await academicTask.promise;
+ assert.ok(academicPdf.numPages > 1);
+ let repeatedHeaders = 0, printedTotals = 0;
+ for (let index = 1; index <= academicPdf.numPages; index++) {
+   const sheet = await academicPdf.getPage(index);
+   const words = (await sheet.getTextContent()).items.map(item => item.str || '').join('').replace(/\s+/g, '');
+   if (words.includes('08:00') && words.includes('14:00') && words.includes('水温')) repeatedHeaders++;
+   printedTotals += (words.match(/个体总数/g) || []).length;
+ }
+ assert.ok(repeatedHeaders > 1);
+ assert.equal(printedTotals, 8);
+ await academicTask.destroy();
+ await page.evaluate(source => window.academicTable(source, 'html'), sample);
+ await page.emulateMedia({media:'print'});
+ const studyHtml = await inspectAcademic();
+ assert.deepEqual(studyHtml, studyPrint);
+ await page.emulateMedia({media:'screen'});
  const printed=[];
  for(const name of ['manual-auto.pdf','standalone-print.pdf','nested-auto.pdf']){
   const task=getDocument({data:new Uint8Array(await fs.readFile(path.join(dir,name))),useSystemFonts:true});const pdf=await task.promise;let text='';const fonts=[];
   for(let index=1;index<=pdf.numPages;index++){const sheet=await pdf.getPage(index);for(const item of (await sheet.getTextContent()).items){text+=item.str||'';if(item.str?.includes('Readable'))fonts.push(Math.abs(item.transform[0]));}}
   assert.equal((text.match(/LONGIDENTIFIER/g)||[]).length,35);assert.ok(text.includes('End-of-manual-content'));assert.ok(fonts.length&&fonts.every(size=>Math.abs(size-10.5)<.2));printed.push({name,pages:pdf.numPages,fontPt:fonts});await task.destroy();
  }
- await fs.writeFile(path.join(dir,'results.json'),JSON.stringify({report,geometry,manual:{automatic,autoGeometry,original,originalGeometry,reader,readerPrint,readerAfter},nested:{report:nestedReport,geometry:nestedGeometry,continued,continuedAgain},printed,errors},null,2));
+ await fs.writeFile(path.join(dir,'results.json'),JSON.stringify({report,geometry,manual:{automatic,autoGeometry,original,originalGeometry,reader,readerPrint,readerAfter},nested:{report:nestedReport,geometry:nestedGeometry,continued,continuedAgain},academic:{studyPrint,studyHtml,repeatedHeaders,printedTotals},printed,errors},null,2));
  console.log(JSON.stringify({report,tables:geometry.tables,links:geometry.links,tallParts:geometry.parts.map(({label,height})=>({label,height})),errors},null,2));
 }finally{await browser.close();server.close();}

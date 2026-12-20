@@ -42,8 +42,12 @@ function convert<T>(markdown: string | JSONContent, title: string, directory: st
           void import('./portableHtmlAssets').then(({ portableHtmlAssetUrls }) => portableHtmlAssetUrls(data.paths, rendering.signal, { references: data.references, directory }))
             .then(urls => { if (!closed) worker.postMessage({ type: 'asset-urls', urls }); }).catch(fail);
         } else {
-          try { worker.postMessage({ type: 'asset-urls', urls: data.paths.map(path => convertFileSrc(path)) }); }
-          catch (error) { fail(error); }
+          try {
+            // A new preview must reload assets written in place since the last preview.
+            const assetVersion = crypto.randomUUID();
+            const urls = data.paths.map(path => `${convertFileSrc(path)}?preview=${assetVersion}`);
+            worker.postMessage({ type: 'asset-urls', urls });
+          } catch (error) { fail(error); }
         }
       } else if (data.type === 'diagrams') {
         void import('./renderDiagrams').then(({ renderExportDiagrams }) => renderExportDiagrams(data.requests, rendering.signal))

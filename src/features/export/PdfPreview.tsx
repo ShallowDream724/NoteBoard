@@ -1,18 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Minus, Plus } from 'lucide-react';
+import { AlertCircle, Minus, Plus } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { PDFDocumentProxy, PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist';
 import { getDocument } from '../../core/pdf/pdfRuntime';
 import { usePdfDeviceRatio } from '../../core/pdf/pdfRaster';
 import { PdfDrawQueue, PdfSurface } from '../../core/pdf/PdfSurface';
 import { MAX_PREVIEW_ZOOM, MIN_PREVIEW_ZOOM, usePreviewZoom } from './usePreviewZoom';
-import type { ItemLocation, PdfReceipt } from './model';
+import { diagramPreviewIssues, type ItemLocation, type LayoutIssue, type PdfReceipt } from './model';
 import { NativePdfRange } from './nativePdfRange';
 
-function Page({ pdf, index, width, ratio, locations, selected, onSelect, issues, queue, scroll }: {
+function Page({ pdf, index, width, ratio, locations, selected, onSelect, issues, diagramNotices, queue, scroll }: {
   queue: PdfDrawQueue; scroll: RefObject<HTMLDivElement | null>;
   pdf: PDFDocumentProxy; index: number; width: number; ratio: number; locations: ItemLocation[]; selected?: string; onSelect?: (id: string) => void; issues?: ReadonlySet<string>;
+  diagramNotices: ReadonlyMap<string, LayoutIssue>;
 }) {
   const [page, setPage] = useState<PDFPageProxy | null>(null);
   useEffect(() => {
@@ -32,9 +33,18 @@ function Page({ pdf, index, width, ratio, locations, selected, onSelect, issues,
   }).sort((a, b) => b.width * b.height - a.width * a.height);
   return <div style={{ position: 'relative', width: Math.round(width * ratio) / ratio, height: Math.round(view.height * ratio) / ratio, background: 'white', boxShadow: '0 2px 12px #0002' }}>
     <PdfSurface page={page} scale={scale} number={index + 1} pixelRatioLimit={ratio} queue={queue} scroller={scroll} />
-    {regions.map((region, index) => <button key={`${region.id}:${index}`} className={'export-item-region' + (selected === region.id ? ' selected' : '') + (issues?.has(region.id) ? ' has-error' : '')}
-      aria-label={region.id.startsWith('table') ? '调整此表格' : '调整此公式'} title="点击调整" onClick={() => onSelect?.(region.id)}
-      style={{ position: 'absolute', left: region.left, top: region.top, width: region.width, height: Math.max(18, region.height) }}/>) }
+    {regions.map((region, index) => {
+      const key = `${region.id}:${index}`;
+      const notice = diagramNotices.get(region.id);
+      if (notice) return <details key={key} className="export-diagram-notice"
+        style={{ top: region.top, right: Math.max(4, width - region.left - region.width) }}>
+        <summary><AlertCircle size={14} aria-hidden="true"/>图中文字较小</summary>
+        <p>{notice.message}</p>
+      </details>;
+      return <button key={key} className={'export-item-region' + (selected === region.id ? ' selected' : '') + (issues?.has(region.id) ? ' has-error' : '')}
+        aria-label={region.id.startsWith('table') ? '调整此表格' : region.id.startsWith('diagram-') ? '查看图表提示' : '调整此公式'} title="点击调整" onClick={() => onSelect?.(region.id)}
+        style={{ position: 'absolute', left: region.left, top: region.top, width: region.width, height: Math.max(18, region.height) }}/>;
+    })}
   </div>;
 }
 const EMPTY_LOCATIONS: ItemLocation[] = [];
@@ -77,6 +87,7 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
     for (const location of loaded?.receipt?.locations ?? []) { const page = pages.get(location.page) ?? []; page.push(location); pages.set(location.page, page); }
     return pages;
   }, [loaded]);
+  const diagramNotices = useMemo(() => new Map(diagramPreviewIssues(loaded?.receipt).map(issue => [issue.id, issue])), [loaded?.receipt]);
   // The previous document stays visible while an updated PDF is loading.
   const outsideNumbers = loaded?.receipt?.pageNumbers === false;
   const { width, stride: pageStride, zoom, scaleAt } = usePreviewZoom(scroll,
@@ -95,7 +106,7 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
   return <div ref={scroll} className="export-preview" role="region" tabIndex={0} aria-label="PDF 预览"
     onScroll={event => { currentPage.current = 1 + Math.floor(event.currentTarget.scrollTop / pageStride); }}
     onPointerDown={event => {
-      if (!(event.target instanceof Element && event.target.closest('button'))) event.currentTarget.focus({ preventScroll: true });
+      if (!(event.target instanceof Element && event.target.closest('button, summary'))) event.currentTarget.focus({ preventScroll: true });
     }}
     onWheelCapture={event => {
       // A wheel over the page belongs to its native scroller, not a previously
@@ -110,7 +121,7 @@ export function PdfPreview({ bytes, receipt, onSettled, selected, navigation, on
     {error && <p role="alert">{error}</p>}
     <div style={{ height: pageStride * (loaded?.pdf.numPages ?? 0), position: 'relative', width, margin: '20px auto' }}>
       {loaded && virtual.getVirtualItems().map(item => <div key={item.key} style={{ position: 'absolute', top: item.start, left: 0 }}>
-        <Page pdf={loaded.pdf} index={item.index} width={width} ratio={ratio} queue={queue} scroll={scroll} locations={locations.get(item.index + 1) ?? EMPTY_LOCATIONS} selected={selected} onSelect={onSelect} issues={loaded.key === documentKey ? issues : undefined}/>
+        <Page pdf={loaded.pdf} index={item.index} width={width} ratio={ratio} queue={queue} scroll={scroll} locations={locations.get(item.index + 1) ?? EMPTY_LOCATIONS} selected={selected} onSelect={onSelect} issues={loaded.key === documentKey ? issues : undefined} diagramNotices={diagramNotices}/>
         {outsideNumbers && <div className="export-page-number" aria-hidden="true">{item.index + 1}</div>}
       </div>)}
     </div>

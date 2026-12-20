@@ -6,11 +6,18 @@
   -webkit-print-color-adjust: exact;
 }
 [data-table-style="three-line"] table td[data-cell-background] { background-color: transparent; color: inherit; }
-[data-table-style="three-line"] table {
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) table {
   border-top: 2px solid var(--editor-text-secondary, #526174);
   border-bottom: 2px solid var(--editor-text-secondary, #526174);
 }
-[data-table-style="three-line"] table th,
-[data-table-style="three-line"] table td { border-color: transparent; }
-[data-table-style="three-line"] table th { background: transparent; }
-[data-table-style="three-line"] table tr:first-child > th { border-bottom-color: var(--editor-text-secondary, #526174); }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) table :is(th,td) { border-color: transparent; }
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]) table th { background: transparent; }
+/* The editor keeps every row in one tbody so selections can span the table. */
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]):not([data-export-mode])
+  table > tbody > tr:not(:has(> td),tr:has(> td) ~ tr) > th {
+  border-bottom-color: var(--editor-text-secondary, #526174);
+}
+:is([data-table-style="three-line"],[data-table-style="three-line-fill"]):not([data-export-mode])
+  table > tbody > tr:not(:has(> td),tr:has(> td) ~ tr):has(+ tr:not(:has(> td))) > th[colspan]:not([colspan="1"]) {
+  border-bottom-color: var(--editor-border, #a3adba);
+}

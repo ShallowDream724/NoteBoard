@@ -25,7 +25,8 @@ const dimension = (value: unknown) => typeof value === 'number' && Number.isFini
  * Pandoc nodes plus a small presentation vocabulary; no portable/PM round trip. */
 export function pandocSource(source: string | DocumentNode, baseDirectory = ''): string {
   const document = typeof source === 'string' ? parseMarkdownDocument(source) : source;
-  const cellFills = documentTableStyle(document) !== 'three-line';
+  const style = documentTableStyle(document);
+  const cellFills = style !== 'three-line';
   const bodies = new Map<string, DocumentNode>(), usedNotes = new Set<string>(), activeNotes = new Set<string>();
   document.descendants(value => {
     if (value.type.name === 'annotationBody') {
@@ -157,7 +158,7 @@ export function pandocSource(source: string | DocumentNode, baseDirectory = ''):
           const alignment = ({ left: 'AlignLeft', center: 'AlignCenter', right: 'AlignRight' } as Record<string, string>)[cell.attrs.textAlign ?? cell.attrs.align] ?? 'AlignDefault';
           return [attr([], properties), node(alignment), Math.min(rowspan, grid.rows.length - index), colspan, children(cell, block)];
         })]);
-        return [table(rows, widths.map(width => width || fallback), header, { 'nb-table-style': cellFills ? 'grid' : 'three-line' }, value.attrs.caption, value.attrs.captionContent)];
+        return [table(rows, widths.map(width => width || fallback), header, { 'nb-table-style': style === 'standard' ? 'grid' : 'three-line' }, value.attrs.caption, value.attrs.captionContent)];
       }
       default:
         if (value.type.name === 'image') {

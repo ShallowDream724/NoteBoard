@@ -7,6 +7,7 @@ import { allocateTableWidths, captureTablePresentation, markTableEdges, measureT
 import { continueTableRows } from './tableContinuation';
 import { addItemLocations, clearItemLocations } from './itemLocations';
 import { fitPageImages, updateContainerPagination } from './containerPagination';
+import { fitPrintDiagram } from './diagramLayout';
 
 function extent(element: HTMLElement) {
   return Math.max(element.scrollWidth * renderedScale(element), element.getBoundingClientRect().width);
@@ -122,7 +123,7 @@ export function createLayoutSession(root: HTMLElement) {
     for (const id of changed) for (const element of elements(id)) {
       const table = element.parentElement?.closest<HTMLTableElement>('table[data-export-item]');
       if (table) changed.add(table.dataset.exportItem!);
-      if (element.tagName === 'TABLE') element.querySelectorAll<HTMLElement>('.export-math[data-export-item],table[data-export-item]').forEach(item => changed.add(item.dataset.exportItem!));
+      if (element.tagName === 'TABLE') element.querySelectorAll<HTMLElement>('.export-math[data-export-item],.export-diagram[data-export-item],table[data-export-item]').forEach(item => changed.add(item.dataset.exportItem!));
     }
     // Restore table structure before resetting the formulas in its restored cells.
     const tableIds = new Set([...changed].filter(id => groups.has(id) || elements(id).some(element => element.tagName === 'TABLE')));
@@ -134,7 +135,7 @@ export function createLayoutSession(root: HTMLElement) {
     const width = (paperWidth - options.horizontalMarginMm * 2) * 96 / 25.4;
     const numberBand = options.pageNumbers ? Math.max(0, 8 - options.marginMm) : 0;
     const pageHeight = (paperHeight - options.marginMm * 2 - numberBand) * 96 / 25.4;
-    const issue = (id: string, message: string, blocking = true) => { if (id) adjustable.add(id); issues.set(id, [...(issues.get(id) ?? []), { id, message, blocking }]); };
+    const issue = (id: string, message: string, blocking = true, adjust = true) => { if (id && adjust) adjustable.add(id); issues.set(id, [...(issues.get(id) ?? []), { id, message, blocking }]); };
     const tables = [...changed].flatMap(elements).filter((e): e is HTMLTableElement => e.tagName === 'TABLE').sort((left, right) => tableDepth(left) - tableDepth(right));
     const manualRows = new Set(tables.filter(table => Array.from(table.rows).some(row => !!row.style.height || !!row.style.minHeight)));
     tables.forEach(table => {
@@ -203,7 +204,7 @@ export function createLayoutSession(root: HTMLElement) {
         } else table.classList.add('table-wrap');
       }
       // Formula widths in changed table cells also need to be checked.
-      elements(id).forEach(e => e.querySelectorAll<HTMLElement>('.export-math[data-export-item]').forEach(math => changed.add(math.dataset.exportItem!)));
+      elements(id).forEach(e => e.querySelectorAll<HTMLElement>('.export-math[data-export-item],.export-diagram[data-export-item]').forEach(item => changed.add(item.dataset.exportItem!)));
     });
     const formulas = [...changed].flatMap(elements).filter(e => e.classList.contains('export-math'));
     for (const element of formulas) {
@@ -295,15 +296,13 @@ export function createLayoutSession(root: HTMLElement) {
       if (diagram.dataset.diagramError) { issue(id, `${diagram.dataset.diagramError}。已保留源码供检查。`, false); continue; }
       const svg = diagram.querySelector<SVGSVGElement>(':scope > svg');
       if (svg) {
-        svg.style.maxHeight = `${pageHeight}px`;
-        const naturalWidth = parseFloat(svg.getAttribute('width') ?? ''), displayed = svg.getBoundingClientRect().width;
-        // A large vector can fit geometrically while its labels become illegible.
-        // The explicit fit mode remains the user's choice for that tradeoff.
-        if (naturalWidth > displayed && displayed > 0 && options.items[id] !== 'fit') {
-          const scale = displayed / naturalWidth;
-          const labels = Array.from(svg.querySelectorAll<SVGElement>('text,.nodeLabel')).filter(label => label.textContent?.trim());
-          if (labels.some(label => (parseFloat(getComputedStyle(label).fontSize) || 16) * scale < 8 * 96 / 72)) issue(id, '图表已适应页面，但文字较小；可选择适宽缩放或简化图表。');
-        }
+        const landscape = options.landscape ? undefined : {
+          width: (paperHeight - options.horizontalMarginMm * 2) * 96 / 25.4,
+          height: (paperWidth - options.marginMm * 2 - numberBand) * 96 / 25.4,
+        };
+        const notice = fitPrintDiagram(diagram, svg, root, { width, height: pageHeight }, landscape);
+        if (notice) issue(id, notice, false, false);
+        continue;
       }
       const available = availableWidth(diagram, width), measured = extent(diagram);
       if (options.items[id] === 'fit' && measured > available) fit(diagram, available, measured);
@@ -315,7 +314,7 @@ export function createLayoutSession(root: HTMLElement) {
     updateContainerPagination(root, pageHeight, global ? undefined : changedElements);
     if (checkProseOverflow(!!global, changedElements)) issues.set('document-overflow', [{ id: '', message: '有正文或代码超出页面边界，请调整内容或页面设置。', blocking: true }]);
     else issues.delete('document-overflow');
-    addItemLocations(changedElements, adjustable);
+    addItemLocations(changedElements, new Set([...adjustable, ...[...issues.keys()].filter(id => id.startsWith('diagram-'))]));
     previous = options;
     return { issues: [...issues.values()].flat(), adjustable: [...adjustable] };
   } };

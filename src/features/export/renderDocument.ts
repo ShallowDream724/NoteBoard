@@ -108,14 +108,36 @@ export async function renderDocument(markdown: string, title: string, baseDirect
   let tableIndex = 0;
   for (const table of container.querySelectorAll('table')) {
     const id = `table-${++tableIndex}`; table.dataset.exportItem = id;
-    // The schema emits rows directly. A real thead is required for repeated print headers.
-    const first = table.querySelector('tr');
-    if (first && Array.from(first.children).every(cell => cell.tagName === 'TH') && first.parentElement?.tagName !== 'THEAD') {
-      const head = document.createElement('thead'); head.append(first); table.prepend(head);
+    const children = Array.from(table.children);
+    const rows = children.flatMap(child => child.tagName === 'TBODY'
+      ? Array.from(child.children).filter(row => row.tagName === 'TR')
+      : child.tagName === 'TR' ? [child] : []);
+    // A real thead repeats on every printed page. Keep spans wholly in their
+    // original row group so a header cell can never displace a body column.
+    let spanningUntil = 0, headerRows = 0;
+    for (const [index, row] of rows.entries()) {
+      const cells = Array.from(row.children);
+      if ((!cells.length && spanningUntil <= index) || cells.some(cell => cell.tagName !== 'TH')) break;
+      for (const cell of cells) {
+        const span = Number(cell.getAttribute('rowspan') ?? 1);
+        spanningUntil = Math.max(spanningUntil, span === 0 ? rows.length : index + (span > 1 ? span : 1));
+      }
+      if (spanningUntil === index + 1) headerRows = index + 1;
     }
-    const body = document.createElement('tbody');
-    Array.from(table.children).filter(child => child.tagName === 'TR').forEach(row => body.append(row));
-    if (body.children.length) table.append(body);
+    const first = table.querySelector('tr');
+    const firstRowGroup = children.find(child => child.tagName === 'TBODY' || child.tagName === 'TR');
+    if (headerRows && firstRowGroup && !children.some(child => child.tagName === 'THEAD')) {
+      const head = document.createElement('thead');
+      table.insertBefore(head, firstRowGroup);
+      for (const row of rows.slice(0, headerRows)) head.append(row);
+      for (const body of children) if (body.tagName === 'TBODY' && !body.children.length) body.remove();
+    }
+    const directRows = Array.from(table.children).filter(row => row.tagName === 'TR');
+    if (directRows.length) {
+      const body = document.createElement('tbody');
+      body.append(...directRows);
+      table.append(body);
+    }
     if (mode === 'html') {
       markTableEdges(table);
       // Keep a manually sized table intact while scrolling only that table.

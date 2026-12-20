@@ -3,6 +3,7 @@ import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import katex from 'katex';
 import type { JSONContent } from '@tiptap/core';
+import { TableMap } from '@tiptap/pm/tables';
 import { useDocumentStore } from '@/stores/documentStore';
 import { useWindowStore } from '@/stores/windowStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -140,10 +141,10 @@ describe('bundled native feature showcase', () => {
     expect(doc.textContent).toContain('顶部工具栏的图片菜单');
     expect(doc.textContent).toContain('添加说明');
     // Keep the bundled walkthrough compact while allowing useful feature guidance.
-    expect(Buffer.byteLength(showcase, 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    expect(Buffer.byteLength(showcase, 'utf8')).toBeLessThanOrEqual(42 * 1024);
   });
 
-  it('demonstrates paragraph fill with independent color marks and narrower aligned tables', () => {
+  it('demonstrates paragraph fill, aligned tables and a grouped scientific table', () => {
     const json = decodeNativeDocument(showcase);
     const markedText = nodesOf(json, 'text');
     expect(markedText.some(node => node.marks?.some(mark => mark.type === 'textColor'))).toBe(true);
@@ -157,11 +158,19 @@ describe('bundled native feature showcase', () => {
     expect(text.some(node => node.marks?.some(mark => mark.type === 'highlight' && mark.attrs?.color === '#fef08a'))).toBe(true);
     const tables = nodesOf(json, 'table');
     expect(tables.map(table => table.attrs?.tableAlign)).toEqual(['center', 'right']);
-    for (const table of tables) {
-      const widths = table.content?.[0]?.content?.map(cell => cell.attrs?.colwidth?.[0]) ?? [];
-      expect(widths.every(width => typeof width === 'number' && width > 0)).toBe(true);
-      expect(widths.reduce((sum, width) => sum + width, 0)).toBeLessThan(600);
-    }
+    const [study, shortcuts] = tables;
+    expect(study.attrs?.caption).toContain('模拟数据');
+    const widths = shortcuts.content?.[0]?.content?.map(cell => cell.attrs?.colwidth?.[0]) ?? [];
+    expect(widths.every(width => typeof width === 'number' && width > 0)).toBe(true);
+    expect(widths.reduce((sum, width) => sum + width, 0)).toBeLessThan(600);
+    const studyNode = documentParser().schema.nodeFromJSON(study);
+    const grid = TableMap.get(studyNode);
+    expect(grid.width).toBe(12);
+    expect(grid.height).toBe(10);
+    expect(grid.problems).toBeNull();
+    expect(study.content?.slice(0, 3).every(row => row.content?.every(cell => cell.type === 'tableHeader'))).toBe(true);
+    expect(nodesOf(study, 'tableCell').filter(cell => cell.attrs?.background)).toHaveLength(2);
+    expect(nodesOf(json, 'documentPresentation')[0]?.attrs?.tableStyle).toBe('three-line-fill');
   });
 
   it('preserves formula alignment and renders the smooth transition example', () => {

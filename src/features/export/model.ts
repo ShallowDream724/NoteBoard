@@ -27,6 +27,12 @@ export interface PdfPayload { html: string; options: PdfOptions; title: string; 
 export interface ItemLocation { id: string; page: number; rect: [number, number, number, number] }
 export interface LayoutReport { issues: LayoutIssue[]; adjustable: string[] }
 export interface PdfReceipt extends LayoutReport { id: string; revision: number; size: number; pages: number; locations: ItemLocation[]; pageNumbers?: boolean }
+
+export function diagramPreviewIssues(receipt?: PdfReceipt | null) {
+  const adjustable = new Set(receipt?.adjustable);
+  return receipt?.issues.filter(issue => issue.id.startsWith('diagram-') && !issue.blocking && !adjustable.has(issue.id)) ?? [];
+}
+
 export function paperSize(options: PdfOptions) {
   const [width, height] = PDF_PAPERS[options.paper];
   return options.landscape ? [height, width] : [width, height];

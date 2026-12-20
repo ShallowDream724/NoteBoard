@@ -40,10 +40,12 @@ it('assigns outer rules and corners to the cells that reach the logical edges', 
   expect(Array.from(table.querySelectorAll('[data-export-edge~="right"]'), cell => cell.textContent)).toEqual(['B', 'D', 'G', 'H']);
   expect(Array.from(table.querySelectorAll('[data-export-edge~="top"]'), cell => cell.textContent)).toEqual(['A', 'B']);
   expect(Array.from(table.querySelectorAll('[data-export-edge~="bottom"]'), cell => cell.textContent)).toEqual(['E', 'H']);
+  expect(Array.from(table.querySelectorAll('[data-export-edge~="header"]'), cell => cell.textContent)).toEqual(['A', 'C', 'D']);
+  expect(Array.from(table.querySelectorAll('[data-export-edge~="group"]'), cell => cell.textContent)).toEqual(['B']);
   // Recomputing after a structural change clears stale outer-edge markers.
   table.rows[0].cells[0].rowSpan = 1; markTableEdges(table);
-  expect(table.rows[1].cells[0].dataset.exportEdge).toBe('left');
-  expect(table.rows[1].cells[1].dataset.exportEdge).toBeUndefined();
+  expect(table.rows[1].cells[0].dataset.exportEdge).toBe('left header');
+  expect(table.rows[1].cells[1].dataset.exportEdge).toBe('header');
 });
 
 it('assigns the bottom-right corner to a cell spanning the final row', () => {

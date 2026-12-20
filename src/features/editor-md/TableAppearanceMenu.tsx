@@ -40,7 +40,11 @@ export function TableAppearanceMenu({ editor }: { editor: Editor }) {
     setDocumentTableStyle(editor, next);
     setOpen(false);
   };
-  const styles: Array<{ value: TableStyle; label: string }> = [{ value: 'standard', label: '标准表' }, { value: 'three-line', label: '三线表' }];
+  const styles: Array<{ value: TableStyle; label: string }> = [
+    { value: 'standard', label: '标准表' },
+    { value: 'three-line', label: '三线表' },
+    { value: 'three-line-fill', label: '三线表（保留底色）' },
+  ];
   if (!visible) return null;
   return <Popover.Root modal={false} open={open} onOpenChange={hover.change}>
     <Popover.Trigger {...hover.triggerProps} className="nb-table-style-trigger" aria-label="表格样式" title="表格样式">

@@ -32,14 +32,32 @@ it('maps only asset paths on the host and returns the worker HTML without parsin
   const createElement = vi.spyOn(document, 'createElement');
   const result = prepareDocument('source', 'title', 'C:/docs');
   const worker = ConversionWorker.current;
-  worker.emit({ type: 'assets', paths: ['C:/docs/a.png', 'C:/docs/b.png'] });
-  expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'asset-urls', urls: [assetUrl('C:/docs/a.png'), assetUrl('C:/docs/b.png')] });
+  const paths = ['C:/docs/a.png', 'C:/docs/b.png'];
+  worker.emit({ type: 'assets', paths });
+  const response = worker.postMessage.mock.lastCall![0];
+  expect(response.type).toBe('asset-urls');
+  expect(response.urls.map((url: string) => url.split('?')[0])).toEqual(paths.map(assetUrl));
   expect(worker.terminate).not.toHaveBeenCalled();
   const html = '<article><p>noteboard-export-asset:0</p></article>';
   worker.emit({ type: 'result', result: { html, markdown: 'source', items: [] } });
   expect(await result).toEqual({ html, markdown: 'source', items: [], title: 'title', baseDirectory: 'C:/docs' });
   expect(createElement).not.toHaveBeenCalled();
   expect(worker.terminate).toHaveBeenCalledTimes(1);
+});
+
+it('shares a local image URL within one preview and reloads that path when reopening', async () => {
+  vi.stubGlobal('Worker', ConversionWorker);
+  async function openPreview() {
+    const result = prepareDocument('source', 'title', 'C:/docs');
+    const worker = ConversionWorker.current;
+    worker.emit({ type: 'assets', paths: ['C:/docs/a.png', 'C:/docs/a.png'] });
+    const [first, second] = worker.postMessage.mock.lastCall![0].urls;
+    expect(first).toBe(second);
+    worker.emit({ type: 'result', result: { html: '', markdown: 'source', items: [] } });
+    await result;
+    return first;
+  }
+  expect(await openPreview()).not.toBe(await openPreview());
 });
 
 it('abort during the asset handshake terminates once and rejects late completion', async () => {

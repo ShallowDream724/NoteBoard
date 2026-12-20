@@ -2,8 +2,9 @@ import { Node } from '@tiptap/core';
 import type { Node as DocumentNode } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
 
-export type TableStyle = 'standard' | 'three-line';
-export const tableStyle = (value: unknown): TableStyle => value === 'three-line' ? value : 'standard';
+export type TableStyle = 'standard' | 'three-line' | 'three-line-fill';
+export const tableStyle = (value: unknown): TableStyle =>
+  value === 'three-line' || value === 'three-line-fill' ? value : 'standard';
 const NAME = 'documentPresentation';
 const PREFIX = '<!-- noteboard-document ';
 
@@ -26,7 +27,7 @@ export const DocumentPresentation = Node.create({
       const end = source.indexOf('-->'); if (end < 0 || end > 1024) return undefined;
       try {
         const value = JSON.parse(source.slice(PREFIX.length, end));
-        if (value.version === 1 && ['standard', 'three-line'].includes(value.tableStyle)) return { type: NAME, raw: source.slice(0, end + 3), tableStyle: value.tableStyle };
+        if (value.version === 1 && tableStyle(value.tableStyle) === value.tableStyle) return { type: NAME, raw: source.slice(0, end + 3), tableStyle: value.tableStyle };
       } catch { /* Unknown comments remain ordinary input. */ }
       return undefined;
     },

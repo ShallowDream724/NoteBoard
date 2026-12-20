@@ -46,7 +46,7 @@ body { max-width:1000px; margin:0 auto; padding:24px 24px 48px; background:trans
   .export-reader table:not([data-export-table-mode="original"]) > :is(thead,tbody,tfoot) > tr > :is(th,td) { min-width:0!important; overflow-wrap:anywhere; white-space:normal; }
   /* Long identifiers may wrap, but the repeated first label needs enough room
    * for a normal short ID instead of being reduced to a single character. */
-  .export-reader table:not([data-export-table-mode="original"]) > :is(thead,tbody,tfoot) > tr > :is(th,td):first-child { min-width:5em!important; }
+  .export-reader table:not([data-export-table-mode="original"]) > :is(thead,tbody,tfoot) > tr > :is(th,td)[data-export-edge~="left"] { min-width:5em!important; }
   .export-reader table:not([data-export-table-mode="original"]) > :is(thead,tbody,tfoot) > tr { height:auto!important; min-height:0!important; }
 }
 @media print { html,body { background:#fff; } body { max-width:none; margin:0; padding:0; } .export-page-actions,.export-image-dialog { display:none; } .export-reader { border:0; padding:0; border-radius:0; box-shadow:none; } .export-reader #document,.export-reader .export-table-scroll,.export-reader .export-math.display { overflow:visible; } .export-reader .export-math.display { padding-inline-end:0; } details::details-content { content-visibility:visible!important; } }

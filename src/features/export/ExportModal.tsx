@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { Download, X, FileOutput, Printer } from 'lucide-react';
-import type { ExportSnapshot, ItemMode } from './model';
+import { diagramPreviewIssues, type ExportSnapshot, type ItemMode } from './model';
 import { useExportPreparation } from './useExportPreparation';
 import { usePdfJob } from './usePdfJob';
 import { usePdfOptions } from './usePdfOptions';
@@ -91,6 +91,10 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
   const itemIndex = useMemo(() => new Map(document?.items.map(value => [value.id, value])), [document]);
   const currentItem = itemIndex.get(item);
   const issueIds = useMemo(() => new Set(pdf.receipt?.issues.filter(issue => issue.blocking).map(issue => issue.id) ?? []), [pdf.receipt]);
+  const sidebarIssues = useMemo(() => {
+    const notices = new Set(diagramPreviewIssues(pdf.receipt));
+    return pdf.receipt?.issues.filter(issue => !notices.has(issue));
+  }, [pdf.receipt]);
   const richDiagnostics = useMemo(() => richExportDiagnostics(summary, format), [summary, format]);
   const failure = captureError || preparationError || error;
   const diagnostics = useMemo(() => [failure, format === 'pdf' && pdf.error,
@@ -254,7 +258,7 @@ export function ExportModal({ docKey, onClose, capture, onExported, onPrint, onA
         : format === 'noteboard' ? snapshot?.inputFormat === 'noteboard' ? '另存一份可继续编辑的 .nb 副本，原文档保持打开。' : '将当前 Markdown 转为可在 NoteBoard 继续编辑的 .nb 文档。'
         : format === 'html5' ? '保留图片轮播、折叠与模糊揭示。打印时显示全部内容。本地图片随文件保存，网络图片保留链接。'
         : format === 'latex' ? '使用本机 Pandoc 生成 LaTeX 源文件。' : '使用本机 Pandoc 转换。Word 的分页会随打开它的软件变化。'}</p>}
-      <ExportSidebarFeedback issues={format === 'pdf' ? pdf.receipt?.issues : undefined} items={itemIndex} notes={richDiagnostics} accepted={accepted} onNavigate={navigateToItem} onAccept={value => setAcceptedReceipt(value ? receiptKey : undefined)}/>
+      <ExportSidebarFeedback issues={format === 'pdf' ? sidebarIssues : undefined} items={itemIndex} notes={richDiagnostics} accepted={accepted} onNavigate={navigateToItem} onAccept={value => setAcceptedReceipt(value ? receiptKey : undefined)}/>
     </aside><main>{format === 'pdf' ? <>
       {pdf.receipt && PdfPreview ? <PdfPreview receipt={pdf.receipt} tools={previewTools} onSettled={pdf.previewSettled} selected={item} navigation={navigation} onSelect={id => { setItem(id); setNavigation(undefined); }} issues={issueIds}/>
         : pdf.error || captureError || preparationError ? <div className="export-empty">暂时无法生成预览</div>

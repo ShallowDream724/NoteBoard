@@ -63,7 +63,7 @@ HTML 投影保留说明 ID、正文实体和原位置锚点，不生成文末编
 
 `renderDocument.ts` 将 Mermaid、PlantUML、Infographic 节点收集成一次请求，保留元素位置，等待 `renderDiagrams.ts` 返回静态图形；正常图表不再统一替换成源码。Mermaid 必须使用浏览器的 SVG 尺寸测量，不能在 LinkeDOM 中伪造结果。`diagram-preview/mermaidRenderer.ts` 是编辑节点、图表分栏预览和导出的共同惰性加载/串行渲染边界，临时可测量容器在成功、失败和取消后释放，排队中的废弃任务可取消。PlantUML 导出只复用此前明确启用在线预览后生成的安全 SVG 缓存，不上传未缓存的源码；缓存缺失时返回可定位错误并保留源码。其预览授权、SVG 清洗和资源限制见 [PlantUML 在线预览](plantuml-preview.md)。信息图复用原有解析器和 React 组件生成静态 HTML，不截图或重写一套图形生成器。
 
-导出使用浅色图表；Mermaid/PlantUML 保留 SVG，信息图保留文字和 DOM 布局。打印排版在图表完成后开始，矢量图适应正文宽度与页高；文字缩小到难读时给出可定位提示，用户可明确选择适宽。只有渲染器实际失败才显示错误和保留的源码，错误不会伪装成已渲染图形。关闭导出会同时取消图表请求并释放 Worker。
+导出使用浅色图表。Mermaid 和 PlantUML 保留 SVG，信息图保留文字和 DOM 布局。打印排版在图表完成后开始，矢量图等比适应正文宽度与页高，页尾空间不足时移到下一页。排版依据 SVG 坐标变换检查最终字号，文字低于 8 pt 时在 PDF 预览的图旁提示，横向能明显放大图表时才给出方向建议。可通过原图标题栏单独导出 SVG。渲染失败时在对应位置显示错误并保留源码。关闭导出会同时取消图表请求并释放 Worker。
 
 2026-09-25 定向验收：通过实际 `prepareDocument → documentWorker → 共享渲染器 → createLayoutSession → Edge printToPDF` 生成一页样本，含 Mermaid 流程图、PlantUML 时序图和 Infographic 流程卡片；3 张图表、2 个直接 SVG、0 源码回退、0 排版问题。PDF 文本层包含全部图表标签，整页视觉检查无裁切，普通 JavaScript 代码仍按代码显示。该验证覆盖浏览器排版链路，不替代 Tauri 原生保存对话框生命周期验收。
 

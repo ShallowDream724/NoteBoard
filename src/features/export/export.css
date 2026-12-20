@@ -90,3 +90,6 @@
   .export-body aside { width:100%;max-height:50%;border-right:none;border-bottom:1px solid var(--editor-border); }
   .export-dialog footer > .export-pdf-meta { flex-basis:100%; }
 }
+.export-diagram-notice { position: absolute; z-index: 2; width: max-content; max-width: min(260px, calc(100% - 12px)); white-space: normal; color: #593813; }
+.export-diagram-notice > summary { display: flex; width: max-content; align-items: center; gap: 5px; margin-left: auto; padding: 4px 7px; border: 1px solid #bd8d47; border-radius: 5px; background: #fff5dc; font-size: 12px; cursor: pointer; }
+.export-diagram-notice > p { width: 100%; margin: 4px 0 0; padding: 8px; border: 1px solid #bd8d47; border-radius: 5px; background: #fffaf0; font-size: 12px; line-height: 1.6; }

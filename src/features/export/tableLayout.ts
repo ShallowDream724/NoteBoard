@@ -120,10 +120,10 @@ export function markTableEdges(table: HTMLTableElement) {
       return { colspan, rowspan: rowspan === 0 ? cells.length : rowspan };
     });
     width = Math.max(width, grid.width);
-    sections.push(grid.rows);
+    sections.push({ rows: grid.rows, header: rows[start].parentElement?.tagName === 'THEAD' });
     start = end;
   }
-  sections.forEach((section, index) => {
+  sections.forEach(({ rows: section, header }, index) => {
     for (const cells of section) {
       for (const { cell, row, column, colspan, rowspan } of cells) {
         const edges: string[] = [];
@@ -131,6 +131,8 @@ export function markTableEdges(table: HTMLTableElement) {
         if (column + colspan === width) edges.push('right');
         if (index === 0 && row === 0) edges.push('top');
         if (index === sections.length - 1 && row + rowspan >= section.length) edges.push('bottom');
+        if (header && row + rowspan >= section.length) edges.push('header');
+        else if (header && colspan > 1) edges.push('group');
         if (edges.length) cell.dataset.exportEdge = edges.join(' '); else delete cell.dataset.exportEdge;
       }
     }
