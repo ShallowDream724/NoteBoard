@@ -4,6 +4,8 @@ import { pairedFormattingTokenizer } from './inlineFormattingMask';
 import { createReadableInkPlugin } from '../document-style/readableInkPlugin';
 import { createHighlightMarkView } from '../document-style/highlightMarkView';
 
+export const DEFAULT_HIGHLIGHT_COLOR = '#fef08a';
+
 // Fixed markup and a restricted CSS color value keep Markdown roundtrips independent
 // of browser HTML parsing without accepting arbitrary attributes, styles or URLs.
 const safeColor = (value: unknown): value is string => typeof value === 'string'

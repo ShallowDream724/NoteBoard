@@ -3,7 +3,7 @@ import { parseMarkdownDocument } from '../editor-md/documentExtensions';
 import { isDisplayMath, type MathDelimiter } from '../editor-md/mathSyntax';
 import { calloutEmoji, calloutTitle } from '../editor-md/calloutPresentation';
 import { buildLogicalTableGrid } from '../editor-md/tableGrid';
-import { isSafeHighlightColor } from '../editor-md/markdownHighlight';
+import { DEFAULT_HIGHLIGHT_COLOR, isSafeHighlightColor } from '../editor-md/markdownHighlight';
 import { tableFill } from '../editor-md/tableCellPresentation';
 import { documentTableStyle } from '../editor-md/documentPresentation';
 import { documentColor } from '../document-style/colors';
@@ -75,7 +75,7 @@ export function pandocSource(source: string | DocumentNode, baseDirectory = ''):
       if (types[mark.type.name]) result = [node(types[mark.type.name], result)];
       else if (mark.type.name === 'code') result = [node('Code', [attr(), value.text ?? ''])];
       else if (mark.type.name === 'link') result = [node('Link', [attr(), result, [mark.attrs.href, mark.attrs.title ?? '']])];
-      else if (mark.type.name === 'highlight') presentation['nb-background'] = isSafeHighlightColor(mark.attrs.color) ? mark.attrs.color : '#ffff00';
+      else if (mark.type.name === 'highlight') presentation['nb-background'] = isSafeHighlightColor(mark.attrs.color) ? mark.attrs.color : DEFAULT_HIGHLIGHT_COLOR;
       else if (mark.type.name === 'textColor' && documentColor(mark.attrs.color)) presentation['nb-color'] = documentColor(mark.attrs.color)!;
       else if (!['conceal', 'annotationReference', 'textColor', 'authoringLiteral'].includes(mark.type.name)) throw new Error(`无法导出标记 ${mark.type.name}，请保留原生文档。`);
     }

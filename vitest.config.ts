@@ -1,7 +1,11 @@
 import { defineConfig } from 'vitest/config';
+import { searchForWorkspaceRoot } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { createRequire } from 'node:module';
 import path from 'path';
+
+const katexDist = path.dirname(createRequire(import.meta.url).resolve('katex'));
 
 // Vitest 配置
 // jsdom 环境用于读取 CSS 变量（对比度测试）
@@ -13,6 +17,9 @@ import path from 'path';
 // tsconfig 的 jsx: react-jsx 让 esbuild 的 automatic runtime 接管 JSX 转换即可。
 export default defineConfig({
   plugins: [process.env.VITEST ? null : react(), tailwindcss()],
+  // The standalone worker loads KaTeX's CSS and fonts through Vite. A linked
+  // installation may resolve these assets outside this worktree.
+  server: { fs: { allow: [searchForWorkspaceRoot(__dirname), katexDist] } },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),

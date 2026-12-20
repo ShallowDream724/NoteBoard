@@ -28,14 +28,24 @@ export function formattingMask(source: string, code = false): string {
 export function pairedFormattingTokenizer(name: 'highlight' | 'underline', delimiter: '==' | '++'): MarkdownTokenizer {
   return {
     name, level: 'inline', start: source => source.indexOf(delimiter),
-    tokenize(source, _tokens, lexer) {
-      if (!source.startsWith(delimiter) || source.indexOf(delimiter, 2) < 0) return undefined;
-      const masked = formattingMask(source, true);
+    tokenize(source, tokens, lexer) {
+      if (!source.startsWith(delimiter)) return undefined;
+      const highlight = name === 'highlight';
+      const previous = tokens.at(-1)?.raw?.at(-1) ?? '';
+      if (highlight && (previous === '=' || source[2] === '=')) return undefined;
+      const boundary = highlight ? source.search(/[\r\n|]/) : -1;
+      const line = boundary < 0 ? source : source.slice(0, boundary);
+      if (line.indexOf(delimiter, 2) < 0) return undefined;
+      const masked = formattingMask(line, true);
       for (let at = 2; at < masked.length; at++) {
         if (masked[at] === '\\') { at++; continue; }
         if (!masked.startsWith(delimiter, at)) continue;
+        if (highlight && (masked[at - 1] === '=' || masked[at + 2] === '=')) continue;
         const text = source.slice(2, at);
-        if (!text.trim() || name === 'highlight' && (/^\s/.test(text) || /\s$/.test(text))) return undefined;
+        if (!text.trim() || highlight && (/^\s/.test(text) || /\s$/.test(text))) return undefined;
+        // CJK text can touch both delimiters. Keep ASCII word comparisons literal.
+        if (highlight && /[A-Za-z0-9_]/.test(previous) && /^[A-Za-z0-9_]+$/.test(text)
+          && /[A-Za-z0-9_]/.test(source[at + 2] ?? '')) return undefined;
         return { type: name, raw: source.slice(0, at + 2), text, tokens: lexer.inlineTokens(text) };
       }
       return undefined;

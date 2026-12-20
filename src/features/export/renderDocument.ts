@@ -1,6 +1,7 @@
 import { DOMSerializer, type Node } from '@tiptap/pm/model';
 import { resolveDocumentImageSource } from '../../core/documentImageSource';
 import { parseMarkdownDocument } from '../editor-md/documentExtensions';
+import { DEFAULT_HIGHLIGHT_COLOR } from '../editor-md/markdownHighlight';
 import { renderMath } from '../editor-md/mathRendering';
 import type { MathRendering } from '../editor-md/mathRendering';
 import { codeTokensToHTML } from '../editor-md/codeTokens';
@@ -49,7 +50,10 @@ export async function renderDocument(markdown: string, title: string, baseDirect
     disclosure: node => ['details', { ...concealed(node), ...annotation(node), class: 'export-disclosure', ...(node.attrs.open ? { open: '' } : {}) }, ['summary', node.attrs.title], ['div', 0]],
     annotationStore: () => mode === 'html' ? ['aside', { 'data-annotation-store': '', hidden: '' }, 0] : ['section', { class: 'export-annotations', 'aria-label': '补充说明' }, ['h2', '补充说明'], ['div', 0]],
     annotationBody: node => mode === 'html' ? ['section', { 'data-annotation-body': node.attrs.id }, 0] : ['section', { class: 'export-annotation', id: `export-note-${projection.annotationNumbers.get(node.attrs.id)}` }, ['h3', `[${projection.annotationNumbers.get(node.attrs.id)}]`], ['div', 0]],
-  }, base.marks);
+  }, { ...base.marks,
+    highlight: (mark, inline) => mark.attrs.color ? base.marks.highlight(mark, inline)
+      : ['mark', { style: `background-color: ${DEFAULT_HIGHLIGHT_COLOR}; color: inherit` }, 0],
+  });
   container.append(serializer.serializeFragment(doc.content));
   container.querySelectorAll('[data-document-presentation]').forEach(element => element.remove());
   prepareListHeadings(container);
