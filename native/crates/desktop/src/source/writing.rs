@@ -208,6 +208,34 @@ mod tests {
     }
 
     #[test]
+    fn filling_a_highlight_pair_in_source_preserves_markdown_and_history() {
+        use noteboard_document::{Document, Format};
+
+        let mut editor = SourceEditor::new("");
+        editor.set_language("markdown");
+        for _ in 0..4 {
+            editor.syntax.invalidate_from(0);
+            editor.syntax.advance(editor.buffer.rope(), 1);
+            editor.type_text("=", false);
+        }
+        assert_eq!(editor.text(), "====");
+        assert_eq!(editor.caret(), 2);
+        editor.type_text("111", false);
+        assert_eq!(editor.text(), "==111==");
+        assert_eq!(editor.caret(), 5);
+        assert!(editor.buffer.undo());
+        assert_eq!(editor.text(), "====");
+        assert!(editor.buffer.redo());
+        assert_eq!(editor.text(), "==111==");
+
+        let document = Document::open(Format::Markdown, &editor.text());
+        let text = &document.block_slice()[0].node.as_ref().unwrap()["content"][0];
+        assert_eq!(text["text"], "111");
+        assert_eq!(text["marks"][0]["attrs"]["color"], "#fef08a");
+        assert_eq!(document.try_serialize().unwrap(), "==111==");
+    }
+
+    #[test]
     fn visual_completion_uses_the_authoring_catalog_without_pasting_sample_content() {
         let (start, list) = visual_hints("：：： ta", true).unwrap();
         assert_eq!(start, "：：： ".len());

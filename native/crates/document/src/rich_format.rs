@@ -964,6 +964,62 @@ mod tests {
     }
 
     #[test]
+    fn yellow_highlight_inside_ascii_word_preserves_markdown_and_legacy_source() {
+        let untouched = "\n\n`==code==`\n\na==b==c\n\n\\bg[blue]{旧色}";
+        let mut document = Document::open(Format::Markdown, &format!("a1b{untouched}"));
+        let start = document.semantic_anchor_at(1).unwrap();
+        let end = document.semantic_anchor_at(2).unwrap();
+        let (start, end) = document
+            .format_source_selection(&start, &end, RichFormat::Highlight(Some(0xfef08a)))
+            .unwrap();
+        assert_eq!(document.source(), format!("a==&#49;==b{untouched}"));
+        assert_eq!(document.rich_selection_text(&start, &end).unwrap(), "1");
+    }
+
+    #[test]
+    fn editing_a_legacy_highlight_only_repairs_the_edited_paragraph() {
+        let old = r"==1==\bg[#fef08a]{2}==2==";
+        let mut doc = Document::open(Format::Markdown, &format!("x=1 {old}\n\n{old}"));
+        let (_, end) = doc.rich_block_text_range(0).unwrap();
+        doc.replace_rich_selection(&end, &end, "。").unwrap();
+        assert_eq!(doc.source(), format!("x=1 ==122==。\n\n{old}"));
+    }
+
+    #[test]
+    fn markdown_highlight_preserves_literal_inline_content() {
+        for (source, expected) in [
+            ("`a*b`", "==`a*b`=="),
+            ("&amp;amp;", "==&amp;amp;=="),
+            (r"C:\\", r"==C:\\=="),
+        ] {
+            let mut doc = Document::open(Format::Markdown, source);
+            let (start, end) = doc.rich_block_text_range(0).unwrap();
+            let text = doc.rich_selection_text(&start, &end).unwrap();
+            let (start, end) = doc
+                .format_rich_selection(&start, &end, RichFormat::Highlight(Some(0xfef08a)))
+                .unwrap();
+            assert_eq!(doc.source(), expected, "{source}");
+            assert_eq!(doc.rich_selection_text(&start, &end).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn noteboard_highlight_switches_between_yellow_and_a_custom_color() {
+        let mut document = Document::empty(Format::NoteBoard);
+        document.sync_source("==1==").unwrap();
+        let start = document.semantic_anchor_at(2).unwrap();
+        let end = document.semantic_anchor_at(3).unwrap();
+        let (start, end) = document
+            .format_rich_selection(&start, &end, RichFormat::Highlight(Some(0xbfdbfe)))
+            .unwrap();
+        assert_eq!(document.source(), r"\bg[#bfdbfe]{1}");
+        document
+            .format_rich_selection(&start, &end, RichFormat::Highlight(Some(0xfef08a)))
+            .unwrap();
+        assert_eq!(document.source(), "==1==");
+    }
+
+    #[test]
     fn toolbar_formats_keep_links_and_the_selected_text_through_roundtrip() {
         let mut document = Document::open(Format::Markdown, "开头 中间 结尾\n\n下一段");
         let mut start = document.semantic_anchor_at("开头 ".len()).unwrap();

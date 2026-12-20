@@ -2,7 +2,7 @@ use super::table::markdown_compat as table_markdown;
 use super::{Block, attr, children, display, ty};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use serde_json::{Value, json};
-use std::ops::Range;
+use std::{fmt::Write as _, ops::Range};
 
 #[path = "media_source.rs"]
 pub(crate) mod media_source;
@@ -786,6 +786,111 @@ fn command_payload(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(value)
 }
 
+fn is_yellow_highlight(mark: &Value) -> bool {
+    ty(mark) == "highlight"
+        && attr(mark, "color").eq_ignore_ascii_case(crate::inline::YELLOW_HIGHLIGHT)
+}
+
+fn has_yellow_highlight(node: &Value) -> bool {
+    ty(node) == "text"
+        && node["marks"]
+            .as_array()
+            .is_some_and(|marks| marks.iter().any(is_yellow_highlight))
+}
+
+fn append_highlight(source: &mut String, body: &mut String, following: &str) {
+    use crate::inline::ascii_operand;
+
+    if body.is_empty() {
+        return;
+    }
+    let comparison = source.ends_with(ascii_operand)
+        && following.starts_with(ascii_operand)
+        && body.chars().all(ascii_operand);
+    source.push_str("==");
+    if comparison {
+        // Make an explicitly styled fragment unambiguous inside an ASCII word.
+        write!(source, "&#{};{}", body.as_bytes()[0], &body[1..]).unwrap();
+    } else {
+        source.push_str(&command_payload(body));
+    }
+    source.push_str("==");
+    body.clear();
+}
+
+// Code spans take their contents literally, including Markdown punctuation.
+fn code_span(value: &str) -> String {
+    let fence = "`".repeat(value.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
+    let pad = if value.starts_with('`') || value.ends_with('`')
+        || (value.starts_with(' ') && value.ends_with(' ') && !value.trim().is_empty())
+    {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{value}{pad}{fence}")
+}
+
+fn text_payload(
+    inline: &[Value],
+    index: usize,
+    prefix: &str,
+    yellow: bool,
+    nb: bool,
+    precise: bool,
+) -> String {
+    let child = &inline[index];
+    let value = child["text"].as_str().unwrap_or("");
+    let marks = child["marks"].as_array().map_or(&[][..], Vec::as_slice);
+    if marks.iter().any(|mark| ty(mark) == "code") {
+        return if nb && precise { literal_command("code", value) } else { code_span(value) };
+    }
+    if nb && precise && marks.is_empty() && value.trim() != value {
+        return literal_command("text", value);
+    }
+    let mut part = String::with_capacity(value.len());
+    // Escape only a list marker at the beginning of a line, never C++ or Ctrl+S.
+    if nb && marks.is_empty()
+        && value.strip_prefix('+').is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        && prefix.as_bytes().iter().rev().take_while(|&&c| c != b'\n').take(4)
+            .enumerate().all(|(i, &byte)| i < 3 && byte == b' ')
+    {
+        part.push('\\');
+    }
+    let special = if nb && !precise { "\\*_\x60[]$<>|~" } else { "\\*_\x60[]()$<>!|~#>-" };
+    let previous = index.checked_sub(1).and_then(|i| inline.get(i));
+    let next = inline.get(index + 1);
+    for (offset, ch) in value.char_indices() {
+        if ch == '=' {
+            let first = offset == 0;
+            let last = offset + 1 == value.len();
+            // Literal equals touching == would create a run of three or more.
+            if first && (yellow || previous.is_some_and(has_yellow_highlight))
+                || last && (yellow || next.is_some_and(has_yellow_highlight))
+            {
+                part.push_str("&#61;");
+                continue;
+            }
+            let paired = value[..offset].ends_with('=') || value[offset + 1..].starts_with('=')
+                || first && previous.and_then(|n| n["text"].as_str()).is_some_and(|s| s.ends_with('='))
+                || last && next.and_then(|n| n["text"].as_str()).is_some_and(|s| s.starts_with('='));
+            if paired {
+                part.push('\\');
+            }
+        } else if yellow && matches!(ch, '|' | '\r' | '\n') {
+            write!(&mut part, "&#{};", u32::from(ch)).unwrap();
+            continue;
+        } else if ch == '&' && precise {
+            part.push_str("&amp;");
+            continue;
+        } else if special.contains(ch) {
+            part.push('\\');
+        }
+        part.push(ch);
+    }
+    part
+}
+
 fn literal_command(name: &str, value: &str) -> String {
     let mut source = format!("\\{name}{{");
     for ch in value.chars() {
@@ -850,7 +955,17 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                 s = "#".repeat(n["attrs"]["level"].as_u64().unwrap_or(1).clamp(1, 6) as usize)
                     + " ";
             }
-            for child in children(n) {
+            let inline = children(n);
+            let mut highlight_body = String::new();
+            for (index, child) in inline.iter().enumerate() {
+                let yellow = has_yellow_highlight(child);
+                if !yellow {
+                    append_highlight(
+                        &mut s,
+                        &mut highlight_body,
+                        child["text"].as_str().unwrap_or(""),
+                    );
+                }
                 if ty(child) == "hardBreak" {
                     s.push_str("  \n");
                     continue;
@@ -868,63 +983,12 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                 if ty(child) != "text" {
                     return reserve(n);
                 }
-                let value = child["text"].as_str().unwrap_or("");
                 let marks = child["marks"].as_array().map_or(&[][..], Vec::as_slice);
-                if nb && precise_marks && marks.is_empty() && value.trim() != value {
-                    s.push_str(&literal_command("text", value));
-                    continue;
-                }
-                if nb && !precise_marks && matches!(marks, [mark] if ty(mark) == "code") {
-                    let fence =
-                        "`".repeat(value.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
-                    let pad = if value.starts_with('`')
-                        || value.ends_with('`')
-                        || (value.starts_with(' ')
-                            && value.ends_with(' ')
-                            && !value.trim().is_empty())
-                    {
-                        " "
-                    } else {
-                        ""
-                    };
-                    s.push_str(&format!("{fence}{pad}{value}{pad}{fence}"));
-                    continue;
-                }
-                let mut part = String::new();
-                // An ordinary plus is text. Escape only a literal list marker at
-                // the beginning of a line, never C++, Ctrl+S or a+b.
-                if nb
-                    && value
-                        .strip_prefix('+')
-                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-                    && s.as_bytes()
-                        .iter()
-                        .rev()
-                        .take_while(|&&c| c != b'\n')
-                        .take(4)
-                        .enumerate()
-                        .all(|(index, &byte)| index < 3 && byte == b' ')
-                    && child["marks"].as_array().is_none_or(Vec::is_empty)
-                {
-                    part.push('\\');
-                }
-                let special = if nb && !precise_marks {
-                    "\\*_\x60[]$<>|~"
-                } else {
-                    "\\*_\x60[]()$<>!|~#>-"
-                };
-                let literal_equals = value.contains("==");
-                for ch in value.chars() {
-                    if (ch == '=' && literal_equals) || (ch.is_ascii_punctuation() && special.contains(ch)) {
-                        part.push('\\');
-                    }
-                    part.push(ch);
-                }
-                let explicit_code = nb && marks.iter().any(|mark| ty(mark) == "code");
-                if explicit_code {
-                    part = literal_command("code", value);
-                }
+                let mut part = text_payload(inline, index, &s, yellow, nb, precise_marks);
                 for mark in marks.iter().rev() {
+                    if is_yellow_highlight(mark) {
+                        continue;
+                    }
                     if let Some((cmd, arg)) = match ty(mark) {
                         "bold" if precise_marks => Some(("b", String::new())),
                         "italic" if precise_marks => Some(("i", String::new())),
@@ -933,12 +997,6 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                         "conceal" => Some(("blur", String::new())),
                         "subscript" => Some(("sub", String::new())),
                         "superscript" => Some(("sup", String::new())),
-                        "highlight" if !precise_marks
-                            && attr(mark, "color").eq_ignore_ascii_case("#fef08a")
-                            && !part.starts_with(['=', ' ', '\t'])
-                            && !part.ends_with(['=', ' ', '\t'])
-                            && !part.contains(['\r', '\n', '|'])
-                            && !s.ends_with('=') => None,
                         "highlight" => Some(("bg", format!("[{}]", attr(mark, "color")))),
                         "textColor" => Some(("color", format!("[{}]", attr(mark, "color")))),
                         "annotationReference" => {
@@ -954,9 +1012,7 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                         "bold" => "**",
                         "italic" => "*",
                         "strike" => "~~",
-                        "highlight" => "==",
-                        "code" if explicit_code => continue,
-                        "code" => "\x60",
+                        "code" => continue,
                         "link" => {
                             part = format!("[{part}]({})", attr(mark, "href"));
                             continue;
@@ -965,8 +1021,15 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                     };
                     part = format!("{delimiter}{part}{delimiter}");
                 }
-                s.push_str(&part);
+                if yellow {
+                    // Adjacent styled leaves share one pair, so their delimiters
+                    // never form a literal run of four equals signs.
+                    highlight_body.push_str(&part);
+                } else {
+                    s.push_str(&part);
+                }
             }
+            append_highlight(&mut s, &mut highlight_body, "");
             s
         }
         "horizontalRule" => "---".into(),
@@ -1150,7 +1213,6 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
     } else if !precise_marks && ((nb && matches!(ty(n), "paragraph" | "heading" | "table"))
         || (matches!(ty(n), "paragraph" | "heading") && candidate.contains("=="))) {
         // CommonMark cannot close **标点：** before another CJK character.
-        // A yellow run inside an ASCII word can also look like a comparison.
         // Only use explicit commands when the shorter form changes the model.
         try_projection(n, nb, true)
     } else {

@@ -148,6 +148,23 @@ fn right_exits_typing_style_at_its_edge_without_editing_the_line() {
 }
 
 #[test]
+fn typing_into_an_empty_highlight_keeps_markdown_clean_in_source_mode() {
+    let (_dir, mut h) = fixture("记录");
+    let body = h.context.accessibility().nodes.iter()
+        .find(|(_, node)| node.label() == Some("正文段落")).unwrap().1.bounds().unwrap();
+    h.click(body.x0 as f32 + 15., body.y0 as f32 + 10.);
+    h.key(Key::End);
+    for ch in "====1222222".chars() {
+        h.context.input.text.push(ch);
+        h.frame();
+    }
+    h.app.toggle_view();
+    h.frame();
+    let text = h.app.active_tab().unwrap().ready().unwrap().source.text();
+    assert_eq!(text.trim_end(), "记录==1222222==");
+}
+
+#[test]
 fn rich_caret_survives_color_menu_over_a_table() {
     let source = "编辑正文段落。\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
     let (_dir, mut h) = fixture(source);

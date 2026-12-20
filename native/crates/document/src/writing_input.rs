@@ -561,6 +561,49 @@ mod tests {
     }
 
     #[test]
+    fn filling_consecutive_highlight_pairs_keeps_yellow_delimiters_through_history() {
+        for format in [Format::Markdown, Format::NoteBoard] {
+            let mut doc = Document::empty(format);
+            let mut at = SemanticAnchor::block(0);
+            for (digit, expected) in [("1", "==1=="), ("2", "==12=="), ("3", "==123==")] {
+                for _ in 0..4 {
+                    at = doc.replace_rich_selection(&at, &at, "=").unwrap();
+                    assert!(doc.complete_writing_text(&at, "=").unwrap().is_none());
+                }
+                // The editor puts the caret between the two halves of ====.
+                let run = doc.writing_text(&at, 4, 0).unwrap();
+                assert_eq!(run.text, "====");
+                let middle = run.anchor(2);
+                let typed = doc.replace_rich_selection(&middle, &middle, digit).unwrap();
+                let literal = doc.source().to_owned();
+                assert!(!literal.contains(r"\bg") && !literal.contains(":::"), "{literal}");
+                at = doc
+                    .complete_writing_text(&typed, digit)
+                    .unwrap()
+                    .unwrap()
+                    .caret;
+
+                assert_eq!(doc.source(), expected, "{format:?}");
+                assert_eq!(
+                    doc.rich_subtree_node(&at).unwrap()["marks"][0]["attrs"]["color"],
+                    inline::YELLOW_HIGHLIGHT
+                );
+                doc.undo();
+                assert_eq!(doc.source(), literal);
+                doc.redo();
+                assert_eq!(doc.source(), expected);
+            }
+            // Subsequent visual typing inherits the current run's marks.
+            let marks = &doc.rich_subtree_node(&at).unwrap()["marks"];
+            let tail = json!({"type":"text","text":"4","marks":marks});
+            doc.replace_rich_selection_with_nodes(&at, &at, &[markdown::node("paragraph", vec![tail])])
+                .unwrap();
+            let reopened = Document::open(format, &doc.try_serialize().unwrap());
+            assert_eq!(reopened.source(), "==1234==");
+        }
+    }
+
+    #[test]
     fn writing_input_math_matches_both_orders_and_protects_literal_money() {
         for (left, right) in [("$", "$"), ("￥", "￥"), ("¥", "¥"), (r"\(", r"\)")] {
             let mut doc = Document::empty(Format::Markdown);

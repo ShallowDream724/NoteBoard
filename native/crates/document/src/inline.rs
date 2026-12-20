@@ -7,6 +7,8 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde_json::{Value, json};
 use std::{borrow::Cow, ops::Range};
 
+pub(super) const YELLOW_HIGHLIGHT: &str = "#fef08a";
+
 pub(super) struct Command {
     pub(super) range: Range<usize>,
     name: String,
@@ -209,7 +211,6 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
             if let Some((open, block_end, first_nested)) = highlight.take() {
                 let payload = open + 2..start;
                 let body = &source[payload.clone()];
-                let ascii_operand = |c: char| c.is_ascii_alphanumeric() || c == '_';
                 let comparison = source[..open].ends_with(ascii_operand)
                     && source[next..].starts_with(ascii_operand)
                     && body.chars().all(ascii_operand);
@@ -219,7 +220,7 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
                     // The body is parsed recursively, with its original byte positions.
                     commands.truncate(first_nested);
                     commands.push(Command {
-                        range: open..next, name: "bg".into(), parameter: "#fef08a".into(),
+                        range: open..next, name: "bg".into(), parameter: YELLOW_HIGHLIGHT.into(),
                         groups: std::iter::once(payload).collect(),
                     });
                     continue;
@@ -274,6 +275,10 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
         Cow::Owned(String::from_utf8(masked).expect("complete UTF-8 command ranges")),
         commands,
     )
+}
+
+pub(super) fn ascii_operand(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 // Only literal text events are eligible. Fences, inline code, formulas and link
