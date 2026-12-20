@@ -1,5 +1,5 @@
 use crate::{app::{Desktop, path_key}, image_io::FileStamp};
-use cpui::{IconName, Style, Ui};
+use cpui::{Style, Ui};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -77,10 +77,10 @@ pub(crate) fn handoff_ui(
     } else {
         format
     };
-    let muted = ui.theme().muted_foreground;
+    let icon = crate::file_icons::detail(&path.to_string_lossy(), ui.theme().is_dark());
     ui.container(Style::column().size(width, height).center().gap(10))
         .children(|ui| {
-            ui.icon(IconName::File).size(38).text_color(muted);
+            ui.image(icon).size(40., 40.);
             ui.heading(title)
                 .truncate()
                 .w((width - 50.).clamp(1., 480.))

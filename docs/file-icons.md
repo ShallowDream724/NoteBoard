@@ -9,7 +9,7 @@
 - `components/FileIcon.css`：Pierre 主题色。晨光、琥珀使用浅色配色，墨夜使用深色配色；Python、Astro、Webpack 的第二色也随主题切换。更改根主题属性无需图标单独订阅主题。
 - `assets/file-icons.svg`：59 个生成的 Pierre symbol；每个源内的渐变 ID 有独立命名空间，非 16×16 的原图保持比例并居中。
 - `assets/noteboard-file-icons.svg`：14 个 NB 补充 symbol，覆盖 NB、画板、脑图、流程图、多维表格、信息图、文档、演示、公式、电子书、影音、设计和三维模型。
-- `native/crates/desktop/build/file_icons.rs` 从共享分类、精灵和配色生成 CPUI 查找表与 PNG。桌面端 `file_icons` 模块为普通组件与画布提供相同的共享位图。欢迎页品牌标志使用 `public/logo.ico`。
+- `native/crates/desktop/build/file_icons.rs` 用同一套分类、矢量图和主题色生成两种尺寸。侧栏和标签取 32 像素图标，外部文件详情页按需加载 80 像素图标。欢迎页品牌标志使用 `public/logo.ico`。
 
 图标分类只影响外观，不决定是否能编辑、编码或保存。文档类型和语言仍由 `docKind`、`languageByExt` 与 `languageByFilename` 管理。
 

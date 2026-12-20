@@ -11,7 +11,6 @@ const CATALOG: &str = "../../../src/core/fileIconCatalog.json";
 const COLORS: &str = "../../../src/components/FileIcon.css";
 const PIERRE: &str = "../../../src/assets/file-icons.svg";
 const NOTEBOARD: &str = "../../../src/assets/noteboard-file-icons.svg";
-const SIDE: u32 = 32;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +49,7 @@ pub fn build() {
         palette(&css, ":root[data-theme=\"mo-ye\"] {"),
     ];
     let sprites = [Sprite::load(PIERRE), Sprite::load(NOTEBOARD)];
-    let mut source = format!("static ICONS: [FileIcon; {}] = [\n", catalog.icons.len());
+    let mut source = String::new();
     let indexes: BTreeMap<_, _> = catalog
         .icons
         .keys()
@@ -58,20 +57,25 @@ pub fn build() {
         .map(|(i, kind)| (kind.clone(), i))
         .collect();
 
-    for (kind, descriptor) in &catalog.icons {
-        for (theme, colors) in palettes.iter().enumerate() {
-            let sprite = &sprites[usize::from(descriptor.native)];
-            let png = sprite.render(descriptor, colors);
-            fs::write(directory.join(format!("{kind}-{theme}.png")), png)
-                .expect("write file icon PNG");
+    // Generate each size from its vector symbol. Small file-tree icons keep
+    // their original memory footprint even when a details tab is opened.
+    for (name, side) in [("ICONS", 32), ("DETAIL_ICONS", 80)] {
+        writeln!(source, "static {name}: [FileIcon; {}] = [", catalog.icons.len()).unwrap();
+        for (kind, descriptor) in &catalog.icons {
+            for (theme, colors) in palettes.iter().enumerate() {
+                let sprite = &sprites[usize::from(descriptor.native)];
+                let png = sprite.render(descriptor, colors, side);
+                fs::write(directory.join(format!("{kind}-{side}-{theme}.png")), png)
+                    .expect("write file icon PNG");
+            }
+            writeln!(
+                source,
+                "    FileIcon::new([include_bytes!(\"{kind}-{side}-0.png\"), include_bytes!(\"{kind}-{side}-1.png\")]),"
+            )
+            .unwrap();
         }
-        writeln!(
-            source,
-            "    FileIcon::new([include_bytes!(\"{kind}-0.png\"), include_bytes!(\"{kind}-1.png\")]),"
-        )
-        .unwrap();
+        source.push_str("];\n");
     }
-    source.push_str("];\n");
     for (constant, kind) in [
         ("DEFAULT_ICON", "file"),
         ("FOLDER_ICON", "folder"),
@@ -152,7 +156,7 @@ impl Sprite {
         Self { xml, symbols }
     }
 
-    fn render(&self, icon: &Descriptor, colors: &BTreeMap<&str, &str>) -> Vec<u8> {
+    fn render(&self, icon: &Descriptor, colors: &BTreeMap<&str, &str>, side: u32) -> Vec<u8> {
         let primary = colors[icon.tone.as_str()];
         let secondary = icon
             .secondary_tone
@@ -161,12 +165,12 @@ impl Sprite {
         let symbol = &self.xml[self.symbols[&icon.symbol].clone()];
         let symbol = symbol.replace("var(--file-icon-secondary, currentColor)", secondary);
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{SIDE}" height="{SIDE}" viewBox="0 0 16 16" fill="none" color="{primary}"><defs>{symbol}</defs><use xlink:href="#{}" width="16" height="16"/></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{side}" height="{side}" viewBox="0 0 16 16" fill="none" color="{primary}"><defs>{symbol}</defs><use xlink:href="#{}" width="16" height="16"/></svg>"##,
             icon.symbol
         );
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())
             .expect("parse standalone file icon");
-        let mut pixels = tiny_skia::Pixmap::new(SIDE, SIDE).expect("allocate file icon");
+        let mut pixels = tiny_skia::Pixmap::new(side, side).expect("allocate file icon");
         resvg::render(
             &tree,
             tiny_skia::Transform::identity(),

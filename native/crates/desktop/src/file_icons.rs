@@ -29,6 +29,10 @@ pub(crate) fn bitmap(path: &str, is_dir: bool, is_open: bool, dark: bool) -> &'s
     ICONS[resolve(path, is_dir, is_open)].bitmap(dark)
 }
 
+pub(crate) fn detail(path: &str, dark: bool) -> &'static Bitmap {
+    DETAIL_ICONS[resolve(path, false, false)].bitmap(dark)
+}
+
 pub(crate) fn logo() -> &'static Bitmap {
     static LOGO: OnceLock<Bitmap> = OnceLock::new();
     LOGO.get_or_init(|| {

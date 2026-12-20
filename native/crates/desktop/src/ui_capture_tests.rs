@@ -137,6 +137,20 @@ fn ui_capture_welcome_sections() {
 
 #[test]
 #[ignore = "writes review screenshots; run explicitly"]
+fn ui_capture_handoff() {
+    let Some(out) = capture_dir() else { return };
+    fs::create_dir_all(&out).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("河畔晨声.mp3");
+    fs::write(&path, b"ID3").unwrap();
+    let mut h = harness(vec![path], ThemeName::ChenGuang, 14, (640., 400.));
+    h.app.sidebar_hidden = true;
+    settle(&mut h, 0.3);
+    save(&h, &out, "audio-handoff.png");
+}
+
+#[test]
+#[ignore = "writes review screenshots; run explicitly"]
 fn ui_capture_home() {
     let Some(out) = capture_dir() else { return };
     fs::create_dir_all(&out).unwrap();
