@@ -46,7 +46,7 @@ impl Document {
     ) -> Option<(SemanticAnchor, SemanticAnchor)> {
         let node = self.rich_subtree_node(address)?;
         let edge = |end| {
-            let mut anchor = text_edge(address.block_index, node, end)?;
+            let mut anchor = text_edge(address.block_index, node, end, super::text_block)?;
             anchor.path.splice(0..0, address.path.iter().copied());
             Some(anchor)
         };
@@ -258,7 +258,7 @@ impl Document {
                 .split(|block| block.node.as_ref().is_some_and(document_metadata))
                 .filter_map(|blocks| {
                     Some((
-                        blocks.first()?.edit_range().start..blocks.last()?.edit_range().end,
+                        deletion_range(self.source(), blocks.first()?.edit_range().start..blocks.last()?.edit_range().end),
                         &[][..],
                     ))
                 })
@@ -456,9 +456,27 @@ fn document_metadata(node: &Value) -> bool {
     matches!(ty(node), "annotationStore" | "documentPresentation")
 }
 
-fn text_edge(index: usize, node: &Value, end: bool) -> Option<SemanticAnchor> {
-    fn visit(node: &Value, path: &mut Vec<usize>, end: bool) -> Option<usize> {
-        if super::text_block(node) {
+/// Remove one surrounding separator with a whole block or section.
+pub(super) fn deletion_range(source: &str, mut range: Range<usize>) -> Range<usize> {
+    let before = &source[..range.start];
+    let suffix = &source[range.end..];
+    let rest = suffix.trim_start_matches(['\r', '\n']);
+    if rest.is_empty() {
+        range.start = before.trim_end_matches(['\r', '\n']).len();
+        if range.start == 0 {
+            range.end = source.len();
+        }
+    } else if before.is_empty() || before.ends_with("\n\n") || before.ends_with("\r\n\r\n") {
+        range.end += suffix.len() - rest.len();
+    }
+    range
+}
+
+pub(super) fn text_edge(
+    index: usize, node: &Value, end: bool, accepts: fn(&Value) -> bool,
+) -> Option<SemanticAnchor> {
+    fn visit(node: &Value, path: &mut Vec<usize>, end: bool, accepts: fn(&Value) -> bool) -> Option<usize> {
+        if accepts(node) {
             let content = children(node);
             if content.is_empty() {
                 return Some(0);
@@ -474,7 +492,7 @@ fn text_edge(index: usize, node: &Value, end: bool) -> Option<SemanticAnchor> {
                 continue;
             }
             path.push(i);
-            if let Some(byte) = visit(&content[i], path, end) {
+            if let Some(byte) = visit(&content[i], path, end, accepts) {
                 return Some(byte);
             }
             path.pop();
@@ -482,7 +500,7 @@ fn text_edge(index: usize, node: &Value, end: bool) -> Option<SemanticAnchor> {
         None
     }
     let mut path = Vec::new();
-    let byte_in_value = visit(node, &mut path, end)?;
+    let byte_in_value = visit(node, &mut path, end, accepts)?;
     Some(SemanticAnchor {
         block_index: index,
         path,

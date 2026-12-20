@@ -23,7 +23,7 @@ pub(crate) enum RichAction {
     TypeListMarker { at: SemanticAnchor, text: String },
     BreakSelection { from: SemanticAnchor, to: SemanticAnchor, soft: bool },
     RemoveBoundaryParagraph(SemanticAnchor),
-    DeleteBoundaryNode(SemanticAnchor),
+    DeleteBoundaryNode { at: SemanticAnchor, from: Option<SemanticAnchor> },
     WriteAtBoundary { at: SemanticAnchor, after: bool, text: String, slash: bool },
     PasteAtBoundary { at: SemanticAnchor, after: bool, nodes: Vec<Value>, fallback: String },
     InsertCommandBlock { from: SemanticAnchor, to: SemanticAnchor, node: Value },

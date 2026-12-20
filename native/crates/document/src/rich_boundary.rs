@@ -88,6 +88,24 @@ impl Document {
         .then_some((parent, index))
     }
 
+    /// The rule immediately beyond a text caret in the same writing scope.
+    pub fn rich_adjacent_rule(&self, caret: &SemanticAnchor, forward: bool) -> Option<SemanticAnchor> {
+        let mut paragraph = caret.clone();
+        paragraph.byte_in_value = 0;
+        while !matches!(ty(self.rich_subtree_node(&paragraph)?), "paragraph" | "heading") {
+            paragraph.path.pop()?;
+        }
+        let (first, last) = self.rich_subtree_text_range(&paragraph)?;
+        if *caret != if forward { last } else { first } {
+            return None;
+        }
+        let rule = paragraph.sibling(if forward { 1 } else { -1 })?;
+        if !rule.path.is_empty() {
+            self.nested_boundary_parent(&rule)?;
+        }
+        (ty(self.rich_subtree_node(&rule)?) == "horizontalRule").then_some(rule)
+    }
+
     pub fn empty_rich_boundary_paragraph(&self, at: &SemanticAnchor) -> bool {
         if at.path.is_empty() {
             return self.empty_boundary_paragraph(at.block_index);

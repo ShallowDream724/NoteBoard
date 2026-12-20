@@ -206,7 +206,7 @@ fn clip_children(
         .collect()
 }
 
-fn shell(node: &Value) -> Value {
+pub(super) fn shell(node: &Value) -> Value {
     Value::Object(
         node.as_object()
             .unwrap()
@@ -217,7 +217,7 @@ fn shell(node: &Value) -> Value {
     )
 }
 
-fn blank_cell(node: &Value) -> Value {
+pub(super) fn blank_cell(node: &Value) -> Value {
     let mut output = shell(node);
     if let Some(attrs) = output.get_mut("attrs").and_then(Value::as_object_mut) {
         attrs.remove("annotationId");

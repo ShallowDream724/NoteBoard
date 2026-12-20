@@ -30,6 +30,9 @@ pub(crate) mod rich_copy;
 #[path = "rich_boundary.rs"]
 mod rich_boundary;
 
+#[path = "rich_range.rs"]
+mod rich_range;
+
 impl Document {
     /// Rewrite a previously selected block and its authored extensions as one edit.
     pub fn rewrite_rich_block(
@@ -169,9 +172,31 @@ impl Document {
         let left_node = node_at(left_root, &left.path).unwrap();
         let right_node = node_at(right_root, &right.path).unwrap();
         let left_parts = slice(left_node, 0..left.offset);
-        let right_parts = slice(right_node, right.offset..inline_len(right_node));
-        let shared = start.block_index == end.block_index && left.path == right.path;
-        let mut paste = if shared && ty(left_node) == "codeBlock" {
+        let mut right_parts = slice(right_node, right.offset..inline_len(right_node));
+        let same_root = start.block_index == end.block_index;
+        let shared = same_root && left.path == right.path;
+        let siblings = match (left.path.split_last(), right.path.split_last()) {
+            (None, None) => true,
+            (Some((_, a)), Some((_, b))) => same_root && a == b,
+            _ => false,
+        };
+        if !siblings && nodes.iter().any(|n| ty(n) != "paragraph")
+            && rich_range::leaves_cell(left_root, &left.path, same_root.then_some(right.path.as_slice()))
+        {
+            return Err(EditError("跨单元格或图注的选区只能用文字替换。".into()));
+        }
+        let deleting = plain == Some("") || nodes.is_empty();
+        // Only siblings can share an inline seam. Across containers the suffix
+        // still belongs to its own list item, quote, cell, or other parent.
+        let structural = !siblings || !shared && (deleting && left.offset == 0
+            || ty(left_node) == "codeBlock" || ty(right_node) == "codeBlock");
+        let suffix = structural.then(|| std::mem::take(&mut right_parts));
+        // A document selection can start at a code preview (e.g. Ctrl+A).
+        // Replacing that entire block must keep subsequent typing on the canvas.
+        let replacement = (!shared && left.offset == 0 && ty(left_node) == "codeBlock")
+            .then(|| markdown::node("paragraph", vec![]));
+        let left_node = replacement.as_ref().unwrap_or(left_node);
+        let mut paste = if ty(left_node) == "codeBlock" && (shared || plain.is_some()) {
             let inserted = plain.ok_or_else(|| EditError("代码块支持粘贴纯文本。".into()))?;
             let mut text = String::new();
             for n in left_parts {
@@ -209,6 +234,22 @@ impl Document {
             join_edges(left_node, right_node, left_parts, right_parts, nodes)
         };
 
+        let range = self.block_slice()[start.block_index].edit_range().start
+            ..self.block_slice()[end.block_index].edit_range().end;
+        if let Some(suffix) = suffix {
+            if deleting && left.offset == 0 {
+                paste.nodes.clear();
+            }
+            let tail = (!suffix.is_empty() || right.offset == 0).then(|| {
+                let mut tail = right_node.clone();
+                set_children(&mut tail, suffix);
+                tail
+            });
+            let plan = rich_range::rewrite(
+                left_root, &left.path, right_root, &right.path, same_root, paste, tail,
+            );
+            return plan.commit(self, range, annotation_bodies);
+        }
         if let (Some((&start_child, parent)), Some((&end_child, end_parent))) =
             (left.path.split_last(), right.path.split_last())
             && start.block_index == end.block_index
@@ -231,31 +272,7 @@ impl Document {
             route.push(start_child + paste.index);
             paste.nodes = vec![root];
             paste.index = 0;
-        } else if !left.path.is_empty() || !right.path.is_empty() {
-            if start.block_index != end.block_index || nodes.iter().any(|n| ty(n) != "paragraph") {
-                return Err(EditError(
-                    "此选区跨越不同的容器，无法在此插入富文本块。".into(),
-                ));
-            }
-            let mut root = left_root.clone();
-            let mut inserted = vec![];
-            for (index, paragraph) in nodes.iter().enumerate() {
-                if index > 0 {
-                    inserted.push(markdown::node("hardBreak", vec![]));
-                }
-                inserted.extend_from_slice(children(paragraph));
-            }
-            let offset = left.offset + inserted.iter().map(part_len).sum::<usize>();
-            edit_scoped(&mut root, &mut vec![], &left, &right, &mut inserted);
-            paste = Paste {
-                nodes: vec![root],
-                index: 0,
-                offset,
-            };
-            route = left.path;
         }
-        let range = self.block_slice()[start.block_index].range.start
-            ..self.block_slice()[end.block_index].edit_range().end;
         self.commit_selection(range, paste, &route, annotation_bodies)
     }
 
@@ -433,32 +450,6 @@ fn copy_text(
         for (index, child) in children(node).iter().enumerate().skip(crate::list_item_body_start(node)) {
             path.push(index);
             copy_text(child, path, begin, end, out);
-            path.pop();
-        }
-    }
-}
-
-fn edit_scoped(
-    node: &mut Value,
-    path: &mut Vec<usize>,
-    begin: &Point,
-    end: &Point,
-    inserted: &mut Vec<Value>,
-) {
-    if text_block(node) && begin.path <= *path && *path <= end.path {
-        let mut result = Vec::new();
-        if begin.path == *path {
-            result = slice(node, 0..begin.offset);
-            result.append(inserted);
-        }
-        if end.path == *path {
-            result.extend(slice(node, end.offset..inline_len(node)));
-        }
-        set_children(node, result);
-    } else if let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) {
-        for (index, child) in content.iter_mut().enumerate() {
-            path.push(index);
-            edit_scoped(child, path, begin, end, inserted);
             path.pop();
         }
     }

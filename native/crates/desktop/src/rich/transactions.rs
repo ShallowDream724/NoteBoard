@@ -249,7 +249,7 @@ fn structural_target(document: &Document, action: &RichAction) -> Option<Semanti
         RichAction::InsertBelow(at) | RichAction::WrapBlockInCallout(at)
         | RichAction::InsertContainer { anchor: at, .. }
         | RichAction::CompleteCallout { anchor: at, .. }
-        | RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) => Some(at.clone()),
+        | RichAction::DeleteBoundaryNode { at, .. } | RichAction::RemoveBoundaryParagraph(at) => Some(at.clone()),
         _ => None,
     }
 }
@@ -321,6 +321,8 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     };
     let mut revision = note.document.revision();
     let collapse = |caret: SemanticAnchor| Some((caret.clone(), caret));
+    let prefer_right = matches!(&action, RichAction::DeleteBoundaryNode { at, from: Some(from) }
+        if (from.block_index, &from.path) > (at.block_index, &at.path));
     let target = structural_target(&note.document, &action);
     let table_cells = matches!(&action, RichAction::Table { path, .. }
         if target.as_ref().is_some_and(|at| at.path.len() > path.len()));
@@ -347,6 +349,9 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             .source_byte_at(from)
             .zip(note.document.source_byte_at(to)),
         RichAction::JoinPreviousList(at) => note.document.source_byte_at(at).map(|byte| (byte, byte)),
+        RichAction::DeleteBoundaryNode { from: Some(from), .. } => {
+            note.document.source_byte_at(from).map(|byte| (byte, byte))
+        }
         _ => target.as_ref().and_then(|at| local_selection(note, at))
             .and_then(|(a, b)| note.document.source_byte_at(&a).zip(note.document.source_byte_at(&b))),
     };
@@ -364,9 +369,13 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
     };
     let mut dropped = None;
     let mut caret = match action {
-        RichAction::DeleteBoundaryNode(at) | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
+        RichAction::DeleteBoundaryNode { at, .. } | RichAction::RemoveBoundaryParagraph(at) if !at.path.is_empty() => {
             note.document.remove_nested_boundary_child(&at).map(|(near, after)| {
-                for (address, end) in [(Some(near.clone()), after), (near.sibling(if after { 1 } else { -1 }), !after)] {
+                let mut neighbors = [(Some(near.clone()), after), (near.sibling(if after { 1 } else { -1 }), !after)];
+                if prefer_right && after {
+                    neighbors.reverse();
+                }
+                for (address, end) in neighbors {
                     if let Some(address) = address && let Some(node) = note.document.rich_subtree_node(&address)
                         && !noteboard_document::Block::is_structural_node(node)
                         && let Some((first, last)) = note.document.rich_subtree_text_range(&address) {
@@ -377,7 +386,7 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                 None
             })
         }
-        RichAction::DeleteBoundaryNode(at) => {
+        RichAction::DeleteBoundaryNode { at, .. } => {
             let index = at.block_index;
             let start = note.document.block_slice().get(index)
                 .ok_or_else(|| "所选块已变化".to_owned())?.range.start;
@@ -389,7 +398,11 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
                     !matches!(super::kind(n), "documentPresentation" | "annotationStore"));
                 let left = blocks[..split].iter().enumerate().rev().find(visible);
                 let right = blocks.iter().enumerate().skip(split).find(visible);
-                for (near, end) in left.map(|near| (near, true)).into_iter().chain(right.map(|near| (near, false))) {
+                let mut neighbors = [left.map(|near| (near, true)), right.map(|near| (near, false))];
+                if prefer_right {
+                    neighbors.reverse();
+                }
+                for (near, end) in neighbors.into_iter().flatten() {
                     if !near.1.is_structural_block()
                         && let Some((first, last)) = note.document.rich_block_text_range(near.0) {
                         return collapse(if end { last } else { first });

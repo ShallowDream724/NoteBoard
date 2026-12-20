@@ -53,6 +53,7 @@ pub(super) struct Editor {
     selection_changed: bool,
     focus: bool,
     keyboard_block: Option<usize>,
+    selection_canvas: Option<cpui::Id>,
     band: usize,
     dragging: Option<pointer::Drag>,
     regions: Vec<Region>,
@@ -363,6 +364,7 @@ impl Editor {
         self.boundary = None;
         self.boundary_node = None;
         self.selection = None;
+        self.selection_canvas = None;
         self.restore = None;
         self.dragging = None;
         self.pending_marks = None;
@@ -420,7 +422,8 @@ impl Editor {
 
     pub(super) fn focus_block(&self) -> Option<usize> {
         if self.focus {
-            self.boundary.as_ref().map(|(at, _)| at.block_index).or_else(|| self.selection.as_ref().map(|(_, head)| head.block_index))
+            self.selected_boundary_path().or_else(|| self.selection.as_ref().map(|(_, head)| head))
+                .map(|at| at.block_index)
         } else {
             None
         }
@@ -532,6 +535,7 @@ impl Editor {
         };
         let presses = ui.press_count();
         let mut click = None;
+        let mut owns_input = false;
         self.caret_motion.begin(ui);
         layout.draw_formulas(ui, &formulas, nodes);
         let canvas = ui
@@ -598,12 +602,24 @@ impl Editor {
             {
                 self.press_text(&region, nodes, (x, y), presses, shift);
             }
-            if p.response().focused()
-                && self.selection.is_none()
-                && self.boundary.is_none()
-                && let Some(caret) = region.edge(&region.layout.lines[0], false)
-            {
-                self.set_caret(caret);
+            if p.response().focused() {
+                let id = p.response().id();
+                owns_input = self.selection.as_ref().is_some_and(|(anchor, head)| {
+                    // A range can end in another canvas, e.g. after Ctrl+A.
+                    (anchor != head && self.selection_canvas == Some(id)) || region.locate(head).is_some()
+                });
+                // Tab and accessibility can focus a paragraph without a text press.
+                // Adopt that focus after pending moves and pointer selection settle.
+                if !owns_input && !self.focus && !pressed && !down && self.dragging.is_none()
+                    && let Some(caret) = region.edge(&region.layout.lines[0], false)
+                {
+                    self.move_to(caret, false);
+                    self.focus = false;
+                    owns_input = true;
+                }
+                if owns_input {
+                    self.selection_canvas = Some(id);
+                }
             }
             if pressed && p.response().hovered() {
                 self.find_hit = None;
@@ -767,7 +783,7 @@ impl Editor {
                 ui.set_cursor(CursorIcon::Text);
             }
         }
-        if let Some(ime) = ui.ime_on(&response) {
+        if owns_input && let Some(ime) = ui.ime_on(&response) {
             self.keyboard_block = Some(block);
             let input = ui.input();
             self.input = Some(Input {
@@ -924,6 +940,11 @@ impl Editor {
                         .or_else(|| document.source_byte_at(at)).unwrap_or(block.range.start) };
                 return Some(RichAction::MoveSelection(edge..edge));
             }
+            if let Some(at) = &self.boundary_node {
+                let edge = document.source_byte_at(at)
+                    .unwrap_or(document.block_slice().get(at.block_index)?.range.start);
+                return Some(RichAction::MoveSelection(edge..edge));
+            }
             let (anchor, head) = self.selection.as_ref()?;
             let from = document.source_byte_at(anchor)?;
             let to = document.source_byte_at(head)?;
@@ -939,6 +960,9 @@ impl Editor {
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
         let input = self.input.take()?;
+        if let Some(node) = self.boundary_node.clone() {
+            return self.boundary_node_input(ui, document, input, node);
+        }
         if let Some((at, after)) = self.boundary.clone() {
             return self.boundary_input(ui, document, input, at, after, document_path);
         }
@@ -1062,7 +1086,12 @@ impl Editor {
                 ui.request_repaint();
                 return match action {
                     KeyAction::Continue => None,
-                    KeyAction::Choose(action) => Some(action),
+                    KeyAction::Choose(action) => {
+                        if key == Key::Tab {
+                            ui.take_key(key);
+                        }
+                        Some(action)
+                    }
                 };
             }
             let next = match key {
@@ -1093,7 +1122,7 @@ impl Editor {
                     }
                     if key == Key::Backspace && self.caption_label.is_none() {
                         if let Some(parent) = document.empty_rich_container(&head) {
-                            return Some(RichAction::DeleteBoundaryNode(parent));
+                            return Some(RichAction::DeleteBoundaryNode { at: parent, from: None });
                         }
                         if document.can_join_previous_list(&head) {
                             return Some(RichAction::JoinPreviousList(head));
@@ -1101,6 +1130,11 @@ impl Editor {
                     }
                     if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
                         return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
+                    }
+                    if self.caption_label.is_none()
+                        && let Some(at) = document.rich_adjacent_rule(&head, key == Key::Delete)
+                    {
+                        return Some(RichAction::DeleteBoundaryNode { at, from: Some(head) });
                     }
                     if let Some(next) = self.step(&head, key == Key::Delete, true) {
                         if head.block_index.abs_diff(next.block_index) > 1 {
@@ -1276,23 +1310,12 @@ impl Editor {
         let (i, _, _) = self.locate(head)?;
         let region = &self.regions[i];
         if region.path.is_empty() {
-            let edge = |end| {
-                let blocks = document.block_slice();
-                let is_text = |block: &noteboard_document::Block| {
-                    block.node.as_ref().is_some_and(|node| {
-                        matches!(kind(node), "paragraph" | "heading") && supported(children(node))
-                    })
-                };
-                let index = if end {
-                    blocks.iter().rposition(is_text)?
-                } else {
-                    blocks.iter().position(is_text)?
-                };
-                let nodes = children(blocks[index].node.as_ref()?);
-                Some(paragraph_edge(index, nodes, end))
-            };
-            if let Some(selection) = edge(false).zip(edge(true)) {
-                return Some(selection);
+            // The first or last editable paragraph can be inside a list or quote,
+            // including one that hasn't been mounted by the virtual view yet.
+            let mut ranges = (0..document.block_slice().len())
+                .filter_map(|i| document.rich_block_text_range(i));
+            if let Some((start, end)) = ranges.next() {
+                return Some((start, ranges.next_back().map_or(end, |(_, end)| end)));
             }
         }
         let mut group = self

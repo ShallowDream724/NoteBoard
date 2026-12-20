@@ -1,5 +1,5 @@
 use super::{Editor, Input, Palette, RichAction};
-use cpui::{CursorIcon, Font, Key, Rect, Shortcut, Sizing, Ui};
+use cpui::{CursorIcon, Font, Key, Rect, Response, Shortcut, Sizing, Ui};
 use noteboard_document::{Block, Document, SemanticAnchor};
 
 impl Editor {
@@ -16,6 +16,35 @@ impl Editor {
 
     pub(in crate::rich) fn restore_boundary(&mut self, boundary: (SemanticAnchor, bool)) {
         self.pending_boundary = Some(boundary);
+    }
+
+    pub(in crate::rich) fn draw_rule(
+        &mut self,
+        ui: &mut Ui<'_>,
+        at: Option<SemanticAnchor>,
+        palette: Palette,
+    ) {
+        let canvas = ui.canvas(Sizing::FILL, 26.0);
+        let paint = |p: &mut cpui::Painter<'_>| {
+            p.rect(Rect::new(0.0, 12.0, p.size().0, 2.0), palette.border);
+        };
+        let Some(at) = at else {
+            canvas.paint(paint);
+            return;
+        };
+        let response = canvas.ime().shared_history().aria_label("分隔线").paint(paint);
+        if response.clicked() {
+            self.clear_selection();
+            self.boundary_node = Some(at.clone());
+            self.focus = true;
+            self.selection_changed = true;
+        }
+        if self.boundary.is_none() && self.boundary_node.as_ref() == Some(&at) {
+            self.read_boundary_input(ui, &response, at.block_index);
+        }
+        if !at.path.is_empty() {
+            self.paint_boundary_selection(ui, &at, response.rect(), palette);
+        }
     }
 
     pub(in crate::rich) fn paint_boundary_selection(
@@ -138,27 +167,31 @@ impl Editor {
                     self.select_boundary(boundary.clone());
                 }
                 if self.boundary.as_ref() == Some(&boundary) {
-                    if self.focus {
-                        ui.focus(&response);
-                        self.focus = false;
-                        ui.request_repaint();
-                    }
-                    if let Some(ime) = ui.ime_on(&response) {
-                        self.keyboard_block = Some(index);
-                        let input = ui.input();
-                        self.input = Some(Input {
-                            text: ime.text().to_owned(),
-                            composing: !ime.preedit().is_empty(),
-                            shortcuts: input.shortcuts.clone(),
-                            keys: input.keys.clone(),
-                            shift: input.shift,
-                            paste: input.shortcuts.contains(&Shortcut::command('v')),
-                            ..Input::default()
-                        });
-                    }
+                    self.read_boundary_input(ui, &response, index);
                 }
             },
         );
+    }
+
+    fn read_boundary_input(&mut self, ui: &mut Ui<'_>, response: &Response, index: usize) {
+        if self.focus {
+            ui.focus(response);
+            self.focus = false;
+            ui.request_repaint();
+        }
+        if let Some(ime) = ui.ime_on(response) {
+            self.keyboard_block = Some(index);
+            let input = ui.input();
+            self.input = Some(Input {
+                text: ime.text().to_owned(),
+                composing: !ime.preedit().is_empty(),
+                shortcuts: input.shortcuts.clone(),
+                keys: input.keys.clone(),
+                shift: input.shift,
+                paste: input.shortcuts.contains(&Shortcut::command('v')),
+                ..Input::default()
+            });
+        }
     }
 
     pub(super) fn adjacent_gap(
@@ -180,7 +213,7 @@ impl Editor {
     }
 
     pub(in crate::rich) fn selected_boundary_path(&self) -> Option<&SemanticAnchor> {
-        self.boundary.as_ref().map(|(at, _)| at)
+        self.boundary.as_ref().map(|(at, _)| at).or(self.boundary_node.as_ref())
     }
 
     pub(in crate::rich) fn selected_boundary_node(&self) -> Option<&SemanticAnchor> {
@@ -206,6 +239,46 @@ impl Editor {
         }
     }
 
+    pub(super) fn boundary_node_input(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        input: Input,
+        node: SemanticAnchor,
+    ) -> Option<RichAction> {
+        if input.composing {
+            return None;
+        }
+        if input.keys.iter().any(|key| matches!(key, Key::Backspace | Key::Delete)) {
+            return Some(RichAction::DeleteBoundaryNode { at: node, from: None });
+        }
+        let direction = input.keys.iter().find_map(|key| match key {
+            Key::Left | Key::Up => Some(false),
+            Key::Right | Key::Down | Key::Enter => Some(true),
+            _ => None,
+        });
+        if let Some(forward) = direction {
+            if let Some(gap) = self.adjacent_gap(&node, forward) {
+                if input.keys.contains(&Key::Enter) {
+                    return Some(RichAction::WriteAtBoundary {
+                        at: gap.0,
+                        after: gap.1,
+                        text: String::new(),
+                        slash: false,
+                    });
+                }
+                self.select_boundary(gap);
+            } else if let Some((first, last)) = node
+                .sibling(if forward { 1 } else { -1 })
+                .and_then(|neighbor| document.rich_subtree_text_range(&neighbor))
+            {
+                self.set_caret(if forward { first } else { last });
+            }
+            ui.request_repaint();
+        }
+        None
+    }
+
     pub(super) fn boundary_input(
         &mut self,
         ui: &mut Ui<'_>,
@@ -215,43 +288,6 @@ impl Editor {
         after: bool,
         document_path: Option<&std::path::Path>,
     ) -> Option<RichAction> {
-        if let Some(node) = self.boundary_node.clone() {
-            if input.composing {
-                return None;
-            }
-            if input
-                .keys
-                .iter()
-                .any(|key| matches!(key, Key::Backspace | Key::Delete))
-            {
-                return Some(RichAction::DeleteBoundaryNode(node));
-            }
-            let direction = input.keys.iter().find_map(|key| match key {
-                Key::Left | Key::Up => Some(false),
-                Key::Right | Key::Down | Key::Enter => Some(true),
-                _ => None,
-            });
-            if let Some(forward) = direction {
-                if let Some(gap) = self.adjacent_gap(&node, forward) {
-                    if input.keys.contains(&Key::Enter) {
-                        return Some(RichAction::WriteAtBoundary {
-                            at: gap.0,
-                            after: gap.1,
-                            text: String::new(),
-                            slash: false,
-                        });
-                    }
-                    self.select_boundary(gap);
-                } else if let Some((first, last)) = node
-                    .sibling(if forward { 1 } else { -1 })
-                    .and_then(|neighbor| document.rich_subtree_text_range(&neighbor))
-                {
-                    self.set_caret(if forward { first } else { last });
-                }
-                ui.request_repaint();
-            }
-            return None;
-        }
         if input.paste {
             if input.composing {
                 return None;

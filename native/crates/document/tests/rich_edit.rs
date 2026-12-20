@@ -167,6 +167,61 @@ fn cross_block_edit_keeps_marks_and_undoes_as_one_patch() {
 }
 
 #[test]
+fn deleting_a_section_removes_its_last_container_and_leaves_the_next_heading_editable() {
+    for body in ["- 甲\n- 乙", "1. 甲\n2. 乙", "- [x] 甲\n- [ ] 乙", "> 甲\n>\n> 乙", "::: fold \"组\"\n甲\n\n乙\n:::"] {
+        let source = format!("前文\n\n## 标题\n\n{body}\n\n## 后文");
+        let mut doc = Document::open(Format::Markdown, &source);
+        let start = doc.rich_block_text_range(1).unwrap().0;
+        let end = doc.rich_block_text_range(2).unwrap().1;
+        let caret = doc.replace_rich_selection(&end, &start, "").unwrap();
+        assert_eq!(doc.source(), "前文\n\n## 后文", "{body}");
+        assert_eq!(caret, doc.rich_block_text_range(1).unwrap().0);
+        doc.replace_rich_selection(&caret, &caret, "新").unwrap();
+        assert_eq!(doc.source(), "前文\n\n## 新后文");
+    }
+}
+
+#[test]
+fn replacing_across_nested_scopes_keeps_unselected_siblings_marks_and_task_state() {
+    let source = "- 前文\n- **左**删\n  - 子项\n\n---\n\n- [x] 删[右](https://example.test)\n- [ ] 后文";
+    for format in [Format::Markdown, Format::NoteBoard] {
+        let mut doc = Document::empty(format);
+        doc.sync_source(source).unwrap();
+        let from = doc.semantic_anchor_at(source.find('删').unwrap()).unwrap();
+        let to = doc.semantic_anchor_at(source.find('右').unwrap()).unwrap();
+        let caret = doc.replace_rich_selection(&from, &to, "新").unwrap();
+        assert_eq!(doc.block_slice().len(), 2, "{}", doc.source());
+        let left = &node(&doc, 0)["content"][1]["content"];
+        assert_eq!(left.as_array().unwrap().len(), 1);
+        assert_eq!(left[0]["content"][0]["marks"][0]["type"], "bold");
+        let right = &node(&doc, 1)["content"][0];
+        assert_eq!(right["attrs"]["checked"], true);
+        assert_eq!(right["content"][0]["content"][0]["marks"][0]["type"], "link");
+        assert_eq!(doc.rich_selection_text(&doc.rich_block_text_range(0).unwrap().0, &caret).unwrap(), "前文\n左新");
+        let disk = doc.try_serialize().unwrap();
+        let reopened = Document::open(format, &disk);
+        assert_eq!(reopened.rich_selection_text(&caret, &reopened.rich_block_text_range(1).unwrap().1).unwrap(), "\n右\n后文");
+        assert!(doc.undo());
+        assert_eq!(doc.source(), source);
+        assert!(doc.redo());
+        assert_eq!(doc.try_serialize().unwrap(), disk);
+    }
+}
+
+#[test]
+fn deleting_list_rows_inside_a_quote_keeps_the_unselected_sublist_and_next_row() {
+    let source = "> - 前\n>   - 子项\n> - 删除甲\n> - 删除乙\n> - 后";
+    let mut doc = Document::open(Format::Markdown, source);
+    let left = doc.semantic_anchor_at(source.find("删除甲").unwrap()).unwrap();
+    let right = doc.semantic_anchor_at(source.find("删除乙").unwrap() + "删除乙".len()).unwrap();
+    let caret = doc.replace_rich_selection(&left, &right, "").unwrap();
+    assert_eq!(node(&doc, 0)["content"][0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(doc.rich_selection_text(&doc.rich_block_text_range(0).unwrap().0, &caret).unwrap(), "前\n子项\n");
+    doc.replace_rich_selection(&caret, &caret, "新").unwrap();
+    assert!(doc.source().contains("新后"), "{}", doc.source());
+}
+
+#[test]
 fn rich_paste_preserves_clipboard_blocks_and_links_in_markdown() {
     let mut document = Document::empty(Format::Markdown);
     let source = "# Heading\n\n1. List item\n\n[Reference](https://example.test) and $x^2$\n\n| H |\n|---|\n| body |";

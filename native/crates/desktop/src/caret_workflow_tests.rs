@@ -1,10 +1,8 @@
 use super::*;
 
-#[test]
-fn rich_caret_survives_color_menu_over_a_table() {
+fn fixture(source: &str) -> (tempfile::TempDir, Harness) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("正文.md");
-    let source = "The body paragraph.\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
     fs::write(&path, source).unwrap();
     let mut h = Harness {
         app: Desktop::new(vec![path], false),
@@ -18,6 +16,13 @@ fn rich_caret_survives_color_menu_over_a_table() {
     for _ in 0..4 {
         h.frame();
     }
+    (dir, h)
+}
+
+#[test]
+fn rich_caret_survives_color_menu_over_a_table() {
+    let source = "The body paragraph.\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
+    let (_dir, mut h) = fixture(source);
     let body = h.context.accessibility().nodes.iter()
         .filter(|(_, node)| node.label() == Some("正文段落"))
         .filter_map(|(_, node)| node.bounds())
@@ -37,4 +42,60 @@ fn rich_caret_survives_color_menu_over_a_table() {
     h.shortcut('z');
     assert_eq!(text(&h), source);
     assert_eq!(h.frame().ime_area, Some(caret));
+}
+
+#[test]
+fn rich_caret_and_typing_follow_tab_to_the_next_paragraph() {
+    let source = "The first paragraph.\n\nThe second paragraph.\n\n- Last item.\n";
+    let (_dir, mut h) = fixture(source);
+    let mut paragraphs: Vec<_> = h.context.accessibility().nodes.iter()
+        .filter(|(_, node)| node.label() == Some("正文段落"))
+        .filter_map(|(_, node)| node.bounds())
+        .collect();
+    paragraphs.sort_by(|left, right| left.y0.total_cmp(&right.y0));
+    let [first, second, ..] = paragraphs[..] else { panic!("expected two paragraphs") };
+    let now = Instant::now();
+    h.context.input.time = Some(now);
+    h.click(first.x0 as f32 + 38., first.y0 as f32 + 10.);
+    h.key(Key::SelectAll);
+    let selection = h.app.active_tab().unwrap().ready().unwrap().source.selection();
+    assert_eq!(selection, 0..source.trim_end().len());
+
+    for ms in [650, 725, 800] {
+        h.context.input.time = Some(now + Duration::from_millis(ms));
+        h.click(first.x0 as f32 + 38., first.y0 as f32 + 10.);
+    }
+    let selection = h.app.active_tab().unwrap().ready().unwrap().source.selection();
+    assert_eq!(selection, 0.."The first paragraph.".len());
+
+    h.context.input.time = Some(now + Duration::from_millis(850));
+    h.key(Key::Tab);
+    let caret = h.frame().ime_area.expect("visible insertion point after Tab");
+    assert!(
+        caret.w <= 6. && caret.y >= second.y0 as f32 && caret.bottom() <= second.y1 as f32,
+        "expected an insertion point in the second paragraph, got {caret:?}"
+    );
+    let caret_pixels = |target: &Offscreen| {
+        let x = caret.x as usize;
+        let y = (caret.y + 0.5 * caret.h) as usize;
+        let image = target.snapshot();
+        image.pixels.chunks_exact(image.width as usize)
+            .skip(y.saturating_sub(42)).take(84)
+            .flat_map(|row| row[x.saturating_sub(42)..x+42].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let before = caret_pixels(&h.target);
+    h.context.input.time = Some(now + Duration::from_millis(875));
+    h.context.input.control_released_alone = true;
+    assert_eq!(h.frame().ime_area, Some(caret));
+    let changes = before.into_iter().zip(caret_pixels(&h.target))
+        .filter(|(before, after)| before != after)
+        .count();
+    assert!(changes > 80, "Ctrl should mark the insertion point");
+    h.context.input.text.push('X');
+    h.frame();
+    assert_eq!(
+        h.app.active_tab().unwrap().ready().unwrap().source.text(),
+        "The first paragraph.\n\nXThe second paragraph.\n\n- Last item.\n"
+    );
 }

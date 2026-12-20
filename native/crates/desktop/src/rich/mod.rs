@@ -1260,7 +1260,7 @@ impl Draw<'_, '_> {
             BlockKind::Code(language) => self.fenced_code(ui, &block.text, language, self.content.read_only),
             BlockKind::Math => self.math(ui, &block.text, None),
             BlockKind::Diagram(language) => self.diagram(ui, &block.text, language),
-            BlockKind::Rule => rule(ui, palette),
+            BlockKind::Rule => self.editor.draw_rule(ui, None, palette),
             BlockKind::Error => {
                 ui.column()
                     .w_fill()
@@ -1292,7 +1292,9 @@ impl Draw<'_, '_> {
     }
 
     fn node(&mut self, ui: &mut Ui<'_>, node: &Value, depth: usize) {
-        if !self.path.is_empty() && self.editor.selected_boundary_node().is_some_and(|at| at.block_index == self.index && at.path == self.path) {
+        if !self.path.is_empty() && kind(node) != "horizontalRule"
+            && self.editor.selected_boundary_node().is_some_and(|at| at.block_index == self.index && at.path == self.path)
+        {
             let (_, row) = ui.column().w_fill().children_with_response(|ui| self.bounded_node(ui, node, depth));
             let at = SemanticAnchor { block_index: self.index, path: self.path.clone(), byte_in_value: 0 };
             self.editor.paint_boundary_selection(ui, &at, row.rect(), self.content.palette);
@@ -1451,7 +1453,14 @@ impl Draw<'_, '_> {
             "mermaidBlock" => self.diagram(ui, attr(node, "code"), "mermaid"),
             "plantumlBlock" => self.diagram(ui, attr(node, "code"), "plantuml"),
             "infographicBlock" => self.diagram(ui, attr(node, "code"), "infographic"),
-            "horizontalRule" => rule(ui, palette),
+            "horizontalRule" => {
+                let at = (!self.content.read_only).then(|| SemanticAnchor {
+                    block_index: self.index,
+                    path: self.path.clone(),
+                    byte_in_value: 0,
+                });
+                self.editor.draw_rule(ui, at, palette);
+            }
             "annotationStore" => self.annotation_store(ui, node, depth),
             "annotationBody" => self.disclosure(ui, node, depth),
             "authoringRaw" => {
@@ -1839,16 +1848,6 @@ fn parse_color(input: &str) -> Option<Color> {
         }
         _ => None,
     }
-}
-
-fn rule(ui: &mut Ui<'_>, palette: Palette) {
-    ui.column().w_fill().py(12).children(|ui| {
-        ui.column()
-            .w_fill()
-            .h(2)
-            .bg(palette.border)
-            .children(|_| {});
-    });
 }
 
 fn placeholder(ui: &mut Ui<'_>, title: &str, message: &str, palette: Palette) {

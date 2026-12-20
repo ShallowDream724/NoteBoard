@@ -1,7 +1,8 @@
 use super::*;
 use crate::rich::{RichAction, handle_rich_action};
 use noteboard_document::{
-    BlockEdit, ContainerEdit, ContainerKind, RichFormat, TableArea, TableEdit, authored_block,
+    BlockEdit, ContainerEdit, ContainerKind, RichFormat, SemanticAnchor, TableArea, TableEdit,
+    authored_block,
 };
 use serde_json::json;
 
@@ -53,6 +54,153 @@ fn fixture(source: &str, name: &str) -> (tempfile::TempDir, Harness) {
         h.click_label("收起导航面板");
     }
     (dir, h)
+}
+
+#[test]
+fn replacing_all_from_the_body_keeps_typing_outside_a_removed_code_preview() {
+    let original = "```rust\nx\n```\n\n正文\n\n- 列表";
+    let (_dir, mut h) = fixture(original, "代码.md");
+    let (x, y) = button(&h, "正文段落").unwrap();
+    h.click(x, y);
+    h.key(Key::SelectAll);
+    for ch in ['新', '文'] {
+        h.context.input.text.push(ch);
+        h.frame();
+        h.frame();
+    }
+    let text = h.app.active_tab().unwrap().ready().unwrap().source.text();
+    assert_eq!(text, "新文");
+    focused_caret(&mut h);
+}
+
+#[test]
+fn deleting_before_a_code_preview_keeps_typing_at_the_cut() {
+    let original = "## 标题\n\n- 列表\n\n```rust\nx\n```\n\n末尾";
+    let (_dir, mut h) = fixture(original, "代码.md");
+    let id = h.app.active.unwrap();
+    let loaded = h.app.tab_mut(id).unwrap().ready_mut().unwrap();
+    let note = loaded.note.as_mut().unwrap();
+    let start = note.document.rich_block_text_range(0).unwrap().0;
+    let end = note.document.rich_block_text_range(1).unwrap().1;
+    note.view.restore_selection(loaded.source.revision(), (start, end));
+    for _ in 0..3 {
+        h.frame();
+    }
+    h.key(Key::Delete);
+    focused_caret(&mut h);
+    history(&mut h, false);
+    assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), original);
+    history(&mut h, true);
+    focused_caret(&mut h);
+    h.context.input.text.push('新');
+    h.frame();
+    assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), "新\n\n```rust\nx\n```\n\n末尾");
+}
+
+#[test]
+fn dragging_from_a_heading_into_a_list_supports_delete_undo_redo_and_typing() {
+    let original = "前文 *保留*\n\n## 2.3 标题\n\n- 第一项\n- 第二项\n- 第三项 **保留**\n\n## 2.4 下一节\n\n后文\n";
+    let deleted = "前文 *保留*\n\n- 第三项 **保留**\n\n## 2.4 下一节\n\n后文\n";
+    for key in [Key::Backspace, Key::Delete] {
+        let (_dir, mut h) = fixture(original, "笔记.md");
+        let mut paragraphs: Vec<_> = h.context.accessibility().nodes.iter()
+            .filter(|(_, node)| node.label() == Some("正文段落"))
+            .filter_map(|(_, node)| node.bounds())
+            .collect();
+        paragraphs.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        let (heading, item) = (paragraphs[1], paragraphs[3]);
+        h.context.input.pointer = Some(((heading.x0 + 1.) as f32, ((heading.y0 + heading.y1) / 2.) as f32));
+        h.frame();
+        h.context.input.pressed = true;
+        h.context.input.down = true;
+        h.frame();
+        h.context.input.pointer = Some(((item.x1 - 1.) as f32, ((item.y0 + item.y1) / 2.) as f32));
+        h.frame();
+        h.context.input.down = false;
+        h.context.input.released = true;
+        h.frame();
+
+        let note = h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap();
+        let selection = note.view.statistics_selection().unwrap().clone();
+        assert_eq!(note.document.rich_selection_text(&selection.0, &selection.1).unwrap(), "2.3 标题\n第一项\n第二项");
+        h.key(key);
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), deleted);
+        let caret = focused_caret(&mut h);
+        history(&mut h, false);
+        let loaded = h.app.active_tab().unwrap().ready().unwrap();
+        assert_eq!(loaded.source.text(), original);
+        assert_eq!(loaded.note.as_ref().unwrap().view.statistics_selection(), Some(&selection));
+        history(&mut h, true);
+        assert_eq!(focused_caret(&mut h), caret);
+        h.context.input.text.push('新');
+        h.frame();
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), deleted.replace("第三项", "新第三项"));
+    }
+}
+
+#[test]
+fn adjacent_rule_deletion_keeps_the_typing_edge_through_history() {
+    for (source, key, paragraph, expected) in [
+        ("甲\n\n---\n\n乙", Key::Delete, SemanticAnchor::block(0), "甲新"),
+        ("甲\n\n---\n\n乙", Key::Backspace, SemanticAnchor::block(2), "新乙"),
+        (
+            "> 甲\n>\n> ---\n>\n> 乙\n\n丙",
+            Key::Backspace,
+            SemanticAnchor { block_index: 0, path: vec![2], byte_in_value: 0 },
+            "新乙",
+        ),
+    ] {
+        let (_dir, mut h) = fixture(source, "分隔线.md");
+        let id = h.app.active.unwrap();
+        let loaded = h.app.tab_mut(id).unwrap().ready_mut().unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        let (start, end) = note.document.rich_subtree_text_range(&paragraph).unwrap();
+        let caret = if key == Key::Delete { end } else { start };
+        note.view.restore_selection(loaded.source.revision(), (caret.clone(), caret));
+        for _ in 0..3 {
+            h.frame();
+        }
+        focused_caret(&mut h);
+
+        h.key(key);
+        let current = h.app.active_tab().unwrap().ready().unwrap().source.text();
+        assert!(!current.contains("---"));
+        assert!(current.contains('甲') && current.contains('乙'));
+        history(&mut h, false);
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), source);
+        history(&mut h, true);
+        focused_caret(&mut h);
+        h.context.input.text.push_str("新");
+        h.frame();
+        let current = h.app.active_tab().unwrap().ready().unwrap().source.text();
+        assert!(current.contains(expected), "{current}");
+        if !paragraph.path.is_empty() {
+            assert!(current.contains("> 新乙") && current.ends_with('丙'));
+        }
+    }
+}
+
+#[test]
+fn clicking_a_rule_deletes_only_that_block() {
+    for (source, key, retained) in [
+        ("---", Key::Delete, None),
+        ("- 甲\n\n---\n\n- 乙", Key::Backspace, Some(("- 甲", "- 乙"))),
+        ("> 甲\n>\n> ---\n>\n> 乙", Key::Delete, Some(("> 甲", "> 乙"))),
+    ] {
+        let (_dir, mut h) = fixture(source, "分隔线.md");
+        h.click_label("分隔线");
+        h.key(key);
+        let current = h.app.active_tab().unwrap().ready().unwrap().source.text();
+        assert!(!current.contains("---"), "{current}");
+        if let Some((first, last)) = retained {
+            assert!(current.contains(first) && current.contains(last), "{current}");
+        } else {
+            assert_eq!(current, "");
+            focused_caret(&mut h);
+        }
+        history(&mut h, false);
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), source);
+    }
 }
 
 #[test]
