@@ -21,7 +21,7 @@ fn keys_after_tab_wait_and_keep_their_place() {
     let mut input = Input::default();
     input.keys.push(Key::Left);
     input.push_key(Key::Tab);
-    input.push_key(Key::Backspace);
+    input.push_key_event(Key::Backspace, true);
     input.text.push('z');
     input.hold_later();
     assert_eq!(input.keys, [Key::Left, Key::Tab]);
@@ -33,9 +33,25 @@ fn keys_after_tab_wait_and_keep_their_place() {
         (input.text.as_str(), input.keys.as_slice()),
         ("", &[Key::Backspace][..])
     );
+    assert!(!input.has_fresh_key_press(Key::Backspace));
     input.end_frame();
     input.release_held();
     assert_eq!(input.text, "z");
+}
+
+#[test]
+fn a_fresh_press_survives_focus_replay_with_older_repeats() {
+    let mut input = Input::default();
+    input.push_key_event(Key::Delete, true);
+    assert!(!input.has_fresh_key_press(Key::Delete));
+    input.push_key(Key::Delete);
+    assert!(input.hold_for_focus(KeySet::default()));
+    assert!(!input.has_fresh_key_press(Key::Delete));
+    input.end_frame();
+    assert!(input.release_held());
+    assert!(input.has_fresh_key_press(Key::Delete));
+    input.end_frame();
+    assert!(!input.has_fresh_key_press(Key::Delete));
 }
 
 #[test]

@@ -181,6 +181,60 @@ fn adjacent_rule_deletion_keeps_the_typing_edge_through_history() {
 }
 
 #[test]
+fn adjacent_structure_deletion_requires_two_presses_and_preserves_the_typing_edge() {
+    for (source, key, paragraph, retained, typed) in [
+        ("甲\n\n```rust\nx\n```\n\n乙", Key::Delete, SemanticAnchor::block(0), "甲\n\n乙", "甲新\n\n乙"),
+        ("甲\n\n$$\nx^2\n$$\n\n乙", Key::Backspace, SemanticAnchor::block(2), "甲\n\n乙", "甲\n\n新乙"),
+        (
+            "> 甲\n>\n> > [!NOTE]\n> > 提示\n>\n> 乙\n\n丙",
+            Key::Backspace,
+            SemanticAnchor { block_index: 0, path: vec![2], byte_in_value: 0 },
+            "> 甲\n> \n> 乙\n\n丙",
+            "> 甲\n> \n> 新乙\n\n丙",
+        ),
+    ] {
+        let (_dir, mut h) = fixture(source, "结构块.md");
+        let id = h.app.active.unwrap();
+        let loaded = h.app.tab_mut(id).unwrap().ready_mut().unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        let (start, end) = note.document.rich_subtree_text_range(&paragraph).unwrap();
+        let caret = if key == Key::Delete { end } else { start };
+        let caret_byte = note.document.source_byte_at(&caret).unwrap();
+        note.view.restore_selection(loaded.source.revision(), (caret.clone(), caret));
+        for _ in 0..3 {
+            h.frame();
+        }
+        h.key(key);
+        for _ in 0..3 {
+            h.context.input.push_key_event(key, true);
+            h.frame();
+        }
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), source);
+        h.key(Key::Escape);
+        let loaded = h.app.active_tab().unwrap().ready().unwrap();
+        assert_eq!(loaded.source.selection(), caret_byte..caret_byte);
+        focused_caret(&mut h);
+        h.context.input.push_key_event(key, true);
+        h.frame();
+        h.key(key);
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), source);
+        h.key(key);
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), retained);
+        focused_caret(&mut h);
+
+        history(&mut h, false);
+        let loaded = h.app.active_tab().unwrap().ready().unwrap();
+        assert_eq!(loaded.source.text(), source);
+        assert_eq!(loaded.source.selection(), caret_byte..caret_byte);
+        history(&mut h, true);
+        focused_caret(&mut h);
+        h.context.input.text.push_str("新");
+        h.frame();
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.text(), typed);
+    }
+}
+
+#[test]
 fn clicking_a_rule_deletes_only_that_block() {
     for (source, key, retained) in [
         ("---", Key::Delete, None),

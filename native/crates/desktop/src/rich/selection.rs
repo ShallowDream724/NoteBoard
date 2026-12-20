@@ -69,11 +69,18 @@ pub(super) struct Editor {
     pub(super) pending_paste: Option<clipboard::PendingPaste>,
     completed_formula: Option<SemanticAnchor>,
     boundary: Option<(SemanticAnchor, bool)>,
-    boundary_node: Option<SemanticAnchor>,
+    boundary_node: Option<BoundaryNode>,
     pending_boundary: Option<(SemanticAnchor, bool)>,
     boundaries: Vec<(SemanticAnchor, bool)>,
     hovered_boundary: Option<(SemanticAnchor, bool)>,
     boundary_button: Option<Rect>,
+}
+
+struct BoundaryNode {
+    at: SemanticAnchor,
+    // When reached from a text caret, that paragraph keeps keyboard focus.
+    confirmation: Option<Key>,
+    highlight_rect: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +317,9 @@ impl Editor {
             self.dragging = None;
         }
         self.regions.clear();
+        if let Some(node) = &mut self.boundary_node {
+            node.highlight_rect = None;
+        }
         self.context_menu_open = false;
         self.code_context = None;
         self.boundaries.clear();
@@ -327,6 +337,7 @@ impl Editor {
     }
 
     pub(super) fn restore_selection(&mut self, version: u64, selection: Selection) {
+        self.boundary_node = None;
         self.restore = Some((version, selection.clone()));
         self.selection = Some(selection);
         self.focus = true;
@@ -625,7 +636,8 @@ impl Editor {
                 self.find_hit = None;
             }
             let found = self.find_hit.as_ref().filter(|(at, _)| in_paragraph(at, block, path));
-            region.paint(p, nodes, style, palette, &formulas, found.or(self.selection.as_ref()), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash), &mut self.caret_motion);
+            let selection = self.selection.as_ref().filter(|_| !self.awaiting_boundary_delete());
+            region.paint(p, nodes, style, palette, &formulas, found.or(selection), pointer, found.is_some(), self.focus || self.selection_changed, self.slash.as_ref().map(Slash::query).map(InlineOverlay::Slash), &mut self.caret_motion);
             self.regions.push(region);
         });
         if response.focused() {
@@ -893,9 +905,17 @@ impl Editor {
                 self.dragging = None;
             }
         }
+        if self.awaiting_boundary_delete()
+            && (self.input.is_none() || ui.input().pressed || ui.input().secondary
+                || self.pending_boundary_rect(viewport).is_none())
+        {
+            self.boundary_node = None;
+            ui.request_repaint();
+        }
         let in_completion = self.callout_completion.under_pointer(ui.input().pointer);
         let marker_caret = self.selection.as_ref().and_then(|(from, to)| {
             (from == to
+                && !self.awaiting_boundary_delete()
                 && !self.annotation_body
                 && self.caption_label.is_none()
                 && self.slash.is_none()
@@ -911,6 +931,9 @@ impl Editor {
         if action.is_some() {
             self.selection_changed = false;
             return action;
+        }
+        if let Some(rect) = self.pending_boundary_rect(viewport) {
+            Self::paint_boundary_rect(ui, rect, palette, true);
         }
         if let Some(rect) = self.selection.as_ref().and_then(|(_, head)| self.caret_rect(head))
             && (viewport.h <= 0.0 || rect.intersect(viewport).h > 0.0)
@@ -940,7 +963,7 @@ impl Editor {
                         .or_else(|| document.source_byte_at(at)).unwrap_or(block.range.start) };
                 return Some(RichAction::MoveSelection(edge..edge));
             }
-            if let Some(at) = &self.boundary_node {
+            if let Some(at) = self.selected_boundary_node().filter(|_| !self.awaiting_boundary_delete()) {
                 let edge = document.source_byte_at(at)
                     .unwrap_or(document.block_slice().get(at.block_index)?.range.start);
                 return Some(RichAction::MoveSelection(edge..edge));
@@ -960,8 +983,28 @@ impl Editor {
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
         let input = self.input.take()?;
-        if let Some(node) = self.boundary_node.clone() {
-            return self.boundary_node_input(ui, document, input, node);
+        if let Some(node) = &self.boundary_node {
+            let Some(key) = node.confirmation else {
+                return self.boundary_node_input(ui, document, input, node.at.clone());
+            };
+            if input.keys.contains(&Key::Escape) {
+                self.boundary_node = None;
+                ui.take_key(Key::Escape);
+                ui.request_repaint();
+                return None;
+            }
+            if input.text.is_empty() && !input.paste && !input.composing
+                && input.keys.iter().all(|pressed| *pressed == key)
+            {
+                if ui.input().has_fresh_key_press(key) {
+                    let from = self.selection.as_ref()?.1.clone();
+                    let at = self.boundary_node.take()?.at;
+                    return Some(RichAction::DeleteBoundaryNode { at, from: Some(from) });
+                }
+                return None;
+            }
+            self.boundary_node = None;
+            ui.request_repaint();
         }
         if let Some((at, after)) = self.boundary.clone() {
             return self.boundary_input(ui, document, input, at, after, document_path);
@@ -1128,13 +1171,20 @@ impl Editor {
                             return Some(RichAction::JoinPreviousList(head));
                         }
                     }
+                    if self.caption_label.is_none()
+                        && let Some(at) = document.rich_adjacent_structure(&head, key == Key::Delete)
+                    {
+                        if document.rich_subtree_node(&at).is_some_and(|node| kind(node) == "horizontalRule") {
+                            return Some(RichAction::DeleteBoundaryNode { at, from: Some(head) });
+                        }
+                        if ui.input().has_fresh_key_press(key) {
+                            self.boundary_node = Some(BoundaryNode { at, confirmation: Some(key), highlight_rect: None });
+                            ui.request_repaint();
+                        }
+                        return None;
+                    }
                     if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
                         return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
-                    }
-                    if self.caption_label.is_none()
-                        && let Some(at) = document.rich_adjacent_rule(&head, key == Key::Delete)
-                    {
-                        return Some(RichAction::DeleteBoundaryNode { at, from: Some(head) });
                     }
                     if let Some(next) = self.step(&head, key == Key::Delete, true) {
                         if head.block_index.abs_diff(next.block_index) > 1 {
@@ -1190,6 +1240,7 @@ impl Editor {
     }
 
     fn move_to(&mut self, caret: SemanticAnchor, extend: bool) {
+        self.boundary_node = None;
         self.dismiss_selection_toolbar = false;
         if self
             .selection
@@ -2464,7 +2515,7 @@ mod tests {
         cx.frame(&mut target, &mut pane);
         cx.input.keys.push(Key::Delete);
         cx.frame(&mut target, &mut pane);
-        assert_eq!(pane.view.editor.boundary_node, Some(table_at));
+        assert_eq!(pane.view.editor.selected_boundary_node(), Some(&table_at));
         cx.input.keys.push(Key::Left);
         cx.frame(&mut target, &mut pane);
         cx.frame(&mut target, &mut pane);
@@ -2492,6 +2543,53 @@ mod tests {
         cx.input.text = "段内".into();
         cx.frame(&mut target, &mut pane);
         assert!(matches!(pane.action, Some(RichAction::WriteAtBoundary { at, after:true, text, .. }) if at == formula && text == "段内"));
+    }
+
+    #[test]
+    fn pointer_and_text_cancel_structural_delete_confirmation() {
+        let source = "前文\n\n```rust\nx\n```\n\n后文";
+        let mut pane = Pane {
+            view: RichView::new(),
+            document: Document::open(Format::Markdown, source),
+            action: None,
+        };
+        let caret = pane.document.rich_block_text_range(2).unwrap().0;
+        pane.view.restore_selection(0, (caret.clone(), caret.clone()));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(680.0, 440.0, 1.0).unwrap();
+        for _ in 0..3 {
+            cx.frame(&mut target, &mut pane);
+        }
+        let rect = pane.view.editor.caret_rect(&caret).unwrap();
+        cx.input.push_key(Key::Backspace);
+        cx.frame(&mut target, &mut pane);
+        assert_eq!(pane.view.editor.selected_boundary_node(), Some(&SemanticAnchor::block(1)));
+        cx.frame(&mut target, &mut pane);
+        let block = pane.view.editor.boundary_node.as_ref().unwrap().highlight_rect.unwrap();
+        let lower_half = Rect::new(block.x, block.y + block.h * 0.5, block.w, block.h * 0.5);
+        let clipped = pane.view.editor.pending_boundary_rect(lower_half).unwrap();
+        assert_eq!(clipped.y, lower_half.y);
+        assert!((clipped.h - lower_half.h).abs() < 0.1);
+        let below_block = Rect::new(block.x, block.bottom() + 1.0, block.w, 20.0);
+        assert!(pane.view.editor.pending_boundary_rect(below_block).is_none());
+        cx.input.pointer = Some((rect.x, rect.y + rect.h * 0.5));
+        cx.input.pressed = true;
+        cx.input.down = true;
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.view.editor.selected_boundary_node().is_none());
+        cx.input.down = false;
+        cx.input.released = true;
+        cx.frame(&mut target, &mut pane);
+        cx.input.push_key(Key::Backspace);
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.view.editor.awaiting_boundary_delete());
+        cx.input.text.push('新');
+        cx.frame(&mut target, &mut pane);
+        assert!(pane.view.editor.selected_boundary_node().is_none());
+        let Some(RichAction::ReplaceSelection { from, to, text }) = pane.action.take() else {
+            panic!("typing must continue in the original paragraph");
+        };
+        assert_eq!((from, to, text), (caret.clone(), caret, "新".into()));
     }
 
     #[test]

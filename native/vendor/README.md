@@ -26,6 +26,8 @@ Windows 精确触控板通过 Direct Manipulation 上报手指移动和系统惯
 
 窗口在快捷键分发之前识别左右 Ctrl 的独立按下和松开，触发单帧事件 `Input::control_released_alone`。Windows 在每次真正按下 Ctrl 时读取当前窗口线程的按键状态。按住期间可滚动，组合键、鼠标点击、实际组字和失焦会取消本次手势。忽略合成按键、迟到的无关松键和空预编辑，避免一次漏收松键持续阻塞后续定位。
 
+窗口将平台自动重复标记随编辑键一起传递，按键延后处理或随焦点重放时也会保留。需要按一次确认的操作可用 `Input::has_fresh_key_press` 判断本轮输入是否包含一次新的按下。模拟输入可用 `Input::push_key_event` 指定重复标记。
+
 正文通过 `Ui::grapheme_advances` 在完整文本中测量字素位置。部分选中的文字用 `Painter::text_clipped_x` 在原文上分区着色，保持标点挤压和字形组合。`Painter::fill_path_overhanging` 只扩大指定路径的横向绘制范围，重绘区域包含超出的部分，父级裁切与命中区域保持原样。
 
 扫描字体文件时，`FontFamily::aliases` 收集最接近常规字重的字体族名、全名和 PostScript 名。选择器通过 `FontFamily::name_key` 和 `FontFamily::lookup` 复用渲染器的名称索引。标准族名优先，其次是唯一的本地化别名，再其次是英文前缀后完整且唯一的中文短名。重名时保留候选供用户选择。目录和索引在进程内各初始化一次。

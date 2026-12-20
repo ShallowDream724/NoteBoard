@@ -838,10 +838,10 @@ pub struct Input {
     /// The wheel came with Control held by its own account, as a Windows touchpad pinch does.
     pub(crate) wheel_control: bool,
     /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
-    key_text: Vec<(Key, usize)>,
+    key_text: Vec<KeyPress>,
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
-    held_keys: Vec<(Key, usize)>,
+    held_keys: Vec<KeyPress>,
     /// The current keyboard input held while a programmatic focus request is validated.
     held_focus: HeldFocusInput,
 }
@@ -850,8 +850,16 @@ pub struct Input {
 struct HeldFocusInput {
     text: String,
     keys: Vec<Key>,
+    key_text: Vec<KeyPress>,
     paste: bool,
     phase: FocusInputPhase,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyPress {
+    key: Key,
+    at: usize,
+    repeat: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -889,8 +897,21 @@ impl Input {
     /// assert_eq!(ctx.input.keys, [Key::Backspace]);
     /// ```
     pub fn push_key(&mut self, key: Key) {
+        self.push_key_event(key, false);
+    }
+
+    /// Adds an editing key with the platform's auto-repeat flag.
+    pub fn push_key_event(&mut self, key: Key, repeat: bool) {
         self.keys.push(key);
-        self.key_text.push((key, self.text.len()));
+        self.key_text.push(KeyPress { key, at: self.text.len(), repeat });
+    }
+
+    /// Whether this input includes a press of the editing key started by the user.
+    /// Direct additions to `keys` also count as presses.
+    pub fn has_fresh_key_press(&self, key: Key) -> bool {
+        let presses = self.held_focus.phase.for_widget(&self.key_text, &self.held_focus.key_text);
+        let repeats = presses.iter().filter(|press| press.key == key && press.repeat).count();
+        self.widget_keys().iter().filter(|&&pressed| pressed == key).count() > repeats
     }
 
     /// Adds a key pressed with the modifier keys held, as a window delivers it: the shortcut
@@ -912,12 +933,16 @@ impl Input {
     /// assert_eq!(ctx.input.keys, [Key::Undo]);
     /// ```
     pub fn push_shortcut(&mut self, shortcut: Shortcut) {
+        self.push_shortcut_event(shortcut, false);
+    }
+
+    pub(crate) fn push_shortcut_event(&mut self, shortcut: Shortcut, repeat: bool) {
         self.shortcuts.push(shortcut);
         if shortcut.pastes() {
             return;
         }
         if let Some(key) = shortcut.editing() {
-            self.push_key(key);
+            self.push_key_event(key, repeat);
             if key == Key::Space {
                 self.text.push(' ');
             }
@@ -928,28 +953,28 @@ impl Input {
     /// text after it, or Tab with anything after it. Space is not one, as its text comes with it.
     pub(crate) fn hold_later(&mut self) {
         let (text, recorded) = (&self.text, &self.key_text);
-        let split = recorded.iter().enumerate().position(|(n, &(key, at))| {
+        let split = recorded.iter().enumerate().position(|(n, &KeyPress { key, at, .. })| {
             if key == Key::Space {
                 return false;
             }
             let later = &recorded[n + 1..];
-            let next = (later.iter().find(|&&(k, _)| k != Key::Space)).map_or(text.len(), |k| k.1);
+            let next = later.iter().find(|press| press.key != Key::Space).map_or(text.len(), |press| press.at);
             next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
         });
         let Some(n) = split else {
             return;
         };
-        let at = self.key_text[n].1;
+        let at = self.key_text[n].at;
         let later = &self.key_text[n + 1..];
         // The held keys are the last of `keys` that match them; keys pushed directly stay.
         let mut end = self.keys.len();
-        for &(key, _) in later.iter().rev() {
+        for &KeyPress { key, .. } in later.iter().rev() {
             if let Some(i) = self.keys[..end].iter().rposition(|&k| k == key) {
                 self.keys.remove(i);
                 end = i;
             }
         }
-        self.held_keys.extend(later.iter().map(|&(key, from)| (key, from - at)));
+        self.held_keys.extend(later.iter().map(|press| KeyPress { at: press.at - at, ..*press }));
         self.key_text.truncate(n + 1);
         self.held_text.push_str(&self.text[at..]);
         self.text.truncate(at);
@@ -972,7 +997,7 @@ impl Input {
         }
         std::mem::swap(&mut self.text, &mut self.held_focus.text);
         std::mem::swap(&mut self.keys, &mut self.held_focus.keys);
-        self.key_text.clear();
+        std::mem::swap(&mut self.key_text, &mut self.held_focus.key_text);
         self.shortcuts.retain(|shortcut| !shortcut.pastes());
         self.held_focus.paste = paste;
         self.held_focus.phase = FocusInputPhase::Held;
@@ -1031,7 +1056,7 @@ impl Input {
         }
         std::mem::swap(&mut self.text, &mut self.held_text);
         std::mem::swap(&mut self.key_text, &mut self.held_keys);
-        self.keys.extend(self.key_text.iter().map(|&(key, _)| key));
+        self.keys.extend(self.key_text.iter().map(|press| press.key));
         true
     }
 
@@ -1041,6 +1066,7 @@ impl Input {
             self.held_focus.phase = FocusInputPhase::Spent;
             self.held_focus.text.clear();
             self.held_focus.keys.clear();
+            self.held_focus.key_text.clear();
             self.held_focus.paste = false;
         }
         (self.pressed, self.released, self.cancel) = (false, false, false);

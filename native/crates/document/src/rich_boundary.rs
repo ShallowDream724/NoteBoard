@@ -1,4 +1,4 @@
-use super::{project_change, project_edits, selection_error};
+use super::{project_change, project_edits, rich_block::document_metadata, selection_error};
 use crate::{
     Block, Document, EditError, SemanticAnchor, children, markdown, node_at, node_at_mut,
     set_children, ty,
@@ -17,6 +17,31 @@ impl Block {
             ty(node),
             "paragraph" | "heading" | "annotationStore" | "documentPresentation" | "nativeError"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BlockEdit;
+
+    #[test]
+    fn adjacent_annotated_block_can_be_deleted_without_removing_other_notes() {
+        let mut doc = Document::from_markdown_source("正文\n\n$$\nx^2\n$$\n\n下文".to_owned());
+        let formula = SemanticAnchor::block(1);
+        doc.create_rich_annotation(&formula, &formula, "公式说明").unwrap();
+        let text = doc.semantic_anchor_at(doc.source().find("下文").unwrap()).unwrap();
+        let (first, last) = doc.rich_block_text_range(text.block_index).unwrap();
+        doc.create_rich_annotation(&first, &last, "下文说明").unwrap();
+
+        let text = doc.semantic_anchor_at(doc.source().find("下文").unwrap()).unwrap();
+        let first = doc.rich_block_text_range(text.block_index).unwrap().0;
+        let selected = doc.rich_adjacent_structure(&first, false).unwrap();
+        assert_eq!(ty(doc.rich_subtree_node(&selected).unwrap()), "mathBlock");
+        doc.edit_rich_blocks(selected.block_index..selected.block_index + 1, BlockEdit::Delete)
+            .unwrap();
+        assert!(!doc.source().contains("x^2"));
+        assert!(doc.source().contains("下文说明"));
     }
 }
 
@@ -88,8 +113,8 @@ impl Document {
         .then_some((parent, index))
     }
 
-    /// The rule immediately beyond a text caret in the same writing scope.
-    pub fn rich_adjacent_rule(&self, caret: &SemanticAnchor, forward: bool) -> Option<SemanticAnchor> {
+    /// The structural block immediately beyond a paragraph edge in the same writing scope.
+    pub fn rich_adjacent_structure(&self, caret: &SemanticAnchor, forward: bool) -> Option<SemanticAnchor> {
         let mut paragraph = caret.clone();
         paragraph.byte_in_value = 0;
         while !matches!(ty(self.rich_subtree_node(&paragraph)?), "paragraph" | "heading") {
@@ -99,11 +124,17 @@ impl Document {
         if *caret != if forward { last } else { first } {
             return None;
         }
-        let rule = paragraph.sibling(if forward { 1 } else { -1 })?;
-        if !rule.path.is_empty() {
-            self.nested_boundary_parent(&rule)?;
+        let direction = if forward { 1 } else { -1 };
+        let mut neighbor = paragraph.sibling(direction)?;
+        while neighbor.path.is_empty()
+            && self.block_slice().get(neighbor.block_index)?.node.as_ref().is_some_and(document_metadata)
+        {
+            neighbor = neighbor.sibling(direction)?;
         }
-        (ty(self.rich_subtree_node(&rule)?) == "horizontalRule").then_some(rule)
+        if !neighbor.path.is_empty() {
+            self.nested_boundary_parent(&neighbor)?;
+        }
+        Block::is_structural_node(self.rich_subtree_node(&neighbor)?).then_some(neighbor)
     }
 
     pub fn empty_rich_boundary_paragraph(&self, at: &SemanticAnchor) -> bool {
@@ -226,7 +257,7 @@ impl Document {
         let visible = |(_i, b): &(usize, &Block)| {
             !b.node
                 .as_ref()
-                .is_some_and(|n| matches!(ty(n), "annotationStore" | "documentPresentation"))
+                .is_some_and(document_metadata)
         };
         let left = blocks[..index].iter().enumerate().rev().find(visible);
         let right = blocks.iter().enumerate().skip(index + 1).find(visible);

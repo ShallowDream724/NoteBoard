@@ -1,4 +1,4 @@
-use super::{Editor, Input, Palette, RichAction};
+use super::{BoundaryNode, Editor, Input, Palette, RichAction};
 use cpui::{CursorIcon, Font, Key, Rect, Response, Shortcut, Sizing, Ui};
 use noteboard_document::{Block, Document, SemanticAnchor};
 
@@ -35,11 +35,13 @@ impl Editor {
         let response = canvas.ime().shared_history().aria_label("分隔线").paint(paint);
         if response.clicked() {
             self.clear_selection();
-            self.boundary_node = Some(at.clone());
+            self.boundary_node = Some(BoundaryNode { at: at.clone(), confirmation: None, highlight_rect: None });
             self.focus = true;
             self.selection_changed = true;
         }
-        if self.boundary.is_none() && self.boundary_node.as_ref() == Some(&at) {
+        if self.boundary.is_none() && self.selected_boundary_node() == Some(&at)
+            && !self.awaiting_boundary_delete()
+        {
             self.read_boundary_input(ui, &response, at.block_index);
         }
         if !at.path.is_empty() {
@@ -48,23 +50,35 @@ impl Editor {
     }
 
     pub(in crate::rich) fn paint_boundary_selection(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         at: &SemanticAnchor,
         rect: Rect,
         palette: Palette,
     ) {
-        if self.boundary_node.as_ref() == Some(at) && rect.h > 0.0 {
-            ui.decorative_overlay_with(
-                cpui::Place::At(rect.x, rect.y),
-                cpui::Style::column()
-                    .w(rect.w)
-                    .h(rect.h)
-                    .border(2., palette.accent)
-                    .rounded(4),
-                |_| {},
-            );
+        if let Some(node) = &mut self.boundary_node && &node.at == at && rect.h > 0.0 {
+            node.highlight_rect = Some(rect);
+            if node.confirmation.is_none() {
+                Self::paint_boundary_rect(ui, rect, palette, false);
+            }
         }
+    }
+
+    pub(super) fn pending_boundary_rect(&self, viewport: Rect) -> Option<Rect> {
+        let node = self.boundary_node.as_ref()?;
+        node.confirmation?;
+        let rect = node.highlight_rect?.intersect(viewport);
+        (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
+    }
+
+    pub(super) fn paint_boundary_rect(ui: &mut Ui<'_>, rect: Rect, palette: Palette, tint: bool) {
+        let style = cpui::Style::column()
+            .w(rect.w)
+            .h(rect.h)
+            .border(2., palette.accent)
+            .rounded(4);
+        let style = if tint { style.bg(palette.accent.alpha(0.10)) } else { style };
+        ui.decorative_overlay(cpui::Place::At(rect.x, rect.y), style);
     }
 
     pub(in crate::rich) fn boundary_row(
@@ -213,11 +227,15 @@ impl Editor {
     }
 
     pub(in crate::rich) fn selected_boundary_path(&self) -> Option<&SemanticAnchor> {
-        self.boundary.as_ref().map(|(at, _)| at).or(self.boundary_node.as_ref())
+        self.boundary.as_ref().map(|(at, _)| at).or(self.selected_boundary_node())
     }
 
     pub(in crate::rich) fn selected_boundary_node(&self) -> Option<&SemanticAnchor> {
-        self.boundary_node.as_ref()
+        self.boundary_node.as_ref().map(|node| &node.at)
+    }
+
+    pub(super) fn awaiting_boundary_delete(&self) -> bool {
+        self.boundary_node.as_ref().is_some_and(|node| node.confirmation.is_some())
     }
 
     pub(super) fn boundary_from_text(
@@ -249,7 +267,7 @@ impl Editor {
         if input.composing {
             return None;
         }
-        if input.keys.iter().any(|key| matches!(key, Key::Backspace | Key::Delete)) {
+        if [Key::Backspace, Key::Delete].iter().any(|&key| input.keys.contains(&key) && ui.input().has_fresh_key_press(key)) {
             return Some(RichAction::DeleteBoundaryNode { at: node, from: None });
         }
         let direction = input.keys.iter().find_map(|key| match key {
@@ -336,7 +354,7 @@ impl Editor {
                     {
                         self.set_caret(if backwards { last } else { first });
                     } else {
-                        self.boundary_node = Some(target);
+                        self.boundary_node = Some(BoundaryNode { at: target, confirmation: None, highlight_rect: None });
                     }
                     ui.request_repaint();
                 }

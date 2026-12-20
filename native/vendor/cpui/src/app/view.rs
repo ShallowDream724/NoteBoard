@@ -1570,7 +1570,7 @@ impl View {
                 mods: platform::mods(modifiers),
                 key,
             };
-            input.push_shortcut(shortcut);
+            input.push_shortcut_event(shortcut, event.repeat);
             if shortcut.pastes() {
                 if let Some(text) = platform::clipboard_text() {
                     input.text.push_str(&text);

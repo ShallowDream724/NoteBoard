@@ -452,7 +452,7 @@ fn content_block(document: &Document, index: usize) -> Result<&Block, EditError>
         .ok_or_else(selection_error)
 }
 
-fn document_metadata(node: &Value) -> bool {
+pub(super) fn document_metadata(node: &Value) -> bool {
     matches!(ty(node), "annotationStore" | "documentPresentation")
 }
 
