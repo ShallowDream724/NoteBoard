@@ -1,14 +1,17 @@
 use super::RichAction;
 use crate::palette::Palette;
-use crate::source::{CompletionIcon, VisualHint, visual_hints};
+use crate::source::ColorHint;
+use crate::source::{CompletionIcon, VisualHint, paint_completion_number, visual_hints_at};
 use cpui::{CursorIcon, Font, Key, Place, Rect, Scrollbar, Sizing, Ui};
 use noteboard_document::{CalloutKind, Document, SemanticAnchor};
+use std::ops::Range;
 
 const ROW_HEIGHT: f32 = 42.;
 
 #[derive(Default)]
 pub(super) struct Completion {
     marker: Option<Marker>,
+    color: Option<(ColorHint, SemanticAnchor, SemanticAnchor)>,
     checked: Option<(u64, SemanticAnchor)>,
 }
 
@@ -19,13 +22,15 @@ enum Candidate {
 
 struct Marker {
     caret: SemanticAnchor,
-    from: Option<SemanticAnchor>,
+    replace: Option<(SemanticAnchor, SemanticAnchor)>,
     choices: Vec<Candidate>,
     selected: Option<usize>,
     pointer: Option<(f32, f32)>,
     offset: f32,
     reveal: bool,
     popup: Rect,
+    viewport: Rect,
+    numbered: Range<usize>,
 }
 
 pub(super) enum KeyAction {
@@ -35,14 +40,19 @@ pub(super) enum KeyAction {
 
 impl Completion {
     pub(super) fn under_pointer(&self, pointer: Option<(f32, f32)>) -> bool {
-        self.marker.as_ref().is_some_and(|marker| {
-            marker.selected.is_some() && pointer.is_some_and(|(x, y)| marker.popup.contains(x, y))
-        })
+        self.color
+            .as_ref()
+            .is_some_and(|(hint, ..)| hint.engaged(pointer))
+            || self.marker.as_ref().is_some_and(|marker| {
+                marker.selected.is_some()
+                    && pointer.is_some_and(|(x, y)| marker.popup.contains(x, y))
+            })
     }
 
     pub(super) fn sync(&mut self, document: &Document, caret: Option<&SemanticAnchor>) {
         let Some(caret) = caret else {
             self.marker = None;
+            self.color = None;
             self.checked = None;
             return;
         };
@@ -60,17 +70,25 @@ impl Completion {
             .into_iter()
             .map(Candidate::Callout)
             .collect();
-        let mut from = None;
+        let mut replace = None;
+        self.color = None;
         if choices.is_empty()
-            && let Some(run) = document.writing_text(caret, 1024, 0)
-            && let Some((offset, hints)) =
-                visual_hints(&run.text[..run.cursor], run.starts_paragraph())
+            && let Some(run) = document.writing_text(caret, 1024, 1024)
         {
-            from = Some(run.anchor(offset));
-            choices.extend(hints.into_iter().map(Candidate::Declaration));
+            self.color = ColorHint::at(&run.text, run.cursor, run.starts_paragraph()).map(|hint| {
+                let from = run.anchor(hint.range.start);
+                let to = run.anchor(hint.range.end);
+                (hint, from, to)
+            });
+            if let Some((range, hints)) =
+                visual_hints_at(&run.text, run.cursor, run.starts_paragraph())
+            {
+                replace = Some((run.anchor(range.start), run.anchor(range.end)));
+                choices.extend(hints.into_iter().map(Candidate::Declaration));
+            }
         }
         self.marker = (!choices.is_empty()).then(|| Marker {
-            from,
+            replace,
             caret: caret.clone(),
             choices,
             selected: Some(0),
@@ -78,7 +96,16 @@ impl Completion {
             offset: 0.,
             reveal: true,
             popup: Rect::default(),
+            viewport: Rect::default(),
+            numbered: 0..0,
         });
+    }
+
+    pub(super) fn choose_number(&mut self, slot: usize) -> Option<RichAction> {
+        let marker = self.marker.as_mut()?;
+        marker.selected?;
+        let index = marker.numbered.clone().nth(slot)?;
+        Some(marker.choose(index))
     }
 
     pub(super) fn key(&mut self, key: Key) -> Option<KeyAction> {
@@ -102,14 +129,31 @@ impl Completion {
         ui: &mut Ui<'_>,
         caret: Rect,
         palette: Palette,
+        focus: &mut bool,
     ) -> Option<RichAction> {
+        if let Some((hint, from, to)) = &mut self.color {
+            let (change, refocus) = hint.show(ui, caret);
+            if refocus {
+                *focus = true;
+                ui.request_repaint();
+            }
+            if hint.open || change.is_some() {
+                self.marker = None;
+                return change.map(|text| RichAction::ReplaceSelection {
+                    from: from.clone(),
+                    to: to.clone(),
+                    text,
+                });
+            }
+        }
         let marker = self.marker.as_mut()?;
         let selected = marker.selected?;
         let mut clicked = None;
         let count = marker.choices.len();
         let (window_width, window_height) = ui.window_size();
         let available = ((window_height - 78.) / ROW_HEIGHT).floor().clamp(1., 6.) as usize;
-        let height = available.min(count) as f32 * ROW_HEIGHT;
+        let visible = available.min(count);
+        let height = visible as f32 * ROW_HEIGHT;
         let width = (window_width - 16.).clamp(1., 280.);
         let reveal = std::mem::take(&mut marker.reveal);
         let pointer = ui.pointer();
@@ -123,7 +167,7 @@ impl Completion {
                 .border(1, palette.border)
                 .rounded(10)
                 .children_with_response(|ui| {
-                    let header = if marker.from.is_some() {
+                    let header = if marker.replace.is_some() {
                         "语法补全"
                     } else {
                         "提示块"
@@ -135,16 +179,35 @@ impl Completion {
                     })
                     .text_sm()
                     .text_color(palette.muted);
-                    let (_, viewport) = ui
+                    let wheel = ui.input().scroll;
+                    let mut scroll = ui
                         .scroll()
                         .w_fill()
                         .h(height)
                         .scrollbar(Scrollbar::Auto)
-                        .scrollbar_gutter()
-                        .children_with_response(|ui| {
+                        .scrollbar_gutter();
+                    let max_offset = (count - visible) as f32 * ROW_HEIGHT;
+                    let offset = scroll.scroll_offset().unwrap_or_default().clamp(0., max_offset);
+                    let target = if reveal {
+                        let top = selected as f32 * ROW_HEIGHT;
+                        offset.clamp((top + ROW_HEIGHT - height).max(0.), top)
+                    } else if pointer.is_some_and(|(x, y)| {
+                        marker.popup.contains(x, y) && !marker.viewport.contains(x, y)
+                    }) {
+                        (offset + wheel).clamp(0., max_offset)
+                    } else {
+                        offset
+                    };
+                    if matches!(marker.choices.first(), Some(Candidate::Declaration(hint)) if hint.numbered) {
+                        let first = (target / ROW_HEIGHT).round() as usize;
+                        marker.numbered = first..first + visible;
+                    }
+                    let (_, viewport) = scroll.children_with_response(|ui| {
                             for (index, choice) in marker.choices.iter().enumerate() {
                                 let response = ui.key(index, |ui| {
-                                    draw_row(ui, choice, index == selected, palette)
+                                    let slot = marker.numbered.contains(&index)
+                                        .then(|| index - marker.numbered.start);
+                                    draw_row(ui, choice, index == selected, slot, palette)
                                 });
                                 if response.hovered() {
                                     ui.set_cursor(CursorIcon::Pointer);
@@ -154,29 +217,12 @@ impl Completion {
                                 }
                             }
                         });
-                    let max_offset = (count as f32 * ROW_HEIGHT - height).max(0.);
-                    let offset = ui.scroll_offset(&viewport).clamp(0., max_offset);
                     let bounds = viewport.rect();
-                    if reveal {
-                        let top = selected as f32 * ROW_HEIGHT;
-                        let target = offset.clamp((top + ROW_HEIGHT - height).max(0.), top);
-                        if target != offset {
-                            ui.set_scroll_offset(&viewport, target);
-                        }
-                        marker.offset = target;
-                    } else {
-                        let wheel_over_header = pointer.is_some_and(|(x, y)| {
-                            marker.popup.contains(x, y) && !bounds.contains(x, y)
-                        });
-                        let target = if wheel_over_header && ui.input().scroll != 0. {
-                            (offset + ui.input().scroll).clamp(0., max_offset)
-                        } else {
-                            offset
-                        };
-                        if target != offset {
-                            ui.set_scroll_offset(&viewport, target);
-                        }
-                        if target != marker.offset || moved {
+                    marker.viewport = bounds;
+                    if target != offset {
+                        ui.set_scroll_offset(&viewport, target);
+                    }
+                    if !reveal && (target != marker.offset || moved) {
                             let first = (target / ROW_HEIGHT).floor() as usize;
                             let last = (((target + height) / ROW_HEIGHT).ceil() as usize)
                                 .saturating_sub(1)
@@ -191,9 +237,8 @@ impl Completion {
                                 marker.selected = Some(next);
                                 ui.request_repaint();
                             }
-                        }
-                        marker.offset = target;
                     }
+                    marker.offset = target;
                 })
         });
         let popup = popup.rect();
@@ -209,6 +254,7 @@ fn draw_row(
     ui: &mut Ui<'_>,
     choice: &Candidate,
     selected: bool,
+    number: Option<usize>,
     palette: Palette,
 ) -> cpui::Response {
     let (label, detail, icon) = match choice {
@@ -234,8 +280,24 @@ fn draw_row(
                 if selected { palette.bar } else { palette.paper },
             );
             icon.paint(p, Rect::new(11.5, 12.5, 17., 17.), palette, selected);
-            p.text(Font::ui(13.).bold(), (43., 4.), label, palette.ink);
-            p.text(Font::ui(12.), (43., 22.), detail, palette.muted);
+            let end = if number.is_some() {
+                width - 25.
+            } else {
+                width - 6.
+            };
+            if end > 43. {
+                p.text_clipped_x(
+                    Font::ui(13.).bold(),
+                    (43., 4.),
+                    label,
+                    palette.ink,
+                    43.0..end,
+                );
+                p.text_clipped_x(Font::ui(12.), (43., 22.), detail, palette.muted, 43.0..end);
+            }
+            if let Some(slot) = number {
+                paint_completion_number(p, width - 21., 13., slot, palette);
+            }
         })
 }
 
@@ -247,12 +309,15 @@ impl Marker {
                 anchor: self.caret.clone(),
                 kind: *kind,
             },
-            Candidate::Declaration(hint) => RichAction::WriteText {
-                from: self.from.clone().unwrap_or_else(|| self.caret.clone()),
-                to: self.caret.clone(),
-                text: hint.text.clone(),
-                continuing: false,
-            },
+            Candidate::Declaration(hint) => {
+                let (from, to) = self.replace.clone().expect("declaration replacement");
+                RichAction::WriteText {
+                    from,
+                    to,
+                    text: hint.text.clone(),
+                    continuing: false,
+                }
+            }
         }
     }
 }
@@ -271,6 +336,7 @@ fn description(kind: CalloutKind) -> &'static str {
 mod tests {
     use super::*;
     use crate::palette::ThemeName;
+    use crate::source::visual_hints;
     use cpui::{App, Context, Offscreen};
 
     #[test]
@@ -295,7 +361,7 @@ mod tests {
                 let caret = Rect::new(50., 40., 1., 20.);
                 if let Some(action) =
                     self.completion
-                        .show(ui, caret, ThemeName::ChenGuang.palette())
+                        .show(ui, caret, ThemeName::ChenGuang.palette(), &mut false)
                 {
                     self.choice = Some(action);
                 }
@@ -308,15 +374,17 @@ mod tests {
             completion: Completion {
                 marker: Some(Marker {
                     caret: anchor.clone(),
-                    from: Some(anchor),
+                    replace: Some((anchor.clone(), anchor)),
                     choices: hints.into_iter().map(Candidate::Declaration).collect(),
                     selected: Some(0),
                     pointer: None,
                     offset: 0.,
                     reveal: true,
                     popup: Rect::default(),
+                    viewport: Rect::default(),
+                    numbered: 0..0,
                 }),
-                checked: None,
+                ..Completion::default()
             },
             document_scroll: 0.,
             choice: None,
@@ -338,6 +406,7 @@ mod tests {
         let marker = page.completion.marker.as_ref().unwrap();
         assert!((marker.offset - ROW_HEIGHT).abs() < 1.);
         assert_eq!(marker.selected, Some(1));
+        assert_eq!(marker.numbered, 1..7);
         assert_eq!(page.document_scroll, 0.);
 
         ctx.input.scroll = 2000.;

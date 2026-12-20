@@ -39,6 +39,8 @@ pub struct ColorPicker<'v> {
     value: &'v mut Color,
     alpha: bool,
     presets: &'v [Color],
+    swatch_only: bool,
+    confirm: Option<&'v str>,
 }
 
 impl<'a> Ui<'a> {
@@ -66,6 +68,8 @@ impl<'a> Ui<'a> {
             value,
             alpha: false,
             presets: &[],
+            swatch_only: false,
+            confirm: None,
         };
         Element::new(self, picker)
     }
@@ -102,11 +106,23 @@ impl<'u> Element<'u, '_, ColorPicker<'u>> {
     pub fn presets(self, colors: &'u [Color]) -> Self {
         self.with(|c| c.presets = colors)
     }
+
+    /// Shows a compact color swatch as the trigger, with its hex code available to assistive
+    /// technology.
+    pub fn swatch_only(self) -> Self {
+        self.with(|c| c.swatch_only = true)
+    }
+
+    /// Keeps edits in the panel until the user activates the confirmation button with this label.
+    /// Dismissing the panel discards the draft.
+    pub fn confirm(self, label: &'u str) -> Self {
+        self.with(|c| c.confirm = Some(label))
+    }
 }
 
 /// A color as hue (0–360), saturation and brightness (0–1), kept beside the color it came from:
 /// a gray has no hue of its own, and must not lose the one being edited.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Hsv {
     /// The color these stand for, as `0xRRGGBB`.
     key: u32,
@@ -140,6 +156,21 @@ impl Hsv {
 
     fn color(self) -> Color {
         hsv(self.h, self.s, self.v)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Draft {
+    color: Color,
+    hsv: Hsv,
+}
+
+impl Draft {
+    fn new(color: Color) -> Self {
+        Self {
+            color,
+            hsv: Hsv::of(color),
+        }
     }
 }
 
@@ -362,44 +393,82 @@ impl Widget for ColorPicker<'_> {
             value,
             alpha,
             presets,
+            swatch_only,
+            confirm,
         } = self;
         let t = ui.ctx.theme;
         let before = *value;
-        let mut color = before;
         // What the user did this frame, if anything.
         let mut chosen = None;
         let mut button = ui.popup_button(KeySet::ACTIVATE, false);
-        let code = ui.push_text(Hex(color, alpha.then_some(color.a)));
-        let frame = (Sizing::Fit, t.control_height, 8.0, 8.0);
+        let code = ui.push_text(Hex(before, alpha.then_some(before.a)));
+        let frame = if swatch_only {
+            (Sizing::Fit, t.control_height_sm, 3.0, 0.0)
+        } else {
+            (Sizing::Fit, t.control_height, 8.0, 8.0)
+        };
         let (node, ()) = ui.popup_button_box(&button, frame, |ui| {
-            let swatch =
-                Style::default().w(16).h(16).rounded(t.radius_sm).bg(color).border(1, t.border);
+            let swatch = Style::default()
+                .w(16)
+                .h(16)
+                .rounded(t.radius_sm)
+                .bg(before)
+                .border(1, t.border);
             ui.leaf(swatch, (0.0, 0.0), Content::Box);
-            ui.text_from(code.clone()).mono().text_sm();
+            if !swatch_only {
+                ui.text_from(code.clone()).mono().text_sm();
+            }
         });
         ui.popup_dismiss(&mut button, true);
         let open = button.open;
         let shown = ui.float_shown(button.id, open);
+        let edit = button.id.with("hex");
+        let draft_key = (button.id, "draft");
+        let draft = if confirm.is_some() && (open || shown > 0.0) {
+            if button.opened {
+                ui.ctx.edits.remove(&edit);
+            }
+            Some(ui.local_mut(
+                draft_key,
+                || Draft::new(before),
+                |kept| {
+                    if button.opened {
+                        *kept = Draft::new(before);
+                    }
+                    *kept
+                },
+            ))
+        } else {
+            None
+        };
+        let mut updated_draft = None;
         if shown > 0.0 {
             let anchor = button.response.last_rect;
-            let style = ui.panel_style(t.spacing * 1.5).gap(t.spacing * 1.5).opacity(shown);
-            let edit = button.id.with("hex");
+            let style = ui
+                .panel_style(t.spacing * 1.5)
+                .gap(t.spacing * 1.5)
+                .opacity(shown);
             let frames = ui.ctx.frames;
             ui.inert_unless(open, |ui| {
                 let place = Place::Below(anchor).following(button.response.id);
                 ui.panel_layer(place, style, FLOAT_GAP, |ui| {
-                    let mut state = ui.local_mut(
-                        "hsv",
-                        || Hsv::of(color),
-                        |kept| {
-                            // Changed from outside: start again from the new color.
-                            if kept.key != key(color) {
-                                *kept = Hsv::of(color);
-                            }
-                            *kept
+                    let mut state = draft.map_or_else(
+                        || {
+                            ui.local_mut(
+                                "hsv",
+                                || Hsv::of(before),
+                                |kept| {
+                                    // Changed from outside: start again from the new color.
+                                    if kept.key != key(before) {
+                                        *kept = Hsv::of(before);
+                                    }
+                                    *kept
+                                },
+                            )
                         },
+                        |draft| draft.hsv,
                     );
-                    let mut opacity = color.a;
+                    let mut opacity = draft.map_or(before.a, |draft| draft.color.a);
                     let mut touched = false;
 
                     // Saturation across, brightness down.
@@ -553,24 +622,45 @@ impl Widget for ColorPicker<'_> {
                         });
                     }
 
-                    if touched {
+                    let picked = touched.then(|| {
                         let picked = state.color().alpha(opacity);
                         state.key = key(picked);
-                        chosen = Some(picked);
+                        picked
+                    });
+                    if let Some(label) = confirm {
+                        updated_draft = picked
+                            .map(|color| Draft { color, hsv: state })
+                            .filter(|updated| Some(*updated) != draft);
+                        if updated_draft.is_some() {
+                            // The preview and panel controls can precede the edit in this pass.
+                            ui.request_repaint();
+                        }
+                        if ui.button(label).small().primary().w(AREA.0).clicked() {
+                            chosen = picked.or_else(|| draft.map(|draft| draft.color));
+                        }
+                    } else {
+                        chosen = picked;
+                        ui.local_mut("hsv", || state, |kept| *kept = state);
                     }
-                    ui.local_mut("hsv", || state, |kept| *kept = state);
                 })
             });
         }
-        if let Some(picked) = chosen.filter(|_| open) {
-            color = picked;
+        if open {
+            if let Some(draft) = updated_draft {
+                ui.local_mut(draft_key, || draft, |kept| *kept = draft);
+            }
+            if let Some(picked) = chosen {
+                if confirm.is_some() {
+                    ui.popup_close(&button);
+                }
+                // A color the picker cannot show exactly stays as it is until edited.
+                button.response.changed = picked != before;
+                if button.response.changed {
+                    *value = picked;
+                }
+            }
         }
         ui.popup_describe(&button, node, code, None);
-        // Written only when chosen, so a color the picker cannot show exactly stays as it is.
-        button.response.changed = chosen.is_some() && color != before;
-        if button.response.changed {
-            *value = color;
-        }
         button.response
     }
 }

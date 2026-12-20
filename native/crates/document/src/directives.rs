@@ -267,7 +267,8 @@ pub(crate) fn alignment(s: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn color(s: &str) -> Option<String> {
+/// Normalize a declaration color for both the renderer and live authoring previews.
+pub fn color(s: &str) -> Option<String> {
     let normalized = s.trim().to_ascii_lowercase();
     let s = normalized.as_str();
     if let Some(rgb) = match s {

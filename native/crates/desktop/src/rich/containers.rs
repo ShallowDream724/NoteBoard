@@ -1012,7 +1012,7 @@ fn rgb_hex(rgb: u32) -> String {
     format!("#{rgb:06x}")
 }
 
-fn color_hex(color: Color) -> String {
+pub(crate) fn color_hex(color: Color) -> String {
     let byte = |component: f32| (component * 255.0).round() as u32;
     let rgb = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b);
     if byte(color.a) == 255 {

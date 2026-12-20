@@ -9,6 +9,8 @@ use super::structure::{directive_partner, in_inline_literal};
 use super::syntax::Syntax;
 
 mod arguments;
+mod color;
+pub(crate) use color::ColorHint;
 mod icons;
 pub(crate) use icons::Icon;
 
@@ -55,6 +57,7 @@ pub(super) struct Suggestions {
     pub replace: Range<usize>,
     pub choices: Vec<Choice>,
     pub selected: usize,
+    pub(super) numbered: bool,
     scroll: f32,
     block: Option<(usize, usize)>,
 }
@@ -63,6 +66,26 @@ enum Scope {
     Block { width: usize, needs_space: bool },
     Alert,
     Inline,
+}
+
+pub(crate) fn completion_slot(text: &str, shortcut: Option<cpui::Shortcut>) -> Option<usize> {
+    let [digit @ b'1'..=b'6'] = text.as_bytes() else {
+        return None;
+    };
+    (shortcut == Some(cpui::Shortcut::new(char::from(*digit))))
+        .then_some(usize::from(*digit - b'1'))
+}
+
+pub(crate) fn paint_completion_number(
+    painter: &mut cpui::Painter<'_>,
+    x: f32,
+    y: f32,
+    slot: usize,
+    palette: crate::palette::Palette,
+) {
+    const NUMBERS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+    painter.rounded(cpui::Rect::new(x, y, 16., 16.), 4., palette.hover);
+    painter.text(cpui::Font::mono(10.), (x + 5., y + 2.), NUMBERS[slot], palette.muted);
 }
 
 impl Suggestions {
@@ -232,6 +255,18 @@ impl Suggestions {
                 break;
             }
         }
+        if matches!(scope, Scope::Inline) && end > caret {
+            let name = Cow::from(buffer.rope().byte_slice(from..end));
+            let known = CATALOG.inline.iter().any(|cmd| {
+                !cmd.internal && (cmd.name.eq_ignore_ascii_case(&name)
+                    || cmd.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&name)))
+            });
+            let extends_word = buffer.rope().byte_slice(end..line_end).chars().next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !known || extends_word {
+                end = caret;
+            }
+        }
         if matches!(scope, Scope::Alert) && buffer.rope().get_byte(end) == Some(b']') {
             end += 1;
         }
@@ -269,6 +304,10 @@ impl Suggestions {
                         needs_space: true, ..
                     } => format!(" {}", choice.label),
                     Scope::Alert => format!("> [!{}]", choice.label),
+                    // Reuse the body. Keep a new command's default arguments only
+                    // when there is no parameter group supplied by the author.
+                    Scope::Inline if rest.starts_with('{') => choice.text.split_once('{')
+                        .map_or(choice.label.as_str(), |(prefix, _)| prefix).to_owned(),
                     _ => choice.label.clone(),
                 };
                 let at = choice.text.len();
@@ -279,6 +318,7 @@ impl Suggestions {
             replace: from..end,
             choices,
             selected: 0,
+            numbered: !matches!(scope, Scope::Alert),
             scroll: 0.,
             block: match scope {
                 Scope::Block { width, .. } if !use_existing => Some((indent.len(), width)),
@@ -367,24 +407,33 @@ pub(crate) struct VisualHint {
     pub detail: &'static str,
     pub text: String,
     pub icon: Icon,
+    pub numbered: bool,
 }
 
-/// Ask the source grammar about a bounded, plain-text run only after the
-/// trigger has been typed. Visual mode inserts a header, never example data.
-pub(crate) fn visual_hints(line: &str, at_start: bool) -> Option<(usize, Vec<VisualHint>)> {
-    let block = at_start && (line.starts_with(":::") || line.starts_with("：：："));
-    if !block && !line.contains('\\') { return None; }
-    let text = line.strip_prefix("：：：").filter(|_| block)
+/// Use the source grammar on the current plain-text run, including any
+/// existing command name, parameters and groups after the caret.
+pub(crate) fn visual_hints_at(
+    run: &str,
+    cursor: usize,
+    at_start: bool,
+) -> Option<(Range<usize>, Vec<VisualHint>)> {
+    let before = &run[..cursor];
+    let block = at_start && (before.starts_with(":::") || before.starts_with("：：："));
+    if !block && !before.contains('\\') {
+        return None;
+    }
+    let normalized = run.strip_prefix("：：：").filter(|_| block)
         .map(|suffix| format!(":::{suffix}"));
-    let source = text.as_deref().unwrap_or(line);
+    let source = normalized.as_deref().unwrap_or(run);
+    let shift = run.len() - source.len();
     let mut buffer = Buffer::new(source);
-    buffer.move_to(buffer.len(), false);
+    buffer.move_to(cursor - shift, false);
     let mut syntax = Syntax::new();
     syntax.set_language("markdown");
     syntax.advance(buffer.rope(), 1);
     let list = Suggestions::suggest(&buffer, &syntax)?;
     let start = list.replace.start;
-    let needle = &source[start..];
+    let needle = &source[list.replace.clone()];
     let inline_name = source[..start].ends_with('\\');
     let header = list.block.is_some();
     if header && list.choices.iter().any(|c| c.label == needle) { return None; }
@@ -400,10 +449,21 @@ pub(crate) fn visual_hints(line: &str, at_start: bool) -> Option<(usize, Vec<Vis
             template
         } else { item.text };
         if text != needle {
-            hints.push(VisualHint { label: item.label, detail: item.detail, text, icon: item.icon });
+            hints.push(VisualHint {
+                label: item.label,
+                detail: item.detail,
+                text,
+                icon: item.icon,
+                numbered: list.numbered,
+            });
         }
     }
-    (!hints.is_empty()).then_some((line.len() - needle.len(), hints))
+    (!hints.is_empty()).then_some((start + shift..list.replace.end + shift, hints))
+}
+
+#[cfg(test)]
+pub(crate) fn visual_hints(line: &str, at_start: bool) -> Option<(usize, Vec<VisualHint>)> {
+    visual_hints_at(line, line.len(), at_start).map(|(range, hints)| (range.start, hints))
 }
 
 fn template_selection(template: &str, indent: usize) -> Range<usize> {
@@ -574,9 +634,66 @@ mod tests {
     }
 
     #[test]
+    fn inline_command_rename_reuses_authored_groups_in_both_editors() {
+        for tail in [
+            r"{}",
+            r"{正文}后续 123",
+            r"[unknown=123]{有内容}{另一组}尾巴",
+            r"{未闭合",
+            r"[未闭合",
+            r"{嵌套{内容}和转义\}括号}{末组}",
+        ] {
+            let source = format!(r"前 \blur{tail}");
+            let caret = r"前 \b".len();
+            let mut buffer = Buffer::new(&source);
+            buffer.move_to(caret, false);
+            let mut suggestions = suggest(&buffer).unwrap();
+            suggestions.selected = suggestions.choices.iter().position(|item| item.label == "b").unwrap();
+            assert!(suggestions.apply(&mut buffer, &Syntax::new()));
+            let expected = format!(r"前 \b{tail}");
+            assert_eq!(buffer.rope(), expected.as_str());
+
+            let (range, hints) = visual_hints_at(&source, caret, false).unwrap();
+            let hint = hints.iter().find(|hint| hint.label == "b").unwrap();
+            assert_eq!(hint.text, "b");
+            assert_eq!(&source[range.clone()], "blur");
+            let mut visual = source.clone();
+            visual.replace_range(range, &hint.text);
+            assert_eq!(visual, expected);
+        }
+    }
+
+    #[test]
+    fn inline_command_rename_leaves_unrecognized_or_escaped_text_alone() {
+        for original in [r"前 \blurword{} 后", r"前 \blur2026{}", r"前 \blur\{} 后"] {
+            let caret = r"前 \b".len();
+            let mut buffer = Buffer::new(original);
+            buffer.move_to(caret, false);
+            let mut suggestions = suggest(&buffer).unwrap();
+            suggestions.selected = suggestions.choices.iter().position(|item| item.label == "b").unwrap();
+            let boundary = if original.contains(r"\{") { r"前 \blur".len() } else { caret };
+            assert_eq!(suggestions.replace.end, boundary);
+            assert!(suggestions.apply(&mut buffer, &Syntax::new()));
+            assert_eq!(buffer.rope(), format!("前 \\b{{内容}}{}", &original[boundary..]).as_str());
+
+            let (range, options) = visual_hints_at(original, caret, false).unwrap();
+            let hint = options.iter().find(|hint| hint.label == "b").unwrap();
+            assert_eq!(range.end, boundary);
+            assert_eq!(hint.text, "b{}");
+        }
+        for prefix in [r"前 \\b", r"`前 \b"] {
+            let mut buffer = Buffer::new(prefix);
+            buffer.move_to(buffer.len(), false);
+            assert!(suggest(&buffer).is_none());
+            assert!(visual_hints_at(prefix, prefix.len(), false).is_none());
+        }
+    }
+
+    #[test]
     fn completion_preserves_existing_parameters_body_and_delimiters() {
         for (original, cursor, expected) in [
             ("前\\co[#abc]{正文}", "前\\co", "前\\color[#abc]{正文}"),
+            ("前\\co{正文}", "前\\co", "前\\color[#2563eb]{正文}"),
             (
                 "::: fold ti=\"详情\"",
                 "::: fold ti",

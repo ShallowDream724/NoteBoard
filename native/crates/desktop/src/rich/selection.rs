@@ -65,6 +65,7 @@ pub(super) struct Editor {
     dragging: Option<pointer::Drag>,
     regions: Vec<Region>,
     input: Option<Input>,
+    ime_composing: bool,
     pub(super) writing: writing::Session,
     slash: Option<Slash>,
     callout_completion: Completion,
@@ -120,6 +121,7 @@ impl TextStyle<'_> {
 struct Input {
     text: String,
     composing: bool,
+    committing: bool,
     paste: bool,
     insert_below: bool,
     shortcuts: Vec<Shortcut>,
@@ -892,9 +894,13 @@ impl Editor {
         if owns_input && let Some(ime) = ui.ime_on(&response) {
             self.keyboard_block = Some(block);
             let input = ui.input();
+            let composing = !ime.preedit().is_empty();
+            let committing = self.ime_composing && !ime.text().is_empty();
+            self.ime_composing = composing;
             self.input = Some(Input {
                 text: ime.text().to_owned(),
-                composing: !ime.preedit().is_empty(),
+                composing,
+                committing,
                 paste: input.shortcuts.contains(&Shortcut::command('v')),
                 insert_below: input.shortcuts.contains(&Shortcut::command(Key::Enter)),
                 shortcuts: input.shortcuts.clone(),
@@ -1041,7 +1047,7 @@ impl Editor {
                 }
                 chosen
             } else {
-                self.callout_completion.show(ui, rect, palette)
+                self.callout_completion.show(ui, rect, palette, &mut self.focus)
             };
             if let Some(action) = action {
                 self.slash = None;
@@ -1180,6 +1186,15 @@ impl Editor {
                     document_path,
                 )
             };
+        }
+        if !input.composing && !input.committing && !input.paste && !input.shift
+            && input.keys.is_empty()
+            && let [shortcut] = input.shortcuts.as_slice()
+            && let Some(slot) = crate::source::completion_slot(&input.text, Some(*shortcut))
+            && let Some(action) = self.callout_completion.choose_number(slot)
+        {
+            ui.request_repaint();
+            return Some(action);
         }
         if !input.text.is_empty() {
             let marks = self.marks(document, from);
@@ -2351,6 +2366,34 @@ mod tests {
     use crate::{palette::ThemeName, rich::RichView};
     use cpui::{App, Context, Offscreen};
     use noteboard_document::Format;
+
+    #[test]
+    fn number_key_changes_the_visual_inline_command_without_adding_a_group() {
+        let mut document = Document::open(Format::Markdown, "前");
+        let (_, at) = document.rich_block_text_range(0).unwrap();
+        let at = document.replace_rich_selection(&at, &at, r" \blur{} 后").unwrap();
+        let run = document.writing_text(&at, 1024, 0).unwrap();
+        let caret = run.anchor(r"前 \b".len());
+        let expected_from = run.anchor(r"前 \".len());
+        let expected_to = run.anchor(r"前 \blur".len());
+
+        let mut pane = Pane { view: RichView::new(), document, action: None };
+        pane.view.restore_selection(pane.document.revision(), (caret.clone(), caret));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(640., 420., 1.5).unwrap();
+        for _ in 0..4 {
+            cx.frame(&mut target, &mut pane);
+        }
+        cx.input.push_shortcut(Shortcut::new('1'));
+        cx.input.text.push('1');
+        cx.frame(&mut target, &mut pane);
+        let Some(RichAction::WriteText { from, to, text, .. }) = pane.action.take() else {
+            panic!("the first numbered completion must apply a command");
+        };
+        assert_eq!((from.clone(), to.clone(), text.as_str()), (expected_from, expected_to, "b"));
+        let caret = pane.document.replace_rich_selection(&from, &to, &text).unwrap();
+        assert_eq!(pane.document.writing_input_line(&caret).as_deref(), Some(r"前 \b{} 后"));
+    }
 
     #[test]
     fn backspace_at_list_start_lifts_the_row_but_inside_text_deletes_a_character() {

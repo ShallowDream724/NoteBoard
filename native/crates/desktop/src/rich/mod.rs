@@ -11,6 +11,7 @@ mod callout_completion;
 mod captions;
 mod commands;
 mod containers;
+pub(crate) use containers::color_hex;
 mod editing;
 use crate::glyphs;
 mod heading_fold;
@@ -1936,7 +1937,7 @@ fn theme(palette: Palette) -> u8 {
     }
 }
 
-fn parse_color(input: &str) -> Option<Color> {
+pub(crate) fn parse_color(input: &str) -> Option<Color> {
     let hex = input.strip_prefix('#')?;
     match hex.len() {
         6 => Some(Color::hex(u32::from_str_radix(hex, 16).ok()?)),

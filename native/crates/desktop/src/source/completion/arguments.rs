@@ -112,7 +112,7 @@ fn field_of<'a>(name: &str, token: &'a str) -> &'a str {
 }
 
 // Split only on whitespace outside JSON strings and column-width arrays.
-fn tokens(s: &str) -> impl Iterator<Item = &str> {
+pub(super) fn tokens(s: &str) -> impl Iterator<Item = &str> {
     let (mut quote, mut escape, mut array) = (false, false, false);
     s.split(move |c: char| {
         if escape {
@@ -262,6 +262,7 @@ pub(super) fn suggest(
         replace: caret - prefix.len()..end,
         choices,
         selected: 0,
+        numbered: false,
         scroll: 0.,
         block: None,
     })

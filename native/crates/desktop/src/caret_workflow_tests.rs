@@ -165,6 +165,47 @@ fn typing_into_an_empty_highlight_keeps_markdown_clean_in_source_mode() {
 }
 
 #[test]
+fn choosing_a_declaration_color_is_one_edit_and_returns_to_the_braces() {
+    let (_dir, mut h) = fixture("记录");
+    h.click_label("正文段落");
+    h.key(Key::End);
+    h.context.input.text.push_str(r" \b");
+    h.frame();
+    h.frame();
+    h.snapshot("inline-numbered-choices.png");
+    h.context.input.push_shortcut(Shortcut::new('3'));
+    h.context.input.text.push('3');
+    for _ in 0..4 { h.frame(); }
+    let text = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().source.text();
+    let initial = text(&h);
+    assert!(initial.contains("#fef08a") && initial.ends_with("{}"), "{initial}");
+    let open = |h: &mut Harness| {
+        let swatch = h.context.accessibility().nodes.iter()
+            .find(|(_, n)| n.role() == cpui::accesskit::Role::ComboBox && n.value() == Some("#FEF08AFF"))
+            .and_then(|(_, n)| n.bounds()).expect("color preview at the active declaration");
+        h.click(((swatch.x0 + swatch.x1) * 0.5) as f32, ((swatch.y0 + swatch.y1) * 0.5) as f32);
+        for _ in 0..4 { h.frame(); }
+    };
+    h.snapshot("inline-color-preview.png");
+    open(&mut h);
+    h.click_label("#FECACAFF");
+    h.key(Key::Escape);
+    assert_eq!(text(&h), initial);
+    open(&mut h);
+    h.click_label("#BBF7D0FF");
+    h.snapshot("inline-color-palette.png");
+    assert_eq!(text(&h), initial);
+    h.click_label("应用颜色");
+    assert_eq!(text(&h), initial.replace("#fef08a", "#bbf7d0"));
+    assert!(h.frame().ime_area.is_some());
+    let byte = h.app.active_tab().unwrap().ready().unwrap().source.caret();
+    assert_eq!(byte, text(&h).find('}').unwrap());
+    h.context.input.keys.push(Key::Undo);
+    h.shortcut('z');
+    assert_eq!(text(&h), initial);
+}
+
+#[test]
 fn rich_caret_survives_color_menu_over_a_table() {
     let source = "编辑正文段落。\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
     let (_dir, mut h) = fixture(source);

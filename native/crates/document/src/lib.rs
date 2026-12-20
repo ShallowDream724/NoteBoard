@@ -14,6 +14,7 @@ mod references;
 mod rich_edit;
 mod table;
 pub use annotations::valid_id as valid_annotation_id;
+pub use directives::color as normalize_color;
 pub use containers::{
     CalloutColor, CalloutKind, ContainerEdit, ContainerKind, needs_container_tail,
     valid_icon as valid_callout_icon,

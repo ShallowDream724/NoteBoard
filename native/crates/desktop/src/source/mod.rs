@@ -32,7 +32,12 @@ use crate::palette::Palette;
 use self::buffer::{Buffer, Edit};
 pub(crate) use self::authoring::supports as supports_shortcut;
 use self::completion::Suggestions;
-pub(crate) use self::completion::{Icon as CompletionIcon, VisualHint, visual_hints};
+pub(crate) use self::completion::ColorHint;
+pub(crate) use self::completion::{
+    Icon as CompletionIcon, VisualHint, completion_slot, paint_completion_number, visual_hints_at,
+};
+#[cfg(test)]
+pub(crate) use self::completion::visual_hints;
 pub(crate) use self::data_format::{DataAction, DataResult, DataScope};
 use self::display::{Display, Visual};
 pub(crate) use self::format::{Indentation, LineEnding};
@@ -126,6 +131,7 @@ struct Input {
     keys: Vec<Key>,
     authoring: Option<authoring::Action>,
     paste: bool,
+    number_key: Option<Shortcut>,
 }
 
 impl From<&cpui::Input> for Input {
@@ -148,6 +154,10 @@ impl From<&cpui::Input> for Input {
                 !input.shortcuts.iter().any(|key| key.key == Key::Enter.into()
                     && (key.mods.ctrl || key.mods.alt || key.mods.cmd))).collect(),
             authoring: None,
+            number_key: match input.shortcuts.as_slice() {
+                [shortcut] => Some(*shortcut),
+                _ => None,
+            },
             paste: input.shortcuts.iter().any(|key| {
                 key.key == paste.key
                     && ((paste.mods.ctrl && key.mods.ctrl) || (paste.mods.cmd && key.mods.cmd))
@@ -181,6 +191,7 @@ pub(crate) struct SourceEditor {
     pair: Option<structure::Pair>,
     completion_for: Option<(u64, usize, usize)>,
     completion: Option<Suggestions>,
+    color_hint: Option<ColorHint>,
     note_jump: Option<(u64, usize, usize)>,
     suggestion_rect: Option<Rect>,
     data_format: Option<data_format::Pending>,
@@ -224,6 +235,7 @@ impl SourceEditor {
             pair: None,
             completion_for: None,
             completion: None,
+            color_hint: None,
             note_jump: None,
             suggestion_rect: None,
             data_format: None,
@@ -702,6 +714,7 @@ impl SourceEditor {
         let mut cursor = None;
         let mut text_region = Rect::default();
         let mut insertion = None;
+        let mut color_caret = None;
         let mut hovered_diagnostic = None;
         let pending_focus = !self.pane_passive && std::mem::take(&mut self.view.refocus_after_tab);
         if !self.pane_passive {
@@ -852,14 +865,23 @@ impl SourceEditor {
                         let offset = byte - self.buffer.line_start(line);
                         let wraps = self.wraps();
                         let layout = self.lines.get(&self.buffer, line, p);
-                        let row = self.display.first(line) + layout.part_at(offset);
-                        let x = if wraps { area.text_left } else {
+                        let part = layout.part_at(offset);
+                        let row = self.display.first(line) + part;
+                        let x = if wraps {
+                            area.text_left + layout.x(offset) - layout.x(layout.part_bytes(part).start)
+                                + layout.part_indent(part)
+                        } else {
                             area.text_left + layout.x(offset) - self.view.left
                         };
                         (x, bounds.y + area.y(row, self.view.top) + area.row_height * 0.5)
                     };
                     self.view.screen_top = bounds.y;
                     self.view.visible_caret = (y >= bounds.y && y < bounds.bottom()).then_some((byte, y));
+                    if self.view.visible_caret.is_some() && !self.read_only
+                        && x >= area.text_left && x <= area.track_x
+                    {
+                        color_caret = Some(Rect::new(bounds.x + x, y - area.row_height * 0.5, 1., area.row_height));
+                    }
                     if ime.is_some() && !self.read_only {
                         let lane = Rect::new(bounds.x + area.text_left, bounds.y, area.text_width(), bounds.h);
                         insertion = Some((lane, (bounds.x + x, y)));
@@ -867,7 +889,12 @@ impl SourceEditor {
                 }
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
                 if !self.pane_passive {
-                    self.refresh_authoring(!self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty()));
+                    let editing = !self.read_only && ime.is_some_and(|ime| ime.preedit().is_empty());
+                    let picking = self.color_hint.as_ref().is_some_and(|hint| hint.engaged(input.pointer));
+                    self.refresh_authoring(editing || picking);
+                    if picking && !editing {
+                        self.completion = None;
+                    }
                 }
                 if indexing && references { self.completion_for = None; }
                 hovered_diagnostic = self.paint(
@@ -927,6 +954,24 @@ impl SourceEditor {
         if focus || pending_focus {
             ui.focus(&response);
         }
+        if let Some(caret) = color_caret && let Some(hint) = &mut self.color_hint {
+            let (change, refocus) = hint.show(ui, caret);
+            if let Some(value) = change {
+                let range = hint.range.clone();
+                let selection = self.buffer.selection().range();
+                let after = (selection.start == range.end && !selection.is_empty())
+                    .then(|| range.start + value.len()..range.start + value.len() + selection.len());
+                if self.replace(range, &value) && let Some(after) = after {
+                    self.select_range(after);
+                }
+                self.color_hint = None;
+                repaint = true;
+            }
+            if refocus {
+                ui.focus_without_scroll(&response);
+                repaint = true;
+            }
+        }
         self.comparison_focused = focus || pending_focus || response.focused();
         if let Some(clipboard) = clipboard {
             ui.copy_text(clipboard);
@@ -980,15 +1025,23 @@ impl SourceEditor {
         if !active {
             self.completion = None;
             self.completion_for = None;
+            self.color_hint = None;
+            self.match_for = None;
             return;
         }
         let key = self.authoring_key();
         let line = self.buffer.line(self.caret());
         if self.syntax.knows(line) && self.match_for != Some(key) {
             self.pair = structure::match_at(&self.buffer, &self.syntax);
+            self.color_hint = if self.presentation.embedded || self.read_only {
+                None
+            } else {
+                ColorHint::source(&self.buffer, &self.syntax)
+            };
             self.match_for = Some(key);
         } else if !self.syntax.knows(line) {
             self.pair = None;
+            self.color_hint = None;
             self.match_for = None;
         }
         if self.syntax.knows(line) && self.completion_for != Some(key) {
@@ -1212,6 +1265,17 @@ impl SourceEditor {
                 self.note_jump = Some(self.authoring_key());
                 return None;
             }
+        }
+        self.dismiss_stale_completion();
+        if !self.read_only && !input.paste && !input.shift && input.keys.is_empty()
+            && self.suggestion_rect.is_some()
+            && let Some(slot) = completion_slot(ime.text(), input.number_key)
+            && let Some(suggestions) = &self.completion
+            && suggestions.numbered
+            && slot < suggestions.visible_count()
+        {
+            self.accept_suggestion(Some(suggestions.first_visible() + slot));
+            return None;
         }
         for key in input.keys.iter().copied() {
             self.dismiss_stale_completion();
@@ -1962,20 +2026,24 @@ fn paint_suggestions(
         let font = Font::mono(14.0);
         let mut label = Cow::Borrowed(choice.label.as_str());
         let label_x = 31.0;
-        let label_width = right - label_x;
+        let text_end = if suggestions.numbered { right - 21. } else { right };
+        let label_width = text_end - label_x;
         if p.measure(font, &label) > label_width {
             let count = ((label_width - p.measure(font, "…")) / p.measure(font, "M").max(1.0)) as usize;
             label = Cow::Owned(format!("{}…", label.chars().take(count).collect::<String>()));
         }
         p.text(font, (x + label_x, y + 5.0), &label, palette.ink);
         let detail_x = (p.measure(font, &label) + label_x + 12.0).max(136.0);
-        if detail_x + p.measure(Font::ui(12.0), choice.detail) <= right {
+        if detail_x + p.measure(Font::ui(12.0), choice.detail) <= text_end {
             p.text(
                 Font::ui(12.0),
                 (x + detail_x, y + 6.0),
                 choice.detail,
                 palette.muted,
             );
+        }
+        if suggestions.numbered {
+            paint_completion_number(p, x + right - 16., y + 5., row, palette);
         }
     }
     if overflow {
@@ -2655,6 +2723,32 @@ mod tests {
     }
 
     #[test]
+    fn physical_number_selects_a_name_but_parameter_and_committed_digits_stay_literal() {
+        for (source, caret, digit, physical, expected) in [
+            (r"前 \blur{} 后", r"前 \b".len(), '1', true, r"前 \b{} 后"),
+            ("::: table layout=grid head-rows=", "::: table layout=grid head-rows=".len(), '2', true,
+                "::: table layout=grid head-rows=2"),
+            (r"\b", 2, '1', false, r"\b1"),
+            ("普通文字", "普通文字".len(), '1', true, "普通文字1"),
+        ] {
+            let mut ctx = Context::new(Theme::light());
+            let mut target = Offscreen::new(560., 360., 1.5).unwrap();
+            let mut pane = Pane { editor: SourceEditor::new(source), focus: true };
+            pane.editor.set_language("markdown");
+            pane.editor.select_range(caret..caret);
+            for _ in 0..4 {
+                ctx.frame(&mut target, &mut pane);
+            }
+            if physical {
+                ctx.input.push_shortcut(Shortcut::new(digit));
+            }
+            ctx.input.text.push(digit);
+            ctx.frame(&mut target, &mut pane);
+            assert_eq!(pane.editor.text(), expected);
+        }
+    }
+
+    #[test]
     fn syntax_menu_scrolls_under_the_pointer_and_keeps_keyboard_selection() {
         let mut ctx = Context::new(Theme::light());
         let mut target = Offscreen::new(560., 360., 1.5).unwrap();
@@ -2685,7 +2779,8 @@ mod tests {
         assert!(pane.editor.view.top > top);
         ctx.input.keys.push(Key::Down);
         ctx.frame(&mut target, &mut pane);
-        ctx.input.keys.push(Key::Enter);
+        ctx.input.push_shortcut(Shortcut::new('2'));
+        ctx.input.text.push('2');
         ctx.frame(&mut target, &mut pane);
         assert!(pane.editor.text().starts_with("::: fold "));
     }
