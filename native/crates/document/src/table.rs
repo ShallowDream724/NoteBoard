@@ -5,12 +5,14 @@ use crate::{
 use serde_json::{Value, json};
 use std::ops::Range;
 
+mod axis_moves;
 #[path = "table_clipboard.rs"]
 mod clipboard;
 #[path = "table_markdown.rs"]
 pub(crate) mod markdown_compat;
 #[path = "table_source.rs"]
 pub(crate) mod source;
+pub use axis_moves::TableAxisMoves;
 pub use clipboard::TableScope;
 
 /// Zero-based coordinates in the visual grid, in which a spanning cell occupies
@@ -554,14 +556,15 @@ impl Grid {
         if (range.start..=range.end).contains(&boundary) {
             return Ok(false);
         }
-        for cell in &self.cells {
-            let span = if column { &cell.columns } else { &cell.rows };
-            if [range.start, range.end, boundary]
-                .iter()
-                .any(|&i| span.start < i && i < span.end)
-            {
-                return Err(EditError("移动范围必须包含完整的合并单元格。".into()));
+        let spans = self.cells.iter().map(|cell| {
+            if column {
+                cell.columns.clone()
+            } else {
+                cell.rows.clone()
             }
+        });
+        if !TableAxisMoves::new(length, spans).destinations(range.clone())[boundary] {
+            return Err(EditError("移动范围必须包含完整的合并单元格。".into()));
         }
         let start = range.start.min(boundary);
         let end = range.end.max(boundary);
@@ -582,9 +585,26 @@ impl Grid {
             } else {
                 &mut cell.rows
             };
-            if (start..end).contains(&span.start) {
-                let new_start =
-                    start + (span.start - start + (end - start) - shift) % (end - start);
+            if span.start <= start && span.end >= end {
+                if column
+                    && let Some(widths) = cell
+                        .node
+                        .get_mut("attrs")
+                        .and_then(|attrs| attrs.get_mut("colwidth"))
+                        .and_then(Value::as_array_mut)
+                {
+                    let window = start - span.start..end - span.start;
+                    if widths.len() < window.end {
+                        widths.resize(window.end, 0.into());
+                    }
+                    widths[window].rotate_left(shift);
+                }
+            } else if (start..end).contains(&span.start) {
+                let new_start = if span.start < start + shift {
+                    span.start + (end - start - shift)
+                } else {
+                    span.start - shift
+                };
                 *span = new_start..new_start + span.len();
             }
         }

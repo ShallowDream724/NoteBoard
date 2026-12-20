@@ -301,6 +301,161 @@ fn moving_a_merged_band_preserves_widths_heights_styles_and_undo() {
 }
 
 #[test]
+fn moving_column_groups_inside_merged_cells_rotates_widths_and_preserves_ancestors() {
+    let source = concat!(
+        "| 总标题 | | | | | | |\n",
+        "| --- | --- | --- | --- | --- | --- | --- |\n",
+        "| 左上 | 时段 | | | | | 右上 |\n",
+        "| 左组 | 甲组 | | 乙组 | | | 右组 |\n",
+        "| 左下 | 一 | 二 | 三 | 细项 | | 右下 |",
+    );
+    let mut doc = Document::open(Format::Markdown, source);
+    for (row, columns) in [(0, 0..7), (1, 1..6), (2, 1..3), (2, 3..6), (3, 4..6)] {
+        doc.edit_table(
+            0,
+            &[],
+            TableEdit::Merge {
+                rows: row..row + 1,
+                columns,
+            },
+        )
+        .unwrap();
+    }
+    doc.edit_table(
+        0,
+        &[],
+        TableEdit::ResizeColumns(vec![50, 60, 70, 80, 90, 100, 110]),
+    )
+    .unwrap();
+    let original = doc.source().to_owned();
+
+    for boundary in [5, 7] {
+        assert!(
+            doc.edit_table(
+                0,
+                &[],
+                TableEdit::MoveColumns {
+                    columns: 1..3,
+                    boundary
+                }
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(doc.source(), original);
+    doc.edit_table(
+        0,
+        &[],
+        TableEdit::MoveColumns {
+            columns: 1..3,
+            boundary: 6,
+        },
+    )
+    .unwrap();
+
+    let blocks = doc.blocks();
+    let rows = &blocks[0].node.as_ref().unwrap()["content"];
+    let heading = &rows[0]["content"][0];
+    assert_eq!(heading["content"][0]["content"][0]["text"], "总标题");
+    assert_eq!(
+        heading["attrs"]["colwidth"],
+        json!([50, 80, 90, 100, 60, 70, 110])
+    );
+    let period = &rows[1]["content"][1];
+    assert_eq!(period["content"][0]["content"][0]["text"], "时段");
+    assert_eq!(period["attrs"]["colspan"], 5);
+    assert_eq!(period["attrs"]["colwidth"], json!([80, 90, 100, 60, 70]));
+    let groups = &rows[2]["content"];
+    assert_eq!(groups[0]["content"][0]["content"][0]["text"], "左组");
+    assert_eq!(groups[1]["content"][0]["content"][0]["text"], "乙组");
+    assert_eq!(groups[1]["attrs"]["colwidth"], json!([80, 90, 100]));
+    assert_eq!(groups[2]["content"][0]["content"][0]["text"], "甲组");
+    assert_eq!(groups[2]["attrs"]["colwidth"], json!([60, 70]));
+    assert_eq!(groups[3]["content"][0]["content"][0]["text"], "右组");
+    let nested = &rows[3]["content"][2];
+    assert_eq!(nested["content"][0]["content"][0]["text"], "细项");
+    assert_eq!(nested["attrs"]["colwidth"], json!([90, 100]));
+
+    assert!(doc.undo());
+    assert_eq!(doc.source(), original);
+}
+
+#[test]
+fn moving_row_groups_under_a_rowspan_rejects_crossing_the_rotation_split() {
+    let source = concat!(
+        "| 表头甲 | 表头乙 | 表头丙 |\n",
+        "| --- | --- | --- |\n",
+        "| 父段 | 原位 | 甲 |\n",
+        "| | 短段 | 乙 |\n",
+        "| | 长段 | 丙 |\n",
+        "| | | 丁 |\n",
+        "| 尾甲 | 尾乙 | 尾丙 |",
+    );
+    let mut doc = Document::open(Format::Markdown, source);
+    for (rows, columns) in [(1..5, 0..1), (3..5, 1..2)] {
+        doc.edit_table(0, &[], TableEdit::Merge { rows, columns })
+            .unwrap();
+    }
+    doc.edit_table(
+        0,
+        &[],
+        TableEdit::ResizeRows {
+            rows: 2..3,
+            height: 60,
+        },
+    )
+    .unwrap();
+    let original = doc.source().to_owned();
+
+    assert!(
+        doc.edit_table(
+            0,
+            &[],
+            TableEdit::MoveRows {
+                rows: 1..4,
+                boundary: 5
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(doc.source(), original);
+    doc.edit_table(
+        0,
+        &[],
+        TableEdit::MoveRows {
+            rows: 3..5,
+            boundary: 2,
+        },
+    )
+    .unwrap();
+
+    let blocks = doc.blocks();
+    let rows = &blocks[0].node.as_ref().unwrap()["content"];
+    let parent = &rows[1]["content"][0];
+    assert_eq!(parent["content"][0]["content"][0]["text"], "父段");
+    assert_eq!(parent["attrs"]["rowspan"], 4);
+    let long = &rows[2]["content"][0];
+    assert_eq!(long["content"][0]["content"][0]["text"], "长段");
+    assert_eq!(long["attrs"]["rowspan"], 2);
+    assert_eq!(
+        rows[3]["content"][0]["content"][0]["content"][0]["text"],
+        "丁"
+    );
+    assert_eq!(
+        rows[4]["content"][0]["content"][0]["content"][0]["text"],
+        "短段"
+    );
+    assert_eq!(rows[4]["attrs"]["height"], 60);
+    assert_eq!(
+        rows[5]["content"][0]["content"][0]["content"][0]["text"],
+        "尾甲"
+    );
+
+    assert!(doc.undo());
+    assert_eq!(doc.source(), original);
+}
+
+#[test]
 fn legacy_markdown_metadata_roundtrips_through_style_span_and_dimension_edits() {
     let mut document = Document::open(Format::Markdown, LEGACY);
     let original = document.blocks();

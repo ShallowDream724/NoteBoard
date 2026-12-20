@@ -25,7 +25,7 @@ pub use references::{document_directory, has_relative_references, rebase_referen
 pub use rich_edit::{BlockEdit, RichBlockMove, RichBlockMoveResult, RichFormat, TextAlignment, TextMark};
 pub use rich_edit::{Arrange, OnFilled, PlaceSource, PlaceTarget};
 pub use rich_edit::{WritingFocus, WritingOutcome, WritingText};
-pub use table::{TableArea, TableEdit, TableScope, TableStyle, TableVerticalAlignment};
+pub use table::{TableArea, TableAxisMoves, TableEdit, TableScope, TableStyle, TableVerticalAlignment};
 
 use serde_json::Value;
 use std::{cell::OnceCell, fmt, ops::Range};
