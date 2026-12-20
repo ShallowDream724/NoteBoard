@@ -6,7 +6,7 @@ use super::{
 };
 use crate::Palette;
 use cpui::{Color, CursorIcon, Font, IconName, Key, Rect, Response, Ui};
-use noteboard_document::{Document, RichFormat, SemanticAnchor, TextAlignment, TextMark};
+use noteboard_document::{Document, Format, RichFormat, SemanticAnchor, TextAlignment, TextMark};
 
 const MARKS: [(TextMark, IconName, &str); 5] = [
     (TextMark::Bold, IconName::Bold, "加粗"),
@@ -56,7 +56,7 @@ pub(crate) const FILLS: [(u32, &str); 15] = [
     (0xf1f5f9, "浅灰"),
     (0xfecaca, "浅红"),
     (0xfed7aa, "浅橙"),
-    (0xfef08a, "浅黄"),
+    (DEFAULT_HIGHLIGHT, "浅黄"),
     (0xbbf7d0, "浅绿"),
     (0xbfdbfe, "浅蓝"),
     (0xe9d5ff, "浅紫"),
@@ -69,6 +69,12 @@ pub(crate) const FILLS: [(u32, &str); 15] = [
     (0x93c5fd, "蓝色"),
     (0xc4b5fd, "紫色"),
 ];
+pub(crate) fn highlight_swatches(format: Format) -> &'static [(u32, &'static str)] {
+    match format {
+        Format::Markdown => &[(DEFAULT_HIGHLIGHT, "浅黄")],
+        Format::NoteBoard => &FILLS,
+    }
+}
 
 pub(super) fn shortcut(
     pressed: impl Fn(&str) -> bool,
@@ -93,7 +99,7 @@ pub(super) fn shortcut(
     } else if pressed("markdown.strike") {
         Command::Format(RichFormat::Mark(TextMark::Strike))
     } else if pressed("markdown.highlight") {
-        Command::Format(RichFormat::Highlight(Some(0xfef08a)))
+        Command::Format(RichFormat::Highlight(Some(DEFAULT_HIGHLIGHT)))
     } else if pressed("markdown.clearStyles") {
         Command::Format(RichFormat::ClearText)
     } else if pressed("markdown.link") {
@@ -320,6 +326,7 @@ impl RichView {
         let full = width >= 682. + selection_width;
         let basic = width >= 530.0;
         let compact = width < 240.0;
+        let menu_only = width < 208.0;
         let history_visible = width >= 292.0;
         let lists_visible = width >= 610.0 && !self.annotation_body;
         let marks_visible = if full {
@@ -335,7 +342,9 @@ impl RichView {
             toolbar.history(ui, history);
             divider(ui, palette);
         }
-        toolbar.heading(ui, labeled);
+        if !menu_only {
+            toolbar.heading(ui, labeled);
+        }
         if !compact {
             divider(ui, palette);
         }
@@ -348,7 +357,7 @@ impl RichView {
                 toolbar.selection_alignment(ui, false);
             }
         }
-        if !self.annotation_body {
+        if !self.annotation_body && !menu_only {
             if !compact {
                 divider(ui, palette);
             }
@@ -370,7 +379,9 @@ impl RichView {
         if !compact {
             divider(ui, palette);
         }
-        toolbar.insert(ui, labeled, !full);
+        if !menu_only {
+            toolbar.insert(ui, labeled, !full);
+        }
         if full {
             toolbar.button(
                 ui,
@@ -394,6 +405,17 @@ impl RichView {
                 self.top_format_menu_open.set(true);
                 if !history_visible {
                     ui.row().gap(2).children(|ui| toolbar.history(ui, history));
+                }
+                if menu_only {
+                    ui.row().gap(4).children(|ui| {
+                        toolbar.heading(ui, true);
+                        toolbar.insert(ui, true, true);
+                        if !self.annotation_body
+                            && let Some(action) = self.numbering_toolbar(ui, document, source_caret, palette)
+                        {
+                            toolbar.action = Some(action);
+                        }
+                    });
                 }
                 for index in marks_visible..MARKS.len() {
                     toolbar.mark(ui, index, true);
@@ -419,10 +441,13 @@ impl RichView {
                         }
                     }
                     toolbar.navigation_items(ui);
+                    if menu_only && ui.menu_item("查找正文").icon(IconName::Search).clicked() {
+                        toolbar.action = Some(RichAction::Navigate(NavigationAction::Find));
+                    }
                 }
             });
         }
-        if !self.annotation_body {
+        if !self.annotation_body && !menu_only {
             let find = toolbar_button(ui, palette, "查找", self.navigation.find_open)
                 .icon(IconName::Search)
                 .aria_label("查找正文")
@@ -789,8 +814,13 @@ impl Toolbar<'_> {
     }
 
     fn menu(&mut self, ui: &mut Ui<'_>, icon: IconName, label: &str, command: Command) {
-        if ui
-            .menu_item(label)
+        let item = ui.menu_item(label);
+        let item = if matches!(command, Command::Format(RichFormat::ClearText)) {
+            item.shortcuts(self.view.editor.bindings.keys("markdown.clearStyles"))
+        } else {
+            item
+        };
+        if item
             .icon(icon)
             .checked(self.command_active(&command))
             .disabled(self.target.is_none())
@@ -803,7 +833,7 @@ impl Toolbar<'_> {
     fn reset(&mut self, ui: &mut Ui<'_>) {
         let (_, label, command) = CLEAR_TEXT;
         ui.row().items_center().children(|ui| {
-            if glyph_button(
+            let clear = glyph_button(
                 ui,
                 self.palette,
                 "清除文字样式",
@@ -818,9 +848,11 @@ impl Toolbar<'_> {
                         Rect::new(5.5, 6.5, 15., 15.),
                     );
                 },
-            )
-            .clicked()
-            {
+            );
+            if let Some(shortcut) = self.view.editor.bindings.first("markdown.clearStyles") {
+                ui.tooltip(&clear, format!("{label}  {shortcut}"));
+            }
+            if clear.clicked() {
                 self.set(command.clone());
             }
             if self.view.caption_draft.is_some() {
@@ -884,7 +916,8 @@ impl Toolbar<'_> {
     }
 
     fn colors(&mut self, ui: &mut Ui<'_>, in_menu: bool) {
-        let previous = text_style_preference();
+        let format = self.document.format();
+        let previous = text_style_preference(format);
         let mut colors = previous;
         let marks = self
             .head()
@@ -943,9 +976,15 @@ impl Toolbar<'_> {
                             colors.0 = value;
                             self.set(Command::Format(RichFormat::TextColor(value)));
                         }
-                        if let Some(value) =
-                            style_swatches(ui, palette, "高亮", "透明", &FILLS, false, current.1)
-                        {
+                        if let Some(value) = style_swatches(
+                            ui,
+                            palette,
+                            "高亮",
+                            "透明",
+                            highlight_swatches(format),
+                            false,
+                            current.1,
+                        ) {
                             colors.1 = value;
                             self.set(Command::Format(RichFormat::Highlight(value)));
                         }
@@ -966,7 +1005,7 @@ impl Toolbar<'_> {
                     });
                 });
         });
-        remember_text_style(ui, previous, colors);
+        remember_text_style(ui, format, previous, colors);
     }
 }
 
@@ -1291,7 +1330,7 @@ pub(super) fn glyph_button(
 
 #[path = "toolbar_colors.rs"]
 mod color_display;
-pub(crate) use color_display::{remember_text_style, text_style_preference};
+pub(crate) use color_display::{DEFAULT_HIGHLIGHT, remember_text_style, text_style_preference};
 #[path = "toolbar_insert.rs"]
 mod insert_menu;
 pub(crate) use color_display::style_swatches;
@@ -1302,7 +1341,6 @@ mod tests {
     use super::*;
     use crate::palette::ThemeName;
     use cpui::{App, Context, Offscreen};
-    use noteboard_document::Format;
 
     struct Panel {
         view: RichView,
@@ -1359,7 +1397,8 @@ mod tests {
 
     #[test]
     fn split_color_tool_remembers_and_reapplies_both_colors() {
-        let document = Document::open(Format::Markdown, "正文 选中");
+        let mut document = Document::empty(Format::NoteBoard);
+        document.sync_source("正文 选中").unwrap();
         let mut start = document.semantic_anchor_at(0).unwrap();
         start.byte_in_value = "正文 ".len();
         let end = SemanticAnchor {
@@ -1406,7 +1445,8 @@ mod tests {
                 _ => panic!("unexpected formatting action from {label}"),
             }
             if label == "浅蓝" {
-                app.document = Document::open(Format::Markdown, "别处 文字");
+                app.document = Document::empty(Format::NoteBoard);
+                app.document.sync_source("别处 文字").unwrap();
                 app.view = RichView::new();
                 app.view.restore_selection(0, (start.clone(), end.clone()));
                 ctx = Context::new(ThemeName::MoYe.theme());
@@ -1415,6 +1455,44 @@ mod tests {
                 }
             }
         }
+
+        app.document = Document::open(Format::Markdown, "别处 文字");
+        app.view = RichView::new();
+        app.view.restore_selection(0, (start, end));
+        ctx = Context::new(ThemeName::ChenGuang.theme());
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        click(&mut ctx, &mut target, &mut app, "应用文字颜色与高亮");
+        assert!(matches!(
+            app.action.take(),
+            Some(RichAction::FormatSelection {
+                format: RichFormat::TextStyle {
+                    color: Some(0xa16207),
+                    highlight: Some(DEFAULT_HIGHLIGHT),
+                },
+                ..
+            })
+        ));
+        click(&mut ctx, &mut target, &mut app, "选择文字颜色与高亮");
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .all(|(_, node)| node.label() != Some("浅蓝"))
+        );
+        click(&mut ctx, &mut target, &mut app, "透明");
+        assert!(matches!(
+            app.action.take(),
+            Some(RichAction::FormatSelection {
+                format: RichFormat::Highlight(None),
+                ..
+            })
+        ));
+        assert_eq!(
+            text_style_preference(Format::NoteBoard),
+            (Some(0xa16207), Some(0xbfdbfe))
+        );
     }
 
     #[test]

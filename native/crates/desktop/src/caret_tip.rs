@@ -87,7 +87,7 @@ impl Tip {
             return Ok(false);
         };
         let (window_w, window_h) = ui.window_size();
-        if window_w < 306. || window_h < HEIGHT + 56. {
+        if window_w < 306. || window_h < HEIGHT + 56. || area.w < 338. || area.h < HEIGHT + 32. {
             return Ok(false);
         }
         let width = 306_f32.min(window_w - 16.);

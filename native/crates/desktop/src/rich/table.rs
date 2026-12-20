@@ -17,6 +17,7 @@ mod tests;
 
 const MAX_COLUMNS: usize = 256;
 const RAIL: f32 = 22.0;
+const CELL_PADDING: f32 = 8.0;
 
 /// Table operations use visual columns. Semantic paths count source children,
 /// so a merged cell can change both the row and the index of the target.
@@ -27,10 +28,16 @@ pub(super) fn edit_cell(table: &Value, operation: &TableEdit) -> Option<[usize; 
         | TableEdit::Paste { area, .. } | TableEdit::Clear(area) => area,
         _ => return None,
     };
-    let layout = Layout::read(children(table).get(..=area.rows.start)?);
-    let cell = layout.rows.get(area.rows.start)?.iter().find(|cell| {
-        (cell.col..cell.col + cell.span).contains(&area.columns.start)
-    })?;
+    let rows = children(table);
+    let layout = Layout::read(rows.get(..area.rows.end.saturating_add(1).min(rows.len()))?);
+    if !layout.contains(area, layout.rows.len()) {
+        return None;
+    }
+    let cell = if matches!(operation, TableEdit::Paste { .. }) {
+        layout.cells_in(area).next()
+    } else {
+        layout.cells_in(area).find(|cell| cell.is_within(area))
+    }?;
     Some([cell.row, cell.index])
 }
 
@@ -131,24 +138,24 @@ impl Draw<'_, '_> {
         let available = ui.available_width().max(1.0);
         let font_size = self.content.presentation.size;
         let width_key = (
-            "natural-column-widths",
+            "column-measures",
             self.version,
             self.content.presentation.font_revision,
             font_size.to_bits(),
         );
-        let natural = ui
-            .local(width_key, || None::<Arc<Vec<f32>>>)
+        let measures = ui
+            .local(width_key, || None::<Arc<Vec<ColumnMeasure>>>)
             .unwrap_or_else(|| {
-                let natural = Arc::new(layout.natural_widths(ui, rows, font_size));
-                ui.local_mut(width_key, || None, |value| *value = Some(natural.clone()));
-                natural
+                let measures = Arc::new(layout.measure_columns(ui, rows, font_size));
+                ui.local_mut(width_key, || None, |value| *value = Some(measures.clone()));
+                measures
             });
-        let base_widths = column_widths(&layout.widths, &natural, available, gap, font_size);
+        let base_widths = column_widths(&layout.widths, &measures, available, gap);
         let adjacent = self.content.presentation.adjacent_columns;
         let dragged_widths = resize
             .as_ref()
             .zip(pointer)
-            .map(|(drag, (x, _))| drag.widths_at(x, adjacent));
+            .map(|(drag, (x, _))| drag.widths_at(x, adjacent, &measures));
         let widths = dragged_widths.as_deref().unwrap_or(&base_widths);
         let width = widths.iter().sum::<f32>() + gap * (widths.len() + 1) as f32;
         let alignment = attr(node, "tableAlign");
@@ -160,6 +167,7 @@ impl Draw<'_, '_> {
                 .map(|path| (path[0], path[1]))
         });
         let mut geometry = Geometry::default();
+        let selected_area = state.selection.as_ref().map(CellSelection::area);
         let top_rule = |row: usize| {
             if !three_line {
                 1.0
@@ -279,14 +287,9 @@ impl Draw<'_, '_> {
                                                                     &children(&rows[placed.row])
                                                                         [placed.index];
                                                                 let area = placed.area();
-                                                                let selected = state
-                                                                    .selection
-                                                                    .as_ref()
-                                                                    .is_some_and(|selection| {
-                                                                        intersects(
-                                                                            &selection.area(),
-                                                                            &area,
-                                                                        )
+                                                                let selection =
+                                                                    selected_area.as_ref().and_then(|selection| {
+                                                                        selection_fill(selection, &area, row, widths, gap)
                                                                     });
                                                                 let response =
                                                                     ui.key(
@@ -321,7 +324,7 @@ impl Draw<'_, '_> {
                                                                         },
                                                                         continuation: placed.row
                                                                             != row,
-                                                                        selected,
+                                                                        selection,
                                                                         surface: row_fill(placed.row),
                                                                     },
                                                                 )
@@ -616,14 +619,11 @@ impl Draw<'_, '_> {
                     || input.shortcuts.contains(&cpui::Shortcut::command('c'))
                 {
                     use noteboard_document::TableScope;
-                    let scope = match (
-                        area.columns.len() == widths.len(),
-                        area.rows.len() == rows.len(),
-                    ) {
-                        (true, true) => TableScope::Table,
-                        (true, false) => TableScope::Row,
-                        (false, true) => TableScope::Column,
-                        _ => TableScope::Cells,
+                    let scope = match selection.kind(dimensions) {
+                        Selection::Table => TableScope::Table,
+                        Selection::Row => TableScope::Row,
+                        Selection::Column => TableScope::Column,
+                        Selection::Caret | Selection::Cells => TableScope::Cells,
                     };
                     let copied = self
                         .content
@@ -733,8 +733,9 @@ impl Draw<'_, '_> {
                 .filter(|selection| layout.contains(&selection.area(), rows.len()));
             let active = explicit
                 .map(|selection| {
-                    let anchor = state
-                        .last_cell
+                    let anchor = (selection.kind == Selection::Cells)
+                        .then_some(state.last_cell)
+                        .flatten()
                         .and_then(|origin| {
                             geometry
                                 .cells
@@ -742,14 +743,8 @@ impl Draw<'_, '_> {
                                 .find(|cell| cell.origin == origin && !cell.continuation)
                                 .map(|cell| cell.response.rect())
                         })
-                        .or_else(|| geometry.selection_anchor(selection, clip));
-                    let area = selection.area();
-                    let kind = if area == full_area(dimensions) {
-                        Selection::Table
-                    } else {
-                        selection.kind
-                    };
-                    (area, kind, anchor)
+                        .or_else(|| geometry.selection_anchor(selection, clip, widths, gap));
+                    (selection.area(), selection.kind(dimensions), anchor)
                 })
                 .or_else(|| {
                     let origin = caret?;
@@ -772,6 +767,7 @@ impl Draw<'_, '_> {
                     geometry.grid,
                     controls::Target {
                         version: self.version,
+                        format: self.content.document.format(),
                         area,
                         kind,
                         dimensions,
@@ -813,7 +809,7 @@ impl Draw<'_, '_> {
                 && (x - drag.start).abs() >= 2.0
             {
                 let widths = drag
-                    .widths_at(x, adjacent)
+                    .widths_at(x, adjacent, &measures)
                     .into_iter()
                     .map(|width| persisted_width(width + gap))
                     .collect();
@@ -886,7 +882,7 @@ impl Draw<'_, '_> {
                         .w_fill()
                         .h_fill()
                         .min_h(frame.min_height)
-                        .px(if frame.width < 64.0 { 7.0 } else { 12.0 })
+                        .px(CELL_PADDING)
                         .py(8)
                         .gap(6)
                         .bg(surface);
@@ -900,10 +896,13 @@ impl Draw<'_, '_> {
                             self.table_cell(ui, cell, placed, depth, fill);
                         }
                     });
-                    if frame.selected {
+                    if let Some((left, width)) = frame.selection {
                         ui.column()
-                            .w_fill()
+                            .w(width)
                             .h_fill()
+                            .self_start()
+                            .justify_self_start()
+                            .offset(left, 0.0)
                             .bg(palette.selected)
                             .border(1, palette.accent.alpha(0.45))
                             .children(|_| {});
@@ -1011,6 +1010,14 @@ impl CellSelection {
             columns: a.columns.start.min(b.columns.start)..a.columns.end.max(b.columns.end),
         }
     }
+
+    fn kind(&self, dimensions: (usize, usize)) -> Selection {
+        if self.area() == full_area(dimensions) {
+            Selection::Table
+        } else {
+            self.kind
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1057,7 +1064,23 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn selection_anchor(&self, selection: &CellSelection, viewport: Rect) -> Option<Rect> {
+    fn selection_anchor(
+        &self,
+        selection: &CellSelection,
+        viewport: Rect,
+        widths: &[f32],
+        gap: f32,
+    ) -> Option<Rect> {
+        if matches!(selection.kind, Selection::Row | Selection::Column) {
+            let columns = &selection.head.columns;
+            let x = self.grid.x + gap + widths[..columns.start].iter().sum::<f32>()
+                + gap * columns.start as f32;
+            let width = span_width(widths, columns.clone(), gap);
+            return self.rows.iter().rev().find_map(|(row, rect)| {
+                let rect = Rect::new(x, rect.y, width, rect.h).intersect(viewport);
+                (selection.head.rows.contains(row) && rect.w > 1.0 && rect.h > 1.0).then_some(rect)
+            });
+        }
         if let Some(rect) = self.cells.iter().rev().find_map(|cell| {
             let rect = cell.response.rect().intersect(viewport);
             (intersects(&cell.area, &selection.head) && rect.w > 1.0 && rect.h > 1.0)
@@ -1076,7 +1099,7 @@ struct CellFrame {
     min_height: f32,
     top_rule: f32,
     continuation: bool,
-    selected: bool,
+    selection: Option<(f32, f32)>,
     surface: Color,
 }
 
@@ -1139,15 +1162,15 @@ fn row_handle(ui: &mut Ui<'_>, left: f32, width: f32, boundary: f32, active: boo
 }
 
 impl ColumnDrag {
-    fn widths_at(&self, x: f32, adjacent: bool) -> Vec<f32> {
+    fn widths_at(&self, x: f32, adjacent: bool, measures: &[ColumnMeasure]) -> Vec<f32> {
         let mut widths = self.widths.clone();
         let column = widths[self.column];
         let neighbor = widths.get(self.column + 1).copied().filter(|_| adjacent);
-        let mut min = 40.0_f32.min(column) - column;
+        let mut min = measures[self.column].minimum.min(column) - column;
         let mut max = 10000.0_f32.max(column) - column;
         if let Some(neighbor) = neighbor {
             min = min.max(neighbor - 10000.0_f32.max(neighbor));
-            max = max.min(neighbor - 40.0_f32.min(neighbor));
+            max = max.min(neighbor - measures[self.column + 1].minimum.min(neighbor));
         }
         let delta = (x - self.start).clamp(min, max);
         widths[self.column] += delta;
@@ -1191,12 +1214,26 @@ fn full_area((rows, columns): (usize, usize)) -> TableArea {
     }
 }
 
-fn complete_axis(boundaries: &[bool], index: usize) -> Range<usize> {
-    let start = (0..=index).rev().find(|&i| boundaries[i]).unwrap_or(0);
-    let end = (index + 1..boundaries.len())
-        .find(|&i| boundaries[i])
-        .unwrap_or(boundaries.len() - 1);
-    start..end
+fn selection_fill(
+    selection: &TableArea,
+    cell: &TableArea,
+    row: usize,
+    widths: &[f32],
+    gap: f32,
+) -> Option<(f32, f32)> {
+    if !selection.rows.contains(&row) {
+        return None;
+    }
+    let start = selection.columns.start.max(cell.columns.start);
+    let end = selection.columns.end.min(cell.columns.end);
+    (start < end).then(|| {
+        let left = if start == cell.columns.start {
+            0.0
+        } else {
+            span_width(widths, cell.columns.start..start, gap) + gap
+        };
+        (left, span_width(widths, start..end, gap))
+    })
 }
 
 #[derive(Clone)]
@@ -1209,6 +1246,10 @@ struct Placed {
 }
 
 impl Placed {
+    fn is_within(&self, area: &TableArea) -> bool {
+        area.contains_cell(&(self.row..self.row_end), &(self.col..self.col + self.span))
+    }
+
     fn area(&self) -> TableArea {
         TableArea {
             rows: self.row..self.row_end,
@@ -1227,40 +1268,65 @@ struct Layout {
     header_rows: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ColumnMeasure {
+    minimum: f32,
+    preferred: f32,
+}
+
 impl Layout {
-    fn natural_widths(&self, ui: &Ui<'_>, rows: &[Value], size: f32) -> Vec<f32> {
-        // Web 1.0.5 isolates long tables and shares the available width between
-        // automatic columns. Only a small table needs intrinsic text measurement.
+    fn measure_columns(&self, ui: &Ui<'_>, rows: &[Value], size: f32) -> Vec<ColumnMeasure> {
+        let minimum = (size * 1.8 + 2.0 * CELL_PADDING).max(40.0);
+        // Large tables share the viewport without shaping offscreen rows.
         if rows.len() >= 100 || rows.len() * self.widths.len() >= 600 {
-            return Vec::new();
+            return self
+                .widths
+                .iter()
+                .map(|hint| ColumnMeasure {
+                    minimum: if hint.is_none() {
+                        minimum.max(size * 8.0)
+                    } else {
+                        minimum
+                    },
+                    preferred: 10_000.0,
+                })
+                .collect();
         }
-        let mut natural = vec![40.0_f32; self.widths.len()];
+        let mut measures = vec![
+            ColumnMeasure {
+                minimum,
+                preferred: minimum.max(size * 8.0),
+            };
+            self.widths.len()
+        ];
         let body = cpui::Font::new(cpui::FontKind::Custom(0), size);
+        let mut spanning = Vec::new();
         for (row, cells) in self.rows.iter().enumerate() {
             for cell in cells.iter().filter(|cell| cell.row == row) {
                 let node = &children(&rows[row])[cell.index];
-                let font = if kind(node) == "tableHeader" {
-                    body.bold()
+                let desired = cell_measure(ui, node, body);
+                if cell.span == 1 {
+                    let column = &mut measures[cell.col];
+                    column.minimum = column.minimum.max(desired.minimum);
+                    column.preferred = column.preferred.max(desired.preferred);
                 } else {
-                    body
-                };
-                let desired = children(node)
-                    .iter()
-                    .map(|block| {
-                        let mut text = String::new();
-                        cell_text(block, &mut text);
-                        text.lines()
-                            .map(|line| ui.measure_text(font, line))
-                            .fold(0.0, f32::max)
-                    })
-                    .fold(0.0, f32::max)
-                    + 24.0;
-                for width in &mut natural[cell.col..cell.col + cell.span] {
-                    *width = width.max(desired / cell.span as f32);
+                    spanning.push((cell.col..cell.col + cell.span, desired));
                 }
             }
         }
-        natural
+        // Only the missing width of a merged cell belongs to its column group.
+        for (range, desired) in spanning {
+            let columns = &mut measures[range];
+            let minimum = columns.iter().map(|column| column.minimum).sum::<f32>();
+            let preferred = columns.iter().map(|column| column.preferred).sum::<f32>();
+            let extra_minimum = (desired.minimum - minimum).max(0.0) / columns.len() as f32;
+            let extra_preferred = (desired.preferred - preferred).max(0.0) / columns.len() as f32;
+            for column in columns {
+                column.minimum += extra_minimum;
+                column.preferred = column.minimum.max(column.preferred + extra_preferred);
+            }
+        }
+        measures
     }
 
     fn read(rows: &[Value]) -> Self {
@@ -1369,55 +1435,77 @@ impl Layout {
     }
 }
 
-fn cell_text(node: &Value, text: &mut String) {
-    if let Some(value) = node["text"].as_str() {
-        text.push_str(value);
-    } else if kind(node) == "hardBreak" {
-        text.push('\n');
-    } else {
-        for child in children(node) {
-            cell_text(child, text);
+fn cell_measure(ui: &Ui<'_>, cell: &Value, body: cpui::Font) -> ColumnMeasure {
+    let header = kind(cell) == "tableHeader";
+    let mut preferred = 0.0_f32;
+    let mut minimum = 0.0_f32;
+    for block in children(cell) {
+        let mut text = String::new();
+        let bold = cell_text(block, &mut text);
+        let font = if header || bold { body.bold() } else { body };
+        for line in text.lines() {
+            let width = ui.measure_text(font, line);
+            preferred = preferred.max(width);
+            if line.chars().take(9).count() <= 8 {
+                minimum = minimum.max(width);
+            } else {
+                for token in line
+                    .split_whitespace()
+                    .filter(|token| token.len() <= 10 && token.is_ascii())
+                {
+                    minimum = minimum.max(ui.measure_text(font, token));
+                }
+            }
         }
+    }
+    let inset = 2.0 * CELL_PADDING + 2.0;
+    ColumnMeasure {
+        minimum: minimum.ceil() + inset,
+        preferred: preferred.ceil() + inset,
     }
 }
 
-fn column_widths(
-    hints: &[Option<f32>],
-    natural: &[f32],
-    available: f32,
-    gap: f32,
-    size: f32,
-) -> Vec<f32> {
-    let unset = hints.iter().filter(|width| width.is_none()).count();
-    let gaps = gap * (hints.len() + 1) as f32;
-    let budget = available - gaps - hints.iter().flatten().map(|w| w - gap).sum::<f32>();
-    let minimum = (size * 8.0 - gap) * unset as f32;
-    let wanted: f32 = hints
+fn cell_text(node: &Value, text: &mut String) -> bool {
+    if let Some(value) = node["text"].as_str() {
+        text.push_str(value);
+        return node["marks"]
+            .as_array()
+            .is_some_and(|marks| marks.iter().any(|mark| kind(mark) == "bold"));
+    } else if kind(node) == "hardBreak" {
+        text.push('\n');
+    }
+    let mut bold = false;
+    for child in children(node) {
+        bold |= cell_text(child, text);
+    }
+    bold
+}
+
+fn column_widths(hints: &[Option<f32>], measures: &[ColumnMeasure], available: f32, gap: f32) -> Vec<f32> {
+    let mut widths: Vec<_> = hints
         .iter()
-        .enumerate()
-        .filter(|(_, hint)| hint.is_none())
-        .map(|(i, _)| natural.get(i).copied().unwrap_or(40.0))
-        .sum();
-    let auto = if natural.is_empty() {
-        budget.max(minimum)
-    } else {
-        wanted.min(budget).max(minimum)
-    };
-    let spare = auto - 40.0 * unset as f32;
-    let weight = wanted - 40.0 * unset as f32;
-    hints
-        .iter()
-        .enumerate()
-        .map(|(i, hint)| {
-            hint.map(|width| width - gap).unwrap_or_else(|| {
-                if weight > 0.0 {
-                    40.0 + spare * ((natural[i] - 40.0) / weight)
-                } else {
-                    auto / unset.max(1) as f32
-                }
-            })
+        .zip(measures)
+        .map(|(hint, measure)| {
+            hint.map_or(measure.minimum, |hint| (hint - gap).max(measure.minimum))
         })
-        .collect()
+        .collect();
+    let gaps = gap * (hints.len() + 1) as f32;
+    let available = available - gaps - widths.iter().sum::<f32>();
+    let room = hints
+        .iter()
+        .zip(measures)
+        .filter(|(hint, _)| hint.is_none())
+        .map(|(_, measure)| measure.preferred - measure.minimum)
+        .sum::<f32>();
+    if available > 0.0 && room > 0.0 {
+        let fraction = (available / room).min(1.0);
+        for ((width, hint), measure) in widths.iter_mut().zip(hints).zip(measures) {
+            if hint.is_none() {
+                *width += (measure.preferred - measure.minimum) * fraction;
+            }
+        }
+    }
+    widths
 }
 
 fn span_width(widths: &[f32], columns: Range<usize>, gap: f32) -> f32 {

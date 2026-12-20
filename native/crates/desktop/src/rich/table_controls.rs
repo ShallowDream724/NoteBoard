@@ -2,14 +2,15 @@ use super::{Layout, RichAction, Selection, full_area, persisted_width, row_min_h
 use crate::Palette;
 use cpui::{Align, Color, Font, Place, Rect, Response, Ui};
 use noteboard_document::{
-    RichFormat, TableArea, TableEdit, TableStyle, TableVerticalAlignment, TextAlignment, TextMark,
+    Format, RichFormat, TableArea, TableEdit, TableStyle, TableVerticalAlignment, TextAlignment,
+    TextMark,
 };
 use serde_json::Value;
 
 use crate::rich::glyphs::Glyph;
 use crate::rich::toolbar::{
-    FILLS, INKS, glyph_button, split_arrow, remember_text_style, screen_fill,
-    screen_ink, style_swatches, text_style_preference,
+    FILLS, INKS, glyph_button, highlight_swatches, remember_text_style, screen_fill, screen_ink,
+    split_arrow, style_swatches, text_style_preference,
 };
 
 const BUTTON: f32 = 32.0;
@@ -29,6 +30,7 @@ const STYLE_GROUP: f32 = 2.0 * MENU + BUTTON_GAP;
 
 pub(super) struct Target<'a> {
     pub version: u64,
+    pub format: Format,
     pub area: TableArea,
     pub kind: Selection,
     pub dimensions: (usize, usize),
@@ -63,7 +65,7 @@ pub(super) fn show(
     let explicit = target.kind != Selection::Caret;
     let can_row_header = target.area.rows == (0..1) && target.layout.row_boundaries[1];
     let can_column_header = target.area.columns == (0..1) && target.layout.column_boundaries[1];
-    let (merge, split) = ui.local(
+    let (merge, split, editable_cells) = ui.local(
         (
             "span-controls",
             target.version,
@@ -71,7 +73,10 @@ pub(super) fn show(
             target.area.columns.clone(),
             explicit,
         ),
-        || target.span_controls(),
+        || {
+            let (merge, split) = target.span_controls();
+            (merge, split, target.cells().next().is_some())
+        },
     );
     let distribute_columns =
         matches!(target.kind, Selection::Row | Selection::Table) && target.area.columns.len() > 1;
@@ -92,8 +97,8 @@ pub(super) fn show(
         + (headers + 1) as f32 * BUTTON
         + (headers + 4) as f32 * BUTTON_GAP;
     let group_widths = [
-        if explicit { TEXT_GROUP } else { 0.0 },
-        STYLE_GROUP,
+        if explicit && editable_cells { TEXT_GROUP } else { 0.0 },
+        if editable_cells { STYLE_GROUP } else { 0.0 },
         layout_group,
         structure_group,
     ];
@@ -133,15 +138,17 @@ pub(super) fn show(
                     .flex_wrap()
                     .gap(BUTTON_GAP)
                     .children(|ui| {
-                        if explicit {
+                        if explicit && editable_cells {
                             group(ui, TEXT_GROUP, limit, |ui| {
                                 text_controls(ui, palette, &target, &mut result);
                             });
                         }
-                        group(ui, STYLE_GROUP, limit, |ui| {
-                            alignment(ui, palette, &target, &mut result);
-                            fill(ui, palette, &target, &mut result);
-                        });
+                        if editable_cells {
+                            group(ui, STYLE_GROUP, limit, |ui| {
+                                alignment(ui, palette, &target, &mut result);
+                                fill(ui, palette, &target, &mut result);
+                            });
+                        }
                         if layout_group > 0.0 {
                             group(ui, layout_group, limit, |ui| {
                                 divider(ui, palette);
@@ -259,6 +266,7 @@ impl Target<'_> {
     fn cells(&self) -> impl Iterator<Item = &Value> {
         self.layout
             .cells_in(&self.area)
+            .filter(|cell| cell.is_within(&self.area))
             .map(|cell| &super::children(&self.rows[cell.row])[cell.index])
     }
 
@@ -342,12 +350,7 @@ impl Target<'_> {
         if first == self.area {
             return (false, first.rows.len() > 1 || first.columns.len() > 1);
         }
-        let inside = |cell: TableArea| {
-            self.area.rows.start <= cell.rows.start
-                && cell.rows.end <= self.area.rows.end
-                && self.area.columns.start <= cell.columns.start
-                && cell.columns.end <= self.area.columns.end
-        };
+        let inside = |cell: TableArea| self.area.contains_cell(&cell.rows, &cell.columns);
         (
             self.kind != Selection::Caret && inside(first) && matches.all(inside),
             false,
@@ -383,7 +386,7 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             result.operation = apply(RichFormat::Mark(mark));
         }
     }
-    let previous = text_style_preference();
+    let previous = text_style_preference(target.format);
     let (mut color, mut highlight) = previous;
     let fill = highlight.map(|rgb| screen_fill(Color::hex(rgb), palette));
     let ink = screen_ink(
@@ -427,9 +430,15 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
                         result.operation = apply(RichFormat::TextColor(value));
                         ui.close_popover();
                     }
-                    if let Some(value) =
-                        style_swatches(ui, palette, "高亮", "透明", &FILLS, false, highlight)
-                    {
+                    if let Some(value) = style_swatches(
+                        ui,
+                        palette,
+                        "高亮",
+                        "透明",
+                        highlight_swatches(target.format),
+                        false,
+                        highlight,
+                    ) {
                         highlight = value;
                         result.operation = apply(RichFormat::Highlight(value));
                         ui.close_popover();
@@ -451,7 +460,7 @@ fn text_controls(ui: &mut Ui<'_>, palette: Palette, target: &Target<'_>, result:
             .is_some();
         result.popup |= open;
     });
-    remember_text_style(ui, previous, (color, highlight));
+    remember_text_style(ui, target.format, previous, (color, highlight));
     ui.row().w(46).items_center().children(|ui| {
         let reset = Glyph::RemoveFormatting.bitmap(palette.muted);
         if button(

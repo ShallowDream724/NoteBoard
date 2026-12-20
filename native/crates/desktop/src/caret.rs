@@ -323,12 +323,17 @@ fn direction(
 
 /// A transient overlay follows the active editor's measured insertion point.
 /// Observing modifier transitions never consumes a shortcut or changes focus.
-pub(crate) fn locate(ui: &mut Ui<'_>, palette: crate::Palette) {
+pub(crate) fn locate(ui: &mut Ui<'_>, palette: crate::Palette, pane: Option<Rect>) {
     let input = ui.input();
     let now = input.time.unwrap_or_else(Instant::now);
     let released = input.control_released_alone;
     // Without an insertion point CPUI can return the entire input canvas.
-    let caret = ui.visible_ime_rect().filter(|r| r.w <= 6. && r.h >= 4.);
+    let (w, h) = ui.window_size();
+    let window = Rect::new(0., 0., w, h);
+    let bounds = pane.map_or(window, |rect| rect.intersect(window));
+    let caret = ui.visible_ime_rect().filter(|r| {
+        r.w <= 6. && r.h >= 4. && bounds.contains(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    });
     let cancel = interrupted(ui);
     let elapsed = ui.local_mut("locate-insertion", Locator::default, |state| {
         state.update(now, released, cancel)
@@ -358,12 +363,11 @@ pub(crate) fn locate(ui: &mut Ui<'_>, palette: crate::Palette) {
     } else {
         1.
     };
-    let (w, h) = ui.window_size();
-    let size = ((end + 26.) * 2.).min(w).min(h);
+    let size = ((end + 26.) * 2.).min(bounds.w).min(bounds.h);
     let cx = caret.x + caret.w * 0.5;
     let cy = caret.y + caret.h * 0.5;
-    let x = (cx - size * 0.5).clamp(0., w - size);
-    let y = (cy - size * 0.5).clamp(0., h - size);
+    let x = bounds.x + (cx - bounds.x - size * 0.5).clamp(0., bounds.w - size);
+    let y = bounds.y + (cy - bounds.y - size * 0.5).clamp(0., bounds.h - size);
     let center = (cx - x, cy - y);
     ui.decorative_overlay_with(Place::At(x, y), Style::column().size(size, size), |ui| {
         ui.canvas(size, size).decorative().paint(|p| {
@@ -397,7 +401,7 @@ mod tests {
                     p.ime_caret(Rect::new(109., 60., 2., 20.));
                 });
                 ui.focus(&field);
-                locate(ui, ThemeName::ChenGuang.palette());
+                locate(ui, ThemeName::ChenGuang.palette(), None);
             }
         }
         let mut cx = Context::new(ThemeName::ChenGuang.theme());

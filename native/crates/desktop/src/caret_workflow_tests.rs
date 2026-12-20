@@ -66,8 +66,90 @@ fn switching_back_keeps_the_reading_line_until_double_ctrl() {
 }
 
 #[test]
+fn mode_switch_keeps_a_visible_line_and_respects_reading_away_from_the_caret() {
+    let text = (0..180).map(|i| format!("第 {i} 段有**格式**和文字。\n\n")).collect::<String>();
+    let (_dir, mut h) = fixture(&text);
+    h.context.input.pointer = Some((500., 350.));
+    h.context.input.scroll = 1290.;
+    for _ in 0..10 { h.frame(); }
+    let body = h.context.accessibility().nodes.iter()
+        .filter(|(_, node)| node.label() == Some("正文段落"))
+        .filter_map(|(_, node)| node.bounds()).find(|r| r.y0 > 440. && r.y1 < 610.).unwrap();
+    h.click(body.x0 as f32 + 36., body.y0 as f32 + 10.);
+    let caret = |h: &mut Harness| {
+        let rect = h.frame().ime_area.expect("insertion point after switching modes");
+        rect.y + rect.h * 0.5
+    };
+    let initial = caret(&mut h);
+    let byte = h.app.active_tab().unwrap().ready().unwrap().source.caret();
+    for _ in 0..2 {
+        h.app.toggle_view();
+        for _ in 0..8 { h.frame(); }
+        let y = caret(&mut h);
+        assert!((initial - y).abs() < 18., "line at {initial}, now {y}");
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.caret(), byte);
+    }
+    h.context.input.scroll = 1700.;
+    for _ in 0..10 { h.frame(); }
+    let offset = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap().view.reading_offset();
+    let before = offset(&h);
+    for _ in 0..2 {
+        h.app.toggle_view();
+        for _ in 0..8 { h.frame(); }
+        assert_eq!(h.app.active_tab().unwrap().ready().unwrap().source.caret(), byte);
+    }
+    assert!((offset(&h) - before).abs() < 100., "reading at {before}, now {}", offset(&h));
+    assert!(!h.app.active_tab().unwrap().dirty());
+}
+
+#[test]
+fn right_exits_typing_style_at_its_edge_without_editing_the_line() {
+    let (_dir, mut h) = fixture("沿河观测");
+    let body = h.context.accessibility().nodes.iter()
+        .find(|(_, node)| node.label() == Some("正文段落")).unwrap().1.bounds().unwrap();
+    h.click(body.x0 as f32 + 15., body.y0 as f32 + 10.);
+    h.key(Key::End);
+    h.shortcut('b');
+    let now = Instant::now();
+    for ms in [450, 700, 1000] {
+        h.context.input.time = Some(now + Duration::from_millis(ms));
+        h.frame();
+    }
+    h.snapshot("style-tip.png");
+    for text in ["Bold", " ", "words"] {
+        h.context.input.text.push_str(text);
+        h.frame();
+    }
+    let text = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().source.text();
+    let formatted = text(&h);
+    h.snapshot("style-tip-dismissed.png");
+    let caret = h.frame().ime_area.unwrap();
+    h.key(Key::Right);
+    assert_eq!(h.frame().ime_area, Some(caret));
+    assert_eq!(text(&h), formatted);
+    h.context.input.text.push('!');
+    h.frame();
+    let doc = &h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap().document;
+    let nodes = doc.block_slice()[0].node.as_ref().unwrap()["content"].as_array().unwrap();
+    let mut bold = String::new();
+    for node in nodes {
+        if node["marks"][0]["type"] == "bold" { bold.push_str(node["text"].as_str().unwrap()); }
+    }
+    assert_eq!(bold, "Bold words");
+    assert_eq!(nodes.last().unwrap()["text"], "!");
+    h.shortcut('b');
+    h.shortcut('\\');
+    h.context.input.text.push_str("正文");
+    h.frame();
+    assert!(text(&h).contains("正文"), "{}", text(&h));
+    let doc = &h.app.active_tab().unwrap().ready().unwrap().note.as_ref().unwrap().document;
+    let last = doc.block_slice()[0].node.as_ref().unwrap()["content"].as_array().unwrap().last().unwrap();
+    assert!(last["text"].as_str().unwrap().ends_with("正文") && last["marks"].as_array().is_none_or(Vec::is_empty), "{last}");
+}
+
+#[test]
 fn rich_caret_survives_color_menu_over_a_table() {
-    let source = "The body paragraph.\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
+    let source = "编辑正文段落。\n\n| A | B |\n|---|---|\n| C | D |\n\nThe final paragraph.\n";
     let (_dir, mut h) = fixture(source);
     let body = h.context.accessibility().nodes.iter()
         .filter(|(_, node)| node.label() == Some("正文段落"))
@@ -77,12 +159,12 @@ fn rich_caret_survives_color_menu_over_a_table() {
     let caret = h.frame().ime_area.expect("visible body insertion point");
 
     h.click_label("选择文字颜色与高亮");
-    h.click_label("浅蓝");
+    h.click_label("浅黄");
     assert_eq!(h.frame().ime_area, Some(caret));
     h.context.input.text.push('X');
     h.frame();
     let text = |h: &Harness| h.app.active_tab().unwrap().ready().unwrap().source.text();
-    assert!(text(&h).contains(r"\bg[#bfdbfe]{X}"), "{}", text(&h));
+    assert!(text(&h).contains("==X=="), "{}", text(&h));
 
     h.context.input.keys.push(Key::Undo);
     h.shortcut('z');

@@ -358,7 +358,7 @@ fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
         assert!(bounds(&h, "收起操作栏").is_none());
         h.context.input.pointer = Some((640., top + 15.));
         h.frame();
-        h.click_label("展开顶部操作栏");
+        h.click_label("展开操作栏");
         assert!(bounds(&h, "收起操作栏").is_some());
         if name == "note.md" {
             h.click_label("Markdown (可视化)");
@@ -370,11 +370,11 @@ fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
             let y = editor.y0 as f32;
             h.context.input.pointer = Some((x, y + 37.));
             h.frame();
-            assert!(bounds(&h, "展开顶部操作栏").is_none());
+            assert!(bounds(&h, "展开操作栏").is_none());
             h.context.input.pointer = Some((x, y + 35.));
             assert!(h.context.hover_changed(), "entering within the same canvas");
             h.frame();
-            let handle = bounds(&h, "展开顶部操作栏").unwrap();
+            let handle = bounds(&h, "展开操作栏").unwrap();
             assert!(((handle.x0 + handle.x1 - editor.x0 - editor.x1) / 2.).abs() <= 2.);
             h.context.input.pointer = Some((x, y + 18.));
             assert!(!h.context.hover_changed(), "no redraw within the hot zone");
@@ -383,10 +383,10 @@ fn collapsed_format_bar_reappears_at_the_editor_top_without_blocking_text() {
             h.context.input.pointer = Some((x, y + 37.));
             assert!(h.context.hover_changed(), "leaving within the same canvas");
             h.frame();
-            assert!(bounds(&h, "展开顶部操作栏").is_none());
+            assert!(bounds(&h, "展开操作栏").is_none());
             h.context.input.pointer = Some((x, y + 18.));
             h.frame();
-            h.click_label("展开顶部操作栏");
+            h.click_label("展开操作栏");
             assert_eq!(bounds(&h, "源码编辑器").unwrap().y0, expanded.y0);
         }
         assert!(!h.app.active_tab().unwrap().dirty());
@@ -1502,7 +1502,9 @@ fn a_deleted_markdown_can_be_saved_as_without_replacing_a_recreated_original() {
     let dialog = harness.frame().file_dialog.expect("save as picker").0;
     harness.context.input.file_dialog = Some((dialog, vec![copy.clone()]));
     harness.frame();
-    harness.wait_until(|app| app.active_tab().is_some_and(|tab| !tab.dirty()));
+    // The deleted document was already clean before Save As started.
+    harness.wait_until(|app| app.saving.is_empty()
+        && app.active_tab().is_some_and(|tab| tab.path.as_deref() == Some(copy.as_path()) && !tab.dirty()));
     assert_eq!(fs::read_to_string(copy).unwrap(), "# 保留这些内容\n");
     assert_eq!(fs::read_to_string(path).unwrap(), "# 另一个程序重新创建的文件\n");
 }

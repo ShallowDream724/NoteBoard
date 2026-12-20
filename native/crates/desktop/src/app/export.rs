@@ -48,12 +48,13 @@ impl Desktop {
         self.activate(id, ui);
     }
 
-    pub(super) fn finish_export(&mut self, export: ExportResult, ui: &Ui<'_>) {
+    pub(super) fn finish_export(&mut self, export: ExportResult, open: bool, ui: &Ui<'_>) {
         let path = export.path;
-        let opened = self
-            .register_file(&path)
-            .map(|id| self.activate(id, ui))
-            .is_some();
+        let opened = open
+            && self
+                .register_file(&path)
+                .map(|id| self.activate(id, ui))
+                .is_some();
         self.refresh_tree(ui);
         let name = path
             .file_name()
@@ -74,7 +75,15 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::FileFormat;
+    use crate::{
+        app::{
+            CloseTarget,
+            panes::{DragTab, Side},
+        },
+        format::FileFormat,
+        session::View,
+    };
+    use cpui::{App, Context, Offscreen, Theme};
     use noteboard_document::{Document, Format};
 
     #[test]
@@ -104,6 +113,64 @@ mod tests {
             "UnsavedCodeDraft"
         );
     }
+
+    #[test]
+    fn closing_print_preview_returns_to_its_source_without_switching_another_pane() {
+        struct Workspace(Option<Desktop>);
+
+        impl App for Workspace {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                // CPUI can repeat a layout pass in the same frame.
+                let Some(mut desktop) = self.0.take() else { return };
+                let mut add_tab = |kind| {
+                    let id = desktop.next_tab_id();
+                    let mut tab = Tab::draft(id, FileFormat::draft(kind));
+                    tab.view = View::Source;
+                    let source = &mut tab.ready_mut().unwrap().source;
+                    source.replace(0..0, "synthetic document");
+                    source.select_range(2..7);
+                    desktop.tabs.push(tab);
+                    id
+                };
+                let origin = add_tab(FileKind::Markdown);
+                let neighbor = add_tab(FileKind::Source);
+                let other = add_tab(FileKind::Source);
+                desktop.activate(origin, ui);
+                let origin_group = desktop.panes.active;
+                desktop.split_tab(
+                    DragTab(origin_group, other),
+                    origin_group,
+                    Side::Right,
+                    false,
+                    ui,
+                );
+                let other_group = desktop.activation_group(other);
+                assert_ne!(origin_group, other_group);
+
+                desktop.export_document(ExportIntent::Print, ui);
+                let preview = desktop.active.unwrap();
+                assert!(desktop.panes.tabs(origin_group).ends_with(&[origin, neighbor, preview]));
+                desktop.request_close(CloseTarget::Tab(preview), ui);
+                assert_eq!(desktop.active, Some(origin));
+                assert_eq!(desktop.panes.active, origin_group);
+                assert!(desktop.focus_editor);
+                let source = &desktop.tab(origin).unwrap().ready().unwrap().source;
+                assert_eq!(source.selection(), 2..7);
+
+                desktop.export_document(ExportIntent::Print, ui);
+                let preview = desktop.active.unwrap();
+                desktop.activate(other, ui);
+                desktop.request_close(CloseTarget::Tab(preview), ui);
+                assert_eq!(desktop.active, Some(other));
+                assert_eq!(desktop.panes.active, other_group);
+                assert!(desktop.tab(preview).is_none());
+            }
+        }
+
+        let mut context = Context::new(Theme::light());
+        let mut target = Offscreen::new(320., 240., 1.).unwrap();
+        context.frame(&mut target, &mut Workspace(Some(Desktop::new(Vec::new(), false))));
+    }
 }
 
 fn snapshot(tab: &Tab) -> Result<PrintRequest, String> {
@@ -132,6 +199,7 @@ fn snapshot(tab: &Tab) -> Result<PrintRequest, String> {
         _ => return Err("当前文件不支持导出".into()),
     };
     Ok(PrintRequest {
+        origin: tab.id,
         title: tab.title.clone(),
         path: tab.resource_path().map(Path::to_owned),
         kind,

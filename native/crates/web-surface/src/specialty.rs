@@ -18,10 +18,11 @@ use windows::{
         Foundation::{HANDLE, HWND, LPARAM, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
                 DestroyWindow, FindWindowExW, GetPropW, GetWindowThreadProcessId,
-                GA_ROOT, GetAncestor, IsChild, IsIconic, IsWindowVisible, PostMessageW, RemovePropW,
+                GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+                IsChild, IsIconic, IsWindowVisible, PostMessageW, RemovePropW,
                 SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
                 SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos, ShowWindow, WM_CLOSE,
             },
@@ -360,15 +361,36 @@ impl SpecialtySurface {
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<(), String> {
-        if !self.has_exited() && self.visible.replace(visible) != visible {
-            unsafe {
-                if !visible && IsChild(self.host, GetFocus()).as_bool() {
-                    let _ = SetFocus(Some(self.parent));
-                }
-                let _ = ShowWindow(self.host, if visible { SW_SHOWNA } else { SW_HIDE });
-            }
+        if self.visible.replace(visible) == visible {
+            return Ok(());
+        }
+        if !visible {
+            self.restore_parent_focus();
+        }
+        if !self.has_exited() {
+            let _ = unsafe { ShowWindow(self.host, if visible { SW_SHOWNA } else { SW_HIDE }) };
         }
         Ok(())
+    }
+
+    fn restore_parent_focus(&self) {
+        let mut state = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // The companion can own the foreground queue's focus, or leave it empty on exit.
+        // SetFocus lets CPUI receive WM_SETFOCUS without activating a background window.
+        unsafe {
+            if GetGUIThreadInfo(0, &mut state).is_ok()
+                && state.hwndActive == self.parent
+                && (state.hwndFocus.0.is_null()
+                    || state.hwndFocus == self.host
+                    || IsChild(self.host, state.hwndFocus).as_bool())
+                && GetForegroundWindow() == self.parent
+            {
+                let _ = SetFocus(Some(self.parent));
+            }
+        }
     }
 
     pub fn request_close(&self) -> Result<(), String> {

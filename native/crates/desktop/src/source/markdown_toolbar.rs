@@ -2,10 +2,12 @@ use super::{SourceEditor, markdown_style::Command};
 use crate::{
     Palette,
     rich::toolbar::{
-        FILLS, INKS, divider, style_swatches, toolbar_button, toolbar_chevron, toolbar_icon,
+        INKS, divider, highlight_swatches, remember_text_style, style_swatches,
+        text_style_preference, toolbar_button, toolbar_chevron, toolbar_icon,
     },
 };
 use cpui::{FileDialog, IconName, Ui};
+use noteboard_document::Format;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -125,6 +127,7 @@ pub(crate) fn show(ui: &mut Ui<'_>, palette: Palette, history: [bool; 2]) -> Opt
     let full = width >= 655.0;
     let basic = width >= 420.0;
     let history_visible = width >= 280.0;
+    let menu_only = width < 122.0;
     let mut action = None;
     let undo = (IconName::Undo, "撤销 (Ctrl+Z)");
     let redo = (IconName::Redo, "重做 (Ctrl+Y)");
@@ -136,18 +139,9 @@ pub(crate) fn show(ui: &mut Ui<'_>, palette: Palette, history: [bool; 2]) -> Opt
         }
         divider(ui, palette);
     }
-    let heading = trigger(ui, palette, IconName::Type, "正文", "标题等级", basic);
-    ui.dropdown_menu(&heading).children(|ui| {
-        if ui.menu_item("还原为正文").icon(IconName::Type).clicked() {
-            action = Some(Action::Edit(Command::Heading(0)));
-        }
-        for (index, number) in ["一", "二", "三", "四", "五", "六"].into_iter().enumerate() {
-            let level = index + 1;
-            if ui.menu_item(format!("{number}级标题 (H{level})")).clicked() {
-                action = Some(Action::Edit(Command::Heading(level as u8)));
-            }
-        }
-    });
+    if !menu_only {
+        heading_menu(ui, palette, basic, &mut action);
+    }
     if basic {
         divider(ui, palette);
         tools(ui, palette, &MARKS, &mut action);
@@ -158,11 +152,9 @@ pub(crate) fn show(ui: &mut Ui<'_>, palette: Palette, history: [bool; 2]) -> Opt
         tools(ui, palette, &LISTS, &mut action);
         divider(ui, palette);
     }
-    let insert = trigger(ui, palette, IconName::PlusCircle, "插入", "插入", basic);
-    ui.dropdown_menu(&insert).children(|ui| {
-        items(ui, &INSERT, &mut action);
-        pictures(ui, &mut action);
-    });
+    if !menu_only {
+        insert_menu(ui, palette, basic, &mut action);
+    }
     if full {
         tools(ui, palette, &[LINK], &mut action);
         let image = toolbar_icon(ui, palette, IconName::Image, "插入图片", false, false);
@@ -189,6 +181,12 @@ pub(crate) fn show(ui: &mut Ui<'_>, palette: Palette, history: [bool; 2]) -> Opt
     } else {
         let more = toolbar_icon(ui, palette, IconName::More, "更多源码格式", false, false);
         ui.dropdown_menu(&more).children(|ui| {
+            if menu_only {
+                ui.row().gap(4).children(|ui| {
+                    heading_menu(ui, palette, true, &mut action);
+                    insert_menu(ui, palette, true, &mut action);
+                });
+            }
             if !history_visible {
                 for (index, (icon, label)) in [undo, redo].into_iter().enumerate() {
                     if ui
@@ -216,6 +214,29 @@ pub(crate) fn show(ui: &mut Ui<'_>, palette: Palette, history: [bool; 2]) -> Opt
         });
     }
     action
+}
+
+fn heading_menu(ui: &mut Ui<'_>, palette: Palette, labeled: bool, action: &mut Option<Action>) {
+    let heading = trigger(ui, palette, IconName::Type, "正文", "标题等级", labeled);
+    ui.dropdown_menu(&heading).children(|ui| {
+        if ui.menu_item("还原为正文").icon(IconName::Type).clicked() {
+            *action = Some(Action::Edit(Command::Heading(0)));
+        }
+        for (index, number) in ["一", "二", "三", "四", "五", "六"].into_iter().enumerate() {
+            let level = index + 1;
+            if ui.menu_item(format!("{number}级标题 (H{level})")).clicked() {
+                *action = Some(Action::Edit(Command::Heading(level as u8)));
+            }
+        }
+    });
+}
+
+fn insert_menu(ui: &mut Ui<'_>, palette: Palette, labeled: bool, action: &mut Option<Action>) {
+    let insert = trigger(ui, palette, IconName::PlusCircle, "插入", "插入", labeled);
+    ui.dropdown_menu(&insert).children(|ui| {
+        items(ui, &INSERT, action);
+        pictures(ui, action);
+    });
 }
 
 fn pictures(ui: &mut Ui<'_>, action: &mut Option<Action>) {
@@ -273,6 +294,7 @@ fn items(ui: &mut Ui<'_>, list: &[(IconName, &str, Command)], action: &mut Optio
 }
 
 fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<Action>) {
+    let format = Format::Markdown;
     let label = "文字颜色与高亮";
     let anchor = if in_menu {
         ui.button(label)
@@ -285,7 +307,7 @@ fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<
     } else {
         toolbar_icon(ui, palette, IconName::Palette, label, false, false)
     };
-    let previous = crate::rich::toolbar::text_style_preference();
+    let previous = text_style_preference(format);
     let chosen = ui
         .dropdown_menu(&anchor)
         .metrics(234., 10., 8., 28.)
@@ -297,8 +319,26 @@ fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<
         })
         .children(|ui| {
             ui.column().w_fill().gap(9).children(|ui| {
-                let ink = style_swatches(ui, palette, "文字颜色", "默认文字颜色", &INKS, true, previous.0).map(Command::Ink);
-                let fill = style_swatches(ui, palette, "高亮", "透明", &FILLS, false, previous.1).map(Command::Paint);
+                let ink = style_swatches(
+                    ui,
+                    palette,
+                    "文字颜色",
+                    "默认文字颜色",
+                    &INKS,
+                    true,
+                    previous.0,
+                )
+                .map(Command::Ink);
+                let fill = style_swatches(
+                    ui,
+                    palette,
+                    "高亮",
+                    "透明",
+                    highlight_swatches(format),
+                    false,
+                    previous.1,
+                )
+                .map(Command::Paint);
                 ink.or(fill)
             })
         })
@@ -309,7 +349,7 @@ fn colors(ui: &mut Ui<'_>, palette: Palette, in_menu: bool, action: &mut Option<
             Command::Paint(color) => (previous.0, *color),
             _ => previous,
         };
-        crate::rich::toolbar::remember_text_style(ui, previous, selected);
+        remember_text_style(ui, format, previous, selected);
         ui.close_popover();
         *action = Some(Action::Edit(command));
     }

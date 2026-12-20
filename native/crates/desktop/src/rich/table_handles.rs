@@ -1,4 +1,4 @@
-use super::{Geometry, Interaction, Layout, RAIL, Selection, complete_axis, full_area};
+use super::{Geometry, Interaction, Layout, RAIL, Selection, full_area};
 use crate::Palette;
 use cpui::{CursorIcon, Key, Place, Rect, Ui};
 use noteboard_document::{TableArea, TableEdit};
@@ -12,7 +12,7 @@ pub(super) struct Gesture {
     index: usize,
     origin: (f32, f32),
     moving: bool,
-    margin: bool,
+    selecting: bool,
 }
 
 #[derive(Default)]
@@ -31,7 +31,13 @@ struct Rail {
 }
 
 impl Rail {
-    fn paint(&self, ui: &mut Ui<'_>, palette: Palette, movable: bool) -> (bool, bool) {
+    fn paint(
+        &self,
+        ui: &mut Ui<'_>,
+        palette: Palette,
+        movable: bool,
+        partial: bool,
+    ) -> (bool, bool) {
         let r = self.target;
         let label = if self.axis == Selection::Row {
             "选择整行"
@@ -63,7 +69,14 @@ impl Rail {
                         } else {
                             CursorIcon::Pointer
                         });
-                        ui.tooltip(&response, label);
+                        ui.tooltip(
+                            &response,
+                            if partial {
+                                "移动前需选中完整的合并范围"
+                            } else {
+                                label
+                            },
+                        );
                     }
                     let activated = ui.key_pressed_on(&response, Key::Space)
                         || ui.key_pressed_on(&response, Key::Enter);
@@ -262,25 +275,48 @@ pub(super) fn show(
             &layout.column_boundaries
         }
     };
+    let source = |state: &Interaction, axis, index| {
+        state
+            .selection
+            .as_ref()
+            .filter(|selection| selection.kind == axis)
+            .map(|selection| {
+                let area = selection.area();
+                if axis == Selection::Row {
+                    area.rows
+                } else {
+                    area.columns
+                }
+            })
+            .filter(|span| span.contains(&index) && span.end < ranges(axis).len())
+            .unwrap_or(index..index + 1)
+    };
+    let movable = |axis, span: &Range<usize>| {
+        let bounds = ranges(axis);
+        bounds[span.start] && bounds[span.end] && span.len() + 1 < bounds.len()
+    };
     if state.axis_drag.is_none() {
         let mut start = None;
         if near || lingering {
             for rail in rails {
+                let span = source(state, rail.axis, rail.index);
                 let bounds = ranges(rail.axis);
-                let span = complete_axis(bounds, rail.index);
-                let (rail_pressed, activated) = rail.paint(ui, palette, span.len() + 1 < bounds.len());
+                let partial = !bounds[span.start] || !bounds[span.end];
+                let can_move = movable(rail.axis, &span);
+                let (rail_pressed, activated) = rail.paint(ui, palette, can_move, partial);
                 if lingering {
                     continue;
                 }
                 result.owns_pointer |= rail.target.contains(x, y);
                 if pressed && (rail_pressed || table_press) && rail.target.contains(x, y) {
-                    start = Some((rail.axis, rail.index, false));
+                    start = Some((rail.axis, rail.index, shift || !can_move));
                 } else if activated {
                     state.select(
                         rail.axis,
-                        area(rail.axis, span, layout),
+                        area(rail.axis, rail.index..rail.index + 1, layout),
                         shift,
                     );
+                    ui.request_repaint();
                 }
             }
         }
@@ -292,21 +328,17 @@ pub(super) fn show(
                 start = Some((Selection::Column, col, true));
             }
         }
-        if let Some((axis, index, margin)) = start {
+        if let Some((axis, index, selecting)) = start {
             state.axis_drag = Some(Gesture {
                 version,
                 axis,
                 index,
                 origin: (x, y),
                 moving: false,
-                margin,
+                selecting,
             });
-            if margin {
-                state.select(
-                    axis,
-                    area(axis, complete_axis(ranges(axis), index), layout),
-                    shift,
-                );
+            if selecting {
+                state.select(axis, area(axis, index..index + 1, layout), shift);
             }
             ui.request_repaint();
         }
@@ -318,14 +350,14 @@ pub(super) fn show(
     drag.moving |= (x - drag.origin.0).hypot(y - drag.origin.1) >= 4.0;
     let axis = drag.axis;
     let bounds = ranges(axis);
-    let source = complete_axis(bounds, drag.index);
+    let source = source(state, axis, drag.index);
     let (index, coordinate, low, high) = if axis == Selection::Row {
         (row_index, y, row.y, row.bottom())
     } else {
         (col, x, column.x, column.right())
     };
-    if drag.margin {
-        state.select(axis, area(axis, complete_axis(bounds, index), layout), true);
+    if drag.selecting {
+        state.select(axis, area(axis, index..index + 1, layout), true);
         if mouse_down {
             ui.set_drag_cursor(CursorIcon::Crosshair);
         }
@@ -334,11 +366,11 @@ pub(super) fn show(
         let boundary = if bounds[raw] {
             raw
         } else if raw > drag.index {
-            complete_axis(bounds, raw).end
+            (raw..bounds.len()).find(|&i| bounds[i]).unwrap()
         } else {
-            complete_axis(bounds, raw).start
+            (0..raw).rev().find(|&i| bounds[i]).unwrap()
         };
-        let valid = !(source.start..=source.end).contains(&boundary);
+        let valid = movable(axis, &source) && !(source.start..=source.end).contains(&boundary);
         if mouse_down {
             ui.set_drag_cursor(if valid {
                 CursorIcon::Grabbing
@@ -404,7 +436,7 @@ pub(super) fn show(
             }
         }
     } else if released {
-        state.select(axis, area(axis, source, layout), shift);
+        state.select(axis, area(axis, drag.index..drag.index + 1, layout), shift);
     } else if mouse_down {
         ui.set_drag_cursor(if source.len() + 1 < bounds.len() {
             CursorIcon::Grabbing

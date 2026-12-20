@@ -82,7 +82,6 @@ pub(crate) struct Desktop {
     pub files: files::Files,
     pub drops: file_drop::Drops,
     pub sidebar_hidden: bool,
-    pub format_bar_collapsed: bool,
     pub sidebar_width: f32,
     pub status: Option<(String, bool)>,
     // A failed rich edit is only relevant to the document revision that rejected it.
@@ -405,7 +404,6 @@ impl Desktop {
             files: files::Files::default(),
             drops: file_drop::Drops::default(),
             sidebar_hidden: session.sidebar_hidden,
-            format_bar_collapsed: false,
             sidebar_width: session
                 .sidebar_width
                 .unwrap_or(260.0)
@@ -482,6 +480,7 @@ impl Desktop {
                 }
             }
             for (id, export) in ended {
+                let preview_active = self.active == Some(id);
                 let image = self.specialties.images.get(&id).cloned();
                 let document_image = self.specialties.document_images.remove(&id);
                 let expected = self.specialties.waiting_for == Some(id);
@@ -498,7 +497,8 @@ impl Desktop {
                 if let Some(export) = export
                     && !was_closing
                 {
-                    self.finish_export(export, ui);
+                    let open = preview_active && crate::platform::is_foreground_window();
+                    self.finish_export(export, open, ui);
                 }
                 if let Some(document_image) = document_image
                     && self.finish_document_image(document_image, ui)
@@ -738,15 +738,16 @@ impl Desktop {
             }
         }
         if let Some(id) = last {
-            if self.tree.root.is_none()
-                && let Some(parent) = self
-                    .tab(id)
-                    .and_then(|t| t.path.as_deref())
-                    .and_then(Path::parent)
-            {
-                self.open_folder(parent.to_owned(), ui);
-            }
+            self.ensure_open_file_root(id, ui);
             self.activate(id, ui);
+        }
+    }
+
+    fn ensure_open_file_root(&mut self, id: TabId, ui: &mut Ui<'_>) {
+        if self.tree.root.is_none()
+            && let Some(parent) = self.tab(id).and_then(|tab| tab.path.as_deref()).and_then(Path::parent)
+        {
+            self.open_folder(parent.to_owned(), ui);
         }
     }
 
@@ -1165,16 +1166,21 @@ impl Desktop {
         {
             preview.suspend();
         }
-        if let Some(loaded) = tab.ready_mut() {
-            if previous_view == View::Source
-                && view == View::Note
-                && let Some(note) = &mut loaded.note
-            {
-                note.view.scroll_to_source(loaded.source.caret());
+        if let Some(loaded) = tab.ready_mut()
+            && let Some(note) = &mut loaded.note
+        {
+            match (previous_view, view) {
+                (View::Source, View::Note) => note.view.align_mode(loaded.source.mode_position()),
+                (View::Note, View::Source) => {
+                    if let Some(at) = note.view.mode_position(&note.document) {
+                        loaded.source.align_mode(at);
+                    }
+                }
+                _ => {}
             }
         }
         tab.view = view;
-        self.focus_editor = view == View::Source;
+        self.focus_editor = view == View::Source || (previous_view == View::Source && view == View::Note);
         if view != View::Source {
             self.search.open = false;
         }
@@ -1556,17 +1562,25 @@ impl Desktop {
         match target {
             CloseTarget::Tab(id) => {
                 #[cfg(windows)]
-                match self.specialties.request_close(id) {
-                    Ok(true) => {
-                        self.activate(id, ui);
-                        return;
+                let print_origin = {
+                    let origin = self.specialties.prints.get(&id).map(|print| print.origin);
+                    match self.specialties.request_close(id) {
+                        Ok(true) => {
+                            if origin.is_none() {
+                                self.activate(id, ui);
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            self.report(error, true);
+                            return;
+                        }
+                        Ok(false) => self.specialties.forget(id),
                     }
-                    Err(error) => {
-                        self.report(error, true);
-                        return;
-                    }
-                    Ok(false) => self.specialties.forget(id),
-                }
+                    origin.filter(|origin| self.panes.tabs(self.panes.active).contains(origin))
+                };
+                #[cfg(not(windows))]
+                let print_origin: Option<TabId> = None;
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
                     let tab = self.tabs.remove(index);
                     self.external.forget(id);
@@ -1583,7 +1597,7 @@ impl Desktop {
                         self.active = None;
                         let next = match tab.content {
                             TabContent::Release(page) => page.previous,
-                            _ => self.panes.selected(self.panes.active)
+                            _ => print_origin.or_else(|| self.panes.selected(self.panes.active))
                                 .or_else(|| self.tabs.get(index).or_else(|| self.tabs.last()).map(|tab| tab.id)),
                         };
                         if let Some(next) = next {

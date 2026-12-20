@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::SourceEditor;
 use crate::preferences::Bindings;
+use crate::rich::toolbar::DEFAULT_HIGHLIGHT;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
@@ -332,7 +333,7 @@ impl SourceEditor {
         let format = match command {
             Command::Underline => RichFormat::Mark(TextMark::Underline),
             Command::Highlight => RichFormat::Highlight(
-                (!all_marked(&document, &from, &to, "highlight")).then_some(0xfef08a),
+                (!all_marked(&document, &from, &to, "highlight")).then_some(DEFAULT_HIGHLIGHT),
             ),
             Command::Clear => RichFormat::ClearText,
             Command::Ink(value) => RichFormat::TextColor(value),
@@ -597,7 +598,7 @@ mod tests {
             &mut target,
             Shortcut::command('h').shift(),
         );
-        assert!(pane.editor.text().contains("#fef08a"));
+        assert_eq!(pane.editor.text(), "==中文== [链接](https://example.test/a)");
         send(
             &mut pane,
             &mut ctx,
@@ -651,5 +652,26 @@ mod tests {
         assert_eq!(notes.editor.text(), "标记\r\n\r\n~~~md\r\n- 保留\r\n~~~");
         assert!(notes.editor.undo());
         assert!(notes.editor.text().starts_with("**标记**"));
+    }
+
+    #[test]
+    fn noteboard_source_shortcut_persists_the_default_highlight() {
+        let mut note = Document::empty(Format::NoteBoard);
+        note.sync_source("中文").unwrap();
+        let (mut pane, mut ctx, mut target) = fixture(note.source());
+        pane.editor.set_language("noteboard");
+        pane.editor.select_range(0.."中文".len());
+        send(
+            &mut pane,
+            &mut ctx,
+            &mut target,
+            Shortcut::command('h').shift(),
+        );
+        assert_eq!(pane.editor.text(), "==中文==");
+        note.sync_source(&pane.editor.text()).unwrap();
+        let reopened = Document::open(Format::NoteBoard, &note.serialize());
+        let mark = &reopened.block_slice()[0].node.as_ref().unwrap()["content"][0]["marks"][0];
+        assert_eq!(mark["type"], "highlight");
+        assert_eq!(mark["attrs"]["color"], "#fef08a");
     }
 }

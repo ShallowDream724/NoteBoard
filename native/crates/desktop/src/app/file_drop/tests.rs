@@ -33,33 +33,34 @@ fn notes_accept_image_offers_but_open_and_tree_targets_require_disk_paths() {
     let note = (300.0, 160.0);
     let images = [PathBuf::from("Photo.PNG"), PathBuf::from("照片.jpg")];
     let mixed = [images[0].clone(), PathBuf::from("brief.txt")];
+    let hover = |at, paths: &[PathBuf], images| Layout::hover_destination(layout.destination(at), paths, images);
     assert!(matches!(
-        layout.hover_destination(note, &images, 2),
+        hover(note, &images, 2),
         Destination::Note(7)
     ));
     assert!(matches!(
-        layout.hover_destination(note, &mixed, 0),
+        hover(note, &mixed, 0),
         Destination::Unavailable
     ));
     assert!(matches!(
-        layout.hover_destination((300.0, 25.0), &mixed, 0),
+        hover((300.0, 25.0), &mixed, 0),
         Destination::Open
     ));
     assert!(matches!(
-        layout.hover_destination(note, &[], 1),
+        hover(note, &[], 1),
         Destination::Note(7)
     ));
     assert!(matches!(
-        layout.hover_destination(note, &[], 0),
+        hover(note, &[], 0),
         Destination::Unavailable
     ));
     for point in [(300.0, 25.0), (50.0, 72.0)] {
         assert!(matches!(
-            layout.hover_destination(point, &[], 1),
+            hover(point, &[], 1),
             Destination::Unavailable
         ));
         assert!(matches!(
-            layout.hover_destination(
+            hover(
                 point,
                 &vec![images[0].clone(); MAX_PATHS + 1],
                 MAX_PATHS + 1
@@ -69,7 +70,7 @@ fn notes_accept_image_offers_but_open_and_tree_targets_require_disk_paths() {
     }
     layout.blocked = true;
     assert!(matches!(
-        layout.hover_destination(note, &images, 2),
+        Layout::hover_destination(layout.destination(note), &images, 2),
         Destination::Unavailable
     ));
     assert!(matches!(
@@ -84,7 +85,7 @@ fn external_folder_feedback_and_edge_scrolling_follow_the_drop_pointer() {
     let paths = [PathBuf::from("导入.txt")];
     let mut drops = Drops::default();
     for at in [(50.0, 72.0), (50.0, 94.0)] {
-        let Destination::Folder { directory, .. } = layout.hover_destination(at, &paths, 0) else {
+        let Destination::Folder { directory, .. } = Layout::hover_destination(layout.destination(at), &paths, 0) else {
             panic!("a folder or its child should target that folder");
         };
         assert_eq!(directory, Path::new("Workspace").join("归档"));
@@ -92,7 +93,7 @@ fn external_folder_feedback_and_edge_scrolling_follow_the_drop_pointer() {
         assert!(drops.hover_path_hint().unwrap().0.starts_with("复制到 "));
     }
     assert!(matches!(
-        layout.hover_destination((185.0, 72.0), &paths, 0),
+        Layout::hover_destination(layout.destination((185.0, 72.0)), &paths, 0),
         Destination::Unavailable
     ));
     let tree = layout.explorer.as_ref().unwrap();

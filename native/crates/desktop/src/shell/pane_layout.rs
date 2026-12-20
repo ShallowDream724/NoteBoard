@@ -1,18 +1,40 @@
-use cpui::{Rect, Response, Style, Ui};
+use cpui::{Rect, Style, Ui};
 
 use super::{EmbeddedPane, HEADER};
 use crate::{
     Palette,
     app::{
         Desktop,
-        panes::{DragTab, GroupId, Layout, Side},
+        panes::{GroupId, Layout, PANE_DIVIDER},
     },
 };
 
-const DIVIDER: f32 = 4.;
-const MIN_PANE: f32 = 160.;
+#[cfg(test)]
+mod tests;
 
 impl Desktop {
+    pub(super) fn top_pane_tabs(&self, editor: Rect) -> Vec<(GroupId, Rect)> {
+        let mut tabs = Vec::new();
+        if self.panes.split() && self.active.is_some() {
+            self.collect_top_pane_tabs(&self.panes.layout, editor.x, editor.w, &mut tabs);
+        }
+        tabs
+    }
+
+    fn collect_top_pane_tabs(&self, layout: &Layout, x: f32, width: f32, tabs: &mut Vec<(GroupId, Rect)>) {
+        match layout {
+            Layout::Group(group) => tabs.push((*group, Rect::new(x, 0., width, HEADER))),
+            Layout::Split { vertical: true, first, .. } => {
+                self.collect_top_pane_tabs(first, x, width, tabs);
+            }
+            Layout::Split { id, first, second, .. } => {
+                let (available, _, initial) = self.panes.split_lengths(*id, width);
+                self.collect_top_pane_tabs(first, x, initial, tabs);
+                self.collect_top_pane_tabs(second, x + initial + PANE_DIVIDER, available - initial, tabs);
+            }
+        }
+    }
+
     pub(super) fn editor_panes(
         &mut self,
         ui: &mut Ui<'_>,
@@ -43,22 +65,18 @@ impl Desktop {
             }
         }
         self.panes.body_rects.clear();
+        self.panes.group_rects.clear();
         let layout = if split {
             self.panes.layout.clone()
         } else {
             Layout::Group(self.panes.active)
         };
         let mut surface = None;
-        self.render_panes(
-            ui,
-            &layout,
-            width,
-            height,
-            split,
-            palette,
-            menu_open,
-            &mut surface,
-        );
+        let (_, response) = ui.container(Style::column().size(width, height).overflow_hidden())
+            .children_with_response(|ui| self.render_panes(
+                ui, &layout, width, height, split, true, palette, menu_open, &mut surface,
+            ));
+        self.panes.layout_area = Some(response);
         surface
     }
 
@@ -69,6 +87,7 @@ impl Desktop {
         width: f32,
         height: f32,
         split: bool,
+        touches_titlebar: bool,
         palette: Palette,
         menu_open: &mut bool,
         surface: &mut Option<EmbeddedPane>,
@@ -76,7 +95,7 @@ impl Desktop {
         match layout {
             Layout::Group(group) => ui.key(("pane-group", group), |ui| {
                 self.render_pane(
-                    ui, *group, width, height, split, palette, menu_open, surface,
+                    ui, *group, width, height, split, touches_titlebar, palette, menu_open, surface,
                 );
             }),
             Layout::Split {
@@ -85,10 +104,14 @@ impl Desktop {
                 first,
                 second,
             } => ui.key(("pane-divider", id), |ui| {
-                let available = (if *vertical { height } else { width } - DIVIDER).max(2.);
-                let min = MIN_PANE.min(available * 0.33);
-                let previous = self.panes.ratios.get(id).copied().unwrap_or(0.5);
-                let initial = (available * previous).clamp(min, available - min);
+                // The top pane already has its tab row in the window header.
+                // Include that row in the split's proportion to keep both pane
+                // frames equally tall at the default position.
+                let titlebar = if *vertical && touches_titlebar { HEADER } else { 0. };
+                let length = if *vertical { height } else { width };
+                let (available, min, first_length) = self.panes.split_lengths(*id, length + titlebar);
+                let min_first = (min - titlebar).max(1.);
+                let initial = (first_length - titlebar).max(min_first);
                 let mut length = initial;
                 let dimensions = |value| {
                     if *vertical {
@@ -101,26 +124,27 @@ impl Desktop {
                     .children(|ui| {
                         let resize = ui
                             .resizable(&mut length)
-                            .min(min)
-                            .max(available - min)
-                            .divider(DIVIDER, 10., palette.tree_border, palette.accent_strong);
+                            .min(min_first)
+                            .min_rest(min)
+                            .max(available - min - titlebar)
+                            .divider(PANE_DIVIDER, PANE_DIVIDER, palette.tree_border, palette.accent_strong);
                         let resize = if *vertical { resize.vertical() } else { resize };
                         resize
                             .first(|ui| {
                                 let (w, h) = dimensions(initial);
                                 self.render_panes(
-                                    ui, first, w, h, split, palette, menu_open, surface,
+                                    ui, first, w, h, split, touches_titlebar, palette, menu_open, surface,
                                 );
                             })
                             .second(|ui| {
-                                let (w, h) = dimensions(available - initial);
+                                let (w, h) = dimensions(available - titlebar - initial);
                                 self.render_panes(
-                                    ui, second, w, h, split, palette, menu_open, surface,
+                                    ui, second, w, h, split, touches_titlebar && !*vertical, palette, menu_open, surface,
                                 );
                             });
                     });
                 if length != initial {
-                    self.panes.ratios.insert(*id, length / available);
+                    self.panes.ratios.insert(*id, (length + titlebar) / available);
                     ui.request_repaint();
                 }
             }),
@@ -134,23 +158,24 @@ impl Desktop {
         width: f32,
         height: f32,
         split: bool,
+        touches_titlebar: bool,
         palette: Palette,
         menu_open: &mut bool,
         surface: &mut Option<EmbeddedPane>,
     ) {
-        let tabs_height = if split {
+        let tabs_height = if split && !touches_titlebar {
             HEADER.min((height - 1.).max(0.))
         } else {
             0.
         };
         let height = (height - tabs_height).max(1.);
-        ui.container(
+        let (_, frame) = ui.container(
             Style::column()
                 .size(width, height + tabs_height)
                 .overflow_hidden(),
         )
-        .children(|ui| {
-            if split {
+        .children_with_response(|ui| {
+            if tabs_height > 0. {
                 ui.container(
                     Style::row()
                         .size(width, tabs_height)
@@ -175,80 +200,21 @@ impl Desktop {
                 .container(Style::stack().size(width, height).overflow_hidden())
                 .children_with_response(|ui| {
                     let embedded =
-                        self.editor_area(ui, id, active, width, height, palette, menu_open);
+                        self.editor_area(ui, group, id, active, width, height, palette, menu_open);
                     if active {
                         *surface = embedded;
                     }
                 });
-            if !active && let (Some(owner), Some(id)) = (previous_owner, id) {
+            if self.panes.active != group && let (Some(owner), Some(id)) = (previous_owner, id) {
                 self.use_pane_view(owner, id);
             }
             self.panes.body_rects.insert(group, response.rect());
-            self.pane_drop(ui, group, &response, width, height, palette);
         });
-    }
-
-    fn pane_drop(
-        &mut self,
-        ui: &mut Ui<'_>,
-        group: GroupId,
-        body: &Response,
-        width: f32,
-        height: f32,
-        palette: Palette,
-    ) {
-        let target = ui.drop_target::<DragTab>(body);
-        let (Some((x, y)), Some(drag)) = (target.pointer_relative(), target.payload().copied())
-        else {
-            return;
-        };
-        let side = drop_side(x, y);
-        let allowed = match side {
-            Some(side) => self.can_split_tab(drag, group, false).then_some(Some(side)),
-            None => (drag.0 != group).then_some(None),
-        };
-        let Some(side) = allowed else {
-            return;
-        };
-        let dropped = ui.drop_target::<DragTab>(body).drop();
-        let (x, y, w, h) = match side {
-            Some(Side::Left) => (0., 0., width / 2., height),
-            Some(Side::Right) => (width / 2., 0., width / 2., height),
-            Some(Side::Top) => (0., 0., width, height / 2.),
-            Some(Side::Bottom) => (0., height / 2., width, height / 2.),
-            None => (0., 0., width, height),
-        };
-        let bounds = body.rect();
-        let parent = ui.container_rect().unwrap_or_default();
-        ui.container(
-            Style::stack()
-                .size(w, h)
-                .absolute()
-                .offset(x + bounds.x - parent.x, y + bounds.y - parent.y),
-        )
-        .children(|ui| {
-            ui.canvas(w, h).decorative().paint(|p| {
-                p.rect(Rect::new(0., 0., w, h), palette.accent.alpha(0.18));
-            });
-        });
-        if let Some(drag) = dropped {
-            if let Some(side) = side {
-                self.split_tab(drag, group, side, false, ui);
-            } else {
-                self.move_tab_into(drag, group, None, ui);
-            }
+        let mut rect = frame.rect();
+        if split && touches_titlebar && rect.h > 0. {
+            rect.y -= HEADER;
+            rect.h += HEADER;
         }
+        self.panes.group_rects.insert(group, rect);
     }
-}
-
-fn drop_side(x: f32, y: f32) -> Option<Side> {
-    [
-        (x, Side::Left),
-        (1. - x, Side::Right),
-        (y, Side::Top),
-        (1. - y, Side::Bottom),
-    ]
-    .into_iter()
-    .min_by(|a, b| a.0.total_cmp(&b.0))
-    .and_then(|(distance, side)| (distance < 0.24).then_some(side))
 }

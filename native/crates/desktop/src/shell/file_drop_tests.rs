@@ -60,10 +60,136 @@ fn external_drop_targets_real_workspace_folder_and_travels_through_file_history(
     drop_files(&mut harness, (600.0, 20.0), vec![external]);
     harness.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
     assert_eq!(harness.app.active_tab().unwrap().title, "导入.txt");
-    let unexpected = tmp.path().join("不要打开.txt");
-    fs::write(&unexpected, "other").unwrap();
-    drop_files(&mut harness, (600.0, 300.0), vec![unexpected]);
-    assert_eq!(harness.app.tabs.len(), 1);
+    let another = tmp.path().join("另一个文件.txt");
+    fs::write(&another, "other").unwrap();
+    drop_files(&mut harness, (600.0, 300.0), vec![another]);
+    assert_eq!(harness.app.tabs.len(), 2);
+    assert_eq!(harness.app.active_tab().unwrap().title, "另一个文件.txt");
+}
+
+fn center(rect: cpui::Rect) -> (f32, f32) {
+    (rect.x + rect.w / 2., rect.y + rect.h / 2.)
+}
+
+fn drag_to(h: &mut Harness, from: (f32, f32), to: (f32, f32)) {
+    h.context.input.pointer = Some(from);
+    h.context.input.pressed = true;
+    h.context.input.down = true;
+    h.frame();
+    h.context.input.pointer = Some(to);
+    h.frame();
+    h.frame();
+}
+
+fn release_drag(h: &mut Harness) {
+    h.context.input.down = false;
+    h.context.input.released = true;
+    h.frame();
+    h.frame();
+}
+
+#[test]
+fn dropped_files_split_one_nested_group_and_a_tab_inserts_between_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files: Vec<_> = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"].into_iter().map(|name| {
+        let path = tmp.path().join(name);
+        fs::write(&path, name).unwrap();
+        path
+    }).collect();
+    let mut h = open_fixture(vec![files[0].clone()]);
+    h.wait_until(|app| app.active_tab().and_then(Tab::ready).is_some());
+    h.frame();
+    let left = h.app.panes.body_rects[&0];
+    drop_files(&mut h, center(left), vec![files[1].clone()]);
+    drop_files(&mut h, (left.right() - 5., center(left).1), vec![files[2].clone()]);
+    let right = h.app.panes.active;
+    assert_ne!(0, right);
+    let upper_right = h.app.panes.body_rects[&right];
+    drop_files(&mut h, (center(upper_right).0, upper_right.bottom() - 5.), files[3..].to_vec());
+    let lower = h.app.panes.active;
+    let lower_rect = h.app.panes.group_rects[&lower];
+    assert!(lower_rect.y > upper_right.y + 100.);
+    assert_eq!(h.app.panes.group_rects.len(), 3);
+    assert_eq!(h.app.panes.tabs(lower).len(), 2);
+
+    let [(left, first), (right, second)] = h.app.panes.tab_strips[&0].tabs[..] else {
+        panic!("the left pane should display both tabs");
+    };
+    let [(remaining, _), (moved, from)] = h.app.panes.tab_strips[&lower].tabs[..] else {
+        panic!("the lower pane should display both tabs");
+    };
+    let to = ((first.right() + second.x) / 2., center(first).1);
+    drag_to(&mut h, center(from), to);
+    release_drag(&mut h);
+    assert_eq!(h.app.panes.tabs(0), [left, moved, right]);
+    assert_eq!(h.app.panes.tabs(lower), [remaining]);
+    assert_eq!(h.app.panes.active, 0);
+}
+
+#[test]
+fn explorer_drag_shades_the_resulting_pane_and_leaves_the_file_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("first.txt");
+    let second = tmp.path().join("second.txt");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let mut h = open_fixture(vec![first]);
+    h.wait_until(|app| app.tree.rows.len() == 2 && app.active_tab().and_then(Tab::ready).is_some());
+    h.frame();
+    let body = h.app.panes.body_rects[&0];
+    let split = center(body).1;
+    let inside = [(body.x + body.w * 0.22, split + 36.), (body.x + body.w * 0.76, body.bottom() - 60.)];
+    let outside = (body.x + body.w * 0.76, split - 90.);
+    let pixel = |h: &Harness, (x, y): (f32, f32)| {
+        let image = h.target.snapshot();
+        image.pixels[y as usize * image.width as usize + x as usize]
+    };
+    let before = inside.map(|point| pixel(&h, point));
+    let outside_before = pixel(&h, outside);
+    let row = pointer_target(&h, "second.txt");
+    drag_to(&mut h, row, (center(body).0, body.bottom() - 6.));
+    let cursor = h.frame().cursor;
+    assert_eq!(cursor, CursorIcon::Copy);
+    assert_eq!(pixel(&h, outside), outside_before);
+    for (point, before) in inside.into_iter().zip(before) {
+        assert_ne!(pixel(&h, point), before, "missing split preview at {point:?}");
+    }
+    release_drag(&mut h);
+    let group = h.app.panes.active;
+    assert_ne!(group, 0);
+    assert_eq!(h.app.active_tab().unwrap().title, "second.txt");
+    assert_eq!(fs::read_to_string(second).unwrap(), "second");
+    for point in inside {
+        assert!(h.app.panes.group_rects[&group].contains(point.0, point.1));
+    }
+}
+
+#[test]
+fn pane_plus_opens_a_new_document_in_its_own_inactive_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let left = tmp.path().join("left.txt");
+    let right = tmp.path().join("right.txt");
+    fs::write(&left, "left").unwrap();
+    fs::write(&right, "right").unwrap();
+    let mut h = open_fixture(vec![left]);
+    h.frame();
+    let rect = h.app.panes.body_rects[&0];
+    drop_files(&mut h, (rect.right() - 5., center(rect).1), vec![right]);
+    let right_group = h.app.panes.active;
+    let point = center(h.app.panes.body_rects[&0]);
+    h.click(point.0, point.1);
+    assert_eq!(h.app.panes.active, 0);
+    let strip = h.app.panes.tab_strips[&right_group].area.rect();
+    let plus = label_bounds(&h, "新建或打开").into_iter()
+        .find(|bounds| { let (x,y) = center(*bounds); strip.contains(x, y) }).unwrap();
+    let point = center(plus);
+    h.click(point.0, point.1);
+    let point = h.menu_entry("新建文本文档 (.txt)");
+    h.click(point.0, point.1);
+    assert_eq!(h.app.panes.active, right_group);
+    assert_eq!(h.app.panes.tabs(0).len(), 1);
+    assert_eq!(h.app.panes.tabs(right_group).len(), 2);
+    assert!(h.app.active_tab().unwrap().path.is_none());
 }
 
 #[test]
@@ -237,7 +363,7 @@ fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
     let picture = temporary.path().join("Photo.png");
     let foreign = temporary.path().join("other.txt");
     fs::write(&source, body).unwrap();
-    fs::write(&foreign, "drop this only on the title bar").unwrap();
+    fs::write(&foreign, "not an image").unwrap();
     fs::write(&picture, test_image_png()).unwrap();
     let mut harness = open_fixture(vec![source]);
     harness.app.drops.image_staging = Some(temporary.path().join("drafts"));
@@ -248,7 +374,7 @@ fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
     drop_files(&mut harness, point, vec![picture.clone(), foreign]);
     assert_eq!(harness.app.tabs.len(), 1);
     assert!(!harness.app.active_tab().unwrap().dirty());
-    drop_files(&mut harness, point, vec![picture]);
+    drop_files(&mut harness, point, vec![picture.clone()]);
     harness.wait_until(|app| {
         app.active_tab()
             .and_then(Tab::ready)
@@ -265,6 +391,10 @@ fn image_drop_into_rich_canvas_is_one_edit_and_rejects_mixed_batches() {
             .text(),
         body
     );
+    let frame = harness.app.panes.body_rects[&0];
+    drop_files(&mut harness, (frame.right() - 5., center(frame).1), vec![picture]);
+    assert!(harness.app.panes.split());
+    assert_eq!(harness.app.active_tab().unwrap().title, "Photo.png");
 }
 
 fn rich_blocks(harness: &Harness) -> Vec<serde_json::Value> {

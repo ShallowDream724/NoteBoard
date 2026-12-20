@@ -567,8 +567,8 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn can_replay_history(&self, redo: bool) -> bool {
-        let editor = self.active_tab().filter(|tab| !tab.parked).and_then(|tab| {
+    pub(crate) fn can_replay_history_for(&self, id: TabId, redo: bool) -> bool {
+        let editor = self.tab(id).filter(|tab| !tab.parked).and_then(|tab| {
             let loaded = tab.ready()?;
             loaded
                 .block

@@ -71,7 +71,13 @@ pub(super) fn action<'ui, 'frame>(
 }
 
 impl Desktop {
-    pub(super) fn header(&mut self, ui: &mut Ui<'_>, width: f32, palette: Palette) -> bool {
+    pub(super) fn header(
+        &mut self,
+        ui: &mut Ui<'_>,
+        width: f32,
+        palette: Palette,
+        top_tabs: &[(GroupId, Rect)],
+    ) -> bool {
         let mut command = None;
         let mut menu_open = false;
         #[cfg(windows)]
@@ -184,28 +190,29 @@ impl Desktop {
                         }
                     });
 
-                let (strip_menu_open, used_strip_width) = if self.panes.split() && self.active.is_some() {
-                    (false, 0.)
+                let left = 36.0 + documents_width;
+                let right = width - utility_width - waiting_width - caption_width;
+                let (strip_menu_open, drag) = if top_tabs.is_empty() {
+                    let (covered, used) = self.tab_strip(ui, self.panes.active, strip_width, palette);
+                    (covered, Rect::new(left + used, 0.0, (right - left - used).max(0.), HEADER))
                 } else {
-                    self.tab_strip(ui, self.panes.active, strip_width, palette)
+                    self.top_tab_strips(ui, top_tabs, left, right, palette)
                 };
                 menu_open |= strip_menu_open;
                 ui.container(Style::row().w_fill().min_w(DRAG_MIN).h(HEADER))
                     .children(|_| ());
                 #[cfg(windows)]
                 if let Some(chrome) = chrome {
-                    let left = 36.0 + documents_width + used_strip_width;
-                    let right = width - utility_width - waiting_width - caption_width;
                     chrome.set_drag_region(
                         (!menu_open
                             && !self.preferences.is_open(ui)
                             && self.pending_close.is_none()
-                            && right > left)
-                            .then(|| Rect::new(left, 0.0, right - left, HEADER)),
+                            && drag.w > 0.)
+                            .then_some(drag),
                     );
                 }
                 #[cfg(not(windows))]
-                let _ = used_strip_width;
+                let _ = drag;
 
                 #[cfg(windows)]
                 if self.specialties.closing_window
@@ -271,12 +278,44 @@ impl Desktop {
         menu_open
     }
 
+    fn top_tab_strips(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tabs: &[(GroupId, Rect)],
+        left: f32,
+        right: f32,
+        palette: Palette,
+    ) -> (bool, Rect) {
+        let strip_end = (right - DRAG_MIN).max(left);
+        let mut covered = false;
+        let mut used_until = left;
+        let mut drag = Rect::new(strip_end, 0., DRAG_MIN, HEADER);
+        ui.container(Style::stack().size(strip_end - left, HEADER).overflow_hidden())
+            .children(|ui| {
+                for (group, slot) in top_tab_slots(tabs, left, strip_end) {
+                    let (menu, used) = ui.key(("pane-group", group), |ui| {
+                        ui.container(Style::row().size(slot.w, HEADER).absolute().offset(slot.x - left, 0.).overflow_hidden())
+                            .children(|ui| self.tab_strip(ui, group, slot.w, palette))
+                    });
+                    if slot.x - used_until > drag.w {
+                        drag = Rect::new(used_until, 0., slot.x - used_until, HEADER);
+                    }
+                    used_until = slot.x + used.min(slot.w);
+                    covered |= menu;
+                }
+            });
+        if right - used_until > drag.w {
+            drag = Rect::new(used_until, 0., right - used_until, HEADER);
+        }
+        (covered, drag)
+    }
+
     pub(super) fn tab_strip(&mut self, ui: &mut Ui<'_>, group: GroupId, width: f32, palette: Palette) -> (bool, f32) {
         let ids = self.panes.tabs(group).to_vec();
         let tabs: Vec<_> = ids.iter().filter_map(|id| self.tab(*id)).collect();
         let selected = self.active.and_then(|_| self.panes.selected(group));
-        let width = width.max(NEW_WIDTH);
-        let track_budget = width - NEW_WIDTH;
+        let compact = !tabs.is_empty() && width < NEW_WIDTH + ACTION;
+        let track_budget = (width - NEW_WIDTH).max(0.);
         let reference = self.reference.active();
         let font_size = ui.theme().font_size;
         let mut widths = Vec::with_capacity(tabs.len());
@@ -298,15 +337,17 @@ impl Desktop {
         }
         let active = tabs.iter().position(|tab| Some(tab.id) == selected);
         let track = TabTrack::fit(&mut widths, track_budget);
-        let overflow = track.extent > track.viewport;
+        let overflow = compact || track.extent > track.viewport;
         let mut activated = None;
         let mut closed = None;
         let mut command = None;
-        let mut moved = None;
+        let mut drop_tabs = Vec::new();
+        let mut drop_track = None;
         let mut new_action = None;
         let mut menu_open = false;
-        let used_width = NEW_WIDTH + track.viewport + if overflow { ACTION } else { 0.0 };
-        ui.container(Style::row().h(HEADER)).children(|ui| {
+        let new_width = if compact { 0. } else { NEW_WIDTH.min(width) };
+        let used_width = new_width + track.viewport + if overflow { ACTION } else { 0.0 };
+        let (_, drop_area) = ui.container(Style::row().h(HEADER)).children_with_response(|ui| {
             let reveal = ui.local_mut(
                 "tab-strip-focus",
                 || None,
@@ -385,9 +426,7 @@ impl Desktop {
                                             activated = Some(tab.id);
                                         }
                                         ui.drag_source(&tap, || handle);
-                                        if let Some((drag, before)) = tab_drop(ui, &tap, &ids, index, palette) {
-                                            moved = Some((drag, before));
-                                        }
+                                        drop_tabs.push((tab.id, tap.rect()));
                                         menu_open |= ui.context_menu(&tap).children(|ui| {
                                             command = self.pane_tab_menu(ui, handle, tab).map(|action| (handle, action));
                                         }).is_some();
@@ -399,11 +438,18 @@ impl Desktop {
                 if target != offset {
                     ui.set_scroll_offset(&area, target);
                 }
+                drop_track = Some(area.rect());
             }
             if overflow {
-                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette)
-                    .menu_chevron()
-                    .response();
+                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette);
+                let anchor = if track.viewport == 0.
+                    && let Some(title) = active.map(|index| &tabs[index].title)
+                {
+                    anchor.tooltip(format!("{title} · 所有标签"))
+                } else {
+                    anchor
+                };
+                let anchor = anchor.menu_chevron().response();
                 menu_open |= ui
                     .dropdown_menu(&anchor)
                     .children(|ui| {
@@ -415,6 +461,12 @@ impl Desktop {
                             {
                                 activated = Some(tab.id);
                             }
+                        }
+                        if compact {
+                            ui.menu_separator();
+                            ui.submenu("新建或打开").icon(IconName::Plus).children(|ui| {
+                                new_action = self.new_document_menu(ui);
+                            });
                         }
                     })
                     .is_some();
@@ -429,22 +481,27 @@ impl Desktop {
                 );
                 ui.request_repaint();
             }
-            ui.container(Style::row().size(NEW_WIDTH, HEADER).pl(4.0))
-                .children(|ui| {
-                    let trigger = action(ui, "新建或打开", IconName::Plus, palette)
-                        .metrics(ACTION, 0.0, ACTION / 2.0, TAB_FONT, 16.0)
-                        .response();
-                    menu_open |= ui
-                        .dropdown_menu(&trigger)
-                        .children(|ui| {
-                            new_action = self.new_document_menu(ui);
-                        })
-                        .is_some();
-                });
+            if !compact {
+                ui.container(Style::row().size(new_width, HEADER).pl((new_width - ACTION).clamp(0., 4.)))
+                    .children(|ui| {
+                        let trigger = action(ui, "新建或打开", IconName::Plus, palette)
+                            .metrics(ACTION, 0.0, ACTION / 2.0, TAB_FONT, 16.0)
+                            .response();
+                        menu_open |= ui
+                            .dropdown_menu(&trigger)
+                            .children(|ui| {
+                                new_action = self.new_document_menu(ui);
+                            })
+                            .is_some();
+                    });
+            }
         });
-        if let Some((drag, before)) = moved {
-            self.move_tab_into(drag, group, before, ui);
-        } else if let Some(id) = activated {
+        self.panes.tab_strips.insert(group, crate::app::panes::TabStripDrop {
+            area: drop_area,
+            track: drop_track,
+            tabs: drop_tabs,
+        });
+        if let Some(id) = activated {
             self.activate_in_group(group, id, ui);
         }
         if let Some(id) = closed {
@@ -457,33 +514,28 @@ impl Desktop {
             if self.panes.active != group && let Some(id) = selected {
                 self.activate_in_group(group, id, ui);
             }
-            self.home_action(action, ui);
+            if self.panes.active == group {
+                self.home_action(action, ui);
+            }
         }
         (menu_open, used_width)
     }
 }
 
-fn tab_drop(
-    ui: &mut Ui<'_>,
-    tab: &Response,
-    tabs: &[crate::tab::TabId],
-    index: usize,
-    palette: Palette,
-) -> Option<(DragTab, Option<crate::tab::TabId>)> {
-    let bounds = tab.rect();
-    let mut target = ui.drop_target::<DragTab>(tab);
-    let (x, _) = target.pointer_relative()?;
-    let dropped = target.drop();
-    let before = x < 0.5;
-    let edge = if before { bounds.x } else { bounds.right() - 2. };
-    let origin = ui.container_rect().unwrap_or_default();
-    ui.container(Style::stack().size(2., bounds.h).absolute().offset(edge - origin.x, bounds.y - origin.y))
-        .children(|ui| {
-            ui.canvas(2., bounds.h).decorative().paint(|p| {
-                p.rect(Rect::new(0., 0., 2., bounds.h), palette.accent_strong);
-            });
-        });
-    dropped.map(|drag| (drag, tabs.get(index + usize::from(!before)).copied()))
+fn top_tab_slots(
+    tabs: &[(GroupId, Rect)],
+    left: f32,
+    right: f32,
+) -> impl Iterator<Item = (GroupId, Rect)> + '_ {
+    let minimum = (NEW_WIDTH + ACTION).min((right - left) / tabs.len().max(1) as f32);
+    let mut next = left;
+    tabs.iter().enumerate().map(move |(index, &(group, pane))| {
+        let limit = (right - (tabs.len() - index - 1) as f32 * minimum).max(next);
+        let start = pane.x.clamp(next, (limit - minimum).max(next));
+        let end = pane.right().clamp((start + minimum).min(limit), limit);
+        next = end;
+        (group, Rect::new(start, 0., end - start, HEADER))
+    })
 }
 
 fn save_tone(palette: Palette, failed: bool, dirty: bool) -> Option<Color> {

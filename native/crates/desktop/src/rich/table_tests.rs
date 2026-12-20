@@ -384,6 +384,104 @@ fn column_handle_and_cell_drag_dispatch_the_correct_delete_scope() {
 }
 
 #[test]
+fn axis_handles_clip_the_selection_to_one_row_or_column_through_merges() {
+    let source = "样点\n\n| 河段 | 晨间 | |\n| --- | --- | --- |\n| 湿地 | 19.2 | 107 |\n| | 12.6 | 32 |\n| 高地 | 18.0 | 22 |";
+    for column in [true, false] {
+        let (mut context, mut target, mut pane) =
+            harness(ThemeName::ChenGuang, 900.0, Format::Markdown);
+        pane.document.set_source(source).unwrap();
+        for (rows, columns) in [(0..1, 1..3), (1..3, 0..1)] {
+            pane.document
+                .edit_table(1, &[], TableEdit::Merge { rows, columns })
+                .unwrap();
+        }
+        for _ in 0..4 {
+            context.frame(&mut target, &mut pane);
+        }
+        let (handle, area, delete_label, deletion) = if column {
+            (
+                rail(&mut context, &mut target, &mut pane, 3, 2, "选择整列"),
+                TableArea { rows: 0..4, columns: 2..3 },
+                "删除选中列",
+                TableEdit::DeleteColumns(2..3),
+            )
+        } else {
+            (
+                rail(&mut context, &mut target, &mut pane, 2, 0, "选择整行"),
+                TableArea { rows: 2..3, columns: 0..3 },
+                "删除选中行",
+                TableEdit::DeleteRows(2..3),
+            )
+        };
+        let heading_left = point_in_cell(&context, 0, 1);
+        let heading_right = point_in_cell(&context, 0, 2);
+        let pixel_index = |(x, y): (f32, f32)| y as usize * 900 + x as usize;
+        let before = target.snapshot().pixels.clone();
+
+        click(&mut context, &mut target, &mut pane, handle);
+        if column {
+            let selected = &target.snapshot().pixels;
+            assert_eq!(before[pixel_index(heading_left)], selected[pixel_index(heading_left)]);
+            assert_ne!(before[pixel_index(heading_right)], selected[pixel_index(heading_right)]);
+        }
+        let bold = controls(&context, "粗体")[0];
+        click(&mut context, &mut target, &mut pane, bold);
+        assert!(matches!(pane.action.as_ref(), Some(TableEdit::FormatCells {
+            area: edited, format: RichFormat::Mark(_),
+        }) if *edited == area));
+        assert!(pane.document.source().contains(if column { "**107**" } else { "**12.6**" }));
+        assert!(!pane.document.source().contains("**晨间**"));
+        assert!(!pane.document.source().contains("**湿地**"));
+
+        let delete = controls(&context, delete_label)[0];
+        click(&mut context, &mut target, &mut pane, delete);
+        assert_eq!(pane.action, Some(deletion));
+        assert!(pane.document.source().contains("晨间"));
+        assert!(pane.document.source().contains("湿地"));
+        assert!(pane.document.source().contains("19.2"));
+        assert!(!pane.document.source().contains(if column { "107" } else { "12.6" }));
+    }
+}
+
+#[test]
+fn narrow_manually_sized_tables_keep_short_text_on_one_line_and_scroll() {
+    let source = "| 水温 | 合计 | 溶氧 | 列甲 | 列乙 |\n| --- | --- | --- | --- | --- |\n| 19.2 | **107** | 8.1 | 17 | 33 |";
+    let (mut context, _, mut pane) = harness(ThemeName::ChenGuang, 230.0, Format::Markdown);
+    pane.document.set_source(source).unwrap();
+    pane.document.edit_table(0, &[], TableEdit::ResizeColumns(vec![37; 5])).unwrap();
+    let mut settings = noteboard_settings::Settings::default();
+    settings.typography.content_font_size = 28;
+    pane.view.presentation = super::super::presentation::Presentation::new(&settings);
+    let mut fonts = cpui::FontSet::default();
+    fonts.add(cpui::FontStack::proportional(vec![
+        cpui::FontSpec::Name("Segoe Print".into()),
+        cpui::FontSpec::Name("KaiTi".into()),
+    ]));
+    context.set_fonts(fonts);
+    let mut target = Offscreen::new(230.0, 360.0, 1.0).unwrap();
+    for _ in 0..4 {
+        context.frame(&mut target, &mut pane);
+    }
+    let start_of = |text: &str| pane.document.source().find(text).unwrap();
+    for text in ["水温", "合计", "19.2", "107"] {
+        let start = start_of(text);
+        let end = start + text.len();
+        let rect = |at| {
+            pane.view.editor.caret_rect(&pane.document.semantic_anchor_at(at).unwrap()).unwrap()
+        };
+        assert_eq!(rect(start).y, rect(end).y, "{text}");
+    }
+    let observed = pane.document.semantic_anchor_at(start_of("19.2") + 1).unwrap();
+    let before = pane.view.editor.caret_rect(&observed).unwrap();
+    context.input.pointer = Some((before.x, before.y + before.h * 0.5));
+    context.input.scroll_x = 44.0;
+    context.frame(&mut target, &mut pane);
+    context.frame(&mut target, &mut pane);
+    let after = pane.view.editor.caret_rect(&observed).unwrap();
+    assert!(after.x < before.x - 20.0, "{before:?} -> {after:?}");
+}
+
+#[test]
 fn dragging_a_column_rail_reorders_without_resizing_or_losing_content() {
     let (mut context, mut target, mut pane) = harness(ThemeName::HuPo, 740.0, Format::Markdown);
     let handle = rail(&mut context, &mut target, &mut pane, 0, 0, "选择整列");
@@ -491,7 +589,7 @@ fn table_text_buttons_follow_the_released_order_and_clear_from_their_own_menu() 
             ..
         })
     ));
-    assert!(pane.document.source().contains("#fef08a"));
+    assert!(pane.document.source().contains("==第一格=="));
 
     let clear_menu = controls(&context, "清除与还原选项")[0];
     click(&mut context, &mut target, &mut pane, clear_menu);
@@ -508,5 +606,5 @@ fn table_text_buttons_follow_the_released_order_and_clear_from_their_own_menu() 
             ..
         })
     ));
-    assert!(!pane.document.source().contains("#fef08a"));
+    assert!(!pane.document.source().contains("==第一格=="));
 }

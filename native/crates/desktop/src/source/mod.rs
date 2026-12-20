@@ -55,6 +55,15 @@ enum Drag {
     Scrollbar { grip: f32 },
 }
 
+/// A position in the shared authoring buffer and the screen line it occupied.
+/// Reading away from the insertion point must not move the selection on a mode switch.
+#[derive(Clone, Copy)]
+pub(crate) struct ModePosition {
+    pub byte: usize,
+    pub screen_y: f32,
+    pub reading: bool,
+}
+
 #[derive(Clone, Default)]
 struct View {
     context_selection: Option<Range<usize>>,
@@ -65,6 +74,9 @@ struct View {
     last_auto_scroll: Option<Instant>,
     reveal: bool,
     center_caret: bool,
+    mode_target: Option<ModePosition>,
+    visible_caret: Option<(usize, f32)>,
+    screen_top: f32,
     reading_anchor: Option<usize>,
     pane_anchor: Option<(usize, f64)>,
     composing: bool,
@@ -424,6 +436,25 @@ impl SourceEditor {
         let line = visual.line.min(self.buffer.line_count() - 1);
         (self.buffer.line_start(line) + self.lines.part_start(line, visual.part).unwrap_or_default())
             .min(self.buffer.line_end(line))
+    }
+
+    pub(crate) fn mode_position(&self) -> ModePosition {
+        if let Some((byte, screen_y)) = self.view.visible_caret.filter(|(at, _)| *at == self.caret()) {
+            ModePosition { byte, screen_y, reading: false }
+        } else {
+            ModePosition {
+                byte: self.reading_top_byte(),
+                screen_y: self.view.screen_top + self.presentation.row_height * 0.5,
+                reading: true,
+            }
+        }
+    }
+
+    pub(crate) fn align_mode(&mut self, position: ModePosition) {
+        self.view.mode_target = Some(position);
+        self.view.pane_anchor = None;
+        self.view.reading_anchor = None;
+        self.view.reveal = false;
     }
 
     pub(crate) fn pane_position(&self) -> PanePosition {
@@ -795,8 +826,13 @@ impl SourceEditor {
                 }
                 self.view.top = self.view.top.clamp(0.0, area.max_top());
                 let reveal = std::mem::take(&mut self.view.reveal);
-                if reveal {
-                    self.reveal_caret(p, &mut area);
+                let mode = self.view.mode_target.take();
+                if reveal || mode.is_some() {
+                    self.reveal_caret(p, &mut area, mode, response.rect().y);
+                    if response.rect().h < area.row_height && mode.is_some() {
+                        self.view.mode_target = mode;
+                        repaint = true;
+                    }
                 }
                 let visible = self.ensure_visible(p, &mut area);
                 if self.presentation.embedded && area.max_top() > 0. {
@@ -804,11 +840,11 @@ impl SourceEditor {
                 }
                 let first = self.display.at(visible.start).line;
                 let last = self.display.at(visible.end.saturating_sub(1)).line;
-                if ime.is_some() && !self.read_only && !self.presentation.embedded && self.selection().is_empty() {
+                if !self.presentation.embedded && !self.pane_passive {
                     let byte = self.caret();
                     let line = self.buffer.line(byte);
                     let bounds = response.rect();
-                    insertion_y = Some(if line < first {
+                    let y = if line < first {
                         bounds.y - 1.
                     } else if line > last {
                         bounds.y + bounds.h + 1.
@@ -816,7 +852,12 @@ impl SourceEditor {
                         let offset = byte - self.buffer.line_start(line);
                         let row = self.display.first(line) + self.lines.get(&self.buffer, line, p).part_at(offset);
                         bounds.y + area.y(row, self.view.top) + area.row_height * 0.5
-                    });
+                    };
+                    self.view.screen_top = bounds.y;
+                    self.view.visible_caret = (y >= bounds.y && y < bounds.bottom()).then_some((byte, y));
+                    if ime.is_some() && !self.read_only && self.selection().is_empty() {
+                        insertion_y = Some(y);
+                    }
                 }
                 repaint |= self.syntax.advance(self.buffer.rope(), last + 1);
                 if !self.pane_passive {
@@ -1060,8 +1101,8 @@ impl SourceEditor {
         area.visible_rows(self.view.top)
     }
 
-    fn reveal_caret(&mut self, p: &Painter<'_>, area: &mut Area) {
-        let byte = self.caret();
+    fn reveal_caret(&mut self, p: &Painter<'_>, area: &mut Area, mode: Option<ModePosition>, screen_top: f32) {
+        let byte = mode.map_or_else(|| self.caret(), |at| at.byte);
         let line = self.buffer.line(byte);
         self.display.reveal(line);
         self.ensure_line(p, line);
@@ -1076,14 +1117,17 @@ impl SourceEditor {
         let bottom_inset = (area.height - row_height - top_pad).max(top_pad);
         let top_of = |row: usize| f64::from(top_pad) + row as f64 * f64::from(row_height);
         let mut row_top = top_of(first + part);
-        if std::mem::take(&mut self.view.center_caret) {
+        if std::mem::take(&mut self.view.center_caret) || mode.is_some() {
             if self.wraps() {
                 let before = ((area.height / row_height).ceil() as usize).saturating_sub(part);
                 self.ensure_preceding_rows(p, first, before);
                 area.rows = self.display.len();
                 row_top = top_of(self.display.first(line) + part);
             }
-            self.view.top = (row_top - f64::from((area.height - row_height) * 0.5))
+            let target = mode.map_or((area.height - row_height) * 0.5, |at| {
+                (at.screen_y - screen_top - row_height * 0.5).clamp(0., (area.height - row_height).max(0.))
+            });
+            self.view.top = (row_top - f64::from(target))
                 .clamp(0., area.max_top());
         } else if row_top < self.view.top + f64::from(top_pad) {
             self.view.top = (row_top - f64::from(top_pad)).max(0.0);

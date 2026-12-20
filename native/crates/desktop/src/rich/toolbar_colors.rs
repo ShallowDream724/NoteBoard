@@ -1,9 +1,12 @@
 use crate::Palette;
 use cpui::{Color, CursorIcon, Font, Key, Rect, Ui};
+use noteboard_document::Format;
 use noteboard_settings::TextStylePair;
 
+pub(crate) const DEFAULT_HIGHLIGHT: u32 = 0xfef08a;
+
 #[cfg(not(test))]
-pub(crate) use noteboard_settings::text_style_preference;
+use noteboard_settings::text_style_preference as shared_text_style;
 
 // Offscreen tests have isolated in-memory preferences, as does Preferences::load().
 #[cfg(test)]
@@ -12,15 +15,32 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn text_style_preference() -> TextStylePair {
+fn shared_text_style() -> TextStylePair {
     TEST_STYLE.get()
+}
+
+pub(crate) fn text_style_preference(format: Format) -> TextStylePair {
+    let (ink, highlight) = shared_text_style();
+    match format {
+        Format::Markdown => (ink, Some(DEFAULT_HIGHLIGHT)),
+        Format::NoteBoard => (ink, highlight),
+    }
 }
 
 pub(crate) fn remember_text_style(
     ui: &mut Ui<'_>,
-    previous: TextStylePair,
-    selected: TextStylePair,
+    format: Format,
+    mut previous: TextStylePair,
+    mut selected: TextStylePair,
 ) {
+    if format == Format::Markdown {
+        if previous.0 == selected.0 {
+            return;
+        }
+        // Markdown's fixed yellow and clear command leave the NB preference intact.
+        previous.1 = shared_text_style().1;
+        selected.1 = previous.1;
+    }
     if previous == selected {
         return;
     }

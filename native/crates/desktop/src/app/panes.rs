@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use cpui::{Rect, Ui};
+use cpui::{Rect, Response, Ui};
 
 use super::{CloseTarget, Desktop};
 use crate::{
@@ -11,6 +11,10 @@ use crate::{
 };
 
 pub(crate) type GroupId = u64;
+
+mod docking;
+pub(super) use docking::Dock;
+pub(crate) use docking::{PANE_DIVIDER, TabStripDrop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -94,6 +98,15 @@ impl Layout {
             }
         }
     }
+
+    fn divider_for(&self, group: GroupId) -> Option<u64> {
+        let Self::Split { id, first, second, .. } = self else { return None };
+        if [first.as_ref(), second.as_ref()].iter().any(|child| matches!(child, Self::Group(g) if *g == group)) {
+            Some(*id)
+        } else {
+            first.divider_for(group).or_else(|| second.divider_for(group))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -101,6 +114,7 @@ struct Group {
     tabs: Vec<TabId>,
     selected: Option<TabId>,
     pinned: HashSet<TabId>,
+    toolbar_collapsed: bool,
 }
 
 impl Group {
@@ -178,6 +192,9 @@ pub(crate) struct Panes {
     pub active: GroupId,
     pub ratios: HashMap<u64, f32>,
     pub body_rects: HashMap<GroupId, Rect>,
+    pub group_rects: HashMap<GroupId, Rect>,
+    pub layout_area: Option<Response>,
+    pub tab_strips: HashMap<GroupId, TabStripDrop>,
     pub body_blocked: bool,
     groups: HashMap<GroupId, Group>,
     next: GroupId,
@@ -195,6 +212,9 @@ impl Default for Panes {
             active: 0,
             ratios: HashMap::new(),
             body_rects: HashMap::new(),
+            group_rects: HashMap::new(),
+            layout_area: None,
+            tab_strips: HashMap::new(),
             body_blocked: false,
             groups: HashMap::from([(0, Group::default())]),
             next: 1,
@@ -217,6 +237,16 @@ impl Panes {
 
     pub fn selected(&self, group: GroupId) -> Option<TabId> {
         self.groups.get(&group)?.selected
+    }
+
+    pub fn toolbar_collapsed(&self, group: GroupId) -> bool {
+        self.groups.get(&group).is_some_and(|g| g.toolbar_collapsed)
+    }
+
+    pub fn set_toolbar_collapsed(&mut self, group: GroupId, collapsed: bool) {
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.toolbar_collapsed = collapsed;
+        }
     }
 
     pub fn pinned(&self, DragTab(group, id): DragTab) -> bool {
@@ -284,6 +314,11 @@ impl Panes {
         }
         self.groups.remove(&group);
         self.body_rects.remove(&group);
+        self.group_rects.remove(&group);
+        self.tab_strips.remove(&group);
+        if let Some(id) = self.layout.divider_for(group) {
+            self.ratios.remove(&id);
+        }
         self.layout = self
             .layout
             .clone()
@@ -500,18 +535,41 @@ impl Desktop {
         let DragTab(from, id) = tab;
         if !self.panes.tabs(from).contains(&id)
             || !self.panes.groups.contains_key(&target)
-            || before == Some(id)
+            || (from == target && before == Some(id))
             || !self.prepare_pane_change()
         {
             return;
         }
-        if target != from && self.panes.tabs(target).contains(&id) {
-            self.close_pane_tab(tab, ui);
-            return;
-        }
         let was_active = self.active == Some(id) && self.panes.active == from;
-        self.panes.move_view(tab, target, before);
+        self.relocate_pane_tab(tab, target, before);
         self.after_pane_move(id, target, was_active, ui);
+    }
+
+    fn relocate_pane_tab(&mut self, tab: DragTab, target: GroupId, before: Option<TabId>) {
+        let DragTab(from, id) = tab;
+        if target != from && self.panes.tabs(target).contains(&id) {
+            // Keep the destination's reading position when the same document is there already.
+            self.use_pane_view(target, id);
+            self.panes.alternates.remove(&(from, id));
+            let pinned = self.panes.groups.get_mut(&from).unwrap().remove(id);
+            if self.panes.copies(id) == 1 {
+                self.panes.owner.remove(&id);
+            }
+            let tabs = self.panes.groups.get_mut(&target).unwrap();
+            if before != Some(id) {
+                let already_pinned = tabs.remove(id);
+                tabs.insert(id, before);
+                if already_pinned || pinned {
+                    tabs.pinned.insert(id);
+                }
+            } else if pinned {
+                tabs.pinned.insert(id);
+            }
+            tabs.selected = Some(id);
+            self.panes.remove_empty(from);
+        } else {
+            self.panes.move_view(tab, target, before);
+        }
     }
 
     fn after_pane_move(&mut self, id: TabId, to: GroupId, was_active: bool, ui: &mut Ui<'_>) {

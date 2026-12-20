@@ -63,6 +63,7 @@ pub(super) enum Placement {
     Center,
     Heading,
     ReadingOffset(f32),
+    Mode(crate::source::ModePosition),
 }
 
 pub(super) struct BookmarkMarker {

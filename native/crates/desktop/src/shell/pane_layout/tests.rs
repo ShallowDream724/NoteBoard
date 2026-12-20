@@ -1,0 +1,331 @@
+use super::*;
+use crate::{
+    app::panes::{DragTab, Side},
+    format::{FileFormat, FileKind},
+    palette::ThemeName,
+    session::View,
+    tab::Tab,
+};
+use cpui::{App, Context, Offscreen};
+
+type Operation = Box<dyn FnOnce(&mut Desktop, &mut Ui<'_>)>;
+
+struct Workspace {
+    desktop: Desktop,
+    next: Option<Operation>,
+}
+
+impl App for Workspace {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.desktop.synchronize_panes();
+        if let Some(next) = self.next.take() {
+            next(&mut self.desktop, ui);
+        }
+        self.desktop.ui(ui);
+    }
+}
+
+fn workspace() -> Workspace {
+    let mut desktop = Desktop::new(Vec::new(), false);
+    for (index, (title, heading)) in [
+        ("Field notes.md", "Field notes"),
+        ("Review.md", "Research review"),
+        ("Checklist.md", "Checklist"),
+        ("Outline.md", "Outline"),
+        ("Reference.md", "Reference"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tab = Tab::draft(index as u64 + 1, FileFormat::draft(FileKind::Markdown));
+        tab.title = title.to_owned();
+        if index == 1 {
+            tab.view = View::Source;
+        }
+        let note = format!(
+            "# {heading}\n\nThe observations from the morning session.\n\n## Details\n\nA short passage to compare side by side.\n\n- Read the draft\n- Check the headings\n"
+        );
+        let loaded = tab.ready_mut().unwrap();
+        loaded.source.replace(0..0, &note);
+        loaded.source.select_range(0..0);
+        desktop.tabs.push(tab);
+    }
+    desktop.active = Some(1);
+    Workspace {
+        desktop,
+        next: None,
+    }
+}
+
+fn frames(cx: &mut Context, target: &mut Offscreen, app: &mut Workspace) {
+    for _ in 0..5 {
+        cx.frame(target, app);
+    }
+}
+
+fn bounds(cx: &Context, label: &str) -> Vec<Rect> {
+    cx.accessibility()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            if node.label() != Some(label) {
+                return None;
+            }
+            let r = node.bounds()?;
+            Some(Rect::new(
+                r.x0 as f32,
+                r.y0 as f32,
+                r.width() as f32,
+                r.height() as f32,
+            ))
+        })
+        .filter(|rect| rect.w > 0. && rect.h > 0.)
+        .collect()
+}
+
+fn center(rect: Rect) -> (f32, f32) {
+    (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+fn assert_in_pane(cx: &Context, label: &str, pane: Rect) -> Rect {
+    bounds(cx, label)
+        .into_iter()
+        .find(|rect| {
+            let (x, y) = center(*rect);
+            pane.contains(x, y)
+        })
+        .unwrap_or_else(|| panic!("{label}: {:?} outside {pane:?}", bounds(cx, label)))
+}
+
+fn click(cx: &mut Context, target: &mut Offscreen, app: &mut Workspace, rect: Rect) {
+    cx.input.pointer = Some(center(rect));
+    cx.frame(target, app);
+    cx.input.down = true;
+    cx.input.pressed = true;
+    cx.frame(target, app);
+    cx.input.down = false;
+    cx.input.released = true;
+    frames(cx, target, app);
+}
+
+fn capture(target: &Offscreen, name: &str) {
+    let Some(directory) = std::env::var_os("NOTEBOARD_PANE_SCREENSHOTS") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let frame = target.snapshot();
+    let rgba = frame
+        .pixels
+        .iter()
+        .flat_map(|pixel| {
+            let [b, g, r, a] = pixel.to_le_bytes();
+            [r, g, b, a]
+        })
+        .collect();
+    image::RgbaImage::from_raw(frame.width, frame.height, rgba)
+        .unwrap()
+        .save(directory.join(format!("{name}.png")))
+        .unwrap();
+}
+
+#[test]
+fn horizontal_row_places_each_tab_in_the_window_header() {
+    let mut app = workspace();
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1440., 860., 1.).unwrap();
+    app.next = Some(Box::new(|desktop, ui| {
+        desktop.split_tab(DragTab(0, 2), 0, Side::Right, false, ui);
+    }));
+    frames(&mut cx, &mut target, &mut app);
+    let left = app.desktop.panes.body_rects[&0];
+    let right = app.desktop.panes.body_rects[&1];
+    assert_eq!(left.y, HEADER);
+    assert_eq!(right.y, HEADER);
+    assert_eq!(right.x - left.right(), PANE_DIVIDER);
+    for (name, body) in [("Field notes.md", left), ("Review.md", right)] {
+        assert_in_pane(&cx, name, Rect::new(body.x, 0., body.w, HEADER));
+        assert_in_pane(&cx, "收起操作栏", Rect::new(body.x, body.y, body.w, 36.));
+    }
+    capture(&target, "side-by-side");
+}
+
+#[test]
+fn stacked_tabs_leave_equal_content_heights() {
+    let mut app = workspace();
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1100., 860., 1.).unwrap();
+    app.next = Some(Box::new(|desktop, ui| {
+        desktop.split_tab(DragTab(0, 2), 0, Side::Bottom, false, ui);
+    }));
+    frames(&mut cx, &mut target, &mut app);
+    let upper = app.desktop.panes.body_rects[&0];
+    let lower = app.desktop.panes.body_rects[&1];
+    assert_eq!(upper.y, HEADER);
+    assert!((upper.h - lower.h).abs() <= 1., "{upper:?} {lower:?}");
+    assert!((lower.y - upper.bottom() - HEADER - PANE_DIVIDER).abs() <= 1.);
+    assert_in_pane(
+        &cx,
+        "Review.md",
+        Rect::new(lower.x, lower.y - HEADER, lower.w, HEADER),
+    );
+    capture(&target, "stacked");
+}
+
+#[test]
+fn ctrl_locates_the_editing_pane_even_when_the_pointer_is_in_its_neighbor() {
+    use std::time::{Duration, Instant};
+    for duplicate in [false, true] {
+        let mut app = workspace();
+        let text = "可编辑的段落。\n\n".repeat(120);
+        for tab in app
+            .desktop
+            .tabs
+            .iter_mut()
+            .filter(|tab| matches!(tab.id, 1 | 2))
+        {
+            tab.view = View::Note;
+            let source = &mut tab.ready_mut().unwrap().source;
+            source.replace(0..source.text().len(), &text);
+            source.select_range(0..0);
+        }
+        let right_id = if duplicate { 1 } else { 2 };
+        app.next = Some(Box::new(move |desktop, ui| {
+            desktop.split_tab(DragTab(0, right_id), 0, Side::Right, duplicate, ui);
+        }));
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(1280., 740., 1.).unwrap();
+        frames(&mut cx, &mut target, &mut app);
+        let left = app.desktop.panes.body_rects[&0];
+        let right = app.desktop.panes.body_rects[&1];
+        let edit =
+            |cx: &mut Context, target: &mut Offscreen, app: &mut Workspace, pane: Rect, label| {
+                let tab = assert_in_pane(cx, label, Rect::new(pane.x, 0., pane.w, HEADER));
+                click(cx, target, app, tab);
+                let paragraph =
+                    assert_in_pane(cx, "正文段落", Rect::new(pane.x, 165., pane.w, 160.));
+                click(cx, target, app, paragraph);
+            };
+        edit(&mut cx, &mut target, &mut app, left, "Field notes.md");
+        cx.input.scroll = 920.;
+        frames(&mut cx, &mut target, &mut app);
+        let reading = |app: &Workspace| {
+            app.desktop
+                .active_tab()
+                .unwrap()
+                .ready()
+                .unwrap()
+                .note
+                .as_ref()
+                .unwrap()
+                .view
+                .reading_offset()
+        };
+        let left_offset = reading(&app);
+        assert!(left_offset > 500.);
+        edit(
+            &mut cx,
+            &mut target,
+            &mut app,
+            right,
+            if duplicate {
+                "Field notes.md"
+            } else {
+                "Review.md"
+            },
+        );
+        let caret = cx.frame(&mut target, &mut app).ime_area.unwrap();
+        assert!(right.contains(caret.x, caret.y));
+        cx.input.scroll = 1550.;
+        frames(&mut cx, &mut target, &mut app);
+        let right_offset = reading(&app);
+        assert!(right_offset > 1100.);
+        cx.input.pointer = Some(center(left));
+        let now = Instant::now();
+        for ms in [0, 185] {
+            cx.input.control_released_alone = true;
+            for frame in 0..7 {
+                cx.input.time = Some(now + Duration::from_millis(ms + frame * 16));
+                cx.frame(&mut target, &mut app);
+            }
+            assert_eq!(app.desktop.panes.active, 1);
+            if ms == 0 {
+                assert!((reading(&app) - right_offset).abs() < 2.);
+            }
+        }
+        let caret = cx.frame(&mut target, &mut app).ime_area.unwrap();
+        assert!(right.contains(caret.x, caret.y) && reading(&app) < 330.);
+        capture(
+            &target,
+            if duplicate {
+                "ctrl-same-document"
+            } else {
+                "ctrl-two-documents"
+            },
+        );
+        app.next = Some(Box::new(|desktop, ui| desktop.activate_in_group(0, 1, ui)));
+        frames(&mut cx, &mut target, &mut app);
+        assert!((reading(&app) - left_offset).abs() < 2.);
+    }
+}
+
+#[test]
+fn grid_keeps_toolbars_and_navigation_with_their_panes_beside_a_reference() {
+    let mut app = workspace();
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1440., 860., 1.).unwrap();
+    app.next = Some(Box::new(|desktop, ui| {
+        desktop.split_tab(DragTab(0, 2), 0, Side::Right, false, ui);
+        desktop.split_tab(DragTab(0, 3), 0, Side::Bottom, false, ui);
+        desktop.split_tab(DragTab(0, 4), 1, Side::Bottom, false, ui);
+    }));
+    frames(&mut cx, &mut target, &mut app);
+    capture(&target, "grid");
+    app.next = Some(Box::new(|desktop, ui| desktop.open_reference(5, ui)));
+    frames(&mut cx, &mut target, &mut app);
+    let bodies = app.desktop.panes.body_rects.clone();
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(app.desktop.reference.active(), Some(5));
+    assert!(bodies[&1].right() < 1440. - 200.);
+    for (group, name) in [
+        (0, "Field notes.md"),
+        (1, "Review.md"),
+        (2, "Checklist.md"),
+        (3, "Outline.md"),
+    ] {
+        let body = bodies[&group];
+        assert_in_pane(
+            &cx,
+            name,
+            Rect::new(body.x, body.y - HEADER, body.w, HEADER),
+        );
+        assert_in_pane(&cx, "收起操作栏", body);
+    }
+    let lower = bodies[&3];
+    let trigger = assert_in_pane(&cx, "展开导航面板", lower);
+    click(&mut cx, &mut target, &mut app, trigger);
+    assert_eq!(app.desktop.active, Some(4));
+    let panel = assert_in_pane(&cx, "收起导航面板", lower);
+    let other = bodies[&0];
+    let toolbar = assert_in_pane(&cx, "收起操作栏", other);
+    click(&mut cx, &mut target, &mut app, toolbar);
+    assert_eq!(app.desktop.active, Some(1));
+    assert_eq!(bodies, app.desktop.panes.body_rects);
+    assert_eq!(assert_in_pane(&cx, "收起导航面板", lower), panel);
+    assert_eq!(bounds(&cx, "收起操作栏").len(), 3);
+
+    cx.input.pointer = Some((center(other).0, other.y + 12.));
+    let time = std::time::Instant::now();
+    cx.input.time = Some(time);
+    cx.frame(&mut target, &mut app);
+    cx.input.time = Some(time + std::time::Duration::from_millis(250));
+    frames(&mut cx, &mut target, &mut app);
+    let handle = assert_in_pane(&cx, "展开操作栏", other);
+    assert!(
+        (center(handle).0 - center(other).0).abs() <= 1.,
+        "{handle:?} {other:?}"
+    );
+    capture(&target, "grid-with-reference");
+    click(&mut cx, &mut target, &mut app, handle);
+    assert_eq!(bounds(&cx, "收起操作栏").len(), 4);
+}

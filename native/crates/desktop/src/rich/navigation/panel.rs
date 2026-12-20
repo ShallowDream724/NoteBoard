@@ -93,6 +93,7 @@ impl RichView {
         fallback: usize,
         palette: Palette,
         docked: bool,
+        pane: f32,
         height: f32,
     ) -> Option<RichAction> {
         if let Some(result) = self.navigation.feedback.take() {
@@ -102,44 +103,34 @@ impl RichView {
             }
         }
         let selection = self.bookmark_selection(document).unwrap_or(fallback..fallback);
-        let viewport = self.scroll.viewport;
+        let viewport = if docked {
+            self.scroll.viewport
+        } else {
+            let viewport = self.scroll.viewport;
+            ui.container_rect().map_or(viewport, |area| area.intersect(viewport))
+        };
         if viewport.w <= 0.0 {
             ui.request_repaint();
             return None;
         }
-        let pane = if docked {
-            ui.available_width() + viewport.w
-        } else {
-            viewport.w
-        };
-        let inset = if pane <= 720.0 { 20.0 } else { 28.0 };
+        let inset = if pane <= 720.0 { 12.0 } else { 28.0 };
         let max_width = (if docked {
             pane * 0.45
         } else {
             pane - 2.0 * inset
         })
-        .clamp(100.0, 480.0);
+        .clamp(1.0, 480.0);
         let nav = &mut self.navigation;
         let width = nav
             .surface
             .width
             .unwrap_or(200.0)
             .clamp(200.0_f32.min(max_width), max_width);
-        // The outline floats over a normal-width page just as in the web editor.
-        // Start compact only for a narrow pane or an empty navigation tree.
-        if !std::mem::replace(&mut nav.surface.initialized, true)
-            && !docked
-            && nav.panel == Some(Panel::Outline)
-        {
-            if pane > 720. {
-                nav.update_outline(document, version);
-            }
-            if pane <= 720. || nav.outline.is_empty() && nav.bookmarks.entries.is_empty() {
-                nav.panel = None;
-            }
+        if !docked && (viewport.w < 42. || viewport.h < 38.) {
+            return None;
         }
         let right = viewport.right() - inset;
-        let top = viewport.y + 56.0;
+        let top = viewport.y + if viewport.h < 150. { 6. } else { 56. };
         let now = ui.input().time.unwrap_or_else(Instant::now);
         let trigger = Rect::new(right - 30., top, 30., 30.);
         // Menus are declared before the document. Yield both paint and hits
@@ -198,7 +189,8 @@ impl RichView {
                         {
                             nav.surface.hover_since = None;
                             nav.surface.suppress_hover = true;
-                        } else if response.hovered()
+                        } else if pane > 720.
+                            && response.hovered()
                             && !nav.surface.suppress_hover
                             && !ui.input().down
                         {
@@ -235,19 +227,14 @@ impl RichView {
             .get(slot)
             .and_then(|&i| document.block_slice().get(i))
             .map_or(fallback, |b| b.range.end.saturating_sub(1));
-        let available_height = if docked {
-            height
-        } else if pane <= 560.0 {
-            (height - 96.0).min(440.0)
-        } else {
-            height - 96.0
-        }
-        .max(54.0);
+        let padding = if width <= 126. { 4. } else { 10. };
+        let available_height = if docked { height } else { (viewport.bottom() - top - 8.).max(1.) };
         let mut surface = if docked {
             ui.column().w(width).h(height).border(1, palette.border)
         } else {
-            ui.overlay(Place::At(right - width + (1. - shown) * 5., top))
+            ui.overlay(Place::At(right - width, top))
                 .w(width)
+                .max_h(available_height)
                 .opacity(shown)
                 .rounded(8)
                 .shadow(
@@ -262,7 +249,8 @@ impl RichView {
         };
         surface = surface
             .bg(palette.paper)
-            .px(10)
+            .overflow_hidden()
+            .px(padding)
             .py(if docked { 12 } else { 10 });
         let (action, response) = surface.children_with_response(|ui| {
             nav.content(
@@ -273,7 +261,7 @@ impl RichView {
                 visible_byte,
                 self.scroll.offset,
                 palette,
-                width,
+                (width - 2. * padding).max(1.),
                 available_height,
             )
         });
@@ -307,6 +295,22 @@ impl RichView {
 }
 
 impl Navigation {
+    pub(in crate::rich) fn fit_pane(&mut self, document: &Document, version: u64, width: f32) {
+        let compact = width <= 720.;
+        if compact && self.surface.peek {
+            self.close();
+        }
+        if std::mem::replace(&mut self.surface.initialized, true) || self.panel != Some(Panel::Outline) {
+            return;
+        }
+        if !compact {
+            self.update_outline(document, version);
+        }
+        if compact || self.outline.is_empty() && self.bookmarks.entries.is_empty() {
+            self.close();
+        }
+    }
+
     fn track_preview(
         &mut self,
         ui: &mut Ui<'_>,
@@ -420,13 +424,14 @@ impl Navigation {
     ) -> Option<Action> {
         let panel = self.panel?;
         let mut action = None;
+        let compact = width < 128.;
         ui.row()
             .w_fill()
             .h(30)
             .items_center()
-            .gap(4)
+            .gap(if compact { 1 } else { 4 })
             .children(|ui| {
-                if collapse_button(ui, palette) {
+                if collapse_button(ui, palette, compact) {
                     self.close();
                 }
                 ui.row().gap(2).items_center().children(|ui| {
@@ -438,7 +443,7 @@ impl Navigation {
                         } else {
                             Font::ui(12.)
                         };
-                        let width = ui.measure_text(font, label) + 14.;
+                        let width = if compact { 19. } else { ui.measure_text(font, label) + 14. };
                         let r = ui
                             .canvas(width, 27.)
                             .keys(&[
@@ -457,17 +462,20 @@ impl Navigation {
                                 if selected || hot {
                                     p.rounded(Rect::new(0., 0., width, 27.), 4., palette.hover);
                                 }
-                                p.text(
+                                let color = if selected || hot { palette.ink } else { palette.faint };
+                                if compact {
+                                    let glyph = if tab == Panel::Outline { Glyph::List } else { Glyph::Bookmark };
+                                    p.bitmap(&glyph.bitmap(color), Rect::new(2., 6., 15., 15.));
+                                } else {
+                                    p.text(
                                     font,
                                     (7., 5.),
                                     label,
-                                    if selected || hot {
-                                        palette.ink
-                                    } else {
-                                        palette.faint
-                                    },
-                                );
+                                    color,
+                                    );
+                                }
                             });
+                        ui.tooltip(&r, label);
                         if self.surface.focus_tab == Some(tab) {
                             ui.focus(&r);
                             self.surface.focus_tab = None;
@@ -553,11 +561,11 @@ impl Navigation {
                     visible_byte,
                     scroll_offset,
                     palette,
-                    width - 20.,
+                    width,
                     max_height,
                 ),
                 Panel::Bookmarks => {
-                    self.bookmark_list(ui, document, version, selection, palette, width - 20., max_height)
+                    self.bookmark_list(ui, document, version, selection, palette, width, max_height)
                 }
             };
             if list.is_some() {
@@ -593,13 +601,13 @@ fn tool(
         .response()
 }
 
-fn collapse_button(ui: &mut Ui<'_>, palette: Palette) -> bool {
+fn collapse_button(ui: &mut Ui<'_>, palette: Palette, compact: bool) -> bool {
     let r = glyph_control(
         ui,
         palette,
         "收起导航面板",
         Glyph::ChevronsRight,
-        30.,
+        if compact { 19. } else { 30. },
         30.,
         18.,
         None,

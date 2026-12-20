@@ -38,6 +38,11 @@ impl Desktop {
         let path = tab.path.as_ref();
         let save =
             tab.ready().is_some() && !tab.parked && !self.files.busy && !self.saving.contains(&id);
+        if self.panes.split()
+            && ui.menu_item("合并分屏").icon(IconName::PanelRight).accent().clicked()
+        {
+            action = Some(Action::Merge);
+        }
         let mut item = |ui: &mut Ui<'_>, label, disabled, choice| {
             if ui.menu_item(label).disabled(disabled).clicked() {
                 action = Some(choice);
@@ -77,7 +82,6 @@ impl Desktop {
                 !ReferencePane::supports(tab),
                 Action::Reference,
             );
-            item(ui, "合并分屏", !self.panes.split(), Action::Merge);
         });
         item(ui, "移到新窗口", !self.can_separate(id), Action::Separate);
         item(ui, "保存", !save, Action::Save);

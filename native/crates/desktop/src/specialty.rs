@@ -34,6 +34,7 @@ pub(crate) struct SpecialtyViews {
 }
 
 pub(crate) struct PrintRequest {
+    pub origin: TabId,
     pub title: String,
     pub path: Option<PathBuf>,
     pub kind: PrintKind,
@@ -395,6 +396,7 @@ impl SpecialtyViews {
                 Err(error) => eprintln!("无法读取专用文档保存路径：{error}"),
             }
             if exited {
+                let _ = entry.surface.set_visible(false);
                 ended.push((id, entry.surface.take_export()));
                 return false;
             }

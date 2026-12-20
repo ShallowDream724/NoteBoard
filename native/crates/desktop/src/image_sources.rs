@@ -19,7 +19,7 @@ pub(crate) enum ImageItem {
     Remote(Url),
 }
 
-fn image_name(path: &Path) -> bool {
+pub(crate) fn image_name(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };

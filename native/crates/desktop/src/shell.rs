@@ -38,7 +38,7 @@ mod tests;
 use crate::palette::ThemeName;
 use std::path::PathBuf;
 
-const HEADER: f32 = 36.0;
+pub(crate) const HEADER: f32 = 36.0;
 const SIDEBAR_DIVIDER: f32 = 2.0;
 const LINE_DIALOG: &str = "line-number";
 const RENAME_DIALOG: &str = "rename-workspace-file";
@@ -150,14 +150,23 @@ impl App for Desktop {
             let active = self.active.filter(|_| !self.quitting && self.pending_close.is_none());
             self.specialties.sync_presentation(active, ui)
         };
-        let release = self.active_tab().is_some_and(Tab::is_release);
+        let split = self.panes.split() && self.active.is_some();
+        let release = !split && self.active_tab().is_some_and(Tab::is_release);
         let footer_height = if release { 0.0 } else { statusbar::height(ui) + 1.0 };
         let body_height = (height - HEADER - footer_height).max(1.0);
+        let max_sidebar = (width - MIN_SIDEBAR_WIDTH - SIDEBAR_DIVIDER)
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        let side_width = self.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, max_sidebar);
+        let editor_x = if self.sidebar_hidden { 0.0 } else { side_width + SIDEBAR_DIVIDER };
+        let main_width = (width - editor_x).max(1.0);
+        let mut editor_rect = Rect::new(editor_x, HEADER, self.drop_editor_width(main_width), body_height);
+        let top_tabs = self.top_pane_tabs(editor_rect);
+        self.panes.tab_strips.clear();
+        self.panes.layout_area = None;
         let mut drop_layout = DropLayout {
             titlebar: Some(Rect::new(0.0, 0.0, width, HEADER)),
             ..Default::default()
         };
-        let mut editor_rect = Rect::new(0.0, HEADER, self.drop_editor_width(width), body_height);
         let mut embedded = None;
         let mut menu_open = false;
         ui.container(
@@ -182,26 +191,16 @@ impl App for Desktop {
                 });
                 return;
             }
-            menu_open = self.header(ui, width, palette);
+            let sidebar_hidden = self.sidebar_hidden;
+            menu_open = self.header(ui, width, palette, &top_tabs);
             ui.container(Style::stack().size(width, body_height))
                 .children(|ui| {
-                    if self.sidebar_hidden {
+                    if sidebar_hidden {
                         embedded =
                             self.workspace_editor(ui, width, body_height, palette, &mut menu_open);
                     } else {
                         let mut split = self.sidebar_width;
                         let mut tree_action = None;
-                        let max_sidebar = (width - MIN_SIDEBAR_WIDTH - SIDEBAR_DIVIDER)
-                            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-                        let side_width = split.clamp(MIN_SIDEBAR_WIDTH, max_sidebar);
-                        let editor_x = side_width + SIDEBAR_DIVIDER;
-                        let main_width = (width - editor_x).max(1.0);
-                        editor_rect = Rect::new(
-                            editor_x,
-                            HEADER,
-                            self.drop_editor_width(main_width),
-                            body_height,
-                        );
                         ui.container(
                             Style::column()
                                 .size(width, body_height)
@@ -414,7 +413,13 @@ impl App for Desktop {
         #[cfg(not(windows))]
         let _ = embedded.map(|pane| (pane.id, pane.kind, pane.rect));
 
-        crate::caret::locate(ui, palette);
+        // Each view of a document has a different insertion point. Never
+        // transfer a pulse to the next view while its focus is settling.
+        let pane = (self.panes.split() && !closing && !rich_dialog && !self.search.open)
+            .then_some(editor_rect);
+        ui.key(("caret-locator", self.panes.active, self.active), |ui| {
+            crate::caret::locate(ui, palette, pane);
+        });
         if !closing && !menu_open && !rich_dialog && !self.quitting && !self.search.open
             && self.save_dialog.is_none() && !self.preferences.is_open(ui)
             && self.active_tab().is_some_and(|tab| !tab.parked && tab.ready().is_some()

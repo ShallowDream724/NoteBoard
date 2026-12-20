@@ -100,6 +100,7 @@ pub(super) struct MenuRow {
     pub(super) choice: Option<bool>,
     pub(super) danger: bool,
     pub(super) danger_on_hover: bool,
+    pub(super) accent: bool,
     pub(super) action: Option<ActionKey>,
     /// Whether this row opens a submenu, and whether it is currently open.
     pub(super) submenu: Option<bool>,
@@ -394,7 +395,7 @@ impl<'a> Ui<'a> {
             t.accent_foreground
         } else if row.danger || (row.danger_on_hover && lit) {
             t.danger
-        } else if selected {
+        } else if selected || row.accent {
             t.accent
         } else {
             t.foreground
@@ -732,6 +733,11 @@ impl<'a> Submenu<'_, 'a> {
 }
 
 impl Element<'_, '_, MenuItem> {
+    /// Draws the label and icon using the theme's accent color.
+    pub fn accent(self) -> Self {
+        self.with(|item| item.row.accent = true)
+    }
+
     /// Reserve a leading check column for the current item in a compact menu.
     pub fn leading_check(self, checked: bool) -> Self {
         self.with(|m| m.row.leading_check = Some(checked))

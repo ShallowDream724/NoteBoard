@@ -246,6 +246,15 @@ impl RichView {
                 .is_some_and(|draft| draft.showing(ui))
     }
 
+    pub(crate) fn mode_position(&self, document: &Document) -> Option<crate::source::ModePosition> {
+        self.editor.mode_position(document, self.scroll.viewport)
+    }
+
+    pub(crate) fn align_mode(&mut self, position: crate::source::ModePosition) {
+        self.scroll_to_source(position.byte);
+        self.navigation.placement = navigation::Placement::Mode(position);
+    }
+
     pub(crate) fn scroll_to_source(&mut self, byte: usize) {
         self.navigation.placement = navigation::Placement::Center;
         self.scroll_target = Some(byte);
@@ -382,18 +391,37 @@ impl RichView {
         area_height: f32,
         document_path: Option<&Path>,
     ) -> Option<RichAction> {
-        let editing = !self.read_only && !self.pane_passive;
-        if editing && !self.annotation_body {
+        let width = ui.available_width();
+        self.show_in_pane(ui, document, source_version, source_caret, source_anchor,
+            palette, (width, area_height), document_path)
+    }
+
+    pub(crate) fn show_in_pane(
+        &mut self,
+        ui: &mut Ui<'_>,
+        document: &Document,
+        source_version: u64,
+        source_caret: usize,
+        source_anchor: usize,
+        palette: Palette,
+        size: (f32, f32),
+        document_path: Option<&Path>,
+    ) -> Option<RichAction> {
+        let (pane_width, area_height) = size;
+        let navigation = !self.read_only && !self.annotation_body;
+        if navigation {
             self.navigation.attach(document_path);
+            self.navigation.fit_pane(document, source_version, pane_width);
         }
-        let docked = editing && !self.annotation_body && self.presentation.docked_navigation && self.navigation.pinned();
+        let docked = navigation && self.navigation.pinned()
+            && (self.presentation.docked_navigation || pane_width <= 720.);
         if !docked {
             // Document navigation floats over prose. Selection tools and their
             // menus are declared later so they retain hit priority on overlap.
-            let navigation = if self.annotation_body || !editing || self.viewer.is_some() || self.dialog_open(ui) || self.navigation.find_open {
+            let navigation = if !navigation || self.viewer.is_some() || self.dialog_open(ui) || self.navigation.find_open {
                 None
             } else {
-                ui.key("floating-document-navigation", |ui| self.draw_document_navigation(ui, document, source_version, source_caret, palette, false, area_height))
+                ui.key("floating-document-navigation", |ui| self.draw_document_navigation(ui, document, source_version, source_caret, palette, false, pane_width, area_height))
             };
             let action = self.show_body(
                 ui,
@@ -420,7 +448,7 @@ impl RichView {
                     document_path,
                 )
             });
-            self.draw_document_navigation(ui, document, source_version, source_caret, palette, true, area_height).or(action)
+            self.draw_document_navigation(ui, document, source_version, source_caret, palette, true, pane_width, area_height).or(action)
         })
     }
 
@@ -638,6 +666,10 @@ impl RichView {
                             navigation::Placement::Center => self.scroll.centered(center.slot, center.within, height),
                             navigation::Placement::Heading => self.scroll.centered(center.slot, Some(center.within.unwrap_or(0.)), 0.) - 40.0_f32.min(height / 6.),
                             navigation::Placement::ReadingOffset(offset) => offset,
+                            navigation::Placement::Mode(at) => {
+                                let y = (at.screen_y - self.scroll.viewport.y).clamp(0., height);
+                                self.scroll.centered(center.slot, center.within, 0.) - y
+                            }
                         };
                     } else if landing.is_some() {
                         // Mount the destination now. Its actual widget, not
@@ -1064,7 +1096,11 @@ impl RichView {
                 })
                 .unwrap_or_else(|| anchor.clone())
         });
-        if caption_source.is_none()
+        let reading = matches!(self.navigation.placement, navigation::Placement::Mode(at) if at.reading);
+        if reading {
+            head = None;
+            self.editor.restoring_focus = true;
+        } else if caption_source.is_none()
             && let (Some(anchor), Some(head)) = (&anchor, head.take())
         {
             self.editor
@@ -1077,7 +1113,7 @@ impl RichView {
             anchor,
             caption_source,
             pending_head: head,
-            reveal_disclosure: true,
+            reveal_disclosure: !reading,
             within: None,
         });
     }

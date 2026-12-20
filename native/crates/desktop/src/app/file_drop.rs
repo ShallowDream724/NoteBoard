@@ -7,13 +7,13 @@ use cpui::{CursorIcon, DropEffect, Rect, Ui};
 use serde_json::Value;
 
 use crate::image_sources::{
-    ImageItem, MAX_ITEMS as MAX_PATHS, all_images, hover_count, image_items,
+    ImageItem, MAX_ITEMS as MAX_PATHS, all_images, hover_count, image_items, image_name,
 };
 use crate::rich::placement::{Origin, PlacementAnchor, Via};
 use crate::{session::View, tab::TabId};
 use noteboard_document::{PlaceSource, PlaceTarget};
 
-use super::{Desktop, Work};
+use super::{Desktop, Work, panes::Dock};
 
 mod read;
 pub(super) use read::read_images;
@@ -48,18 +48,19 @@ pub(crate) struct Row {
 }
 
 #[derive(Clone)]
-pub(crate) enum Destination {
+enum Destination {
     Open,
+    Pane(Dock),
     Folder { root: PathBuf, directory: PathBuf },
     Note(TabId),
     Unavailable,
 }
 
 impl Layout {
-    fn hover_destination(&self, at: Point, paths: &[PathBuf], images: usize) -> Destination {
-        match self.destination(at) {
+    fn hover_destination(destination: Destination, paths: &[PathBuf], images: usize) -> Destination {
+        match destination {
             Destination::Note(_) if images == 0 || images > MAX_PATHS => Destination::Unavailable,
-            Destination::Open | Destination::Folder { .. }
+            Destination::Open | Destination::Pane(_) | Destination::Folder { .. }
                 if paths.is_empty() || paths.len() > MAX_PATHS =>
             {
                 Destination::Unavailable
@@ -68,7 +69,7 @@ impl Layout {
         }
     }
 
-    pub fn destination(&self, at: Point) -> Destination {
+    fn destination(&self, at: Point) -> Destination {
         if self.blocked {
             return Destination::Unavailable;
         }
@@ -256,12 +257,33 @@ impl Desktop {
         // Resolve a release while the last hover's zone is still held, so a
         // side-by-side preview cannot turn into a replacement on release.
         if !layout.blocked {
+            self.route_tab_drops(ui);
             self.route_external_release(ui, &layout);
         }
         self.route_external_hover(ui, &layout);
         self.route_internal_move(ui, &layout);
         self.scroll_drop_tree(ui, &layout);
         self.advance_drop_folders(ui, layout.blocked);
+    }
+
+    fn file_destination(
+        &self,
+        layout: &Layout,
+        at: Point,
+        paths: &[PathBuf],
+        images: usize,
+    ) -> Destination {
+        let destination = layout.destination(at);
+        if layout.blocked || matches!(&destination, Destination::Folder { .. }) || paths.is_empty() {
+            return destination;
+        }
+        // An image mixed with other files is still an image offer over the note.
+        // The placement path rejects it rather than opening the entire batch as tabs.
+        let image_in_note = matches!(&destination, Destination::Note(_))
+            && (images != 0 || paths.iter().any(|path| image_name(path)));
+        self.panes
+            .dock_at(at, image_in_note)
+            .map_or(destination, Destination::Pane)
     }
 
     fn route_external_hover(&mut self, ui: &mut Ui<'_>, layout: &Layout) {
@@ -275,9 +297,14 @@ impl Desktop {
         #[cfg(test)]
         let hover = hover.or(self.drops.image_hover);
         if let Some((at, count)) = hover {
-            let destination = layout.hover_destination(at, paths, count);
+            let destination = self.file_destination(layout, at, paths, count);
+            let destination = Layout::hover_destination(destination, paths, count);
             let accepted = match destination {
                 Destination::Open => !self.files.busy,
+                Destination::Pane(dock) if !self.files.busy => {
+                    self.preview_dock(dock, None, ui);
+                    true
+                }
                 Destination::Folder { root, directory }
                     if self
                         .can_change_files(ui)
@@ -316,6 +343,7 @@ impl Desktop {
             || self.files.busy
         {
             self.drops.gesture = None;
+            self.end_placement(None);
             if self.drops.internal_hover.take().is_some() {
                 ui.request_repaint();
             }
@@ -328,17 +356,20 @@ impl Desktop {
         if let Some(at) = pointer {
             drag.moved |= distant(drag.start, at);
         }
+        let drag = self.drops.gesture.as_ref().unwrap();
         let destination = pointer
             .filter(|_| drag.moved)
             .and_then(|at| drag.move_target(layout, at, self.tree.root.as_deref()));
-        // Images dragged from the sidebar onto the note are copied into it.
-        let note = pointer
-            .filter(|_| drag.moved && all_images(&drag.sources))
-            .and_then(|at| match layout.destination(at) {
-                Destination::Note(id) => Some((id, at)),
-                _ => None,
-            });
         let count = drag.sources.len();
+        let images = if all_images(&drag.sources) { count } else { 0 };
+        let target = pointer
+            .filter(|_| drag.moved)
+            .map(|at| (self.file_destination(layout, at, &drag.sources, images), at));
+        let (note, dock) = match target {
+            Some((Destination::Note(id), at)) if images != 0 => (Some((id, at)), None),
+            Some((Destination::Pane(dock), _)) => (None, Some(dock)),
+            _ => (None, None),
+        };
         let placement = note
             .filter(|_| count <= MAX_PATHS)
             .and_then(|(id, at)| self.note_placement(id, at, count, ui));
@@ -348,7 +379,7 @@ impl Desktop {
                 return;
             };
             self.end_placement(None);
-            if ui.input().released && note.is_some() && count > MAX_PATHS {
+            if ui.input().released && (note.is_some() || dock.is_some()) && count > MAX_PATHS {
                 self.report("一次最多拖入 256 项，请分批拖入。", true);
             } else if ui.input().released
                 && let Some(target) = placement
@@ -356,6 +387,8 @@ impl Desktop {
                 // The target previewed this frame, with the zone still held.
                 let items = drag.sources.into_iter().map(ImageItem::File).collect();
                 self.read_placed_images(target, items, ui);
+            } else if ui.input().released && let Some(dock) = dock {
+                self.open_paths_at(drag.sources, dock, ui);
             } else if ui.input().released
                 && let Some(directory) = destination
             {
@@ -367,8 +400,12 @@ impl Desktop {
             }
             None
         } else {
+            let dock = dock.filter(|_| count <= MAX_PATHS);
+            if let Some(dock) = dock {
+                self.preview_dock(dock, None, ui);
+            }
             if self.drops.gesture.as_ref().is_some_and(|drag| drag.moved) {
-                ui.set_drag_cursor(if placement.is_some() {
+                ui.set_drag_cursor(if placement.is_some() || dock.is_some() {
                     CursorIcon::Copy
                 } else if destination.is_some() {
                     CursorIcon::Move
@@ -394,7 +431,7 @@ impl Desktop {
             (info.at, data)
         } else if !ui.dropped_files().is_empty() {
             let Some(at) = ui.pointer() else {
-                self.report("请将文件拖到顶部标签栏或主页打开。", false);
+                self.report("请将文件拖到编辑窗格或主页打开。", false);
                 return;
             };
             legacy = cpui::TransferData {
@@ -409,20 +446,21 @@ impl Desktop {
             self.report("一次最多拖入 256 项，请分批拖入。", true);
             return;
         }
-        match layout.destination(at) {
+        let images = image_items(data);
+        match self.file_destination(layout, at, &data.files, images.len()) {
             Destination::Note(id) => {
-                let items = image_items(data);
                 // A multi-image offer must never replace one photo, whether
                 // the extra images were announced or discovered on release.
-                let count = self.drops.hover_count.max(items.len());
-                if items.is_empty() {
+                let count = self.drops.hover_count.max(images.len());
+                if images.is_empty() {
                     self.report("未找到可插入的图片，请拖入图片文件或图片直链。", false);
                 } else {
-                    self.begin_image_drop(id, at, items, count, ui);
+                    self.begin_image_drop(id, at, images, count, ui);
                 }
             }
             _ if data.files.is_empty() => {}
             Destination::Open => self.open_paths(data.files.clone(), ui),
+            Destination::Pane(dock) => self.open_paths_at(data.files.clone(), dock, ui),
             Destination::Folder { root, directory } if self.tree.root.as_ref() == Some(&root) => {
                 if let Err(error) = self.copy_files(data.files.clone(), &directory, ui) {
                     self.report(error, true);
@@ -430,7 +468,7 @@ impl Desktop {
                     self.drops.pending_folder = Some(directory);
                 }
             }
-            _ => self.report("请将文件拖到顶部标签栏或主页打开。", false),
+            _ => self.report("请将文件拖到编辑窗格或主页打开。", false),
         }
     }
 
