@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
 mod local;
+pub(super) mod mermaid_detail;
 pub(crate) use local::ImageDependencies;
 
 const IMAGE_BYTES: usize = noteboard_workspace::image_assets::MAX_EMBEDDED_IMAGE_BYTES;
@@ -101,6 +102,7 @@ pub(super) struct Rendition {
     pub logical_size: (f32, f32),
     pub svg: Option<String>,
     pub svg_is_static: bool,
+    pub(super) is_mermaid: bool,
     light_export: Option<Key>,
 }
 
@@ -112,6 +114,7 @@ impl Rendition {
             logical_size: (w as f32, h as f32),
             svg: None,
             svg_is_static: false,
+            is_mermaid: false,
             light_export: None,
         }
     }
@@ -125,6 +128,7 @@ impl Rendition {
             logical_size,
             svg: Some(rendered.svg),
             svg_is_static: false,
+            is_mermaid: false,
             light_export: None,
         })
     }
@@ -247,19 +251,7 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
     if let Some(result @ Preview::Ready(_)) = current {
         return result;
     }
-    let previous = if let Key::PlantUml(source, _) = &key {
-        let cached = cache.entries.iter().find_map(|(entry, value)| match entry {
-            Key::PlantUml(other, _)
-                if other == source && matches!(value.preview, Preview::Ready(_)) =>
-            {
-                Some(entry.clone())
-            }
-            _ => None,
-        });
-        cached.as_ref().and_then(|cached| cache.get(cached))
-    } else {
-        None
-    };
+    let previous = previous_diagram_density(&mut cache, &key);
     if current.is_some()
         && let Some(previous) = previous
     {
@@ -284,8 +276,8 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
     if key.storage_bytes().saturating_add(pending) > PENDING_BYTES {
         return visible;
     }
-    let cached = match &visible {
-        Preview::Ready(image) => Some(image.clone()),
+    let cached = match (&visible, &key) {
+        (Preview::Ready(image), Key::PlantUml(..)) => Some(image.clone()),
         _ => None,
     };
     let queue = if cached.is_none() && matches!(key, Key::Remote(_) | Key::PlantUml(..)) {
@@ -319,6 +311,33 @@ pub(super) fn request(ui: &Ui<'_>, key: Key, allowed: bool) -> Preview {
         cache.insert(key, Preview::Pending);
     }
     visible
+}
+
+// Keep the diagram surface mounted while the same chart gets a preview for the new monitor.
+fn previous_diagram_density(cache: &mut Cache, key: &Key) -> Option<Preview> {
+    if !matches!(key, Key::Mermaid(..) | Key::PlantUml(..)) {
+        return None;
+    }
+    let cached = cache
+        .entries
+        .iter()
+        .filter_map(|(entry, value)| {
+            if !matches!(value.preview, Preview::Ready(_)) {
+                return None;
+            }
+            let distance = match (key, entry) {
+                (Key::PlantUml(source, dpi), Key::PlantUml(other, old)) if source == other => {
+                    dpi.abs_diff(*old)
+                }
+                (Key::Mermaid(source, font, theme, dpi), Key::Mermaid(other, family, palette, old))
+                    if source == other && font == family && theme == palette => dpi.abs_diff(*old),
+                _ => return None,
+            };
+            Some((distance, entry))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, entry)| entry.clone());
+    cached.as_ref().and_then(|cached| cache.get(cached))
 }
 
 pub(super) fn retry(key: &Key) {
@@ -385,6 +404,7 @@ impl Worker {
                     .render_mermaid_in_font(source, theme_of(*palette), font, density)
                     .map_err(|error| error.to_string())?;
                 let mut image = Rendition::rendered(render)?;
+                image.is_mermaid = true;
                 if *palette != 0 {
                     image.light_export = Some(Key::Mermaid(source.clone(), font, 0, *dpi));
                 }
@@ -544,6 +564,25 @@ mod tests {
         assert_eq!(exported.bitmap.rgba(), light.bitmap.rgba());
         assert!(Arc::ptr_eq(&exported, &export_image(&dark).unwrap()));
         assert!(Arc::ptr_eq(&exported, &export_image(&exported).unwrap()));
+    }
+
+    #[test]
+    fn mermaid_keeps_its_preview_across_dpi_changes_only_for_the_same_style_and_source() {
+        let mut cache = Cache::default();
+        let cached = Arc::new(Rendition::natural(
+            Bitmap::from_rgba(1, 1, vec![0, 0, 0, 255]).unwrap(),
+        ));
+        let key = |source: &str, font, theme, dpi| Key::Mermaid(source.into(), font, theme, dpi);
+        cache.insert(key("flowchart LR\nA --> B", "sans-serif", 0, 96), Preview::Ready(cached.clone()));
+        let previous = previous_diagram_density(&mut cache, &key("flowchart LR\nA --> B", "sans-serif", 0, 192));
+        assert!(matches!(previous, Some(Preview::Ready(image)) if Arc::ptr_eq(&image, &cached)));
+        for different in [
+            key("flowchart LR\nA --> C", "sans-serif", 0, 192),
+            key("flowchart LR\nA --> B", "serif", 0, 192),
+            key("flowchart LR\nA --> B", "sans-serif", 1, 192),
+        ] {
+            assert!(previous_diagram_density(&mut cache, &different).is_none());
+        }
     }
 
     #[test]

@@ -196,7 +196,7 @@ pub(crate) fn standalone_diagram(
     };
     if ready.is_none()
         && let Preview::Ready(image) = &preview
-        && (!plantuml || assets::ready(key))
+        && assets::ready(key)
     {
         *ready = Some(image.clone());
     }

@@ -1,4 +1,4 @@
-use super::assets::Rendition;
+use super::assets::{Rendition, mermaid_detail};
 use crate::{Palette, file_preview::Viewport};
 use cpui::{FileDialog, IconName, Key, Response, Style, Ui};
 use image::{ImageEncoder, codecs::png::PngEncoder};
@@ -90,10 +90,7 @@ impl Viewer {
                     .overflow_hidden(),
             )
             .children(|ui| {
-                ui.image(&self.image.bitmap)
-                    .size(rect.w, rect.h)
-                    .offset(rect.x, rect.y)
-                    .alt(&self.title);
+                mermaid_detail::draw(ui, &self.image, rect, (width, canvas_height), Some(&self.title));
                 ui.canvas(width, canvas_height)
                     .focusable()
                     .aria_label("大图预览")

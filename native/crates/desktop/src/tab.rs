@@ -505,8 +505,8 @@ impl OpenedTab {
         };
         let (file, text) = open_text_bounded(&reopen.body, Some(Encoding::Utf8Bom), Some(maximum))?;
         let (_, disk) = open_text_bounded(seed, Some(Encoding::Utf8Bom), Some(maximum))?;
-        let mut document = Document::open(Format::NoteBoard, &disk);
-        document.sync_source(&text).map_err(|error| FileReadError::Io(error.to_string()))?;
+        let document = Document::restore_native_snapshot(&disk, &text)
+            .map_err(|error| FileReadError::Io(error.to_string()))?;
         let original_ending = LineEnding::detect(&text);
         Ok(Self {
             file,

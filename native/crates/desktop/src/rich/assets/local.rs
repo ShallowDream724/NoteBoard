@@ -203,6 +203,7 @@ struct Scan {
     owner: Option<PathBuf>,
     revision: u64,
     source: Rope,
+    document: noteboard_document::Document,
 }
 
 struct Scanned {
@@ -226,12 +227,12 @@ static SCANS: LazyLock<mpsc::SyncSender<ScanJob>> = LazyLock::new(|| {
 });
 
 impl Scan {
-    fn index(self) -> Scanned {
+    fn index(mut self) -> Scanned {
         // The source editor stores the projected Markdown for both MD and NB.
         // Run the same semantic parser as RichView so code examples are ignored.
-        let document = noteboard_document::Document::from_markdown_source(self.source.to_string());
+        self.document.sync_source(&self.source.to_string()).expect("whole source snapshot");
         let mut paths = HashSet::new();
-        for node in document
+        for node in self.document
             .block_slice()
             .iter()
             .filter_map(|block| block.node.as_ref())
@@ -351,12 +352,13 @@ impl ImageDependencies {
         {
             if due > now {
                 self.wake_at = Some(due);
-            } else if let Some(loaded) = tab.ready() {
+            } else if let Some(loaded) = tab.ready() && let Some(note) = &loaded.note {
                 self.staged = Some(Scan {
                     id: tab.id,
                     owner: tab.resource_path().map(Path::to_owned),
                     revision: loaded.source.revision(),
                     source: loaded.source.text_rope().clone(),
+                    document: note.document.fork_for_edit(String::new()),
                 });
             }
         }

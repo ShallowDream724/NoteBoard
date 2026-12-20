@@ -491,6 +491,9 @@ fn write_semantic_edit(loaded: &mut LoadedTab, action: RichAction) -> Result<(),
             selected = note.document.source_byte_at(&typed).map(|byte| (byte, byte));
             if let Ok(Some(WritingOutcome { caret, focus: target })) = note.document.complete_writing_text(&typed, &text) {
                 note.view.editor.writing.clear();
+                if target == WritingFocus::Text {
+                    note.view.editor.offer_style_tip(&note.document, &caret);
+                }
                 focus = target;
                 Ok(collapse(caret))
             } else {

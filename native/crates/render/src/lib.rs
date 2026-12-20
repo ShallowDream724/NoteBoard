@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use merman::svg::HeadlessRenderer;
 
-pub use raster::{export_svg, rasterize_svg, rasterize_svg_at_scale};
+pub use raster::{export_svg, rasterize_svg, rasterize_svg_at_scale, rasterize_svg_region};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Theme {

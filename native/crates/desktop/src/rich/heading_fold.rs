@@ -8,7 +8,7 @@ pub(super) const BUTTON_WIDTH: f32 = 22.0;
 
 #[derive(Clone)]
 struct Section {
-    source_start: usize,
+    source: Range<usize>,
     end: usize,
 }
 
@@ -39,12 +39,19 @@ impl Folds {
         if self.revision == document.revision() {
             return;
         }
+        let blocks = document.block_slice();
+        let heading_at = |byte, at_start| {
+            let byte = document.rebase_source_byte(self.revision, byte)?;
+            let index = blocks.partition_point(|block| block.range.start <= byte).checked_sub(1)?;
+            let block = &blocks[index];
+            let edge = if at_start { block.range.start } else { block.range.end.checked_sub(1)? };
+            (byte == edge && matches!(block.kind, BlockKind::Heading(_))).then_some(index)
+        };
         let affected = self.sections.values().filter_map(|section| {
-            let start = document.rebase_source_byte(self.revision, section.source_start)?;
-            document
-                .block_slice()
-                .binary_search_by_key(&start, |block| block.range.start)
-                .ok()
+            // Inserting a blank before a heading can share its directive prefix.
+            // The final byte of the original heading still follows the heading.
+            heading_at(section.source.start, true)
+                .or_else(|| heading_at(section.source.end.checked_sub(1)?, false))
         });
         self.rebuild(document, affected.collect());
     }
@@ -87,7 +94,7 @@ impl Folds {
             indices.dedup();
             let mut indices = indices.into_iter().peekable();
             let blocks = document.block_slice();
-            let mut active: Vec<(usize, u8, usize)> = Vec::new();
+            let mut active: Vec<(usize, u8)> = Vec::new();
             for (index, block) in blocks.iter().enumerate() {
                 let folded = indices.next_if_eq(&index).is_some();
                 let BlockKind::Heading(level) = block.kind else {
@@ -95,26 +102,26 @@ impl Folds {
                 };
                 while active
                     .last()
-                    .is_some_and(|&(_, previous, _)| previous >= level)
+                    .is_some_and(|&(_, previous)| previous >= level)
                 {
-                    let (heading, _, source_start) = active.pop().unwrap();
+                    let (heading, _) = active.pop().unwrap();
                     self.sections.insert(
                         heading,
                         Section {
-                            source_start,
+                            source: blocks[heading].range.clone(),
                             end: index,
                         },
                     );
                 }
                 if folded {
-                    active.push((index, level, block.range.start));
+                    active.push((index, level));
                 }
             }
-            for (heading, _, source_start) in active {
+            for (heading, _) in active {
                 self.sections.insert(
                     heading,
                     Section {
-                        source_start,
+                        source: blocks[heading].range.clone(),
                         end: blocks.len(),
                     },
                 );

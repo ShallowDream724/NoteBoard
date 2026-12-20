@@ -268,28 +268,31 @@ fn input_frame(cx: &mut Context, surface: &mut Offscreen, pane: &mut Pane, text:
 }
 
 #[test]
-fn writing_input_bold_orders_ime_and_literal_history() {
+fn writing_input_inline_orders_ime_and_literal_history() {
     for kind in [FileKind::Markdown, FileKind::NoteBoard] {
-        for symbols_first in [false, true] {
+        for (key, mark, symbols_first) in [
+            ("*", "bold", false), ("*", "bold", true),
+            ("=", "highlight", false), ("=", "highlight", true),
+        ] {
             let mut pane = Pane::new(kind, "", 0);
             let mut cx = Context::new(ThemeName::ChenGuang.theme());
             let mut surface = Offscreen::new(640., 440., 1.).unwrap();
             for _ in 0..3 { cx.frame(&mut surface, &mut pane); }
             for _ in 0..if symbols_first { 4 } else { 2 } {
-                input_frame(&mut cx, &mut surface, &mut pane, "*");
+                input_frame(&mut cx, &mut surface, &mut pane, key);
             }
             input_frame(&mut cx, &mut surface, &mut pane, "中文");
             if !symbols_first {
-                input_frame(&mut cx, &mut surface, &mut pane, "*");
-                assert_eq!(pane.note().document.block_slice()[0].text, "**中文*");
-                input_frame(&mut cx, &mut surface, &mut pane, "*");
+                input_frame(&mut cx, &mut surface, &mut pane, key);
+                assert_eq!(pane.note().document.block_slice()[0].text, format!("{key}{key}中文{key}"));
+                input_frame(&mut cx, &mut surface, &mut pane, key);
             }
             let node = || pane.note().document.block_slice()[0].node.as_ref().unwrap();
-            assert_eq!(node()["content"][0]["marks"][0]["type"], "bold", "{kind:?} symbols first: {symbols_first}, {}", node());
+            assert_eq!(node()["content"][0]["marks"][0]["type"], mark, "{kind:?} symbols first: {symbols_first}, {}", node());
             assert_eq!(node()["content"][0]["text"], "中文");
             let formatted = pane.note().document.source().to_owned();
             pane.history(false);
-            assert_eq!(pane.note().document.block_slice()[0].text, "**中文**");
+            assert_eq!(pane.note().document.block_slice()[0].text, format!("{key}{key}中文{key}{key}"));
             pane.history(true);
             assert_eq!(pane.note().document.source(), formatted);
         }

@@ -116,10 +116,10 @@ impl Draw<'_, '_> {
                         }
                         let label = known.map_or(id, |v| v.label);
                         let current = known.map(|v| v.id);
-                        let title = language_title(ui, label, current, marker_width);
+                        let title = language_title(ui, label, marker_width);
                         if readonly {
                             if title.is_empty() {
-                                ui.icon(IconName::Code)
+                                ui.icon(language_icon(current))
                                     .size(16.)
                                     .text_color(p.code_language)
                                     .aria_label(label)
@@ -638,16 +638,19 @@ impl LanguagePicker {
     }
 }
 
+fn language_icon(current: Option<&str>) -> IconName {
+    if current == Some("plaintext") { IconName::FileText } else { IconName::Code }
+}
+
 fn language_title<'a>(
     ui: &mut Ui<'_>,
     label: &'a str,
-    current: Option<&str>,
     marker_width: f32,
 ) -> Cow<'a, str> {
     // Keep the disclosure, wrap, copy and marker targets in place even when
     // an imported fence has a very long, non-catalogue language identifier.
     let room = (ui.available_width() - 24. - 28. * 2. - 12. - marker_width).min(220.) - 30.;
-    if current == Some("plaintext") || room < 30. {
+    if room < 30. {
         return Cow::Borrowed("");
     }
     let font = cpui::Font::ui(12.).weight(cpui::FontWeight::SEMIBOLD);
@@ -673,7 +676,7 @@ fn language_picker(
 ) -> Option<&'static str> {
     let compact = title.is_empty();
     let button = if compact {
-        ui.button("").icon(IconName::Code)
+        ui.button("").icon(language_icon(current))
     } else {
         ui.button(title)
     };

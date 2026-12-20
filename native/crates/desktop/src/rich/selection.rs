@@ -14,6 +14,8 @@ use super::{
 
 #[path = "selection_writing.rs"]
 pub(super) mod writing;
+#[path = "selection_style_tip.rs"]
+mod style_tip;
 
 type Selection = (SemanticAnchor, SemanticAnchor);
 
@@ -66,6 +68,7 @@ pub(super) struct Editor {
     slash: Option<Slash>,
     callout_completion: Completion,
     pending_marks: Option<Vec<Value>>,
+    style_tip: style_tip::Tip,
     dismiss_selection_toolbar: bool,
     pub(super) context_menu_open: bool,
     pub(super) code_context: Option<std::ops::Range<usize>>,
@@ -251,6 +254,27 @@ impl Editor {
         ))
     }
 
+    pub(super) fn mode_position(&self, document: &Document, viewport: Rect) -> Option<crate::source::ModePosition> {
+        use crate::source::ModePosition;
+        if let Some((_, head)) = self.selection()
+            && let Some(rect) = self.caret_rect(head)
+            && let y = rect.y + rect.h * 0.5
+            && (viewport.y..viewport.bottom()).contains(&y)
+            && let Some(byte) = document.source_byte_at(head)
+        {
+            return Some(ModePosition { byte, screen_y: y, reading: false });
+        }
+        // Only mounted text is needed, even in a very long document.
+        self.regions.iter().filter_map(|region| {
+            let height = region.layout.line_height;
+            let row = ((viewport.y - region.rect.y) / height).ceil().max(0.) as usize;
+            let screen_y = region.rect.y + (row as f32 + 0.5) * height;
+            if screen_y >= viewport.bottom() { return None; }
+            let anchor = region.edge(region.layout.lines.get(row)?, false)?;
+            Some(ModePosition { byte: document.source_byte_at(&anchor)?, screen_y, reading: true })
+        }).min_by(|a, b| a.screen_y.total_cmp(&b.screen_y))
+    }
+
     pub(super) fn last_first_line(&self, block: usize, path: &[usize]) -> Option<Rect> {
         let region = self.regions.last()?;
         if region.block != block || region.path != path {
@@ -424,6 +448,7 @@ impl Editor {
         let remove =
             matches!(format, RichFormat::Mark(mark) if self.mark_active(document, head, *mark));
         format.apply_text_marks(&mut marks, remove);
+        self.style_tip.arm(!remove && marks.iter().any(RichFormat::is_text_style_mark));
         self.selection = Some((head.clone(), head.clone()));
         self.pending_marks = Some(marks);
         self.focus = true;
@@ -439,6 +464,34 @@ impl Editor {
         node_at(document, head)
             .and_then(|node| node["marks"].as_array())
             .map_or(&[], Vec::as_slice)
+    }
+
+    // A visual stop at the end of a style run, without inserting a spacer or
+    // making a history entry. Keep styles that continue into the next leaf.
+    fn leave_style_at_edge(&mut self, document: &Document, head: &SemanticAnchor) -> bool {
+        let marks = self.marks(document, head);
+        if !marks.iter().any(RichFormat::is_text_style_mark) {
+            return false;
+        }
+        let next = if let Some((&index, path)) = head.path.split_last() {
+            let Some(parent) = node_at_path(document, head.block_index, path) else { return false };
+            let nodes = children(parent);
+            if nodes.get(index).and_then(|node| node["text"].as_str())
+                .is_none_or(|text| head.byte_in_value != text.len())
+            {
+                return false;
+            }
+            nodes.get(index + 1).and_then(|node| node["marks"].as_array())
+        } else {
+            None
+        };
+        let mut remaining = marks.to_vec();
+        remaining.retain(|mark| !RichFormat::is_text_style_mark(mark)
+            || next.is_some_and(|other| other.contains(mark)));
+        if remaining.len() == marks.len() { return false; }
+        self.writing.clear();
+        self.pending_marks = Some(remaining);
+        true
     }
 
     pub(super) fn focus_block(&self) -> Option<usize> {
@@ -833,6 +886,7 @@ impl Editor {
         document_path: Option<&Path>,
         viewport: Rect,
     ) -> Option<RichAction> {
+        self.show_style_tip(ui, document, viewport, palette);
         if let Some(formula) = self.completed_formula.take() {
             if !formula.path.is_empty() && let Some(gap) = self.adjacent_gap(&formula, true) {
                 self.select_boundary(gap);
@@ -1152,6 +1206,10 @@ impl Editor {
             let (anchor, head) = self.selection.clone()?;
             let (from, to) = ordered(&anchor, &head);
             if !input.shift && from == to && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
+                if key == Key::Right && self.leave_style_at_edge(document, &head) {
+                    ui.request_repaint();
+                    continue;
+                }
                 let after = matches!(key, Key::Right | Key::Down);
                 if let Some(boundary) = self.boundary_from_text(document, &head, after) {
                     self.select_boundary(boundary);
@@ -1224,7 +1282,10 @@ impl Editor {
                     if key == Key::Backspace && document.empty_rich_boundary_paragraph(&head) {
                         return Some(RichAction::RemoveBoundaryParagraph(head.clone()));
                     }
-                    if let Some(next) = self.step(&head, key == Key::Delete, true) {
+                    let forward = key == Key::Delete;
+                    if let Some(next) = document.rich_adjacent_cell_paragraph(&head, forward)
+                        .or_else(|| self.step(&head, forward, true))
+                    {
                         if head.block_index.abs_diff(next.block_index) > 1 {
                             continue;
                         }

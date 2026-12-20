@@ -561,14 +561,17 @@ impl Draw<'_, '_> {
                 && !ui.input().down;
         draft.was_focused |= editor.focused();
         if !diagram {
-            let remove = editor.focused()
+            let remove = (editor.focused() || acquire_focus)
                 && !composing
                 && empty
                 && draft.text.trim().is_empty()
                 && (ui.input().keys.contains(&InputKey::Backspace)
                     || ui.input().keys.contains(&InputKey::Delete));
             if let Some(action) = if remove {
-                editing::remove_node(self.block, &draft.path)
+                Some(RichAction::DeleteBoundaryNode {
+                    at: SemanticAnchor { block_index: draft.block, path: draft.path.clone(), byte_in_value: 0 },
+                    from: None,
+                })
             } else if editor.changed() || handed_off {
                 draft.publish(self.block)
             } else {
@@ -760,7 +763,7 @@ fn diagram_body(
     }
 }
 
-fn inline_mermaid(ui: &mut Ui<'_>, image: &Rendition, title: &str, editable: bool) -> bool {
+fn inline_mermaid(ui: &mut Ui<'_>, image: &Arc<Rendition>, title: &str, editable: bool) -> bool {
     let width = ui.available_width().max(1.0);
     let (image_width, image_height) = image.logical_size;
     // Tall flowcharts can use the normal document scroll. Limit their footprint
@@ -774,7 +777,7 @@ fn inline_mermaid(ui: &mut Ui<'_>, image: &Rendition, title: &str, editable: boo
     let canvas = ui
         .container(Style::stack().size(width, height).overflow_hidden())
         .children(|ui| {
-            ui.image(&image.bitmap).size(rect.w, rect.h).offset(rect.x, rect.y);
+            assets::mermaid_detail::draw(ui, image, rect, (width, height), None);
             ui.canvas(width, height).aria_label(title).paint(|_| {})
         });
     if editable && canvas.hovered() && !viewport.can_pan() {
@@ -932,6 +935,160 @@ mod tests {
         cx.frame(surface, app);
         cx.input.text = text.into();
         cx.frame(surface, app);
+    }
+
+    fn restore_caret(app: &mut Pane, caret: SemanticAnchor) {
+        let loaded = app.tab.ready_mut().unwrap();
+        let revision = loaded.source.revision();
+        loaded.note.as_mut().unwrap().view.restore_selection(revision, (caret.clone(), caret));
+    }
+
+    #[test]
+    fn immediate_backspace_removes_empty_block_formula_and_restores_writing_focus() {
+        for (source, opener, expected) in [
+            ("前文\n\n后文", "$$", "前文新\n\n后文"),
+            ("", "￥￥", "新"),
+        ] {
+            let mut app = Pane::new(source);
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+            let start = if source.is_empty() {
+                SemanticAnchor::block(0)
+            } else {
+                app.note().document.rich_block_text_range(0).unwrap().1
+            };
+            restore_caret(&mut app, start);
+            cx.frame(&mut surface, &mut app);
+            if !source.is_empty() {
+                cx.input.push_key(InputKey::Enter);
+                cx.frame(&mut surface, &mut app);
+                cx.frame(&mut surface, &mut app);
+            }
+            cx.input.text = opener.into();
+            cx.frame(&mut surface, &mut app);
+            cx.input.push_key(InputKey::Enter);
+            cx.frame(&mut surface, &mut app);
+            let formula = app.note().document.source().to_owned();
+            assert!(app.note().view.source_draft.is_some(), "{formula}");
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            let removed = app.note().document.source().to_owned();
+            assert!(!removed.contains("$$"), "{removed}");
+            assert!(cx.frame(&mut surface, &mut app).ime_area.is_some());
+            for (key, shortcut, expected) in [
+                (InputKey::Undo, Shortcut::command('z'), &formula),
+                (InputKey::Redo, Shortcut::command('z').shift(), &removed),
+            ] {
+                cx.input.keys.push(key);
+                cx.input.shortcuts.push(shortcut);
+                cx.frame(&mut surface, &mut app);
+                cx.frame(&mut surface, &mut app);
+                assert_eq!(app.note().document.source(), expected);
+            }
+            cx.input.text = "新".into();
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), expected);
+        }
+    }
+
+    #[test]
+    fn enter_at_a_folded_heading_start_keeps_the_heading_and_follows_the_blank() {
+        let heading = authored_block(&json!({
+            "type":"heading", "attrs":{"level":2,"textAlign":"center"},
+            "content":[{"type":"text","text":"标题","marks":[{"type":"bold"}]}]
+        }));
+        let source = format!("{heading}\n\n节内正文\n\n## 下一节");
+        let mut app = Pane::new(&source);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+        let loaded = app.tab.ready_mut().unwrap();
+        let note = loaded.note.as_mut().unwrap();
+        note.view.heading_folds.toggle(&note.document, 0);
+        let start = note.document.rich_block_text_range(0).unwrap().0;
+        restore_caret(&mut app, start.clone());
+        cx.frame(&mut surface, &mut app);
+        cx.input.push_key(InputKey::Enter);
+        cx.frame(&mut surface, &mut app);
+        assert!(cx.frame(&mut surface, &mut app).ime_area.is_some());
+        let note = app.note();
+        assert!(note.document.source().ends_with(&source));
+        assert!(note.view.heading_folds.is_hidden(2));
+        let blank = SemanticAnchor::block(0);
+        assert_eq!(note.view.editor.selection(), Some(&(blank.clone(), blank.clone())));
+        let inserted = note.document.source().to_owned();
+        for (key, shortcut, expected, caret) in [
+            (InputKey::Undo, Shortcut::command('z'), &source, start),
+            (InputKey::Redo, Shortcut::command('z').shift(), &inserted, blank),
+        ] {
+            cx.input.keys.push(key);
+            cx.input.shortcuts.push(shortcut);
+            cx.frame(&mut surface, &mut app);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), expected);
+            assert_eq!(app.note().view.editor.selection(), Some(&(caret.clone(), caret)));
+            let section_body = if key == InputKey::Undo { 1 } else { 2 };
+            assert!(app.note().view.heading_folds.is_hidden(section_body));
+        }
+    }
+
+    #[test]
+    fn paragraph_breaks_in_a_merged_cell_can_be_joined_in_both_directions() {
+        let source = authored_block(&json!({"type":"table","content":[
+            {"type":"tableRow","content":[
+                {"type":"tableCell","attrs":{"colspan":2},"content":[{"type":"paragraph","content":[{"type":"text","text":"甲乙"}]}]},
+                {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"邻格"}]}]}
+            ]}
+        ]}));
+        for (offset, key) in [(0, InputKey::Backspace), ("甲".len(), InputKey::Backspace), ("甲乙".len(), InputKey::Delete)] {
+            let mut app = Pane::new(&source);
+            let mut cx = Context::new(ThemeName::ChenGuang.theme());
+            let mut surface = Offscreen::new(800., 620., 1.).unwrap();
+            let cell = SemanticAnchor { block_index: 0, path: vec![0, 0], byte_in_value: 0 };
+            let (mut start, _) = app.note().document.rich_subtree_text_range(&cell).unwrap();
+            start.byte_in_value = offset;
+            restore_caret(&mut app, start.clone());
+            cx.frame(&mut surface, &mut app);
+            cx.input.push_key(InputKey::Enter);
+            cx.frame(&mut surface, &mut app);
+            cx.frame(&mut surface, &mut app);
+            let split = app.note().document.source().to_owned();
+            assert_eq!(super::super::children(app.note().document.rich_subtree_node(&cell).unwrap()).len(), 2);
+            if key == InputKey::Delete {
+                let mut first = cell.clone();
+                first.path.push(0);
+                let end = app.note().document.rich_subtree_text_range(&first).unwrap().1;
+                restore_caret(&mut app, end);
+                cx.frame(&mut surface, &mut app);
+            }
+            cx.input.push_key(key);
+            cx.frame(&mut surface, &mut app);
+            assert!(cx.frame(&mut surface, &mut app).ime_area.is_some());
+            let node = app.note().document.rich_subtree_node(&cell).unwrap();
+            assert_eq!(node["attrs"]["colspan"], 2);
+            assert_eq!(super::super::children(node).len(), 1);
+            let (first, last) = app.note().document.rich_subtree_text_range(&cell).unwrap();
+            assert_eq!(app.note().document.rich_selection_text(&first, &last).unwrap(), "甲乙");
+            assert_eq!(app.note().view.editor.selection(), Some(&(start.clone(), start)));
+            let joined = app.note().document.source().to_owned();
+            for (key, shortcut, expected) in [
+                (InputKey::Undo, Shortcut::command('z'), &split),
+                (InputKey::Redo, Shortcut::command('z').shift(), &joined),
+            ] {
+                cx.input.keys.push(key);
+                cx.input.shortcuts.push(shortcut);
+                cx.frame(&mut surface, &mut app);
+                cx.frame(&mut surface, &mut app);
+                assert_eq!(app.note().document.source(), expected);
+            }
+            let mut next = cell.clone();
+            next.path[1] = 1;
+            let next_start = app.note().document.rich_subtree_text_range(&next).unwrap().0;
+            restore_caret(&mut app, next_start);
+            cx.frame(&mut surface, &mut app);
+            cx.input.push_key(InputKey::Backspace);
+            cx.frame(&mut surface, &mut app);
+            assert_eq!(app.note().document.source(), joined);
+        }
     }
 
     fn snapshot(surface: &Offscreen, name: &str) {

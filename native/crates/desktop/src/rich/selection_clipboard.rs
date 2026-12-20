@@ -231,7 +231,7 @@ fn capture(
         return target.action(from, to, decoded, scope);
     }
     let destination = document_path.map(Path::to_path_buf);
-    let source = document.source().to_owned();
+    let staged = document.fork_for_edit(document.source().to_owned());
     let revision = document.revision();
     let waker = ui.waker();
     let (send, receiver) = channel();
@@ -239,7 +239,7 @@ fn capture(
         .name("noteboard-paste".into())
         .spawn(move || {
             let (decoded, scope) = snapshot.decode_table(destination.as_deref());
-            let action = prepare_at(source, revision, from, to, decoded, target, scope);
+            let action = prepare_at(staged, revision, from, to, decoded, target, scope);
             if send.send(action).is_ok() {
                 waker.wake();
             }
@@ -282,7 +282,7 @@ fn prepare(
     decoded: std::io::Result<DecodedPaste>,
 ) -> Result<Option<PreparedPaste>, String> {
     prepare_at(
-        source,
+        Document::from_markdown_source(source),
         revision,
         from,
         to,
@@ -293,7 +293,7 @@ fn prepare(
 }
 
 fn prepare_at(
-    source: String,
+    mut document: Document,
     revision: u64,
     from: SemanticAnchor,
     to: SemanticAnchor,
@@ -305,7 +305,6 @@ fn prepare_at(
         return Ok(None);
     };
     let media_count = super::super::placement::media_count(&action);
-    let mut document = Document::from_markdown_source(source);
     let selection = document
         .source_byte_at(&from)
         .zip(document.source_byte_at(&to));
@@ -502,7 +501,7 @@ mod tests {
             structured: true,
         });
         let pasted = prepare_at(
-            source.into(),
+            document.fork_for_edit(source.into()),
             document.revision(),
             at.clone(),
             at,

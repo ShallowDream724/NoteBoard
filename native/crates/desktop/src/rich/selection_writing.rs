@@ -2,6 +2,10 @@ use noteboard_document::{Document, SemanticAnchor};
 
 const PAIRS: &[Pair] = &[
     Pair {
+        left: "==",
+        right: "==",
+    },
+    Pair {
         left: "**",
         right: "**",
     },
