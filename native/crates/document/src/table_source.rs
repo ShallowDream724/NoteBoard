@@ -154,7 +154,25 @@ pub(crate) fn table(
         Some("false") => false,
         _ => return None,
     };
-    for (index, row) in table["content"].as_array_mut()?.iter_mut().enumerate() {
+    let grid_layout = params.get("layout").is_some_and(|v| v == "grid");
+    let rows = table["content"].as_array_mut()?;
+    let head_rows = if let Some(count) = params.get("head-rows") {
+        if !grid_layout || params.contains_key("header") {
+            return None;
+        }
+        count.parse::<usize>().ok().filter(|n| *n <= rows.len())?
+    } else {
+        usize::from(header)
+    };
+    let cell_align = if let Some(value) = params.get("cell-align") {
+        if !grid_layout {
+            return None;
+        }
+        Some(alignment(value)?)
+    } else {
+        None
+    };
+    for (index, row) in rows.iter_mut().enumerate() {
         for cell in row
             .get_mut("content")
             .and_then(Value::as_array_mut)
@@ -162,12 +180,15 @@ pub(crate) fn table(
             .flatten()
         {
             if ty(cell) == "_defaultCell" || (!expanded && !header && index == 0) {
-                cell["type"] = if header && index == 0 {
+                cell["type"] = if index < head_rows {
                     "tableHeader"
                 } else {
                     "tableCell"
                 }
                 .into();
+            }
+            if let Some(align) = cell_align && cell["attrs"]["align"].is_null() {
+                cell["attrs"]["align"] = align.into();
             }
         }
     }
@@ -265,6 +286,112 @@ fn compact(grid: &Grid, header: bool) -> Option<String> {
     Some(result)
 }
 
+fn prefix<'a>(s: &'a str, kind: &str, allowed: &[&str]) -> Option<(Params, &'a str)> {
+    let Some(value) = s.strip_prefix('{') else {
+        return Some((Params::new(), s));
+    };
+    let (attrs, rest) = value.split_once('}')?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((crate::directives::parameters(attrs, kind, allowed)?, rest.trim_start()))
+}
+
+pub(crate) fn grid_rows(source: &str, depth: usize) -> Option<(Vec<Value>, usize)> {
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    for full in source.split_inclusive('\n') {
+        let line = full.trim();
+        if line.is_empty() {
+            break;
+        }
+        let (params, body) = prefix(line, "row", &["height"])?;
+        let start = offset + full.len() - full.trim_start().len() + line.len() - body.len();
+        let trimmed = body.strip_prefix('|')?.strip_suffix('|')?;
+        let mut cells = Vec::new();
+        if !trimmed.is_empty() {
+            let mut begin = 0;
+            for end in trimmed.match_indices('|')
+                .filter(|(i, _)| !crate::inline::escaped(trimmed.as_bytes(), *i))
+                .map(|(i, _)| i)
+                .chain(std::iter::once(trimmed.len()))
+            {
+                let raw = &trimmed[begin..end];
+                let clean = raw.trim();
+                let (params, body) = prefix(clean, "cell", &["header", "colspan", "rowspan", "bg", "align", "valign"])?;
+                let start = start + 1 + begin + raw.len() - raw.trim_start().len()
+                    + clean.len() - body.len();
+                let content = crate::markdown::parse_inline(source, start..start + body.len(), depth)?;
+                cells.push(cell(&params, vec![node("paragraph", content)])?);
+                begin = end + 1;
+            }
+        }
+        rows.push(row(&params, cells)?);
+        offset += full.len();
+    }
+    (!rows.is_empty()).then_some((rows, offset))
+}
+
+fn grid_source(table: &Value, head_rows: usize, cell_align: &str) -> Option<String> {
+    let mut body = String::new();
+    for (index, row) in children(table).iter().enumerate() {
+        if index != 0 {
+            body.push('\n');
+        }
+        if let Some(height) = row["attrs"]["height"].as_u64() {
+            write!(body, "{{height={height}}} ").unwrap();
+        }
+        body.push('|');
+        for cell in children(row) {
+            let [paragraph] = children(cell) else { return None };
+            if ty(paragraph) != "paragraph" {
+                return None;
+            }
+            let mut attrs = String::new();
+            cell_parameters(&mut attrs, cell, index < head_rows, cell_align);
+            if !attrs.is_empty() {
+                write!(body, " {{{}}}", attrs.trim()).unwrap();
+            }
+            let mut content = if children(paragraph).is_empty() {
+                String::new()
+            } else {
+                project_native(paragraph)
+            };
+            if content.contains('\n') || content.match_indices('|')
+                .any(|(i, _)| !crate::inline::escaped(content.as_bytes(), i)) {
+                return None;
+            }
+            if attrs.is_empty() && content.starts_with('{') {
+                content.insert(0, '\\');
+            }
+            write!(body, " {content} |").unwrap();
+        }
+        if children(row).is_empty() {
+            body.push('|');
+        }
+    }
+    Some(body)
+}
+
+fn cell_parameters(body: &mut String, cell: &Value, expected_header: bool, cell_align: &str) {
+    let is_header = ty(cell) == "tableHeader";
+    if is_header != expected_header {
+        write!(body, " header={is_header}").unwrap();
+    }
+    for key in ["colspan", "rowspan"] {
+        if let Some(span) = cell["attrs"][key].as_u64().filter(|&v| v > 1) {
+            write!(body, " {key}={span}").unwrap();
+        }
+    }
+    for (key, field) in [("bg", "background"), ("align", "align"), ("valign", "verticalAlign")] {
+        if let Some(value) = cell["attrs"][field].as_str()
+            && (key != "align" || value != cell_align)
+        {
+            write!(body, " {key}={value}").unwrap();
+        }
+    }
+}
+
 fn expanded(table: &Value, header: bool) -> String {
     let mut body = String::new();
     for (index, row) in children(table).iter().enumerate() {
@@ -277,24 +404,7 @@ fn expanded(table: &Value, header: bool) -> String {
         }
         for cell in children(row) {
             body.push_str("\n::: cell");
-            let is_header = ty(cell) == "tableHeader";
-            if is_header != (header && index == 0) {
-                write!(body, " header={is_header}").unwrap();
-            }
-            for key in ["colspan", "rowspan"] {
-                if let Some(span) = cell["attrs"][key].as_u64().filter(|&v| v > 1) {
-                    write!(body, " {key}={span}").unwrap();
-                }
-            }
-            for (key, field) in [
-                ("bg", "background"),
-                ("align", "align"),
-                ("valign", "verticalAlign"),
-            ] {
-                if let Some(value) = cell["attrs"][field].as_str() {
-                    write!(body, " {key}={value}").unwrap();
-                }
-            }
+            cell_parameters(&mut body, cell, header && index == 0, "");
             let content = children(cell);
             if !matches!(content, [p] if ty(p) == "paragraph" && children(p).is_empty()) {
                 body.push('\n');
@@ -313,7 +423,7 @@ fn expanded(table: &Value, header: bool) -> String {
     body
 }
 
-pub(crate) fn project(table: &Value) -> Option<String> {
+pub(crate) fn project(table: &Value, compact_first: bool) -> Option<String> {
     let grid = Grid::read(table).ok()?;
     let header = grid.headers[0];
     let mut label = String::new();
@@ -335,11 +445,34 @@ pub(crate) fn project(table: &Value) -> Option<String> {
     if !header {
         label.push_str(" header=false");
     }
-    let simple = compact(&grid, header);
-    let mut body = match simple {
-        Some(grid) if label.is_empty() && table["attrs"]["caption"].is_null() => return Some(grid),
-        Some(grid) => grid,
-        None => expanded(table, header),
+    let mut body = if let Some(grid) = compact_first.then(|| compact(&grid, header)).flatten() {
+        if label.is_empty() && table["attrs"]["caption"].is_null() && table["attrs"]["captionContent"].is_null() {
+            return Some(grid);
+        }
+        grid
+    } else if compact_first && let Some(body) = {
+        let head_rows = grid.headers.iter().take_while(|&&header| header).count();
+        let cell_align = grid.cells.first().map_or("", |cell| attr(&cell.node, "align"));
+        let cell_align = if alignment(cell_align).is_some()
+            && grid.cells.iter().all(|cell| attr(&cell.node, "align") == cell_align)
+        {
+            cell_align
+        } else {
+            ""
+        };
+        grid_source(table, head_rows, cell_align).map(|body| (body, head_rows, cell_align))
+    } {
+        let (body, head_rows, cell_align) = body;
+        label.push_str(" layout=grid");
+        if head_rows > 1 {
+            write!(label, " head-rows={head_rows}").unwrap();
+        }
+        if !cell_align.is_empty() {
+            write!(label, " cell-align={cell_align}").unwrap();
+        }
+        body
+    } else {
+        expanded(table, header)
     };
     let caption = match table["attrs"]["captionContent"].as_array() {
         Some(runs) if !runs.is_empty() => runs.clone(),

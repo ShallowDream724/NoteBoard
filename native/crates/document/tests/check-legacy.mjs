@@ -10,6 +10,7 @@ const temp = mkdtempSync(join(tmpdir(), 'noteboard-codec-'));
 process.env.NOTEBOARD_CODEC_PROBE_OUTPUT = join(temp, 'edited.nb');
 process.env.NOTEBOARD_ANNOTATION_PROBE_OUTPUT = join(temp, 'annotated.nb');
 process.env.NOTEBOARD_TABLE_PROBE_OUTPUT = join(temp, 'table.md');
+process.env.NOTEBOARD_COMPACT_TABLE_PROBE_OUTPUT = join(temp, 'compact-table.nb');
 try {
   const result = spawnSync('cargo', ['test', '--manifest-path', 'native/Cargo.toml', '-p', 'noteboard-document',
     '--tests'],

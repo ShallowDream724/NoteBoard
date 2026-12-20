@@ -725,7 +725,7 @@ fn project_edits(
             unchanged.push((cursor, candidate.len()));
         }
         candidate.push_str(&source[cursor..]);
-        let blocks = markdown::parse(&candidate);
+        let blocks = document.parse_source(&candidate);
         if !annotation_bodies.iter().all(|body| {
             blocks
                 .iter()
@@ -762,7 +762,7 @@ fn project_edits(
         }
         for (index, matched) in indices.iter().enumerate() {
             if matched.is_none() {
-                projections[index] = markdown::reserve(expected[index]);
+                projections[index] = document.preserved_block(expected[index]);
             }
         }
     }

@@ -38,7 +38,51 @@ fn trim_line_end(source: &str, range: Range<usize>) -> Range<usize> {
 }
 
 pub(crate) fn parse(source: &str) -> Vec<Block> {
-    let mut blocks = parse_at(source, 0, "");
+    parse_with(source, None)
+}
+
+pub(super) fn parse_with(source: &str, preserved: Option<&super::native::Preserved>) -> Vec<Block> {
+    parse_document(source, preserved, None)
+}
+
+pub(super) fn parse_for_native_save(
+    source: &str,
+    preserved: &super::native::Preserved,
+) -> Result<Vec<Block>, super::EditError> {
+    let marker = super::native::Preserved::ID_PREFIX;
+    if !source.contains(marker) {
+        return Ok(parse_with(source, Some(preserved)));
+    }
+    let tracked = std::cell::RefCell::new(Vec::<Range<usize>>::new());
+    let remember = |range: Range<usize>, _: &Value, legacy: bool| {
+        if !legacy {
+            tracked.borrow_mut().push(range);
+        }
+    };
+    let blocks = parse_document(source, Some(preserved), Some(&remember));
+    let mut tracked = tracked.into_inner();
+    tracked.sort_unstable_by_key(|r| r.start);
+    for (at, _) in source.match_indices(marker) {
+        let Some(id) = source.get(at..at + super::native::Preserved::ID_LEN) else { continue };
+        if !preserved.contains(id) {
+            continue;
+        }
+        let i = tracked.partition_point(|r| r.end <= at);
+        if tracked.get(i).is_none_or(|r| !r.contains(&at)) {
+            return Err(super::EditError(format!(
+                "源码字节 {at} 的保留内容已脱离原块，请撤销此次改动或修正围栏。"
+            )));
+        }
+    }
+    Ok(blocks)
+}
+
+fn parse_document(
+    source: &str,
+    preserved: Option<&super::native::Preserved>,
+    visit: Option<PreservationVisitor<'_>>,
+) -> Vec<Block> {
+    let mut blocks = parse_at(source, 0, "", preserved, 0, visit);
     crate::annotations::resolve(source, &mut blocks);
     for b in &mut blocks {
         crate::positions::collect(source, b);
@@ -46,7 +90,16 @@ pub(crate) fn parse(source: &str) -> Vec<Block> {
     blocks
 }
 
-fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
+type PreservationVisitor<'a> = &'a dyn Fn(Range<usize>, &Value, bool);
+
+fn parse_at(
+    source: &str,
+    depth: usize,
+    parent: &str,
+    preserved: Option<&super::native::Preserved>,
+    offset: usize,
+    visit: Option<PreservationVisitor<'_>>,
+) -> Vec<Block> {
     let mut result = vec![];
     let mut cursor = 0;
     let mut normal_start = 0;
@@ -154,14 +207,27 @@ fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
                 ),
                 None => raw(&source[range.clone()]),
             }
-        } else if label.split_whitespace().next() == Some("native") {
-            let parsed = contents
-                .filter(|_| label == "native version=1")
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .filter(super::native::has_shape);
+        } else if matches!(label.split_whitespace().next(), Some("native" | "preserved")) {
+            let legacy = label.split_whitespace().next() == Some("native");
+            let parsed = if legacy {
+                contents
+                    .filter(|_| label == "native version=1")
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(super::native::has_shape)
+            } else if contents == Some("") {
+                label.strip_prefix("preserved id=")
+                    .and_then(|id| preserved?.get(id))
+            } else {
+                None
+            };
             match parsed {
                 Some(mut n) => {
-                    crate::positions::track_json(contents.unwrap(), body, &mut n);
+                    if let Some(visit) = visit {
+                        visit(offset + range.start..offset + range.end, &n, legacy);
+                    }
+                    if legacy {
+                        crate::positions::track_json(contents.unwrap(), body, &mut n);
+                    }
                     n
                 }
                 None => {
@@ -169,7 +235,11 @@ fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
                     // would turn its text into unrelated paragraphs.
                     result.push(Block {
                         kind: super::BlockKind::Error,
-                        text: "原生保留块需要有效的 v1 节点 JSON 和结束围栏。".into(),
+                        text: if legacy {
+                            "原生保留块需要有效的 v1 节点 JSON 和结束围栏。"
+                        } else {
+                            "找不到此保留内容。请切换到原文档的可视模式，再复制对应的块。"
+                        }.into(),
                         range,
                         node: None,
                         spans: vec![],
@@ -181,13 +251,38 @@ fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
                 }
             }
         } else {
-            contents
+            let nested = std::cell::RefCell::new(Vec::new());
+            let invalid = std::cell::Cell::new(None);
+            let collect = |range, n: &Value, legacy| nested.borrow_mut().push((range, n.clone(), legacy));
+            let interpreted = contents
                 .filter(|_| depth < 32)
                 .and_then(|s| {
                     super::directives::parse(label, parent, |name| {
-                        parse_at(s, depth + 1, name)
+                        let inner_visit = visit.map(|_| &collect as PreservationVisitor<'_>);
+                        if name == "tableGrid" {
+                            let (mut rows, caption) = crate::table::source::grid_rows(s, depth + 1)?;
+                            for block in parse_at(&s[caption..], depth + 1, "table", preserved,
+                                offset + body + caption, inner_visit) {
+                                if block.node.is_none() {
+                                    invalid.set(Some(block.text));
+                                    return None;
+                                }
+                                let mut node = block.node?;
+                                crate::positions::offset(&mut node, caption);
+                                rows.push(node);
+                            }
+                            for node in &mut rows {
+                                crate::positions::offset(node, body);
+                            }
+                            return Some(rows);
+                        }
+                        parse_at(s, depth + 1, name, preserved, offset + body,
+                            inner_visit)
                             .into_iter()
                             .map(|b| {
+                                if b.node.is_none() {
+                                    invalid.set(Some(b.text));
+                                }
                                 b.node.map(|mut n| {
                                     crate::positions::offset(&mut n, body);
                                     n
@@ -196,7 +291,28 @@ fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
                             .collect()
                     })
                 })
-                .unwrap_or_else(|| raw(&source[range.clone()]))
+                .map(|node| {
+                    if let Some(visit) = visit {
+                        for (range, n, legacy) in nested.into_inner() {
+                            visit(range, &n, legacy);
+                        }
+                    }
+                    node
+                });
+            if let Some(text) = invalid.into_inner() {
+                result.push(Block {
+                    kind: super::BlockKind::Error,
+                    text,
+                    range,
+                    node: None,
+                    spans: vec![],
+                    annotation_ranges: vec![],
+                    extension_end: None,
+                });
+                normal_start = cursor;
+                continue;
+            }
+            interpreted.unwrap_or_else(|| raw(&source[range.clone()]))
         };
         if matches!(ty(&block), "_authorDefinition" | "_authorExplain") {
             block["attrs"]["raw"] = source[range.clone()].into();
@@ -206,6 +322,75 @@ fn parse_at(source: &str, depth: usize, parent: &str) -> Vec<Block> {
     }
     if normal_start < source.len() {
         commonmark(source, normal_start..source.len(), &mut result);
+    }
+    result
+}
+
+/// Translate legacy authoring snapshots and projected fallback blocks at the
+/// NB boundary. Scanning their parsed ranges leaves code and literal text alone.
+pub(super) fn preservation_source(
+    source: &str,
+    preserved: &super::native::Preserved,
+    hide: bool,
+) -> String {
+    rewrite_preservation(source, preserved, hide, None)
+}
+
+pub(super) fn upgrade_source(
+    source: &str,
+    preserved: &super::native::Preserved,
+    blocks: &[Block],
+) -> String {
+    rewrite_preservation(source, preserved, true, Some(blocks))
+}
+
+fn rewrite_preservation(
+    source: &str,
+    preserved: &super::native::Preserved,
+    hide: bool,
+    upgrade: Option<&[Block]>,
+) -> String {
+    let edits = std::cell::RefCell::new(Vec::new());
+    let readable = |n: &Value| {
+        let candidate = project_native(n);
+        (!candidate.contains("::: native version=1")).then_some(candidate)
+    };
+    let visit = |range, n: &Value, legacy| {
+        if legacy == hide {
+            let replacement = if hide {
+                upgrade.and_then(|_| readable(n))
+                    .unwrap_or_else(|| format!("::: preserved id={}\n:::", preserved.insert(n)))
+            } else {
+                reserve(n)
+            };
+            edits.borrow_mut().push((range, replacement));
+        }
+    };
+    if source.contains(if hide { "native version=1" } else { "preserved id=" }) {
+        parse_at(source, 0, "", Some(preserved), 0, Some(&visit));
+    }
+    let mut edits = edits.into_inner();
+    if let Some(blocks) = upgrade {
+        for block in blocks {
+            let text = &source[block.range.clone()];
+            let Some(n) = &block.node else { continue };
+            if ((ty(n) == "table" && text.starts_with("<!-- noteboard-table "))
+                || (ty(n) == "documentPresentation" && text.starts_with("<!-- noteboard-document ")))
+                && let Some(candidate) = readable(n)
+            {
+                edits.push((block.range.clone(), candidate));
+            }
+        }
+    }
+    edits.sort_unstable_by_key(|(range, _)| range.start);
+    let mut result = source.to_owned();
+    for (range, replacement) in edits.into_iter().rev() {
+        let replacement = if source[range.clone()].contains("\r\n") {
+            replacement.replace('\n', "\r\n")
+        } else {
+            replacement
+        };
+        result.replace_range(range, &replacement);
     }
     result
 }
@@ -436,7 +621,7 @@ fn table_cell_blocks(source: &str, depth: usize) -> Vec<Value> {
     if depth > 32 {
         return vec![];
     }
-    parse_at(source, depth, "")
+    parse_at(source, depth, "", None, 0, None)
         .into_iter()
         .filter_map(|block| block.node)
         .map(|mut value| {
@@ -601,6 +786,23 @@ fn command_payload(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(value)
 }
 
+fn literal_command(name: &str, value: &str) -> String {
+    let mut source = format!("\\{name}{{");
+    for ch in value.chars() {
+        match ch {
+            '\n' => source.push_str("\\n"),
+            '\r' => source.push_str("\\r"),
+            c @ ('\\' | '{' | '}' | '`' | '$' | '|') => {
+                source.push('\\');
+                source.push(c);
+            }
+            c => source.push(c),
+        }
+    }
+    source.push('}');
+    source
+}
+
 pub(crate) fn project(n: &Value) -> String {
     try_projection(n, false, false)
 }
@@ -667,11 +869,12 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                     return reserve(n);
                 }
                 let value = child["text"].as_str().unwrap_or("");
-                if nb
-                    && child["marks"]
-                        .as_array()
-                        .is_some_and(|m| m.len() == 1 && ty(&m[0]) == "code")
-                {
+                let marks = child["marks"].as_array().map_or(&[][..], Vec::as_slice);
+                if nb && precise_marks && marks.is_empty() && value.trim() != value {
+                    s.push_str(&literal_command("text", value));
+                    continue;
+                }
+                if nb && !precise_marks && matches!(marks, [mark] if ty(mark) == "code") {
                     let fence =
                         "`".repeat(value.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
                     let pad = if value.starts_with('`')
@@ -710,19 +913,32 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                 } else {
                     "\\*_\x60[]()$<>!|~#>-"
                 };
+                let literal_equals = value.contains("==");
                 for ch in value.chars() {
-                    if ch.is_ascii_punctuation() && special.contains(ch) {
+                    if (ch == '=' && literal_equals) || (ch.is_ascii_punctuation() && special.contains(ch)) {
                         part.push('\\');
                     }
                     part.push(ch);
                 }
-                for mark in child["marks"].as_array().into_iter().flatten().rev() {
+                let explicit_code = nb && marks.iter().any(|mark| ty(mark) == "code");
+                if explicit_code {
+                    part = literal_command("code", value);
+                }
+                for mark in marks.iter().rev() {
                     if let Some((cmd, arg)) = match ty(mark) {
                         "bold" if precise_marks => Some(("b", String::new())),
                         "italic" if precise_marks => Some(("i", String::new())),
                         "strike" if precise_marks => Some(("s", String::new())),
                         "underline" => Some(("u", String::new())),
                         "conceal" => Some(("blur", String::new())),
+                        "subscript" => Some(("sub", String::new())),
+                        "superscript" => Some(("sup", String::new())),
+                        "highlight" if !precise_marks
+                            && attr(mark, "color").eq_ignore_ascii_case("#fef08a")
+                            && !part.starts_with(['=', ' ', '\t'])
+                            && !part.ends_with(['=', ' ', '\t'])
+                            && !part.contains(['\r', '\n', '|'])
+                            && !s.ends_with('=') => None,
                         "highlight" => Some(("bg", format!("[{}]", attr(mark, "color")))),
                         "textColor" => Some(("color", format!("[{}]", attr(mark, "color")))),
                         "annotationReference" => {
@@ -738,6 +954,8 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                         "bold" => "**",
                         "italic" => "*",
                         "strike" => "~~",
+                        "highlight" => "==",
+                        "code" if explicit_code => continue,
                         "code" => "\x60",
                         "link" => {
                             part = format!("[{part}]({})", attr(mark, "href"));
@@ -867,10 +1085,28 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
                 let pad = " ".repeat(marker.len());
                 rows.push(marker + &source.replace('\n', &format!("\n{pad}")));
             }
-            rows.join("\n")
+            let body = rows.join("\n");
+            let attrs = &n["attrs"];
+            let mut params = String::new();
+            if nb && ty(n) == "orderedList" {
+                for (name, field) in [("style", "numberStyle"), ("numbering", "numbering")] {
+                    if let Some(value) = attrs[field].as_str() {
+                        params.push_str(&format!(" {name}={value}"));
+                    }
+                }
+                if let Some(start) = attrs["start"].as_u64().filter(|&start| start == 1 || start > 999_999_999) {
+                    params.push_str(&format!(" start={start}"));
+                }
+            }
+            if params.is_empty() {
+                body
+            } else {
+                format!("::: ordered{params}\n{body}\n:::")
+            }
         }
-        "table" if nb => crate::table::source::project(n).unwrap_or_else(|| reserve(n)),
+        "table" if nb => crate::table::source::project(n, !precise_marks).unwrap_or_else(|| reserve(n)),
         "table" => table_markdown::project(n).unwrap_or_else(|| reserve(n)),
+        "documentPresentation" if nb => format!("::: document table-style={}\n:::", attr(n, "tableStyle")),
         "documentPresentation" => table_markdown::project_style(n).unwrap_or_else(|| reserve(n)),
         "mathBlock" if attr(n, "delimiter") == "\\[" => format!("\\[\n{}\n\\]", attr(n, "latex")),
         "mathBlock" => format!("$$\n{}\n$$", attr(n, "latex")),
@@ -911,8 +1147,10 @@ fn try_projection(n: &Value, nb: bool, precise_marks: bool) -> String {
             .is_some_and(|other| super::native::equivalent(n, other))
     {
         candidate
-    } else if nb && !precise_marks && matches!(ty(n), "paragraph" | "heading") {
+    } else if !precise_marks && ((nb && matches!(ty(n), "paragraph" | "heading" | "table"))
+        || (matches!(ty(n), "paragraph" | "heading") && candidate.contains("=="))) {
         // CommonMark cannot close **标点：** before another CJK character.
+        // A yellow run inside an ASCII word can also look like a comparison.
         // Only use explicit commands when the shorter form changes the model.
         try_projection(n, nb, true)
     } else {

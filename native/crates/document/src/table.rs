@@ -81,6 +81,16 @@ pub struct TableArea {
     pub columns: Range<usize>,
 }
 
+impl TableArea {
+    /// Whether the range includes the entire cell, including any merged span.
+    pub fn contains_cell(&self, rows: &Range<usize>, columns: &Range<usize>) -> bool {
+        self.rows.start <= rows.start
+            && self.rows.end >= rows.end
+            && self.columns.start <= columns.start
+            && self.columns.end >= columns.end
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableVerticalAlignment {
     Top,
@@ -280,6 +290,10 @@ impl Cell {
     fn intersects(&self, area: &TableArea) -> bool {
         intersects(&self.rows, &area.rows) && intersects(&self.columns, &area.columns)
     }
+
+    fn is_within(&self, area: &TableArea) -> bool {
+        area.contains_cell(&self.rows, &self.columns)
+    }
 }
 
 impl Grid {
@@ -445,7 +459,7 @@ impl Grid {
             }
             TableEdit::ToggleHeader { column } => return self.toggle_header(column),
             TableEdit::SetAlignment { area, alignment } if self.valid_area(&area) => {
-                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                for cell in self.cells.iter_mut().filter(|cell| cell.is_within(&area)) {
                     cell.node["attrs"]["align"] = alignment.as_attr().into();
                 }
             }
@@ -455,7 +469,7 @@ impl Grid {
                     TableVerticalAlignment::Middle => "middle",
                     TableVerticalAlignment::Bottom => "bottom",
                 };
-                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                for cell in self.cells.iter_mut().filter(|cell| cell.is_within(&area)) {
                     cell.node["attrs"]["verticalAlign"] = value.into();
                 }
             }
@@ -463,7 +477,7 @@ impl Grid {
                 for cell in self
                     .cells
                     .iter_mut()
-                    .filter(|cell| cell.intersects(&area) && ty(&cell.node) != "tableHeader")
+                    .filter(|cell| cell.is_within(&area) && ty(&cell.node) != "tableHeader")
                 {
                     if let Some(color) = color {
                         cell.node["attrs"]["background"] =
@@ -477,7 +491,7 @@ impl Grid {
                 area,
                 format: RichFormat::Paragraph,
             } if self.valid_area(&area) => {
-                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                for cell in self.cells.iter_mut().filter(|cell| cell.is_within(&area)) {
                     let mut content = take_content(&mut cell.node);
                     content = content.into_iter().flat_map(restore_paragraphs).collect();
                     set_children(&mut cell.node, content);
@@ -489,17 +503,17 @@ impl Grid {
                 let remove = if let RichFormat::Mark(mark) = format {
                     self.cells
                         .iter()
-                        .filter(|cell| cell.intersects(&area))
+                        .filter(|cell| cell.is_within(&area))
                         .all(|cell| all_text_has_mark(&cell.node, mark.name()))
                 } else {
                     false
                 };
-                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                for cell in self.cells.iter_mut().filter(|cell| cell.is_within(&area)) {
                     format_text(&mut cell.node, &format, remove);
                 }
             }
             TableEdit::Clear(area) if self.valid_area(&area) => {
-                for cell in self.cells.iter_mut().filter(|cell| cell.intersects(&area)) {
+                for cell in self.cells.iter_mut().filter(|cell| cell.is_within(&area)) {
                     set_children(&mut cell.node, vec![markdown::node("paragraph", vec![])]);
                 }
             }

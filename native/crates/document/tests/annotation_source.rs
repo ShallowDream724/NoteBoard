@@ -137,7 +137,7 @@ fn new_whole_block_annotation_survives_edit_and_removal() {
 fn dangling_disk_reference_and_ambiguous_source_remain_lossless() {
     let disk = "#!noteboard 1\n@block {\"type\":\"paragraph\",\"attrs\":{\"annotationId\":\"missing\"},\"content\":[{\"type\":\"text\",\"text\":\"原文\"}]}\n";
     let mut doc = Document::open(Format::NoteBoard, disk);
-    assert!(doc.source().starts_with("::: native"));
+    assert!(doc.source().starts_with("::: preserved id="));
     doc.set_source(&format!("{}\n\n新段", doc.source()))
         .unwrap();
     assert_eq!(

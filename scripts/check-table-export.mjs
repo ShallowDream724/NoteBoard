@@ -1,4 +1,4 @@
-/* global window, document, getComputedStyle */
+/* global window, document, getComputedStyle, NodeFilter */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -83,6 +83,8 @@ try{
  const continuedAgain=await page.evaluate(()=>window.tablePdf.update('auto'));assert.deepEqual(continuedAgain.issues.filter(i=>i.blocking),[]);
  assert.equal(await page.locator('table[data-export-item="table-manual"]').count(),1);
  const sample = await fs.readFile(path.join(root, 'src/features/welcome/showcase.nb'), 'utf8');
+ await page.addStyleTag({content: "body { --export-font-family: 'Segoe Print', KaiTi, sans-serif; }"});
+ await page.emulateMedia({media:'print'});
  const academicReport = await page.evaluate(source => window.academicTable(source, 'print'), sample);
  assert.deepEqual(academicReport.issues.filter(issue => issue.blocking), []);
  const academic = page.locator('table[data-export-item="table-1"]');
@@ -92,15 +94,21 @@ try{
    const group = header.rows[0].cells[2];
    const groupRule = getComputedStyle(group);
    const emphasis = table.querySelector('td[data-cell-background] strong');
-   const temperature = table.tBodies[0].rows[0].cells[2].querySelector('p').firstChild;
-   const numericText = document.createRange();
-   numericText.selectNodeContents(temperature);
+   const rows = table.tBodies[0].rows;
+   const totals = rows[rows.length - 1];
+   const singleLineTexts = [header.rows[2].cells[0], header.rows[2].cells[4], rows[0].cells[2], totals.cells[5]]
+     .map(cell => {
+       const text = document.createTreeWalker(cell.querySelector('p'), NodeFilter.SHOW_TEXT).nextNode();
+       const range = document.createRange();
+       range.selectNodeContents(text);
+       return { text: text.textContent, lines: range.getClientRects().length };
+     });
    return {headerRows: header.rows.length, rowspan: header.rows[0].cells[0].rowSpan,
      colspan: group.colSpan, groupRule: groupRule.borderBottomColor, headerRule: outer.borderBottomColor,
      topRule: outer.borderTopWidth, fill: getComputedStyle(emphasis.closest('td')).backgroundColor,
-     gapRule: getComputedStyle(table.tBodies[0].rows[0].cells[0]).borderRightColor,
-     numericLines: numericText.getClientRects().length,
-     lastNumber: table.tBodies[0].rows[table.tBodies[0].rows.length - 1].cells[10].textContent,
+     gapRule: getComputedStyle(rows[0].cells[0]).borderRightColor,
+     zoom: getComputedStyle(table).zoom, fontSize: outer.fontSize, fontFamily: outer.fontFamily,
+     singleLineTexts, lastNumber: totals.cells[10].querySelector('p').textContent,
      caption: table.caption.textContent};
  });
  const studyPrint = await inspectAcademic();
@@ -110,23 +118,44 @@ try{
  assert.equal(studyPrint.topRule, '2px');
  assert.equal(studyPrint.fill, 'rgb(220, 238, 225)');
  assert.equal(studyPrint.gapRule, 'rgba(0, 0, 0, 0)');
- assert.equal(studyPrint.numericLines, 1);
+ assert.equal(studyPrint.zoom, '1');
+ assert.equal(studyPrint.fontSize, '14px');
+ assert.match(studyPrint.fontFamily, /Segoe Print/);
+ assert.deepEqual(studyPrint.singleLineTexts, ['水温', '合计', '19.2', '107'].map(text => ({ text, lines: 1 })));
  assert.equal(studyPrint.lastNumber, '162');
  assert.ok(studyPrint.caption.includes('模拟数据'));
  const studyPdf = await page.pdf({path:path.join(dir,'academic-table.pdf'),format:'A4',printBackground:true,margin:{top:'12mm',bottom:'12mm',left:'12mm',right:'12mm'}});
  const academicTask = getDocument({data:new Uint8Array(studyPdf),useSystemFonts:true});
  const academicPdf = await academicTask.promise;
- assert.ok(academicPdf.numPages > 1);
- let repeatedHeaders = 0, printedTotals = 0;
+ const bodyLabels = ['入口', '湾心', '上段', '下段', '内侧', '外侧', '个体总数'];
+ const headerText = '生境样点晨间（08:00）午后（14:00）水质蜻蜓目个体数水质蜻蜓目个体数水温溶氧蜻蜓豆娘合计水温溶氧蜻蜓豆娘合计';
+ let dataPages = 0, printedTotals = 0, capturedText = '';
+ const numbers = [];
  for (let index = 1; index <= academicPdf.numPages; index++) {
    const sheet = await academicPdf.getPage(index);
-   const words = (await sheet.getTextContent()).items.map(item => item.str || '').join('').replace(/\s+/g, '');
-   if (words.includes('08:00') && words.includes('14:00') && words.includes('水温')) repeatedHeaders++;
+   const items = (await sheet.getTextContent()).items;
+   const words = items.map(item => item.str || '').join('').replace(/\s+/g, '');
+   if (bodyLabels.some(label => words.includes(label))) {
+     dataPages++;
+     assert.ok(words.startsWith(headerText), `page ${index}: incomplete three-tier header`);
+   }
+   for (const item of items) {
+     if (['19.2', '107'].includes(item.str?.trim())) numbers.push({text: item.str.trim(), size: Math.abs(item.transform[3])});
+   }
    printedTotals += (words.match(/个体总数/g) || []).length;
+   capturedText += words;
  }
- assert.ok(repeatedHeaders > 1);
+ assert.ok(dataPages > 1);
  assert.equal(printedTotals, 8);
+ assert.ok(capturedText.includes('河湾样点定时观测（模拟数据）'));
+ assert.ok(capturedText.includes('各时段最高合计加粗并标色。'));
+ for (const text of ['19.2', '107']) {
+   const values = numbers.filter(item => item.text === text);
+   assert.equal(values.length, 8, text);
+   assert.ok(values.every(({size}) => Math.abs(size - 10.5) < .2), JSON.stringify(values));
+ }
  await academicTask.destroy();
+ await page.emulateMedia({media:'screen'});
  await page.evaluate(source => window.academicTable(source, 'html'), sample);
  await page.emulateMedia({media:'print'});
  const studyHtml = await inspectAcademic();
@@ -138,6 +167,6 @@ try{
   for(let index=1;index<=pdf.numPages;index++){const sheet=await pdf.getPage(index);for(const item of (await sheet.getTextContent()).items){text+=item.str||'';if(item.str?.includes('Readable'))fonts.push(Math.abs(item.transform[0]));}}
   assert.equal((text.match(/LONGIDENTIFIER/g)||[]).length,35);assert.ok(text.includes('End-of-manual-content'));assert.ok(fonts.length&&fonts.every(size=>Math.abs(size-10.5)<.2));printed.push({name,pages:pdf.numPages,fontPt:fonts});await task.destroy();
  }
- await fs.writeFile(path.join(dir,'results.json'),JSON.stringify({report,geometry,manual:{automatic,autoGeometry,original,originalGeometry,reader,readerPrint,readerAfter},nested:{report:nestedReport,geometry:nestedGeometry,continued,continuedAgain},academic:{studyPrint,studyHtml,repeatedHeaders,printedTotals},printed,errors},null,2));
+ await fs.writeFile(path.join(dir,'results.json'),JSON.stringify({report,geometry,manual:{automatic,autoGeometry,original,originalGeometry,reader,readerPrint,readerAfter},nested:{report:nestedReport,geometry:nestedGeometry,continued,continuedAgain},academic:{studyPrint,studyHtml,dataPages,printedTotals,numbers},printed,errors},null,2));
  console.log(JSON.stringify({report,tables:geometry.tables,links:geometry.links,tallParts:geometry.parts.map(({label,height})=>({label,height})),errors},null,2));
 }finally{await browser.close();server.close();}

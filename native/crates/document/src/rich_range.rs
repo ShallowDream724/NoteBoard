@@ -1,12 +1,46 @@
 //! Replace a range whose endpoints belong to different writing scopes.
 //! Only the two open edges need trimming. Whole siblings between them disappear.
-use super::{Paste, project_changes_with_annotations, rich_block, rich_copy};
+use super::{Paste, Point, inline_len, project_changes_with_annotations, rich_block, rich_copy};
 use crate::{
     Document, EditError, SemanticAnchor, children, list_item_body_start, markdown, node_at,
     set_children, ty,
 };
 use serde_json::Value;
 use std::ops::Range;
+
+impl Document {
+    /// The other side of a paragraph break within a single table cell.
+    pub fn rich_adjacent_cell_paragraph(
+        &self,
+        caret: &SemanticAnchor,
+        forward: bool,
+    ) -> Option<SemanticAnchor> {
+        if caret.path.len() < 3 {
+            return None;
+        }
+        let point = Point::read(self, caret).ok()?;
+        let root = self.block_slice().get(caret.block_index)?.node.as_ref()?;
+        let (slot, parent) = point.path.split_last()?;
+        let cell = node_at(root, parent)?;
+        if !matches!(ty(cell), "tableCell" | "tableHeader") {
+            return None;
+        }
+        let paragraphs = children(cell);
+        let paragraph = paragraphs.get(*slot)?;
+        let edge = if forward { inline_len(paragraph) } else { 0 };
+        if !matches!(ty(paragraph), "paragraph" | "heading") || point.offset != edge {
+            return None;
+        }
+        let neighbor = slot.checked_add_signed(if forward { 1 } else { -1 })?;
+        if !matches!(ty(paragraphs.get(neighbor)?), "paragraph" | "heading") {
+            return None;
+        }
+        let mut address = SemanticAnchor { path: point.path, byte_in_value: 0, ..caret.clone() };
+        *address.path.last_mut()? = neighbor;
+        let (first, last) = self.rich_subtree_text_range(&address)?;
+        Some(if forward { first } else { last })
+    }
+}
 
 /// Block paste uses the starting paragraph's parent. A cell's content cannot
 /// become a structural replacement for a selection extending outside that cell.

@@ -15,11 +15,13 @@ pub(super) fn parse(
         "left" | "center" | "right" => &["indent"],
         "bg" => &["bg"],
         "blur" | "blank" => &[],
+        "document" => &["table-style"],
+        "ordered" => &["style", "numbering", "start"],
         "fold" => &["title", "open"],
         "annotation" => &["id"],
         "explain" => &["ref"],
         "note" | "tip" | "important" | "warning" | "caution" => &["title", "icon", "bg", "border"],
-        "table" => &["size", "align", "widths", "header"],
+        "table" => &["size", "align", "widths", "header", "layout", "head-rows", "cell-align"],
         "row" if parent == "table" => &["height"],
         "cell" if parent == "row" => &["header", "colspan", "rowspan", "bg", "align", "valign"],
         "pic" => &["grid", "align", "width", "caption-style"],
@@ -27,9 +29,38 @@ pub(super) fn parse(
         _ => return None,
     };
     let params = parameters(args, name, keys)?;
-    let mut c = body(name)?;
+    let body_name = match params.get("layout").map(String::as_str) {
+        Some("grid") if name == "table" => "tableGrid",
+        Some(_) => return None,
+        None => name,
+    };
+    let mut c = body(body_name)?;
     match name {
         "blank" if c.is_empty() => Some(node("paragraph", vec![])),
+        "document" if c.is_empty() => {
+            let style = params.get("table-style")?;
+            crate::TableStyle::from_attr(style)?;
+            Some(json!({"type":"documentPresentation","attrs":{"tableStyle":style}}))
+        }
+        "ordered" if c.len() == 1 && ty(&c[0]) == "orderedList" => {
+            let mut list = c.pop()?;
+            if let Some(style) = params.get("style") {
+                if crate::NumberingStyle::from_attr(style).as_attr() != style {
+                    return None;
+                }
+                list["attrs"]["numberStyle"] = style.clone().into();
+            }
+            if let Some(mode) = params.get("numbering") {
+                if !matches!(mode.as_str(), "continue" | "restart") {
+                    return None;
+                }
+                list["attrs"]["numbering"] = mode.clone().into();
+            }
+            if let Some(start) = params.get("start") {
+                list["attrs"]["start"] = start.parse::<u64>().ok().filter(|&n| n > 0)?.into();
+            }
+            Some(list)
+        }
         "left" | "center" | "right" | "bg" | "blur" if c.len() == 1 => {
             let mut child = c.pop()?;
             let kind = ty(&child).to_owned();
@@ -293,7 +324,7 @@ pub(crate) fn color(s: &str) -> Option<String> {
     }
 }
 
-fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, String>> {
+pub(super) fn parameters(s: &str, name: &str, allowed: &[&str]) -> Option<HashMap<String, String>> {
     let mut result = HashMap::new();
     let mut token = String::new();
     let mut quoted = false;

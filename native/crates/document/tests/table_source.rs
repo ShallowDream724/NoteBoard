@@ -23,7 +23,7 @@ fn welcome_tables_project_as_rows_and_keep_their_column_widths_after_an_edit() {
     let mut doc = Document::open(Format::NoteBoard, disk);
     assert!(
         doc.source()
-            .contains("::: table center widths=[68,60,47,47,46,46,46,47,47,46,46,46]")
+            .contains("::: table center widths=[72,64,62,55,53,53,60,62,55,53,53,60] layout=grid head-rows=3 cell-align=center")
     );
     assert!(doc.source().contains("::: table right widths=[220,180]"));
     assert!(doc.source().contains("| Ctrl+S | 保存 |"));
@@ -31,8 +31,8 @@ fn welcome_tables_project_as_rows_and_keep_their_column_widths_after_an_edit() {
     let start = doc.source().find("**39**").unwrap();
     doc.replace(start..start + 6, "**41**").unwrap();
     let reopened = Document::open(Format::NoteBoard, &doc.serialize());
-    assert!(reopened.source().contains("::: cell bg=#dceee1 align=center\n**41**"));
-    assert!(reopened.source().contains("tableStyle\":\"three-line-fill"));
+    assert!(reopened.source().contains("{bg=#dceee1} **41**"));
+    assert!(reopened.source().contains("::: document table-style=three-line-fill"));
     let blocks = reopened.blocks();
     let tables = blocks
         .iter()
@@ -56,6 +56,34 @@ fn welcome_tables_project_as_rows_and_keep_their_column_widths_after_an_edit() {
         tables[1]["content"][0]["content"][0]["attrs"]["colwidth"][0].as_f64(),
         Some(220.0)
     );
+}
+
+#[test]
+fn compact_grid_keeps_spans_styles_captions_and_semantic_positions() {
+    let source = r#"::: table widths=[80,auto,120] layout=grid
+| {rowspan=2} 地区 | {colspan=2} 样本 |
+{height=42} | \{甲\|乙} | {bg=#dceee1 align=center valign=middle} **26** |
+
+表注
+:::"#;
+    let mut doc = authored(source);
+    let before = doc.block_slice()[0].node.clone().unwrap();
+    assert_eq!(before["type"], "table");
+    assert!(doc.block_slice()[0].text.contains("{甲|乙}"));
+    let start = source.find("26").unwrap();
+    let anchor = doc.semantic_anchor_at(start).unwrap();
+    assert_eq!(doc.source_byte_at(&anchor), Some(start));
+    doc.replace(start..start + 2, "36").unwrap();
+    let disk = doc.serialize();
+    if let Some(path) = std::env::var_os("NOTEBOARD_COMPACT_TABLE_PROBE_OUTPUT") {
+        std::fs::write(path, &disk).unwrap();
+    }
+    let reopened = Document::open(Format::NoteBoard, &disk);
+    assert!(reopened.block_slice()[0].text.contains("{甲|乙}"));
+    assert!(reopened.block_slice()[0].text.contains("36"));
+    assert!(doc.undo());
+    assert_eq!(doc.source(), source);
+    assert_eq!(doc.block_slice()[0].node.as_ref(), Some(&before));
 }
 
 #[test]
@@ -145,6 +173,8 @@ fn invalid_spans_and_misplaced_cells_stay_authored_text() {
         "::: table\n::: row\n::: cell rowspan=2\n文字\n:::\n:::\n:::",
         "::: cell\n文字\n:::",
         "::: table\n::: row\n::: cell colspan=0\n文字\n:::\n:::\n:::",
+        "::: table layout=grid\n| {rowspan=2} A | B |\n| C | D |\n:::",
+        "::: table layout=grid\n| {colspan=0} A |\n:::",
     ] {
         let doc = authored(source);
         assert_eq!(

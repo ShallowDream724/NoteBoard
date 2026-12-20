@@ -77,7 +77,7 @@ impl Document {
         if nodes.is_empty() {
             return self.write_at_rich_boundary(at, after, fallback);
         }
-        let mut staged = Document::from_markdown_source(self.source().to_owned());
+        let mut staged = self.fork_for_edit(self.source().to_owned());
         let empty = staged.write_at_rich_boundary(at, after, "")?;
         let caret = staged
             .replace_rich_selection_with_nodes(&empty, &empty, nodes)
@@ -97,11 +97,16 @@ impl Document {
         self.neighbor_of_empty_paragraph(index).is_some()
     }
 
-    fn nested_boundary_parent(&self, at: &SemanticAnchor) -> Option<(&Value, usize)> {
+    fn nested_child_parent(&self, at: &SemanticAnchor) -> Option<(&Value, usize)> {
         let (&index, path) = at.path.split_last()?;
         let root = self.block_slice().get(at.block_index)?.node.as_ref()?;
         let parent = node_at(root, path)?;
-        (matches!(
+        (index < children(parent).len()).then_some((parent, index))
+    }
+
+    fn nested_boundary_parent(&self, at: &SemanticAnchor) -> Option<(&Value, usize)> {
+        let (parent, index) = self.nested_child_parent(at)?;
+        matches!(
             ty(parent),
             "disclosure"
                 | "blockquote"
@@ -109,7 +114,7 @@ impl Document {
                 | "listItem"
                 | "taskItem"
                 | "annotationBody"
-        ) && index < children(parent).len())
+        )
         .then_some((parent, index))
     }
 
@@ -179,6 +184,21 @@ impl Document {
         Ok(block_index)
     }
 
+    pub(super) fn insert_paragraph_before_heading(
+        &mut self,
+        mut heading: SemanticAnchor,
+    ) -> Result<SemanticAnchor, EditError> {
+        if let Some(&slot) = heading.path.last() {
+            let blank = markdown::node("paragraph", vec![]);
+            heading.block_index = self.splice_boundary_children(&heading, slot..slot, vec![blank])?;
+            Ok(heading)
+        } else {
+            let edge = self.block_slice()[heading.block_index].range.start;
+            // Insert at the boundary so the heading's source and fold anchor follow intact.
+            self.insert_block_paragraphs(edge, "")
+        }
+    }
+
     pub fn write_at_rich_boundary(
         &mut self,
         at: &SemanticAnchor,
@@ -234,15 +254,29 @@ impl Document {
         &mut self,
         at: &SemanticAnchor,
     ) -> Result<(SemanticAnchor, bool), EditError> {
-        let (parent, i) = self
-            .nested_boundary_parent(at)
-            .ok_or_else(selection_error)?;
-        if !Block::is_structural_node(&children(parent)[i])
+        let (parent, i) = self.nested_child_parent(at).ok_or_else(selection_error)?;
+        let nodes = children(parent);
+        let cell_formula = matches!(ty(parent), "tableCell" | "tableHeader")
+            && ty(&nodes[i]) == "mathBlock";
+        if !cell_formula && self.nested_boundary_parent(at).is_none() {
+            return Err(selection_error());
+        }
+        if !Block::is_structural_node(&nodes[i])
             && !self.empty_rich_boundary_paragraph(at)
         {
             return Err(selection_error());
         }
         let mut near = at.clone();
+        // Cells have no structural gap UI. Keep a local text target if neither
+        // adjacent block can accept typing through the rich-text editor.
+        if cell_formula
+            && i.checked_sub(1).and_then(|prev| nodes.get(prev)).is_none_or(Block::is_structural_node)
+            && nodes.get(i + 1).is_none_or(Block::is_structural_node)
+        {
+            let blank = markdown::node("paragraph", vec![]);
+            near.block_index = self.splice_boundary_children(at, i..i + 1, vec![blank])?;
+            return Ok((near, false));
+        }
         near.block_index = self.splice_boundary_children(at, i..i + 1, vec![])?;
         *near.path.last_mut().unwrap() = i.saturating_sub(1);
         Ok((near, i > 0))
@@ -307,6 +341,10 @@ impl Document {
         } else {
             block.range.start
         };
+        self.insert_block_paragraphs(edge, text)
+    }
+
+    fn insert_block_paragraphs(&mut self, edge: usize, text: &str) -> Result<SemanticAnchor, EditError> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let nodes: Vec<_> = text
             .split('\n')

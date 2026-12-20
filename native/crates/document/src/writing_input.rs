@@ -382,7 +382,7 @@ struct Piece {
 }
 
 fn inline_piece(text: &str, typed: Range<usize>) -> Option<Piece> {
-    if !text.contains(['*', '_', '~', '`', '$', '￥', '¥', '\\', ']']) {
+    if !text.contains(['*', '_', '~', '`', '$', '￥', '¥', '\\', ']']) && !text.contains("==") {
         return None;
     }
     let options = Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH;
@@ -498,12 +498,28 @@ mod tests {
     }
 
     #[test]
+    fn highlight_uses_plain_markdown_and_protects_literal_equals() {
+        let input = "前==重点==后";
+        let doc = Document::from_markdown_source(input.into());
+        let content = &doc.block_slice()[0].node.as_ref().unwrap()["content"];
+        assert_eq!(content[1]["text"], "重点");
+        assert_eq!(content[1]["marks"][0]["attrs"]["color"], "#fef08a");
+        assert_eq!(doc.try_serialize().unwrap(), input);
+        for raw in [r"\==未选==", "===未选===", "a==b==c", "x == y == z", "`==代码==`",
+                    "$a==b==c$", "==不跨\n段==", "[地址](https://example.org/?q==a==)"] {
+            let doc = Document::from_markdown_source(raw.into());
+            assert!(doc.block_slice().iter().all(|block| !block.node.as_ref().unwrap().to_string().contains("\"highlight\"")), "{raw}");
+        }
+    }
+
+    #[test]
     fn writing_input_local_syntax_projects_in_both_formats() {
         for format in [Format::Markdown, Format::NoteBoard] {
             for (input, mark) in [
                 ("**粗体**", "bold"),
                 ("*斜体*", "italic"),
                 ("~~删除~~", "strike"),
+                ("==高亮==", "highlight"),
                 ("`符号`", "code"),
                 ("[说明](https://example.com)", "link"),
                 (r"\b{中文}", "bold"),
@@ -526,6 +542,9 @@ mod tests {
                     "{input}: {node}"
                 );
                 assert_eq!(result.focus, WritingFocus::AfterInline);
+                if input == "==高亮==" {
+                    assert_eq!(doc.source(), input);
+                }
                 doc.undo();
                 assert_eq!(doc.block_slice()[0].text, input);
                 doc.redo();

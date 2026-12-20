@@ -184,6 +184,15 @@ impl Document {
                 .ok_or_else(selection_error)?;
             let first = node_at(root, &left.path).ok_or_else(selection_error)?;
             let last = node_at(root, &right.path).ok_or_else(selection_error)?;
+            if !soft && start == end && left.offset == 0
+                && ty(first) == "heading" && inline_len(first) > 0
+            {
+                return self.insert_paragraph_before_heading(SemanticAnchor {
+                    block_index: start.block_index,
+                    path: left.path,
+                    byte_in_value: 0,
+                });
+            }
             if let (Some(a), Some(b)) = (Row::at(root, &left), Row::at(root, &right))
                 && a.path == b.path
                 && ty(first) != "codeBlock"

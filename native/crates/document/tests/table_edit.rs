@@ -131,6 +131,44 @@ const LEGACY: &str = r##"<!-- noteboard-document {"version":1,"tableStyle":"thre
 |  |  | 尾 |"##;
 
 #[test]
+fn partial_span_column_edits_preserve_shared_cells_and_clip_the_copied_grid() {
+    let mut doc = Document::open(Format::Markdown, LEGACY);
+    let area = TableArea {
+        rows: 0..3,
+        columns: 1..2,
+    };
+    doc.edit_table(
+        1,
+        &[],
+        TableEdit::SetAlignment {
+            area: area.clone(),
+            alignment: TextAlignment::Right,
+        },
+    )
+    .unwrap();
+    let table = doc.blocks()[1].node.clone().unwrap();
+    assert_eq!(table["content"][0]["content"][1]["attrs"]["align"], "right");
+    assert_eq!(table["content"][1]["content"][0]["attrs"]["colspan"], 2);
+    assert!(table["content"][1]["content"][0]["attrs"]["align"].is_null());
+
+    let (plain, nodes) = doc.table_clipboard_slice(1, &[], &area).unwrap();
+    assert_eq!(plain, "二\n甲 乙\n");
+    let clipped = &nodes[0]["content"][1]["content"][0];
+    assert_eq!(clipped["attrs"]["rowspan"], 2);
+    assert_eq!(clipped["attrs"]["colspan"].as_u64().unwrap_or(1), 1);
+    assert_eq!(clipped["attrs"]["colwidth"], json!([135]));
+
+    doc.edit_table(1, &[], TableEdit::DeleteColumns(area.columns))
+        .unwrap();
+    let table = doc.blocks()[1].node.clone().unwrap();
+    let surviving = &table["content"][1]["content"][0];
+    assert_eq!(surviving["attrs"]["colwidth"], json!([90]));
+    assert_eq!(surviving["attrs"]["rowspan"], 2);
+    assert_eq!(surviving["content"], clipped["content"]);
+    assert_eq!(table["content"][2]["content"][0]["content"][0]["content"][0]["text"], "尾");
+}
+
+#[test]
 fn clipboard_rows_and_columns_insert_before_the_destination_and_preserve_merged_bands() {
     use noteboard_document::TableScope;
     let mut doc = Document::open(Format::Markdown, LEGACY);

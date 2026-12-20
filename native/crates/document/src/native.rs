@@ -1,12 +1,68 @@
 use super::{Block, EditError, attr, children, markdown, ty};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     ops::Range,
     sync::Arc,
 };
 
 const HEADER: &str = "#!noteboard 1";
+const PRESERVATION: &str = "noteboard-preservation";
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Preserved {
+    entries: RefCell<Arc<HashMap<String, Value>>>,
+}
+
+impl Preserved {
+    pub(super) const ID_PREFIX: &str = "nbp-";
+    pub(super) const ID_LEN: usize = Self::ID_PREFIX.len() + 64;
+
+    fn open(recovery: Option<&Value>) -> Self {
+        let mut result = Self::default();
+        if let Some(entries) = recovery.and_then(|value| value["entries"].as_object()) {
+            *result.entries.get_mut() = Arc::new(entries.iter().filter_map(|(id, node)| {
+                (has_shape(node) && Self::id(node) == *id)
+                    .then(|| (id.clone(), node.clone()))
+            }).collect());
+        }
+        result
+    }
+
+    fn id(value: &Value) -> String {
+        let mut fields = value.clone();
+        fields.sort_all_objects();
+        format!("{}{:x}", Self::ID_PREFIX, Sha256::digest(fields.to_string()))
+    }
+
+    pub(super) fn insert(&self, value: &Value) -> String {
+        let id = Self::id(value);
+        let mut entries = self.entries.borrow_mut();
+        if !entries.contains_key(&id) {
+            Arc::make_mut(&mut entries).insert(id.clone(), value.clone());
+        }
+        id
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<Value> {
+        self.entries.borrow().get(id).cloned()
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.entries.borrow().contains_key(id)
+    }
+
+    pub(super) fn extend(&self, other: &Self) {
+        let other = other.entries.borrow();
+        let mut entries = self.entries.borrow_mut();
+        if !Arc::ptr_eq(&entries, &other) {
+            Arc::make_mut(&mut entries).extend(other.iter().map(|(id, n)| (id.clone(), n.clone())));
+        }
+    }
+
+}
 fn container(t: &str) -> bool {
     matches!(
         t,
@@ -190,20 +246,23 @@ fn canonical(n: &Value) -> Value {
     v
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Origin {
     disk: Range<usize>,
     source: Range<usize>,
     has_annotation: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct NativeFile {
     pub(super) disk: Arc<str>,
-    original: String,
-    origins: Vec<Origin>,
+    pub(super) preserved: Preserved,
+    recovery: RefCell<Option<(usize, Arc<str>)>>,
+    recovered_seed: bool,
+    original: Arc<str>,
+    origins: Arc<[Origin]>,
     prefix_end: usize,
-    metadata: Option<(Range<usize>, Value)>,
+    metadata: Option<(Range<usize>, Arc<Value>)>,
     valid_header: bool,
     eol: &'static str,
 }
@@ -257,6 +316,12 @@ fn bad_child(parent: &str, raw: &str) -> Value {
     }
 }
 
+fn decode_child(parent: &str, raw: &str) -> Value {
+    payload(raw, "@child ")
+        .filter(|v| ty(v) == child_type(parent) && supported(v))
+        .unwrap_or_else(|| bad_child(parent, raw))
+}
+
 fn decode_group(group: &str) -> Value {
     let mut lines = group.lines().filter(|l| !l.trim().is_empty());
     let first = lines.next().unwrap_or("");
@@ -275,11 +340,7 @@ fn decode_group(group: &str) -> Value {
     if container(ty(&root)) {
         let parent = ty(&root);
         let c: Vec<_> = lines
-            .map(|raw| {
-                payload(raw, "@child ")
-                    .filter(|v| ty(v) == child_type(parent) && supported(v))
-                    .unwrap_or_else(|| bad_child(parent, raw))
-            })
+            .map(|raw| decode_child(parent, raw))
             .collect();
         if !c.is_empty() {
             root["content"] = c.into();
@@ -309,8 +370,18 @@ fn metadata(line: &str) -> Option<Value> {
     Some(v)
 }
 
+fn preservation_metadata(metadata: &Value) -> Option<&Value> {
+    let value = &metadata[PRESERVATION];
+    (value["version"] == 1 && value["entries"].is_object())
+        .then_some(value)
+}
+
 impl NativeFile {
     pub(super) fn open(disk: &str) -> (Self, String) {
+        Self::open_with(disk, None, false)
+    }
+
+    pub(super) fn open_with(disk: &str, current: Option<&Preserved>, recover: bool) -> (Self, String) {
         let first = disk.lines().next().unwrap_or("");
         let valid_header = first.trim_start_matches('\u{feff}') == HEADER;
         let first_end = disk.find('\n').map_or(disk.len(), |n| n + 1);
@@ -351,6 +422,8 @@ impl NativeFile {
         }
         let mut source = String::new();
         let mut origins = vec![];
+        let recovery = recover.then(|| meta.as_ref().and_then(|(_, m)| preservation_metadata(m))).flatten();
+        let preserved = current.cloned().unwrap_or_else(|| Preserved::open(recovery));
         let mut nodes: Vec<_> = groups
             .iter()
             .map(|g| decode_group(&disk[g.clone()]))
@@ -370,11 +443,12 @@ impl NativeFile {
             let start = source.len();
             let mut ids = std::collections::BTreeSet::new();
             crate::annotations::references(n, &mut ids);
-            if ids.iter().all(|id| definitions.contains(id)) {
-                source.push_str(&markdown::project_native(n));
+            let projected = if ids.iter().all(|id| definitions.contains(id)) {
+                markdown::project_native(n)
             } else {
-                source.push_str(&markdown::reserve(n));
-            }
+                markdown::reserve(n)
+            };
+            source.push_str(&markdown::preservation_source(&projected, &preserved, true));
             origins.push(Origin {
                 disk: group,
                 source: start..source.len(),
@@ -383,7 +457,7 @@ impl NativeFile {
         }
         if !valid_header && nodes.is_empty() {
             let n = markdown::error(disk, "缺少 NB v1 文档头，原文已保留。");
-            source = markdown::project_native(&n);
+            source = markdown::preservation_source(&markdown::reserve(&n), &preserved, true);
             origins.push(Origin {
                 disk: 0..disk.len(),
                 source: 0..source.len(),
@@ -395,7 +469,7 @@ impl NativeFile {
             && m["authoring"]["version"] == 1
             && let Some(stored) = m["authoring"]["source"].as_str()
         {
-            let parsed = markdown::parse(stored);
+            let parsed = markdown::parse_with(stored, Some(&preserved));
             let tail = m["authoring"]["syntheticTail"] == true
                 && nodes.len() == parsed.len() + 1
                 && nodes
@@ -407,8 +481,14 @@ impl NativeFile {
                     .zip(&nodes)
                     .all(|(b, n)| b.node.as_ref().is_some_and(|v| equivalent(v, n)))
             {
-                source = stored.into();
-                for (origin, b) in origins.iter_mut().zip(parsed) {
+                source = markdown::upgrade_source(stored, &preserved, &parsed);
+                let mut upgraded = markdown::parse_with(&source, Some(&preserved));
+                if upgraded.len() != parsed.len() || !upgraded.iter().zip(&nodes)
+                    .all(|(b, n)| b.node.as_ref().is_some_and(|v| equivalent(v, n))) {
+                    source = markdown::preservation_source(stored, &preserved, true);
+                    upgraded = markdown::parse_with(&source, Some(&preserved));
+                }
+                for (origin, b) in origins.iter_mut().zip(upgraded) {
                     origin.source = b.edit_range();
                 }
                 if tail {
@@ -417,13 +497,18 @@ impl NativeFile {
             }
         }
         let original = source.clone();
+        let disk: Arc<str> = disk.into();
+        let recovery_cache = recovery.map(|_| (preserved.entries.borrow().len(), disk.clone()));
         (
             Self {
-                disk: disk.into(),
-                original,
-                origins,
+                disk,
+                preserved,
+                recovery: RefCell::new(recovery_cache),
+                recovered_seed: recovery.is_some(),
+                original: original.into(),
+                origins: origins.into(),
                 prefix_end,
-                metadata: meta,
+                metadata: meta.map(|(range, value)| (range, Arc::new(value))),
                 valid_header,
                 eol,
             },
@@ -431,8 +516,40 @@ impl NativeFile {
         )
     }
 
+    pub(super) fn recovery_origin(&self) -> Arc<str> {
+        let entries = self.preserved.entries.borrow();
+        if entries.is_empty() || !self.valid_header {
+            return self.disk.clone();
+        }
+        let mut cache = self.recovery.borrow_mut();
+        if let Some((count, disk)) = &*cache && *count == entries.len() {
+            return disk.clone();
+        }
+        let mut m = self.metadata.as_ref().map_or_else(|| json!({}), |(_, v)| v.as_ref().clone());
+        m[PRESERVATION] = json!({
+            "version": 1,
+            "entries": entries.as_ref(),
+        });
+        let mut disk = String::new();
+        let (before, after) = self.metadata.as_ref().map_or_else(
+            || (&self.disk[..self.prefix_end], &self.disk[self.prefix_end..]),
+            |(range, _)| (&self.disk[..range.start], &self.disk[range.end..]),
+        );
+        disk.push_str(before);
+        end_line(&mut disk, self.eol);
+        disk.push_str("@meta ");
+        disk.push_str(&m.to_string());
+        if self.metadata.is_none() {
+            disk.push_str(self.eol);
+        }
+        disk.push_str(after);
+        let disk: Arc<str> = disk.into();
+        *cache = Some((entries.len(), disk.clone()));
+        disk
+    }
+
     pub(super) fn serialize(&self, source: &str) -> Result<String, EditError> {
-        if source == self.original {
+        if source == self.original.as_ref() && !self.recovered_seed {
             return Ok(self.disk.to_string());
         }
         if !self.valid_header {
@@ -440,7 +557,10 @@ impl NativeFile {
                 "原文件的 NB v1 文档头无效，无法写回编辑。".into(),
             ));
         }
-        let blocks = markdown::parse(source);
+        let blocks = markdown::parse_for_native_save(source, &self.preserved)?;
+        for block in &blocks {
+            block.node.as_ref().ok_or_else(|| invalid_block(block))?;
+        }
         let mut output = String::new();
         let mut prefix = &self.disk[..self.prefix_end];
         // Refresh an existing authoring snapshot or preserve a writer's spelling
@@ -454,11 +574,11 @@ impl NativeFile {
             source[previous..b.range.start] == *if i == 0 { "" } else { "\n\n" }
                 && b.node
                     .as_ref()
-                    .is_some_and(|n| markdown::project_native(n) == source[b.edit_range()])
+                    .is_some_and(|n| markdown::preservation_source(&markdown::project_native(n), &self.preserved, true) == source[b.edit_range()])
         }) && blocks
             .last()
             .map_or(source.is_empty(), |b| b.edit_range().end == source.len());
-        if !matches_projection
+        if !matches_projection || self.recovered_seed
             || self
                 .metadata
                 .as_ref()
@@ -467,13 +587,16 @@ impl NativeFile {
             let mut m = self
                 .metadata
                 .as_ref()
-                .map_or_else(|| json!({}), |(_, v)| v.clone());
+                .map_or_else(|| json!({}), |(_, v)| v.as_ref().clone());
             if !m["authoring"].is_object() {
                 m["authoring"] = json!({});
             }
+            if self.recovered_seed {
+                m.as_object_mut().unwrap().remove(PRESERVATION);
+            }
             let author = m["authoring"].as_object_mut().unwrap();
             author.insert("version".into(), 1.into());
-            author.insert("source".into(), source.into());
+            author.insert("source".into(), markdown::preservation_source(source, &self.preserved, false).into());
             author.remove("syntheticTail");
             let (before, after) = if let Some((range, _)) = &self.metadata {
                 (&prefix[..range.start], &prefix[range.end..])
@@ -626,7 +749,7 @@ fn encode_changed_group(out: &mut String, n: &Value, old: &str, eol: &str) -> bo
     }
     let old_nodes: Vec<_> = lines[1..]
         .iter()
-        .map(|(line, _)| payload(line, "@child ").unwrap_or_else(|| bad_child(ty(n), line)))
+        .map(|(line, _)| decode_child(ty(n), line))
         .collect();
     let new = children(n);
     let prefix = old_nodes

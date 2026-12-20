@@ -75,6 +75,7 @@ fn bad_and_unknown_records_survive_neighbor_edit_including_raw_bytes() {
         paragraph("edit here")
     );
     let mut d = Document::open(Format::NoteBoard, &src);
+    assert!(!d.source().contains("@block") && !d.source().contains("::: native"));
     assert_eq!(d.serialize(), src);
     assert_eq!(
         d.blocks()
@@ -172,6 +173,11 @@ fn changing_one_child_preserves_the_other_records_byte_for_byte() {
     assert!(saved.contains(&format!("@child broken\n{retained}\n")));
     let reopened = Document::open(Format::NoteBoard, &saved);
     assert!(reopened.blocks()[0].text.contains("修改"));
+    let unclosed = d.source().trim_end_matches(":::").trim_end().to_owned();
+    d.set_source(&unclosed).unwrap();
+    assert!(d.try_serialize().is_err());
+    assert!(d.undo());
+    assert_eq!(d.serialize(), saved);
 }
 
 #[test]
@@ -186,6 +192,99 @@ fn failed_reserved_edit_keeps_buffer_and_missing_header_cannot_be_overwritten() 
     assert_eq!(broken.serialize(), "");
     broken.sync_source("编辑").unwrap();
     assert!(broken.try_serialize().is_err());
+}
+
+#[test]
+fn old_preservation_snapshots_hide_records_without_rewriting_code_samples() {
+    let record = json!({"type":"paragraph","attrs":{"future":17},"content":[{"type":"text","text":"原文"}]});
+    let code = "::: native version=1\n{\"type\":\"paragraph\"}\n:::";
+    let snapshot = format!("::: native version=1\n{record}\n:::\n\n```text\n{code}\n```");
+    let meta = json!({"authoring":{"version":1,"source":snapshot}});
+    let code_node = json!({"type":"codeBlock","attrs":{"language":"text"},"content":[{"type":"text","text":code}]});
+    let disk = format!("#!noteboard 1\n@meta {meta}\n@block {record}\n@block {code_node}\n");
+    let doc = Document::open(Format::NoteBoard, &disk);
+    assert!(doc.source().starts_with("::: preserved id="));
+    assert!(doc.source().ends_with(&format!("```text\n{code}\n```")));
+    assert_eq!(doc.block_slice()[0].node.as_ref(), Some(&record));
+    assert_eq!(doc.serialize(), disk);
+}
+
+#[test]
+fn staged_preservation_survives_recovery_and_keeps_unknown_records() {
+    let mut doc = Document::empty(Format::NoteBoard);
+    doc.sync_source("正文").unwrap();
+    let mut staged = doc.fork_for_edit(doc.source().into());
+    let image = json!({"type":"image","attrs":{"src":"relative.png","future":17}});
+    let (_, at) = staged.rich_block_text_range(0).unwrap();
+    staged.replace_rich_selection_with_nodes(&at, &at, std::slice::from_ref(&image)).unwrap();
+    doc.adopt_projected_edit(doc.revision(), staged).unwrap();
+    assert!(doc.source().contains("::: preserved id="));
+    assert!(doc.undo());
+    assert!(doc.redo());
+    let seed = doc.recovery_origin().unwrap();
+    let recovered = Document::restore_native_snapshot(&seed, doc.source()).unwrap();
+    assert!(recovered.block_slice().iter().any(|block| block.node.as_ref() == Some(&image)));
+    let reopened = Document::open(Format::NoteBoard, &recovered.serialize());
+    assert!(reopened.block_slice().iter().any(|block| block.node.as_ref() == Some(&image)));
+    assert!(!reopened.source().contains("\"future\""));
+}
+
+#[test]
+fn a_preserved_record_cannot_be_saved_as_ordinary_markup_but_can_be_deleted() {
+    let disk = "#!noteboard 1\n@block {\"type\":\"future\",\"extra\":17}\n";
+    let mut doc = Document::open(Format::NoteBoard, disk);
+    let placeholder = doc.source().to_owned();
+    for source in [
+        format!("x{placeholder}"),
+        placeholder.lines().map(|line| format!("    {line}\n")).collect(),
+        format!("```text\n{placeholder}\n```"),
+    ] {
+        doc.set_source(&source).unwrap();
+        assert!(doc.try_serialize().unwrap_err().0.contains("已脱离原块"));
+        assert!(doc.undo());
+        assert_eq!(doc.serialize(), disk);
+    }
+    doc.set_source("新段落").unwrap();
+    assert!(!doc.serialize().contains("future"));
+    assert!(doc.undo());
+    assert_eq!(doc.serialize(), disk);
+}
+
+#[test]
+fn source_placeholders_require_matching_records_and_survive_recovery() {
+    let disk = "#!noteboard 1\n@block {\"type\":\"future\",\"extra\":17}\n";
+    let doc = Document::open(Format::NoteBoard, disk);
+    let same = Document::open(Format::NoteBoard, disk);
+    assert_eq!(doc.source(), same.source());
+    let other_disk = disk.replace("17", "23");
+    let mut other = Document::open(Format::NoteBoard, &other_disk);
+    assert_ne!(doc.source(), other.source());
+    other.set_source(&format!("{}\n\n{}", other.source(), doc.source())).unwrap();
+    assert!(other.try_serialize().unwrap_err().0.contains("可视模式"));
+
+    let seed = doc.recovery_origin().unwrap();
+    let mut recovered = Document::restore_native_snapshot(&seed, doc.source()).unwrap();
+    assert_eq!(doc.source(), recovered.source());
+    assert!(!recovered.serialize().contains("noteboard-preservation"));
+    let edited = format!("{}\n\n新段落", recovered.source());
+    recovered.set_source(&edited).unwrap();
+    let saved = recovered.serialize();
+    assert!(saved.contains("@block {\"type\":\"future\",\"extra\":17}"));
+    assert!(!saved.contains("noteboard-preservation"));
+    recovered.adopt_saved_disk(&saved);
+    assert_eq!(recovered.source(), edited);
+    assert_eq!(recovered.serialize(), saved);
+}
+
+#[test]
+fn adjacent_code_runs_with_plain_text_remain_readable() {
+    let code = |s| json!({"type":"text","text":s,"marks":[{"type":"code"}]});
+    let record = json!({"type":"paragraph","content":[code("甲"),code("乙"),{"type":"text","text":"后"}]});
+    let disk = format!("#!noteboard 1\n@block {record}\n");
+    let doc = Document::open(Format::NoteBoard, &disk);
+    assert_eq!(doc.source(), r"\code{甲}\code{乙}后");
+    assert_eq!(doc.block_slice()[0].node.as_ref(), Some(&record));
+    assert_eq!(doc.serialize(), disk);
 }
 
 #[test]

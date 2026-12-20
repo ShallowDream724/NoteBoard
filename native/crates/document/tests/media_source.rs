@@ -105,7 +105,8 @@ fn only_lossless_pictures_get_a_readable_projection() {
         let image = json!({"type":"image","attrs":attrs});
         let disk = format!("#!noteboard 1\n@block {image}\n");
         let doc = Document::open(Format::NoteBoard, &disk);
-        assert!(doc.source().starts_with("::: native version=1"));
+        assert!(doc.source().starts_with("::: preserved id="));
+        assert_eq!(doc.block_slice()[0].node.as_ref(), Some(&image));
         assert_eq!(doc.serialize(), disk);
     }
 }

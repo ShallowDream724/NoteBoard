@@ -82,7 +82,9 @@ description: Generate, read, or edit NoteBoard documents using Markdown, declara
 
 以下写法可用于 Windows 原生版的 MD 和 NB 源码。普通表格用 Markdown 管道表，已有表体时可省略尺寸。需要空表时写 `::: table 2*3` 再另起一行写 `:::`。列宽中用 `auto` 表示自动宽度，例如 `widths=[130,auto]`。表注放在表体后，空一行再写。
 
-需要合并、底色或一格多段时，在 `::: table` 内逐行写 `::: row`，在行内逐格写 `::: cell`。每层独立闭合。格内可以直接写段落和列表。默认首行为表头，整表取消表头用 `header=false`。行高用 `height=48`，单元格可用 `colspan=2`、`rowspan=2`、`bg=#eff6ff`、`align=right`、`valign=bottom` 和 `header=true`。跨行或跨列占用的位置不再重复写格。
+需要合并或底色时，给 `::: table` 加上 `layout=grid`，每行写一次管道分隔的单元格。行开头可写 `{height=48}`，格内可写 `{colspan=2 rowspan=2 bg=#eff6ff}`，再留一个空格写内容。格参数还支持 `align=right`、`valign=bottom` 和 `header=true`。默认首行为表头，整表取消表头用 `header=false`。紧凑表可用 `head-rows=3` 指定多行表头、用 `cell-align=center` 统一单元格对齐。跨行或跨列占用的位置只写起点；字面 `|` 写 `\|`，格首的字面 `{` 写 `\{`。一格需要多段或列表时，使用独立闭合的 `::: row` 和 `::: cell`，并在各自的开头围栏后写参数。
+
+连续行内代码后紧接正文时，可写 `\code{甲}\code{乙}正文` 来明确每段的边界。原生 NB 源码里已有的 `::: preserved id=…` 块引用当前文档内的完整保留记录，编辑其他内容时原样保留。
 
 用 `::: blur` 包住一个完整块可模糊该块。对齐块可用 `indent=0` 至 `indent=8` 设置段落或标题的缩进，例如 `::: right indent=1`。需要明确保留空段落时写空的 `::: blank` 块。单图块可加 `caption-style=figure` 使用题注样式。
 

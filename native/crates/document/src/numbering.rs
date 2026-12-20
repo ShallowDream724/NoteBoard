@@ -457,7 +457,7 @@ impl Document {
         }
         // Map by visible leaves when earlier runs change block counts. Number
         // converted runs in reading order so each inherits the preceding run.
-        let mut staged = Document::from_markdown_source(self.source().to_owned());
+        let mut staged = self.fork_for_edit(self.source().to_owned());
         if mode == ListSelection::WholeBlocks {
             runs.reverse();
         }

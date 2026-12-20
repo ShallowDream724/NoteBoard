@@ -13,7 +13,7 @@ fn welcome_is_authorable_and_survives_editing_and_reopening() {
     assert_eq!(doc.try_serialize().unwrap(), SHOWCASE);
     let reserved = source
         .lines()
-        .filter(|l| l.starts_with("::: native"))
+        .filter(|l| l.starts_with("::: native") || l.starts_with("::: preserved"))
         .count();
     assert_eq!(
         reserved, 0,

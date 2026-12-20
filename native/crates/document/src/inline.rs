@@ -170,7 +170,7 @@ pub(super) fn local_note_body(source: &str) -> Option<Range<usize>> {
 }
 
 pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Command>) {
-    if !source.contains('\\') {
+    if !source.contains('\\') && !source.contains("==") {
         return (Cow::Borrowed(source), vec![]);
     }
     let mut allowed = vec![];
@@ -187,10 +187,11 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
             _ => {}
         }
     }
-    let mut commands = vec![];
+    let mut commands: Vec<Command> = vec![];
+    let mut highlight = None;
     let mut p = 0;
     let mut slot = 0;
-    while let Some(at) = source[p..].find('\\') {
+    while let Some(at) = source[p..].find(['\\', '=']) {
         let start = p + at;
         p = start + 1;
         while slot < allowed.len() && allowed[slot].0.end <= start {
@@ -202,6 +203,33 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
         // CommonMark can exclude the slash of an escaped parenthesis from
         // its text event. Such syntax still starts an inline TeX expression.
         let (r, end) = &allowed[slot];
+        if source.as_bytes()[start] == b'=' {
+            let Some(next) = paired_equals(source, start, r) else { continue };
+            p = next;
+            if let Some((open, block_end, first_nested)) = highlight.take() {
+                let payload = open + 2..start;
+                let body = &source[payload.clone()];
+                let ascii_operand = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                let comparison = source[..open].ends_with(ascii_operand)
+                    && source[next..].starts_with(ascii_operand)
+                    && body.chars().all(ascii_operand);
+                if block_end == *end && !comparison && !body.is_empty() && !body.ends_with(char::is_whitespace)
+                    && !body.contains(['\n', '\r', '|'])
+                {
+                    // The body is parsed recursively, with its original byte positions.
+                    commands.truncate(first_nested);
+                    commands.push(Command {
+                        range: open..next, name: "bg".into(), parameter: "#fef08a".into(),
+                        groups: std::iter::once(payload).collect(),
+                    });
+                    continue;
+                }
+            }
+            if source[next..].starts_with(|c: char| !c.is_whitespace()) {
+                highlight = Some((start, *end, commands.len()));
+            }
+            continue;
+        }
         if r.contains(&start) || (r.start == start + 1 && source[p..].starts_with('(')) {
             if let Some(c) = command(&source[..*end], start) {
                 p = c.range.end;
@@ -246,6 +274,18 @@ pub(super) fn prepare(source: &str, options: Options) -> (Cow<'_, str>, Vec<Comm
         Cow::Owned(String::from_utf8(masked).expect("complete UTF-8 command ranges")),
         commands,
     )
+}
+
+// Only literal text events are eligible. Fences, inline code, formulas and link
+// destinations stay opaque and runs of three or more equals signs stay literal.
+fn paired_equals(source: &str, start: usize, text: &Range<usize>) -> Option<usize> {
+    let bytes = source.as_bytes();
+    (text.contains(&start) && start + 2 <= text.end
+        && bytes.get(start + 1) == Some(&b'=')
+        && bytes.get(start + 2) != Some(&b'=')
+        && (start == 0 || bytes[start - 1] != b'=')
+        && !escaped(bytes, start))
+        .then_some(start + 2)
 }
 
 pub(super) fn expand_text(
@@ -314,6 +354,31 @@ fn expand(
         return None;
     }
     let arg = &c.parameter;
+    if matches!(c.name.as_str(), "code" | "text") && arg.is_empty() {
+        let r = groups[0].clone();
+        let mut body = source[r.clone()].chars();
+        let mut value = String::new();
+        while let Some(ch) = body.next() {
+            value.push(if ch == '\\' {
+                match body.next()? {
+                    'n' => '\n',
+                    'r' => '\r',
+                    c @ ('\\' | '{' | '}' | '`' | '$' | '|') => c,
+                    _ => return None,
+                }
+            } else {
+                ch
+            });
+        }
+        if value.is_empty() {
+            return None;
+        }
+        let mut node = markdown::text(&value);
+        if c.name == "code" {
+            node["marks"] = json!([{"type":"code"}]);
+        }
+        return Some(vec![positions::tracked(node, r)]);
+    }
     if c.name == "native" {
         if arg
             .split_once('=')
@@ -350,6 +415,8 @@ fn expand(
         "s" | "strike" if arg.is_empty() => json!({"type":"strike"}),
         "u" | "underline" if arg.is_empty() => json!({"type":"underline"}),
         "blur" if arg.is_empty() => json!({"type":"conceal"}),
+        "sub" if arg.is_empty() => json!({"type":"subscript"}),
+        "sup" if arg.is_empty() => json!({"type":"superscript"}),
         "color" | "bg" => {
             json!({"type":if c.name=="color" {"textColor"}else{"highlight"},"attrs":{"color":directives::color(arg_value(&c.name)?)?}})
         }

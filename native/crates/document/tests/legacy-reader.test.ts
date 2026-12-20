@@ -44,3 +44,18 @@ it('opens a Rust-edited Markdown table with the released Markdown extensions', (
   expect(cell.child(1).textContent).toBe('乙');
 });
 
+it('decodes an NB table edited as a compact grid through the print companion path', () => {
+  const disk = readFileSync(process.env.NOTEBOARD_COMPACT_TABLE_PROBE_OUTPUT!, 'utf8');
+  const { document, diagnostics } = decodeNativeFile(disk);
+  expect(diagnostics).toEqual([]);
+  const parsed = documentParser().schema.nodeFromJSON(document);
+  parsed.check();
+  const table = parsed.firstChild!;
+  expect(table.attrs.caption).toBe('表注');
+  expect(table.child(0).child(0).attrs.rowspan).toBe(2);
+  expect(table.child(0).child(1).attrs.colspan).toBe(2);
+  expect(table.child(1).attrs.height).toBe(42);
+  expect(table.child(1).child(1).attrs.background).toBe('#dceee1');
+  expect(table.child(1).child(1).textContent).toBe('36');
+});
+

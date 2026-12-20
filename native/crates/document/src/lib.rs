@@ -124,12 +124,37 @@ pub struct Document {
 }
 
 impl Document {
-    fn project_block(&self, node: &Value) -> String {
+    pub fn format(&self) -> Format {
         if self.native.is_some() {
-            markdown::project_native(node)
+            Format::NoteBoard
+        } else {
+            Format::Markdown
+        }
+    }
+
+    fn project_block(&self, node: &Value) -> String {
+        if let Some(file) = &self.native {
+            markdown::preservation_source(&markdown::project_native(node), &file.preserved, true)
         } else {
             markdown::project(node)
         }
+    }
+
+    fn preserved_block(&self, node: &Value) -> String {
+        if let Some(file) = &self.native {
+            format!("::: preserved id={}\n:::", file.preserved.insert(node))
+        } else {
+            markdown::reserve(node)
+        }
+    }
+
+    fn parse_source(&self, source: &str) -> Vec<Block> {
+        markdown::parse_with(source, self.native.as_ref().map(|file| &file.preserved))
+    }
+
+    /// Stage semantic edits against an editor snapshot in the same source format.
+    pub fn fork_for_edit(&self, source: String) -> Self {
+        Self::from_source(source, self.native.clone())
     }
 
     pub fn empty(format: Format) -> Self {
@@ -157,6 +182,14 @@ impl Document {
         Self::from_source(source, None)
     }
 
+    /// Restore a draft together with its native frame and pending preserved records.
+    pub fn restore_native_snapshot(disk: &str, draft: &str) -> Result<Self, EditError> {
+        let (file, source) = native::NativeFile::open_with(disk, None, true);
+        let mut document = Self::from_source(source, Some(file));
+        document.sync_source(draft)?;
+        Ok(document)
+    }
+
     fn from_source(source: String, native: Option<native::NativeFile>) -> Self {
         Self {
             source,
@@ -180,12 +213,12 @@ impl Document {
         self.view
             .get()
             .cloned()
-            .unwrap_or_else(|| markdown::parse(&self.source))
+            .unwrap_or_else(|| self.parse_source(&self.source))
     }
 
     /// Repeated preview reads borrow the same block trees until the next edit.
     pub fn block_slice(&self) -> &[Block] {
-        self.view.get_or_init(|| markdown::parse(&self.source))
+        self.view.get_or_init(|| self.parse_source(&self.source))
     }
 
     /// At a separator, choose the following block. At EOF choose the final one.
@@ -277,6 +310,9 @@ impl Document {
     pub fn adopt_projected_edit(&mut self, revision: u64, prepared: Self) -> Result<(), EditError> {
         if self.revision != revision {
             return Err(EditError("文档已变化，请在目标位置重新粘贴。".into()));
+        }
+        if let (Some(file), Some(prepared_file)) = (&self.native, &prepared.native) {
+            file.preserved.extend(&prepared_file.preserved);
         }
         self.set_source(&prepared.source)?;
         if let Some(blocks) = prepared.view.into_inner() {
@@ -373,8 +409,8 @@ impl Document {
     /// Refresh native frame origins after a filesystem transaction updates
     /// metadata. The source buffer, cursor coordinates and undo stay intact.
     pub fn adopt_saved_disk(&mut self, disk: &str) {
-        if self.native.is_some() {
-            self.native = Some(native::NativeFile::open(disk).0);
+        if let Some(file) = &self.native {
+            self.native = Some(native::NativeFile::open_with(disk, Some(&file.preserved), false).0);
         }
         self.mark_saved();
     }
@@ -395,7 +431,7 @@ impl Document {
     /// The durable recovery seed preserves the original NB frame and metadata
     /// independently of the editable source, which may be midway through a change.
     pub fn recovery_origin(&self) -> Option<std::sync::Arc<str>> {
-        self.native.as_ref().map(|file| file.disk.clone())
+        self.native.as_ref().map(native::NativeFile::recovery_origin)
     }
 
     /// For callers that already validated the source. User-facing save uses try_serialize.

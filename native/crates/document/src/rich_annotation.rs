@@ -214,7 +214,7 @@ impl Document {
             text
         };
         candidate.replace_range(range, &text);
-        let blocks = markdown::parse(&candidate);
+        let blocks = self.parse_source(&candidate);
         if !blocks.iter().any(|b| {
             b.node.as_ref().is_some_and(|n| {
                 ty(n) == "annotationStore" && children(n).iter().any(|body| attr(body, "id") == id)
@@ -335,7 +335,7 @@ fn update_authored_body(
         range.start + span.start..range.start + span.end,
         &text.replace('\n', eol),
     );
-    let parsed = markdown::parse(&source);
+    let parsed = document.parse_source(&source);
     let original = document.block_slice();
     if parsed.len() != original.len() {
         return None;

@@ -178,7 +178,7 @@ impl Document {
         } else {
             "\n"
         };
-        let text = markdown::reserve(&paragraph).replace('\n', eol);
+        let text = self.project_block(&paragraph).replace('\n', eol);
         let separator = if self.source()[..edge].ends_with('\n') {
             eol.to_owned()
         } else {
@@ -192,7 +192,7 @@ impl Document {
             String::new()
         };
         candidate.insert_str(edge, &format!("{separator}{text}{suffix}"));
-        let blocks = markdown::parse(&candidate);
+        let blocks = self.parse_source(&candidate);
         let block_index = blocks
             .iter()
             .position(|block| {
@@ -995,6 +995,9 @@ mod tests {
         assert_eq!(leaf["marks"].as_array().unwrap().len(), 1);
         assert!(reopened.source().ends_with("\n\n下一段"));
         assert!(document.undo());
-        assert!(document.source().contains("fef08a"));
+        let restored = node_at(document.block_slice()[0].node.as_ref().unwrap(), &end.path).unwrap();
+        assert!(restored["marks"].as_array().unwrap().iter().any(|mark| {
+            ty(mark) == "highlight" && mark["attrs"]["color"] == "#fef08a"
+        }));
     }
 }
