@@ -194,6 +194,26 @@ fn built_in_guide_body_examples_render_in_the_native_editor() {
 }
 
 #[test]
+fn guide_grid_keeps_the_header_hierarchy_and_skips_covered_cells() {
+    let guide = GUIDE.replace("\r\n", "\n");
+    let source = guide.split_once("```noteboard-windows\n").unwrap().1.split_once("\n```").unwrap().0;
+    for format in [Format::Markdown, Format::NoteBoard] {
+        let mut document = Document::empty(format);
+        document.sync_source(source).unwrap();
+        let disk = document.try_serialize().unwrap();
+        let reopened = Document::open(format, &disk);
+        let [block] = reopened.block_slice() else { panic!("expected one table") };
+        let table = block.node.as_ref().unwrap();
+        assert_eq!(table["type"], "table");
+        assert_eq!(node_at(table, &[0, 0])["attrs"]["rowspan"], 3);
+        assert_eq!(node_at(table, &[1, 1])["attrs"]["colspan"], 2);
+        assert_eq!(node_at(table, &[2, 3])["type"], "tableHeader");
+        assert_eq!(node_at(table, &[4, 0, 0, 0])["text"], "沙洲");
+        assert_eq!(node_at(table, &[5, 0])["attrs"]["colspan"], 2);
+    }
+}
+
+#[test]
 fn built_in_guide_nb_file_opens_and_round_trips_after_editing() {
     let guide = GUIDE.replace("\r\n", "\n");
     let disk = guide

@@ -7,7 +7,7 @@ description: Generate, read, or edit NoteBoard documents using Markdown, declara
 
 根据交付方式选择格式，编辑已有文件时保留原格式。
 
-- **交付可粘贴的正文或 `.md` 文件**。输出 Markdown 正文，按需使用下文的声明式语法。正文可直接保存为 `.md`。如果要通过 NoteBoard 保存 NB，创建 NB 文档，用 Ctrl+/ 进入源码模式并粘贴正文，再切回预览并保存。
+- **交付可粘贴的正文或 `.md` 文件**。优先写 Markdown。面向通用阅读器时保留标准写法，目标为 NoteBoard 且需要合并表格、图片布局或补充说明时再用下文的扩展。要在应用内生成 NB，创建 NB 文档，用 Ctrl+/ 进入源码模式并粘贴正文，再切回预览并保存。
 - **直接读写 `.nb` 或 `.nbdoc` 文件**。按下文的 [NB v1 文件格式](#nb-v1-文件格式) 解析或输出磁盘记录。交付可直接打开的文件时，从 `#!noteboard 1` 开始写入完整记录。
 
 交付正文或文件时，直接输出目标内容，外面无需额外包一层代码围栏。
@@ -82,11 +82,36 @@ description: Generate, read, or edit NoteBoard documents using Markdown, declara
 
 以下写法可用于 Windows 原生版的 MD 和 NB 源码。普通表格用 Markdown 管道表，已有表体时可省略尺寸。需要空表时写 `::: table 2*3` 再另起一行写 `:::`。列宽中用 `auto` 表示自动宽度，例如 `widths=[130,auto]`。表注放在表体后，空一行再写。
 
-需要合并或底色时，给 `::: table` 加上 `layout=grid`，每行写一次管道分隔的单元格。行开头可写 `{height=48}`，格内可写 `{colspan=2 rowspan=2 bg=#eff6ff}`，再留一个空格写内容。格参数还支持 `align=right`、`valign=bottom` 和 `header=true`。默认首行为表头，整表取消表头用 `header=false`。紧凑表可用 `head-rows=3` 指定多行表头、用 `cell-align=center` 统一单元格对齐。跨行或跨列占用的位置只写起点；字面 `|` 写 `\|`，格首的字面 `{` 写 `\{`。一格需要多段或列表时，使用独立闭合的 `::: row` 和 `::: cell`，并在各自的开头围栏后写参数。
+### 高亮与分段
+
+MD 和 NB 都用 `==重点==` 表示黄色高亮。连续的黄色文字共用一对标记。需要其他颜色时在 NB 用 `\bg[#dceee1]{文字}`。段落间留一空行，分隔线单独写 `---`、`***` 或 `___`，上下各留一空行，以免前一行变成标题。MD 用空行分段。不要向正文插入 `@block`、`::: native` 或 JSON 来表示空段落。
+
+### 多级表头与合并单元格
+
+给 `::: table` 加 `layout=grid`，每行写一排单元格，省略 Markdown 表头分隔线。先数最底层的列数，每列给一个宽度。用 `head-rows` 指定表头行数，默认一行，取消表头用 `header=false`。用 `cell-align=center` 统一居中。
+
+```noteboard-windows
+::: table center layout=grid head-rows=3 cell-align=center widths=[84,84,72,72,72,72,88]
+| {rowspan=3 valign=middle} 区域 | {rowspan=3 valign=middle} 站点 | {colspan=4} 观测时段 | {rowspan=3 valign=middle} 总计 |
+| {colspan=2} 上午 | {colspan=2} 下午 |
+| 成鸟 | 幼鸟 | 成鸟 | 幼鸟 |
+| {rowspan=2 valign=middle} 河口 | 浅滩 | 12 | 3 | 16 | 4 | {bg=#dceee1} **35** |
+| 沙洲 | 8 | 2 | 9 | 3 | 22 |
+| {colspan=2} **合计** | 20 | 5 | 25 | 7 | **57** |
+
+表 1　各站点观测记录（模拟数据，单位为只次）。
+:::
+```
+
+合并格只写左上角。逐行检查，前面各行的跨行占位数加本行各格的 `colspan` 之和应等于总列数，普通格算一列。上例第二行已占三列，只需再写两个各占两列的格。真正的空格写 `|  |`，整行都被上方覆盖时写 `||`。
+
+行首可写 `{height=48}`，格首可组合 `{colspan=2 rowspan=2 bg=#eff6ff align=right valign=bottom header=true}`，再留一个空格写内容。字面 `|` 写 `\|`，格首的字面 `{` 写 `\{`。一格需要多段或列表时，使用独立闭合的 `::: row` 和 `::: cell`，并在各自的开头围栏后写参数。
+
+### 其他原生写法
 
 连续行内代码后紧接正文时，可写 `\code{甲}\code{乙}正文` 来明确每段的边界。原生 NB 源码里已有的 `::: preserved id=…` 块引用当前文档内的完整保留记录，编辑其他内容时原样保留。
 
-用 `::: blur` 包住一个完整块可模糊该块。对齐块可用 `indent=0` 至 `indent=8` 设置段落或标题的缩进，例如 `::: right indent=1`。需要明确保留空段落时写空的 `::: blank` 块。单图块可加 `caption-style=figure` 使用题注样式。
+用 `::: blur` 包住一个完整块可模糊该块。对齐块可用 `indent=0` 至 `indent=8` 设置段落或标题的缩进，例如 `::: right indent=1`。NB 源码需要明确保留空段落时写空的 `::: blank` 块。单图块可加 `caption-style=figure` 使用题注样式。
 
 ## 图片布局
 
