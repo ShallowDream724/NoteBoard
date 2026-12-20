@@ -8,6 +8,10 @@ Windows 的 `FileDialog::open_folder` 使用 `IFileOpenDialog` 和 `FOS_PICKFOLD
 
 容器通过 `ContextMenu::include_children()` 接收内部控件的右键操作。子控件自带的文本编辑菜单和已声明的右键菜单优先。
 
+菜单和子菜单在同一界面的普通浮层之上，绘制、指针命中、滚动和 Esc 共用这一顺序。打开模态窗口会覆盖此前的菜单。自绘悬停反馈可用 `Ui::context_menu_open` 判断是否需要让出交互。
+
+`Ui::drag_background::<T, _>` 用于拖动指定类型时由外层接收落点的区域。它保留子树的布局，暂停内部控件的指针反馈和边缘滚动，释放后恢复命中。桌面分屏将编辑正文和参考区放在这个范围内，标签栏仍可横向滚动。
+
 底栏路径用 `Popover::open_on_arrows` 支持方向键展开。菜单项和子菜单的 `leading_check` 在图标前预留当前项标记，保留右侧分支箭头。紧凑分支的宽度跟随内容，指针停留 160 毫秒后展开。虚拟列表用 `Submenu::children_with_response` 将焦点交给滚入视口的行，淡出期间通过 `Ui::is_inert` 避免继续发起读取或抢占焦点。
 
 表格行列拖柄、块操作按钮等浮动控件通过 `Container::scroll_through()` 将滚轮和触控板滚动传给指针下的滚动区，同时保留点击和拖动。浮层内的滚动区仍按方向优先接收输入。独立面板和弹出菜单默认隔离滚动，即使上面还叠着拖柄。

@@ -71,7 +71,7 @@ pub(crate) fn paint<A: App>(ctx: &Context, frame: &mut Frame<'_>, app: &mut A) {
     if !ctx.base.is_empty() {
         frame.base(&ctx.base);
     }
-    // Floating layers stack in declaration order.
+    // Use the same resolved stacking order as pointer routing.
     for layer in 0..=ctx.top_layer {
         paint_layer(ctx, frame, app, layer);
     }

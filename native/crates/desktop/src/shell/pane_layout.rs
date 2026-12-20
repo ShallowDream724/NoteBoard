@@ -5,7 +5,7 @@ use crate::{
     Palette,
     app::{
         Desktop,
-        panes::{GroupId, Layout, PANE_DIVIDER},
+        panes::{DragTab, GroupId, Layout, PANE_DIVIDER},
     },
 };
 
@@ -199,8 +199,9 @@ impl Desktop {
             let (_, response) = ui
                 .container(Style::stack().size(width, height).overflow_hidden())
                 .children_with_response(|ui| {
-                    let embedded =
-                        self.editor_area(ui, group, id, active, width, height, palette, menu_open);
+                    let embedded = ui.drag_background::<DragTab, _>(|ui| {
+                        self.editor_area(ui, group, id, active, width, height, palette, menu_open)
+                    });
                     if active {
                         *surface = embedded;
                     }

@@ -32,6 +32,7 @@ const TAB_LEFT: f32 = 10.0;
 const TAB_RIGHT: f32 = 5.0;
 const TAB_CONTENT_GAP: f32 = 6.0;
 const NEW_WIDTH: f32 = ACTION + 12.0;
+const COMPACT_TAB_MIN: f32 = TAB_CLOSE + 12.0;
 
 pub(super) const fn group_width(entries: usize) -> f32 {
     2.0 * GROUP_PADDING + entries as f32 * ACTION + entries.saturating_sub(1) as f32 * GROUP_GAP
@@ -311,10 +312,11 @@ impl Desktop {
     }
 
     pub(super) fn tab_strip(&mut self, ui: &mut Ui<'_>, group: GroupId, width: f32, palette: Palette) -> (bool, f32) {
+        let width = width.max(0.);
         let ids = self.panes.tabs(group).to_vec();
         let tabs: Vec<_> = ids.iter().filter_map(|id| self.tab(*id)).collect();
-        let selected = self.active.and_then(|_| self.panes.selected(group));
-        let compact = !tabs.is_empty() && width < NEW_WIDTH + ACTION;
+        let pane_selected = self.panes.selected(group);
+        let selected = self.active.and(pane_selected);
         let track_budget = (width - NEW_WIDTH).max(0.);
         let reference = self.reference.active();
         let font_size = ui.theme().font_size;
@@ -335,9 +337,33 @@ impl Desktop {
                 }));
             });
         }
-        let active = tabs.iter().position(|tab| Some(tab.id) == selected);
+        let current = tabs.iter().position(|tab| Some(tab.id) == pane_selected);
+        let active = current.filter(|_| self.active.is_some());
         let track = TabTrack::fit(&mut widths, track_budget);
-        let overflow = compact || track.extent > track.viewport;
+        let overflow = track.extent > track.viewport;
+        let compact = overflow && track.viewport < TAB_COMPACT + 2. * TAB_EDGE;
+        let new_width = if !compact {
+            NEW_WIDTH.min(width)
+        } else if width >= COMPACT_TAB_MIN + 2. * ACTION {
+            ACTION
+        } else {
+            0.
+        };
+        let overflow_width = if compact && tabs.len() == 1 && new_width > 0. {
+            0.
+        } else if compact {
+            (width - new_width - TAB_CLOSE).clamp(0., ACTION)
+        } else if overflow {
+            ACTION
+        } else {
+            0.
+        };
+        let tab_width = if compact {
+            width - new_width - overflow_width
+        } else {
+            track.viewport
+        };
+        let used_width = new_width + tab_width + overflow_width;
         let mut activated = None;
         let mut closed = None;
         let mut command = None;
@@ -345,18 +371,51 @@ impl Desktop {
         let mut drop_track = None;
         let mut new_action = None;
         let mut menu_open = false;
-        let new_width = if compact { 0. } else { NEW_WIDTH.min(width) };
-        let used_width = new_width + track.viewport + if overflow { ACTION } else { 0.0 };
         let (_, drop_area) = ui.container(Style::row().h(HEADER)).children_with_response(|ui| {
+            let mut render_tab = |ui: &mut Ui<'_>, index: usize, width: f32| {
+                let tab = tabs[index];
+                let handle = DragTab(group, tab.id);
+                ui.key(("tab", tab.id), |ui| {
+                    let (tap, close) = document_tab(
+                        ui,
+                        tab,
+                        width,
+                        compact,
+                        Some(index) == active,
+                        reference == Some(tab.id),
+                        self.panes.pinned(handle),
+                        self.external_tab_notice(tab.id),
+                        palette,
+                    );
+                    if close.clicked() {
+                        closed = Some(tab.id);
+                    } else if tap.clicked()
+                        || (tap.focused()
+                            && ui.input().keys.iter().any(|key| {
+                                matches!(key, Key::Enter | Key::Space)
+                            }))
+                    {
+                        activated = Some(tab.id);
+                    }
+                    ui.drag_source(&tap, || handle);
+                    drop_tabs.push((tab.id, tap.rect()));
+                    menu_open |= ui.context_menu(&tap).children(|ui| {
+                        command = self.pane_tab_menu(ui, handle, tab).map(|action| (handle, action));
+                    }).is_some();
+                    tap.rect()
+                })
+            };
             let reveal = ui.local_mut(
                 "tab-strip-focus",
                 || None,
                 |last| {
-                    let current = (selected, track.viewport);
+                    let current = (selected, tab_width, compact);
                     last.replace(current) != Some(current)
                 },
             );
-            if track.viewport > 0. {
+            if compact && tab_width > 0. {
+                drop_track = Some(render_tab(ui, current.unwrap_or(0), tab_width));
+            } else if track.viewport > 0. {
                 let mut scroll = ui
                     .scroll()
                     .flex_row()
@@ -391,8 +450,6 @@ impl Desktop {
                             )
                             .children(|ui| {
                                 for index in layout.clone() {
-                                    let tab = tabs[index];
-                                    let handle = DragTab(group, tab.id);
                                     let selected = Some(index) == active;
                                     if index > layout.start {
                                         ui.canvas(TAB_GAP, HEADER).decorative().paint(|p| {
@@ -404,33 +461,7 @@ impl Desktop {
                                             }
                                         });
                                     }
-                                    ui.key(("tab", tab.id), |ui| {
-                                        let (tap, close) = document_tab(
-                                            ui,
-                                            tab,
-                                            widths[index],
-                                            selected,
-                                            reference == Some(tab.id),
-                                            self.panes.pinned(handle),
-                                            self.external_tab_notice(tab.id),
-                                            palette,
-                                        );
-                                        if close.clicked() {
-                                            closed = Some(tab.id);
-                                        } else if tap.clicked()
-                                            || (tap.focused()
-                                                && ui.input().keys.iter().any(|key| {
-                                                    matches!(key, Key::Enter | Key::Space)
-                                                }))
-                                        {
-                                            activated = Some(tab.id);
-                                        }
-                                        ui.drag_source(&tap, || handle);
-                                        drop_tabs.push((tab.id, tap.rect()));
-                                        menu_open |= ui.context_menu(&tap).children(|ui| {
-                                            command = self.pane_tab_menu(ui, handle, tab).map(|action| (handle, action));
-                                        }).is_some();
-                                    });
+                                    render_tab(ui, index, widths[index]);
                                 }
                             });
                         });
@@ -440,16 +471,12 @@ impl Desktop {
                 }
                 drop_track = Some(area.rect());
             }
-            if overflow {
-                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette);
-                let anchor = if track.viewport == 0.
-                    && let Some(title) = active.map(|index| &tabs[index].title)
-                {
-                    anchor.tooltip(format!("{title} · 所有标签"))
-                } else {
-                    anchor
-                };
-                let anchor = anchor.menu_chevron().response();
+            if overflow_width > 0. {
+                let anchor = action(ui, "所有标签", IconName::ChevronDown, palette)
+                    .metrics(ACTION, 0.0, 6.0, TAB_FONT, overflow_width.min(16.0))
+                    .w(overflow_width)
+                    .menu_chevron()
+                    .response();
                 menu_open |= ui
                     .dropdown_menu(&anchor)
                     .children(|ui| {
@@ -462,7 +489,7 @@ impl Desktop {
                                 activated = Some(tab.id);
                             }
                         }
-                        if compact {
+                        if new_width == 0. {
                             ui.menu_separator();
                             ui.submenu("新建或打开").icon(IconName::Plus).children(|ui| {
                                 new_action = self.new_document_menu(ui);
@@ -476,12 +503,12 @@ impl Desktop {
                 // should reveal its tab even when the active id hasn't changed.
                 ui.local_mut(
                     "tab-strip-focus",
-                    || None::<(Option<crate::tab::TabId>, f32)>,
+                    || None::<(Option<crate::tab::TabId>, f32, bool)>,
                     |last| *last = None,
                 );
                 ui.request_repaint();
             }
-            if !compact {
+            if new_width > 0. {
                 ui.container(Style::row().size(new_width, HEADER).pl((new_width - ACTION).clamp(0., 4.)))
                     .children(|ui| {
                         let trigger = action(ui, "新建或打开", IconName::Plus, palette)
@@ -630,16 +657,29 @@ fn document_tab(
     ui: &mut Ui<'_>,
     tab: &Tab,
     width: f32,
+    compact: bool,
     selected: bool,
     reference: bool,
     pinned: bool,
     notice: Option<(&str, bool)>,
     palette: Palette,
 ) -> (Response, Response) {
-    let dirty = tab.dirty();
+    let (left, right, gap) = if compact {
+        let padding = ((width - COMPACT_TAB_MIN) / 2.0).clamp(0.0, 4.0);
+        (padding, padding, 4.0)
+    } else {
+        (TAB_LEFT, TAB_RIGHT, TAB_CONTENT_GAP)
+    };
+    let close_width = TAB_CLOSE.min(width);
+    let content_width = width - left - right - close_width;
+    let icon = !compact || content_width >= TAB_ICON + gap;
+    let dirty = tab.dirty() && (!compact || content_width >= TAB_ICON + 6.0 + 3.0 * gap + 16.0);
+    let (reference, pinned) = (reference && !compact, pinned && !compact);
     let tone = if selected { palette.ink } else { ink(palette) };
-    let details = if dirty { 6.0 + TAB_CONTENT_GAP } else { 0.0 }
-        + (usize::from(reference) + usize::from(pinned)) as f32 * (12.0 + TAB_CONTENT_GAP);
+    let details = if dirty { 6.0 + gap } else { 0.0 }
+        + (usize::from(reference) + usize::from(pinned)) as f32 * (12.0 + gap);
+    let icon_width = if icon { TAB_ICON + gap } else { 0.0 };
+    let title_width = (content_width - icon_width - details - gap).max(0.0);
     let mut close = None;
     let (tap, _) = ui
         .container(Style::stack().size(width, ACTION))
@@ -650,16 +690,18 @@ fn document_tab(
                 .aria_role(cpui::accesskit::Role::Tab)
                 .aria_label(&tab.title)
                 .paint(|p| {
-                    if p.response().hovered() && !selected {
+                    if compact && selected {
+                        p.rounded(Rect::new(0.0, 0.0, width, ACTION), 6.0, palette.paper);
+                    } else if p.response().hovered() && !selected {
                         p.rounded(Rect::new(0.0, 0.0, width, ACTION), 10.0, hover(palette));
                     }
                 });
             ui.container(
                 Style::row()
                     .size(width, ACTION)
-                    .pl(TAB_LEFT)
-                    .pr(TAB_RIGHT)
-                    .gap(TAB_CONTENT_GAP),
+                    .pl(left)
+                    .pr(right)
+                    .gap(gap),
             )
             .children(|ui| {
                 if dirty {
@@ -673,37 +715,41 @@ fn document_tab(
                     ui.container(Style::row().size(6, 6).rounded(3).bg(Color::hex(dot)))
                         .children(|_| ());
                 }
-                if let Some((_, lost)) = notice {
-                    let (icon, color) = if lost {
-                        (IconName::Unlink, palette.save_error)
+                if icon {
+                    if let Some((_, lost)) = notice {
+                        let (icon, color) = if lost {
+                            (IconName::Unlink, palette.save_error)
+                        } else {
+                            (IconName::Warning, palette.save_pending)
+                        };
+                        ui.icon(icon).size(TAB_ICON).text_color(color);
+                    } else if tab.is_release() {
+                        ui.icon(IconName::Star).size(TAB_ICON).text_color(palette.accent);
+                    } else if matches!(tab.content, TabContent::Comparison(_)) {
+                        ui.icon(IconName::Compare)
+                            .size(TAB_ICON)
+                            .text_color(Color::hex(0x10b981));
+                    } else if tab.path.is_none() && tab.title.rsplit_once('.').is_none() {
+                        ui.icon(tab.format.kind.icon())
+                            .size(TAB_ICON)
+                            .text_color(palette.accent);
                     } else {
-                        (IconName::Warning, palette.save_pending)
-                    };
-                    ui.icon(icon).size(TAB_ICON).text_color(color);
-                } else if tab.is_release() {
-                    ui.icon(IconName::Star).size(TAB_ICON).text_color(palette.accent);
-                } else if matches!(tab.content, TabContent::Comparison(_)) {
-                    ui.icon(IconName::Compare)
-                        .size(TAB_ICON)
-                        .text_color(Color::hex(0x10b981));
-                } else if tab.path.is_none() && tab.title.rsplit_once('.').is_none() {
-                    ui.icon(tab.format.kind.icon())
-                        .size(TAB_ICON)
-                        .text_color(palette.accent);
-                } else {
-                    ui.image(crate::file_icons::bitmap(
-                        &tab.title,
-                        false,
-                        false,
-                        palette.dark,
-                    ))
-                    .size(TAB_ICON, TAB_ICON);
+                        ui.image(crate::file_icons::bitmap(
+                            &tab.title,
+                            false,
+                            false,
+                            palette.dark,
+                        ))
+                        .size(TAB_ICON, TAB_ICON);
+                    }
                 }
-                // The theme's size, as measured above; `text_size` would scale it twice.
-                ui.text(&tab.title)
-                    .text_color(tone)
-                    .truncate()
-                    .w((width - tab_fixed_width() - details + TAB_TITLE_PADDING).max(0.0));
+                if !compact || title_width >= 12.0 {
+                    // The theme's size, as measured above; `text_size` would scale it twice.
+                    ui.text(&tab.title)
+                        .text_color(tone)
+                        .truncate()
+                        .w(title_width);
+                }
                 if reference {
                     ui.icon(IconName::PanelRight)
                         .size(12)
@@ -714,7 +760,8 @@ fn document_tab(
                 }
                 close = Some(
                     action(ui, "关闭标签", IconName::Close, palette)
-                        .metrics(TAB_CLOSE, 0.0, TAB_CLOSE / 2.0, TAB_FONT, 12.0)
+                        .metrics(TAB_CLOSE, 0.0, close_width / 2.0, TAB_FONT, close_width.min(12.0))
+                        .w(close_width)
                         .colors(
                             tone.alpha(0.0),
                             palette.ink.alpha(0.1),

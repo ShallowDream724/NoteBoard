@@ -356,6 +356,38 @@ impl<'a> Ui<'a> {
         self.ctx.drag.as_ref().is_some_and(|d| !d.dropped)
     }
 
+    /// Keep a subtree laid out while a drag of type `T` belongs to an enclosing
+    /// drop target. Neither widgets nor edge scrolling inside it take the drag.
+    pub fn drag_background<T: 'static, R>(&mut self, f: impl FnOnce(&mut Ui<'a>) -> R) -> R {
+        let ctx = &mut *self.ctx;
+        let Some(drag) = ctx.drag.as_ref().filter(|d| d.payload.is::<T>()) else {
+            return f(self);
+        };
+        let released = drag.dropped;
+        let (widgets, scrollers) = (ctx.widgets.len(), ctx.scrollers.len());
+        let input = &mut ctx.input;
+        let pointer = input.pointer.take();
+        let buttons = (input.pressed, input.down, input.released);
+        let scroll = (input.scroll, input.scroll_x);
+        let hover = (ctx.hot.take(), ctx.hot_decoration.take(), ctx.hot_tooltip.take());
+        (input.pressed, input.down, input.released) = (false, false, false);
+        (input.scroll, input.scroll_x) = (0., 0.);
+        let result = f(self);
+        let ctx = &mut *self.ctx;
+        let input = &mut ctx.input;
+        input.pointer = pointer;
+        (input.pressed, input.down, input.released) = buttons;
+        (input.scroll, input.scroll_x) = scroll;
+        (ctx.hot, ctx.hot_decoration, ctx.hot_tooltip) = hover;
+        // Hits are consumed by the next pass. Restore them on release even
+        // when the drag ends outside every valid target.
+        if !released {
+            ctx.passive.extend(ctx.widgets[widgets..].iter().map(|w| w.0));
+            ctx.passive.extend(ctx.scrollers[scrollers..].iter().map(|s| s.0));
+        }
+        result
+    }
+
     /// The value being dragged, if it is a `T`.
     ///
     /// # Examples

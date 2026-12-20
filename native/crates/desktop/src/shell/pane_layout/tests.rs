@@ -130,6 +130,73 @@ fn capture(target: &Offscreen, name: &str) {
 }
 
 #[test]
+fn tab_menu_owns_the_pointer_over_the_block_gutter() {
+    let mut app = workspace();
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1140., 640., 1.).unwrap();
+    frames(&mut cx, &mut target, &mut app);
+    let title = app.desktop.panes.tab_strips[&0].tabs[0].1;
+    let paragraph = bounds(&cx, "正文段落")[0];
+    cx.input.pointer = Some((paragraph.x + 8., center(paragraph).1));
+    frames(&mut cx, &mut target, &mut app);
+    let handle = bounds(&cx, "内容块操作")[0];
+    cx.input.pointer = Some((center(title).0, title.bottom() - 4.));
+    cx.input.secondary = true;
+    frames(&mut cx, &mut target, &mut app);
+    let item = bounds(&cx, "更多分屏")[0].intersect(handle);
+    assert!(item.w > 0. && item.h > 0., "expected a menu over {handle:?}");
+    cx.input.pointer = Some(center(item));
+    cx.input.time = Some(std::time::Instant::now() + std::time::Duration::from_millis(320));
+    frames(&mut cx, &mut target, &mut app);
+    capture(&target, "tab-menu-over-gutter");
+    assert!(bounds(&cx, "内容块操作").is_empty());
+    click(&mut cx, &mut target, &mut app, item);
+    assert!(!bounds(&cx, "移到左侧").is_empty());
+    let move_down = bounds(&cx, "移到下方")[0];
+    click(&mut cx, &mut target, &mut app, move_down);
+    assert_eq!(app.desktop.panes.body_rects.len(), 2);
+    let row = bounds(&cx, "正文段落")[0];
+    cx.input.pointer = Some((row.x + 8., center(row).1));
+    frames(&mut cx, &mut target, &mut app);
+    assert!(!bounds(&cx, "内容块操作").is_empty());
+}
+
+#[test]
+fn tab_drag_leaves_the_document_still_and_drops_over_its_controls() {
+    let mut app = workspace();
+    let source = &mut app.desktop.tabs[0].ready_mut().unwrap().source;
+    source.replace(0..source.text().len(), &"正文段落。\n\n".repeat(100));
+    source.select_range(0..0);
+    let mut cx = Context::new(ThemeName::ChenGuang.theme());
+    let mut target = Offscreen::new(1200., 640., 1.).unwrap();
+    frames(&mut cx, &mut target, &mut app);
+    let pane = app.desktop.panes.body_rects[&0];
+    let nav = assert_in_pane(&cx, "展开导航面板", pane);
+    let (_, tab) = app.desktop.panes.tab_strips[&0].tabs[1];
+    cx.input.pointer = Some(center(tab));
+    cx.input.down = true;
+    cx.input.pressed = true;
+    cx.frame(&mut target, &mut app);
+    cx.input.pointer = Some((center(pane).0, pane.bottom() - 6.));
+    frames(&mut cx, &mut target, &mut app);
+    cx.input.scroll = 320.;
+    frames(&mut cx, &mut target, &mut app);
+    let note = app.desktop.tab(1).unwrap().ready().unwrap().note.as_ref().unwrap();
+    assert!(note.view.reading_offset() < 1.);
+    assert!(bounds(&cx, "内容块操作").is_empty());
+    cx.input.pointer = Some(center(nav));
+    frames(&mut cx, &mut target, &mut app);
+    capture(&target, "tab-dock-preview");
+    cx.input.down = false;
+    cx.input.released = true;
+    frames(&mut cx, &mut target, &mut app);
+    assert_eq!(app.desktop.panes.body_rects.len(), 2);
+    assert_eq!(app.desktop.panes.tabs(1), [2]);
+    assert_eq!(app.desktop.active, Some(1));
+    assert!(bounds(&cx, "收起导航面板").is_empty());
+}
+
+#[test]
 fn horizontal_row_places_each_tab_in_the_window_header() {
     let mut app = workspace();
     let mut cx = Context::new(ThemeName::ChenGuang.theme());

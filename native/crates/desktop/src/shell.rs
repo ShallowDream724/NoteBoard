@@ -558,9 +558,10 @@ impl Desktop {
                         embed = self.editor_panes(ui, initial, height, palette, menu_open);
                     })
                     .second(|ui| {
-                        closed = self.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {
-                            self.reference
-                                .ui(ui, tab, available - initial, height, palette)
+                        closed = ui.drag_background::<crate::app::panes::DragTab, _>(|ui| {
+                            self.tabs.iter().find(|tab| tab.id == id).is_none_or(|tab| {
+                                self.reference.ui(ui, tab, available - initial, height, palette)
+                            })
                         });
                     });
             });

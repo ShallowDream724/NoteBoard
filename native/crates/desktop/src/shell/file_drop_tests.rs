@@ -105,10 +105,11 @@ fn dropped_files_split_one_nested_group_and_a_tab_inserts_between_groups() {
     let right = h.app.panes.active;
     assert_ne!(0, right);
     let upper_right = h.app.panes.body_rects[&right];
-    drop_files(&mut h, (center(upper_right).0, upper_right.bottom() - 5.), files[3..].to_vec());
+    drop_files(&mut h, (center(upper_right).0, upper_right.bottom() - 30.), files[3..].to_vec());
     let lower = h.app.panes.active;
     let lower_rect = h.app.panes.group_rects[&lower];
     assert!(lower_rect.y > upper_right.y + 100.);
+    assert_eq!(lower_rect.x, upper_right.x);
     assert_eq!(h.app.panes.group_rects.len(), 3);
     assert_eq!(h.app.panes.tabs(lower).len(), 2);
 

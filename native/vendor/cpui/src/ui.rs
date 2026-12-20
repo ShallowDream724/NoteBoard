@@ -1294,6 +1294,7 @@ impl<'a> Ui<'a> {
         let OverlayPlace(place, widget) = place.into();
         self.ctx.track_overlay_anchor(place, widget);
         let node = self.ctx.tree.open_float(style, place);
+        self.ctx.menu_layers.push(self.menu.is_some());
         self.ctx.elements.push(Content::Box);
         if interactive {
             self.ctx.widgets.push((id, node));
@@ -1483,6 +1484,11 @@ impl<'a> Ui<'a> {
         self.next_id(Kind::Separator);
         let color = self.ctx.theme.border;
         self.leaf(style.bg(color), (0.0, 0.0), Content::Rule);
+    }
+
+    /// A context menu owns pointer feedback until it closes.
+    pub fn context_menu_open(&self) -> bool {
+        !self.ctx.menus.is_empty()
     }
 
     /// Whether the trigger owns an open dropdown menu or popover.

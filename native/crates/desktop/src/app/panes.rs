@@ -34,6 +34,12 @@ impl Side {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum SplitTarget {
+    Group(GroupId),
+    Editor,
+}
+
 #[derive(Clone)]
 pub(crate) enum Layout {
     Group(GroupId),
@@ -46,25 +52,41 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    fn split(&mut self, target: GroupId, added: GroupId, side: Side) -> bool {
+    fn insert(&mut self, target: SplitTarget, added: GroupId, side: Side) -> bool {
+        match target {
+            SplitTarget::Group(group) => self.split_group(group, added, side),
+            SplitTarget::Editor => {
+                self.split_here(added, side);
+                true
+            }
+        }
+    }
+
+    fn split_here(&mut self, added: GroupId, side: Side) {
+        let added_group = Self::Group(added);
+        let original = std::mem::replace(self, Self::Group(added));
+        let (first, second) = if side.before() {
+            (added_group, original)
+        } else {
+            (original, added_group)
+        };
+        *self = Self::Split {
+            id: added,
+            vertical: side.vertical(),
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+    }
+
+    fn split_group(&mut self, target: GroupId, added: GroupId, side: Side) -> bool {
         match self {
             Self::Group(group) if *group == target => {
-                let (first, second) = if side.before() {
-                    (added, target)
-                } else {
-                    (target, added)
-                };
-                *self = Self::Split {
-                    id: added,
-                    vertical: side.vertical(),
-                    first: Box::new(Self::Group(first)),
-                    second: Box::new(Self::Group(second)),
-                };
+                self.split_here(added, side);
                 true
             }
             Self::Group(_) => false,
             Self::Split { first, second, .. } => {
-                first.split(target, added, side) || second.split(target, added, side)
+                first.split_group(target, added, side) || second.split_group(target, added, side)
             }
         }
     }
@@ -295,10 +317,23 @@ impl Panes {
         group.selected = Some(id);
     }
 
-    fn insert_group(&mut self, target: GroupId, side: Side) -> GroupId {
+    fn new_split_ratio(&self, target: SplitTarget, side: Side) -> f32 {
+        match target {
+            SplitTarget::Editor if self.split() => {
+                if side.before() { 1. / 3. } else { 2. / 3. }
+            }
+            _ => 0.5,
+        }
+    }
+
+    fn insert_group(&mut self, target: SplitTarget, side: Side) -> GroupId {
         let id = self.next;
         self.next += 1;
-        assert!(self.layout.split(target, id, side));
+        let ratio = self.new_split_ratio(target, side);
+        assert!(self.layout.insert(target, id, side));
+        if ratio != 0.5 {
+            self.ratios.insert(id, ratio);
+        }
         self.groups.insert(id, Group::default());
         id
     }
@@ -472,10 +507,22 @@ impl Desktop {
 
     pub(crate) fn can_split_tab(
         &self,
-        DragTab(group, id): DragTab,
+        tab: DragTab,
         target: GroupId,
         copy: bool,
     ) -> bool {
+        self.can_split_tab_at(tab, SplitTarget::Group(target), copy)
+    }
+
+    fn can_split_tab_at(
+        &self,
+        DragTab(group, id): DragTab,
+        target: SplitTarget,
+        copy: bool,
+    ) -> bool {
+        if !self.panes.tabs(group).contains(&id) {
+            return false;
+        }
         self.tab(id).is_some_and(|tab| {
             !tab.parked
                 && !tab.is_release()
@@ -486,7 +533,10 @@ impl Desktop {
                         FileKind::Markdown | FileKind::NoteBoard | FileKind::Source
                     ) && tab.ready().is_some_and(|loaded| loaded.diagram.is_none())
                 } else {
-                    group != target || self.panes.tabs(group).len() > 1
+                    self.panes.tabs(group).len() > 1 || match target {
+                        SplitTarget::Group(target) => target != group,
+                        SplitTarget::Editor => self.panes.split(),
+                    }
                 }
         })
     }
@@ -499,14 +549,25 @@ impl Desktop {
         copy: bool,
         ui: &mut Ui<'_>,
     ) {
-        if !self.can_split_tab(tab, target, copy) || !self.prepare_pane_change() {
+        self.split_tab_at(tab, SplitTarget::Group(target), side, copy, ui);
+    }
+
+    fn split_tab_at(
+        &mut self,
+        tab: DragTab,
+        target: SplitTarget,
+        side: Side,
+        copy: bool,
+        ui: &mut Ui<'_>,
+    ) {
+        if !self.can_split_tab_at(tab, target, copy)
+            || matches!(target, SplitTarget::Group(group) if !self.panes.groups.contains_key(&group))
+            || !self.prepare_pane_change()
+        {
             return;
         }
         let DragTab(from, id) = tab;
         let was_active = self.active == Some(id) && self.panes.active == from;
-        if !self.panes.tabs(from).contains(&id) || !self.panes.groups.contains_key(&target) {
-            return;
-        }
         let group = self.panes.insert_group(target, side);
         if copy {
             let owner = self.pane_view_owner(id);
@@ -758,8 +819,8 @@ mod tests {
 
     fn workspace(texts: &[&str]) -> Workspace {
         let mut desktop = Desktop::new(Vec::new(), false);
-        for (index, text) in texts.iter().enumerate() {
-            let id = index as TabId + 1;
+        for text in texts {
+            let id = desktop.next_tab_id();
             let mut tab = Tab::draft(id, FileFormat::draft(FileKind::Source));
             tab.title = format!("pane-{id}.txt");
             tab.ready_mut().unwrap().source.replace(0..0, text);
@@ -835,6 +896,81 @@ mod tests {
     }
 
     #[test]
+    fn tab_at_outer_right_spans_stacked_panes_and_collapses_its_old_group() {
+        let mut app = workspace(&["top", "move me", "bottom"]);
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(1200., 720., 1.).unwrap();
+        app.operation = Some(Box::new(|desktop, ui| {
+            desktop.split_tab(DragTab(0, 2), 0, Side::Right, false, ui);
+            desktop.split_tab(DragTab(0, 3), 0, Side::Bottom, false, ui);
+        }));
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let panes = &app.desktop.panes;
+        let root = panes.layout_area.unwrap().rect();
+        let y = root.y + root.h / 2.;
+        let edge = (root.right() - 5., y);
+        assert_eq!(panes.dock_at(edge, false), Some(Dock::Split(SplitTarget::Editor, Side::Right)));
+        assert_eq!(
+            panes.dock_at((root.right() - 30., y), false),
+            Some(Dock::Split(SplitTarget::Group(1), Side::Right)),
+        );
+        let preview = panes.projected_rect(panes.dock_at(edge, false).unwrap(), &[DragTab(1, 2)]).unwrap();
+        let tab = panes.tab_strips[&1].tabs[0].1;
+        ctx.input.pointer = Some((tab.x + 8., tab.y + tab.h / 2.));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some(edge);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let panes = &app.desktop.panes;
+        assert_eq!(panes.groups_in_order(), [0, 2, 3]);
+        assert_eq!(panes.tabs(3), [2]);
+        let right = panes.group_rects[&3];
+        assert!((right.x - preview.x).abs() < 1. && (right.w - preview.w).abs() < 1.);
+        assert!((right.y - preview.y).abs() < 1. && (right.h - preview.h).abs() < 1.);
+        assert!((right.bottom() - root.bottom()).abs() < 1.);
+        assert_eq!(right.y, panes.group_rects[&0].y);
+    }
+
+    #[test]
+    fn file_at_outer_top_opens_a_full_width_editing_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dropped.txt");
+        std::fs::write(&path, "dropped").unwrap();
+        let mut app = workspace(&["left", "right"]);
+        app.desktop.tree.root = Some(temp.path().to_owned());
+        let mut ctx = Context::new(ThemeName::ChenGuang.theme());
+        let mut target = Offscreen::new(1200., 720., 1.).unwrap();
+        app.operation = Some(Box::new(|desktop, ui| {
+            desktop.split_tab(DragTab(0, 2), 0, Side::Right, false, ui);
+        }));
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let root = app.desktop.panes.layout_area.unwrap().rect();
+        ctx.input.pointer = Some((root.x + root.w / 4., root.y + 5.));
+        ctx.input.dropped.push(path.clone());
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let panes = &app.desktop.panes;
+        assert_eq!(panes.groups_in_order(), [2, 0, 1]);
+        assert_eq!(panes.active, 2);
+        let tab = app.desktop.active_tab().unwrap();
+        assert_eq!(tab.path, Some(noteboard_workspace::file_key(&path).unwrap()));
+        let top = panes.group_rects[&2];
+        assert!((top.x - root.x).abs() < 1. && (top.w - root.w).abs() < 1.);
+        assert!(top.bottom() <= panes.group_rects[&0].y);
+    }
+
+    #[test]
     fn visual_duplicate_inherits_then_keeps_its_own_reading_position() {
         let mut app = workspace(&[]);
         let mut tab = Tab::draft(1, FileFormat::draft(FileKind::Markdown));
@@ -897,7 +1033,7 @@ mod tests {
         for id in 1..=4 {
             panes.add(0, id);
         }
-        let top = panes.insert_group(0, Side::Top);
+        let top = panes.insert_group(SplitTarget::Group(0), Side::Top);
         panes.move_view(DragTab(0, 4), top, None);
         assert_eq!(panes.groups_in_order(), [top, 0]);
         panes.move_view(DragTab(0, 3), 0, Some(1));

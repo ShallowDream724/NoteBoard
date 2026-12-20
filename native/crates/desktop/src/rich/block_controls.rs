@@ -86,6 +86,8 @@ impl Controls {
         });
         if input.cancel
             || input.file_hover
+            || ui.context_menu_open()
+            || ui.is_dragging()
             || self.drag.as_ref().is_some_and(|drag| !drag.plan.is_current(document))
             || (input.keys.contains(&Key::Escape) && self.drag.is_some())
         {

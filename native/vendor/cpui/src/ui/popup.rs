@@ -958,6 +958,8 @@ impl<'a> Ui<'a> {
     ) -> (R, Id, u32) {
         let t = self.ctx.theme;
         let scrim = Style::default().bg(t.scrim).opacity(shown);
+        // A newly declared modal covers menus belonging to the previous surface.
+        self.ctx.menu_layers.fill(false);
         self.float_layer(Place::Fill, scrim, open, |_| {});
         if open {
             self.ctx.modal = self.ctx.widgets.last().map(|&(_, node)| node);

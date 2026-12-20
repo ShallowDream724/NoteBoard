@@ -302,7 +302,8 @@ impl Desktop {
             let accepted = match destination {
                 Destination::Open => !self.files.busy,
                 Destination::Pane(dock) if !self.files.busy => {
-                    self.preview_dock(dock, None, ui);
+                    let moving = self.docking_file_tabs(paths, dock);
+                    self.preview_dock(dock, &moving, ui);
                     true
                 }
                 Destination::Folder { root, directory }
@@ -370,6 +371,9 @@ impl Desktop {
             Some((Destination::Pane(dock), _)) => (None, Some(dock)),
             _ => (None, None),
         };
+        let preview = dock
+            .filter(|_| ui.input().down && !ui.input().released && count <= MAX_PATHS)
+            .map(|dock| (dock, self.docking_file_tabs(&drag.sources, dock)));
         let placement = note
             .filter(|_| count <= MAX_PATHS)
             .and_then(|(id, at)| self.note_placement(id, at, count, ui));
@@ -400,12 +404,11 @@ impl Desktop {
             }
             None
         } else {
-            let dock = dock.filter(|_| count <= MAX_PATHS);
-            if let Some(dock) = dock {
-                self.preview_dock(dock, None, ui);
+            if let Some((dock, moving)) = &preview {
+                self.preview_dock(*dock, moving, ui);
             }
             if self.drops.gesture.as_ref().is_some_and(|drag| drag.moved) {
-                ui.set_drag_cursor(if placement.is_some() || dock.is_some() {
+                ui.set_drag_cursor(if placement.is_some() || preview.is_some() {
                     CursorIcon::Copy
                 } else if destination.is_some() {
                     CursorIcon::Move

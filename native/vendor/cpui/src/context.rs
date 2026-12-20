@@ -402,8 +402,10 @@ pub struct Context {
     pub(crate) elements: Vec<Content>,
     pub(crate) strings: String,
     pub(crate) clips: Vec<Rect>,
-    /// Layer of each node: 0 is the base, each overlay subtree adds one in declaration order.
+    /// Layer of each node. The same order drives painting, hits, scrolling and Escape.
     pub(crate) layers: Vec<u16>,
+    /// One entry per float in declaration order, including nested menu panels.
+    pub(crate) menu_layers: Vec<bool>,
     /// `clips` in physical pixels, where scrolled content draws; see [`Tree::drawn`].
     pub(crate) clips_px: Vec<Pixels>,
     pub(crate) top_layer: u16,
@@ -836,6 +838,7 @@ impl Context {
             layers: Vec::new(),
             top_layer: 0,
             layer_parents: Vec::new(),
+            menu_layers: Vec::new(),
             closers: Vec::new(),
             escape_target: None,
             hot_since: None,
@@ -1482,6 +1485,7 @@ impl Context {
         self.widgets.clear();
         self.overlay_anchors.clear();
         self.scroll_through.clear();
+        self.menu_layers.clear();
         self.decorations.clear();
         self.tooltip_labels.clear();
         self.passive.clear();
@@ -1593,9 +1597,13 @@ impl Context {
         self.clips.clear();
         self.clips_px.clear();
         self.layers.clear();
-        self.layer_parents.clear();
-        self.layer_parents.push(0);
-        self.top_layer = 0;
+        // Stable within each tier. A menu declared by the title bar must also
+        // cover controls that the document declares later in the same pass.
+        self.top_layer = self.menu_layers.len() as u16;
+        self.layer_parents.resize(self.menu_layers.len() + 1, 0);
+        let mut ordinary = 0;
+        let mut menu = self.menu_layers.iter().filter(|&&m| !m).count() as u16;
+        let mut floats = self.menu_layers.iter();
         for i in 0..n {
             let node = &self.tree.nodes[i];
             // Overlays escape the parent's clip and get their own layer.
@@ -1603,10 +1611,11 @@ impl Context {
                 let all = Rect::new(0.0, 0.0, f32::MAX, f32::MAX);
                 (all, (0, 0, i32::MAX, i32::MAX), 0)
             } else if node.float.is_some() {
-                self.top_layer += 1;
-                self.layer_parents.push(self.layers[node.parent as usize]);
+                let next = if *floats.next().unwrap() { &mut menu } else { &mut ordinary };
+                *next += 1;
+                self.layer_parents[*next as usize] = self.layers[node.parent as usize];
                 let window = self.tree.nodes[0].rect;
-                (window, clip_pixels(window, scale), self.top_layer)
+                (window, clip_pixels(window, scale), *next)
             } else {
                 let p = node.parent as usize;
                 (self.clips[p], self.clips_px[p], self.layers[p])
@@ -1867,7 +1876,9 @@ impl Context {
             } else {
                 &mut self.scroll_hits
             };
-            hits.push((id, visible, layer));
+            if self.drag.is_none() || !self.passive.contains(&id) {
+                hits.push((id, visible, layer));
+            }
         }
         self.settle_snaps();
         self.lists.retain(|_, list| list.seen == frame);

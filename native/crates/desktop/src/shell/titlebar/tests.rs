@@ -115,3 +115,43 @@ fn both_wheel_axes_browse_tabs_without_switching_and_activation_reveals_the_docu
     cx.frame(&mut surface, &mut app);
     assert_eq!(app.0.active, Some(2), "{second:?}");
 }
+
+#[test]
+fn narrow_strips_keep_the_current_tab_directly_closable() {
+    for (width, show_plus) in [(170., true), (68., false)] {
+        let mut desktop = Desktop::new(Vec::new(), false);
+        desktop.tabs = (1..=2)
+            .map(|id| {
+                let mut tab = Tab::draft(id, FileFormat::draft(FileKind::Markdown));
+                tab.title = format!("long-document-for-the-narrow-pane-{id}.md");
+                tab
+            })
+            .collect();
+        desktop.active = Some(2);
+        let mut app = Strip(desktop);
+        let mut cx = Context::new(ThemeName::ChenGuang.theme());
+        let mut surface = Offscreen::new(width, 160., 1.).unwrap();
+        for _ in 0..4 {
+            cx.frame(&mut surface, &mut app);
+        }
+
+        let tab = position(&cx, "long-document-for-the-narrow-pane-2.md").unwrap();
+        let close = position(&cx, "关闭标签").unwrap();
+        let menu = position(&cx, "所有标签").unwrap();
+        assert!(tab.0 <= close.0 && close.1 <= tab.1 && tab.1 <= menu.0);
+        assert_eq!(close.1 - close.0, TAB_CLOSE);
+        assert!(menu.1 <= width);
+        assert_eq!(position(&cx, "新建或打开").is_some(), show_plus);
+
+        cx.input.pointer = Some(((close.0 + close.1) / 2., HEADER / 2.));
+        cx.frame(&mut surface, &mut app);
+        cx.input.down = true;
+        cx.input.pressed = true;
+        cx.frame(&mut surface, &mut app);
+        cx.input.down = false;
+        cx.input.released = true;
+        cx.frame(&mut surface, &mut app);
+        assert!(app.0.tab(2).is_none());
+        assert!(app.0.tab(1).is_some());
+    }
+}
